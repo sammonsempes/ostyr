@@ -1883,10 +1883,11 @@ service_binary() {
 
 backup_script_is_pinned() {
     local limit
-    [[ -x "$COMPOSE_DIR/backup.sh" && "$(head -n 1 "$BACKUP_SCRIPT")" == '#!/bin/bash -p' && "$(cat "$CONFIG_DIR/backup.conf")" == 'directory=/var/backups/ostyr' ]] || return 1
+    [[ -x "$COMPOSE_DIR/backup.sh" && "$(head -n 1 "$BACKUP_SCRIPT")" == '#!/bin/bash -p' && "$(cat "$CONFIG_DIR/backup.conf")" == $'directory=/var/backups/ostyr\nkeep=7\nmount_point=' ]] || return 1
     for limit in PREPARE_SECONDS=600 DUMP_SECONDS=3600 PAUSE_SECONDS=300 UNPAUSE_SECONDS=120 COPY_SECONDS=300 CHECK_SECONDS=3600 ENCRYPT_SECONDS=7200 FINISH_SECONDS=600 SECRETS_LOCK_SECONDS=30 \
         KILL_AFTER_SECONDS=10 SPARE_BYTES=5368709120 PATCH_BYTES=16777216 MANIFEST_BYTES=65536 SETTINGS_BYTES=4096 RECIPIENT_FILE=/etc/ostyr-backup/recipient STATE_DIR=/var/lib/ostyr-backup \
-        RUN_DIR=/run/ostyr-backup UPTIME_FILE=/proc/uptime PROC_DIR=/proc CGROUP_DIR=/sys/fs/cgroup UNPAUSE_ROUNDS=60 SETTLED_ANSWERS=11; do
+        RUN_DIR=/run/ostyr-backup UPTIME_FILE=/proc/uptime PROC_DIR=/proc CGROUP_DIR=/sys/fs/cgroup UNPAUSE_ROUNDS=60 SETTLED_ANSWERS=11 \
+        PRUNE_SECONDS=300 KEEP_LEAST=2 KEEP_MOST=60 REMOVED_AT_ONCE=2 REGISTER_LINES=1000 REGISTER_BYTES=200000; do
         grep -qxF "readonly $limit" "$BACKUP_SCRIPT" || return 1
     done
 }
@@ -4344,7 +4345,7 @@ expect "the stack watch settings ignore nothing and name no CA file and no other
 expect "the stack watch units order themselves after nothing and never name Docker" watch_units_wait_for_nothing
 expect "the stack watch runs every minute for at most 90 seconds and keeps its state between two runs" watch_runs_every_minute_and_keeps_its_state
 expect "stack-watch.sh judges directories and files with the same text as install.sh" watch_judges_files_like_the_installer
-expect "backup.sh is executable, starts with bash -p, and keeps its paths, its limits and its one setting" backup_script_is_pinned
+expect "backup.sh is executable, starts with bash -p, and keeps its paths, its limits and its settings" backup_script_is_pinned
 expect "every volume of compose.yaml is saved by backup.sh or left out by name" backup_knows_every_volume
 expect "backup.sh judges directories, files and the clone with the same text as stack-watch.sh" backup_judges_files_like_the_watch
 expect "build.sh builds the stack watch for the host and never into an image" build_makes_the_watch

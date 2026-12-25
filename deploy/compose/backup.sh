@@ -3,6 +3,7 @@
 #        sudo deploy/compose/backup.sh --unpause   (ends the pause a killed run left and empties its work directory; a pause that was cut is watched for 10 s more)
 # Writes one file, encrypted for the owner's age key, that holds what the platform cannot make again: both databases, the state volumes, secrets/, config/ and compose.yaml. The settings are config/backup.conf.
 # Services that write to a saved volume are paused while the volumes are read. What is left out is named at each run. The clear copies are in WORK_DIR during the run only.
+# A run that succeeds then removes the oldest files of this server beyond the setting keep, as REGISTER_FILE names them: no date and no name that is in the directory decides that.
 set -euo pipefail
 PATH=/usr/bin:/bin
 unset CDPATH
@@ -28,6 +29,7 @@ readonly STATE_DIR=/var/lib/ostyr-backup
 readonly WORK_DIR="$STATE_DIR/work"
 readonly PAUSED_FILE="$STATE_DIR/paused"
 readonly STAMP_FILE="$STATE_DIR/last-success"
+readonly REGISTER_FILE="$STATE_DIR/written"
 readonly ERRORS_FILE="$STATE_DIR/errors"
 readonly RUN_DIR=/run/ostyr-backup
 readonly UPTIME_FILE=/proc/uptime
@@ -35,7 +37,8 @@ readonly PROC_DIR=/proc
 readonly CGROUP_DIR=/sys/fs/cgroup
 readonly GROUP_OTHER_WRITE=$((8#022))
 readonly PATH_RE='^/[A-Za-z0-9._/-]+$'
-readonly SETTING_RE='^directory=(.*)$'
+readonly SETTING_RE='^(directory|keep|mount_point)=(.*)$'
+readonly KEEP_RE='^[1-9][0-9]{0,2}$'
 readonly SETTING_PATH_RE='^(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+$'
 readonly RECIPIENT_RE='^age1[02-9ac-hj-np-z]{58}$'
 readonly HOST_LINE_RE='^host: ([A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)$'
@@ -43,8 +46,15 @@ readonly NUMBER_RE='^[0-9]{1,18}$'
 readonly DIGEST_RE='^[0-9a-f]{64}$'
 readonly TOTALS_SED='s/^Total bytes written: \([0-9]*\) .*/\1/p'
 readonly COMMIT_RE='^[0-9a-f]{40,64}$'
+readonly BACKUP_NAME_RE='ostyr-[0-9]{8}T[0-9]{6}Z\.tar\.age'
+readonly REGISTER_LINE_RE="^($BACKUP_NAME_RE) [1-9][0-9]{0,17} [0-9a-f]{64} [0-9a-f]{64}\$"
 readonly PART_NAME_RE='.*/\.ostyr-[A-Za-z0-9]{10}\.part'
 readonly SETTINGS_BYTES=4096
+readonly KEEP_LEAST=2
+readonly KEEP_MOST=60
+readonly REMOVED_AT_ONCE=2
+readonly REGISTER_LINES=1000
+readonly REGISTER_BYTES=200000
 readonly MANIFEST_BYTES=65536
 readonly PATCH_BYTES=16777216
 readonly SPARE_BYTES=5368709120
@@ -63,8 +73,9 @@ readonly COPY_SECONDS=300
 readonly CHECK_SECONDS=3600
 readonly ENCRYPT_SECONDS=7200
 readonly FINISH_SECONDS=600
+readonly PRUNE_SECONDS=300
 # The longest run: every step at its limit, then the clean-up in its two parts.
-readonly RUN_SECONDS=$((PREPARE_SECONDS + DUMP_SECONDS + PAUSE_SECONDS + UNPAUSE_SECONDS + COPY_SECONDS + CHECK_SECONDS + ENCRYPT_SECONDS + FINISH_SECONDS + 2 * UNPAUSE_SECONDS))
+readonly RUN_SECONDS=$((PREPARE_SECONDS + DUMP_SECONDS + PAUSE_SECONDS + UNPAUSE_SECONDS + COPY_SECONDS + CHECK_SECONDS + ENCRYPT_SECONDS + FINISH_SECONDS + PRUNE_SECONDS + 2 * UNPAUSE_SECONDS))
 readonly UNPAUSE_FLAG=--unpause
 readonly COMPOSE_REFUSED="docker compose refuses compose.yaml, an override or .env (its own words are not shown, they can hold a secret: run docker compose config in this directory)"
 readonly DATABASES=(ostyr zitadel)
@@ -357,20 +368,26 @@ clean_up() {
 }
 
 read_settings() {
-    local line seen=0
+    local line name
     local -a lines
+    local -A given=()
     [ "$(stat -c %s "$SETTINGS_FILE")" -le "$SETTINGS_BYTES" ] || fail "$SETTINGS_FILE is larger than $SETTINGS_BYTES bytes"
     mapfile -t lines <"$SETTINGS_FILE"
     for line in "${lines[@]}"; do
         [ -n "$line" ] || continue
-        [[ $line =~ $SETTING_RE ]] || fail "$SETTINGS_FILE holds a line that is not directory="
-        directory="${BASH_REMATCH[1]}"
-        seen=$((seen + 1))
+        [[ $line =~ $SETTING_RE ]] || fail "$SETTINGS_FILE holds a line that is not directory=, keep= or mount_point="
+        name="${BASH_REMATCH[1]}"
+        [ -z "${given[$name]+given}" ] || fail "$SETTINGS_FILE holds $name twice"
+        given[$name]="${BASH_REMATCH[2]}"
     done
-    [ "$seen" -le 1 ] || fail "$SETTINGS_FILE holds directory twice"
+    directory="${given[directory]-$directory}"
+    keep="${given[keep]-$keep}"
+    mount_point="${given[mount_point]-}"
     [[ $directory =~ $SETTING_PATH_RE ]] || fail "directory must be an absolute path of letters, digits, '.', '_' and '-', with no part that starts with a dot"
     [[ "$directory/" != "$WORK_DIR/"* && "$WORK_DIR/" != "$directory/"* ]] || fail "directory and $WORK_DIR must not hold one another"
     [[ "$directory/" != "$COMPOSE_DIR/"* ]] || fail "directory must not be inside $COMPOSE_DIR, which is saved"
+    [[ $keep =~ $KEEP_RE ]] && (( keep >= KEEP_LEAST && keep <= KEEP_MOST )) || fail "keep must be a number from $KEEP_LEAST to $KEEP_MOST"
+    [ -z "$mount_point" ] || [[ $mount_point =~ $SETTING_PATH_RE && "$directory/" == "$mount_point/"* ]] || fail "mount_point must be empty, directory itself or one of its parents"
 }
 
 # check_settings_files: an archive keeps a link, not the file it points to.
@@ -381,9 +398,36 @@ check_settings_files() {
     require_present "$COMPOSE_DIR/compose.yaml" && refuse_unsafe_destination "$COMPOSE_DIR/compose.yaml" || fail "compose.yaml cannot be saved"
 }
 
+require_mount() {
+    [ -z "$mount_point" ] || bounded mountpoint -q -- "$mount_point" || fail "the disk of $mount_point is not mounted"
+}
+
+# find_disk: before anything is made or removed in directory. The question about the kind of the file system makes an automount mount its disk; one that has none answers autofs, or an error.
+find_disk() {
+    local kind
+    [ -n "$mount_point" ] || return 0
+    [ "$(bounded realpath -e -- "$mount_point")" = "$mount_point" ] || fail "mount_point must exist and be reached through no link"
+    kind="$(bounded stat -f -c %T -- "$mount_point")" || failed $? "the disk of $mount_point is not mounted"
+    [ "$kind" != autofs ] || fail "the disk of $mount_point is not mounted"
+    require_mount
+    disk="$(bounded stat -c %d -- "$mount_point")" || failed $? "the disk of $mount_point cannot be read"
+}
+
+# check_disk: from the directory the script stands in, which holds its disk even after it was unmounted: the disk is still mounted, still the one of the start, and directory still leads here.
+check_disk() {
+    local here there
+    here="$(bounded stat -c %d:%i -- .)" || failed $? "$directory cannot be read"
+    if [ -n "$mount_point" ]; then
+        require_mount
+        [ "${here%%:*}" = "$disk" ] || fail "the disk of $mount_point was changed during the run"
+    fi
+    there="$(bounded stat -c %d:%i -- "$directory")" && [ "$there" = "$here" ] || fail "$directory was changed during the run"
+}
+
 check_directory() {
     bounded test -e "$directory" || bounded mkdir -m 0700 -- "$directory" || failed $? "$directory cannot be made (its parent must exist)"
     [ "$(bounded realpath -e -- "$directory")" = "$directory" ] && bounded test -d "$directory" || fail "$directory must be a directory reached through no link"
+    [ -z "$mount_point" ] || [ "$(bounded stat -c %d -- "$directory")" = "$disk" ] || fail "$directory is not on the disk of $mount_point: another disk is mounted between them"
     bounded find "$directory" -maxdepth 1 -type f -regextype posix-extended -regex "$PART_NAME_RE" -delete || failed $? "the unfinished files of $directory cannot be removed"
 }
 
@@ -403,6 +447,8 @@ check_recipient() {
     recipient="$(head -c 100 "$RECIPIENT_FILE" 2>/dev/null)" || true
     [[ $recipient =~ $RECIPIENT_RE ]] && printf '%s\n' "$recipient" | cmp -s - "$RECIPIENT_FILE" || fail "$refused ($RECIPIENT_FILE does not hold exactly one age recipient)"
     bounded age -R "$RECIPIENT_FILE" >/dev/null || fail "$refused (age refuses the recipient)"
+    recipient_digest="$(sha256sum <"$RECIPIENT_FILE")" || fail "$refused"
+    recipient_digest="${recipient_digest%% *}"
 }
 
 postgres_query() {
@@ -493,10 +539,92 @@ check_volumes() {
     check_mounts "$known"
 }
 
+# read_register: the files this server wrote, oldest first, one line each: name, size, digest of the file, digest of the recipient. register_fault says why it cannot be used; then no file is removed.
+read_register() {
+    local line
+    local -A names=()
+    register=()
+    register_fault=""
+    [ -e "$REGISTER_FILE" ] || [ -L "$REGISTER_FILE" ] || return 0
+    register_fault="$REGISTER_FILE is not the register this script writes"
+    [ ! -L "$REGISTER_FILE" ] && [ -f "$REGISTER_FILE" ] && [ "$(stat -c %u:%a:%h "$REGISTER_FILE")" = 0:600:1 ] && [ "$(stat -c %s "$REGISTER_FILE")" -le "$REGISTER_BYTES" ] || return 0
+    mapfile -t register <"$REGISTER_FILE"
+    [ "${#register[@]}" -eq 0 ] || printf '%s\n' "${register[@]}" | cmp -s - "$REGISTER_FILE" || return 0
+    [ "${#register[@]}" -le "$REGISTER_LINES" ] || return 0
+    for line in "${register[@]}"; do
+        [[ $line =~ $REGISTER_LINE_RE ]] && [ -z "${names[${line%% *}]+seen}" ] || return 0
+        names[${line%% *}]=1
+    done
+    register_fault=""
+}
+
+write_register() {
+    printf '%s\n' "${register[@]}" >"$REGISTER_FILE.new" && bounded sync -- "$REGISTER_FILE.new" && mv -T -- "$REGISTER_FILE.new" "$REGISTER_FILE" && bounded sync -- "$STATE_DIR"
+}
+
+# forget <name>: its line leaves the register in memory.
+forget() {
+    local line
+    local -a others=()
+    for line in "${register[@]}"; do
+        [ "${line%% *}" = "$1" ] || others+=("$line")
+    done
+    register=("${others[@]}")
+}
+
+# look_at_files <directory>: in_directory[<name>] is the kind, the links and the size of each file of the register that is there; strangers counts the other files that have the name of a backup.
+look_at_files() {
+    local listing name facts
+    in_directory=()
+    listing="$(bounded find "$1" -maxdepth 1 -regextype posix-extended -regex ".*/$BACKUP_NAME_RE" -printf '%f %y:%n:%s\n' \
+        | awk 'FNR == NR {mine[$1]; next} $1 in mine {print; next} {others++} END {print "strangers", others + 0}' <(printf '%s\n' "${register[@]%% *}") -)" || return
+    while read -r name facts; do
+        if [ "$name" = strangers ]; then strangers="$facts"; else in_directory[$name]="$facts"; fi
+    done <<<"$listing"
+}
+
+# enter_register <name>: the line of a file is on the disk before the file gets its name, so a file without a line was not written here. A full register gives up the oldest line whose file is gone.
+enter_register() {
+    local line oldest=""
+    read_register
+    [ -z "$register_fault" ] || return 0
+    forget "$1"
+    if [ "${#register[@]}" -ge "$REGISTER_LINES" ]; then
+        look_at_files . || failed $? "the files of $directory cannot be listed"
+        for line in "${register[@]}"; do
+            [ -z "${in_directory[${line%% *}]:-}" ] || continue
+            oldest="${line%% *}"
+            break
+        done
+        if [ -z "$oldest" ]; then
+            register_fault="$REGISTER_FILE is full: $REGISTER_LINES files of this server are in $directory"
+            return 0
+        fi
+        forget "$oldest"
+    fi
+    register+=("$1 $written_bytes $stream_digest $recipient_digest")
+    write_register || failed $? "$REGISTER_FILE cannot be written"
+}
+
+# way_out: nothing is removed before a new backup is good, so a disk full of backups never frees itself.
+way_out() {
+    local line name size count=0 bytes=0 oldest=""
+    read_register
+    [ -z "$register_fault" ] && look_at_files "$directory" || return 0
+    for line in "${register[@]}"; do
+        read -r name size _ <<<"$line"
+        [ "${in_directory[$name]:-}" = "f:1:$size" ] || continue
+        count=$((count + 1))
+        bytes=$((bytes + size))
+        oldest="${oldest:-$name}"
+    done
+    [ "$count" -eq 0 ] || printf '; %s backups of this server hold %s bytes there; remove the oldest by hand (%s), then lower keep' "$count" "$bytes" "$oldest"
+}
+
 require_space() {
     local path="$1" needed="$2" free
     free="$(bounded df --output=avail -B1 -- "$path")" && free="$(tail -n 1 <<<"$free" | tr -d ' ')" && [[ $free =~ $NUMBER_RE ]] || failed $? "the free space of $path cannot be read"
-    (( free >= needed )) || fail "too little free space on the disk of $path: $free bytes, $needed are needed"
+    (( free >= needed )) || fail "too little free space on the disk of $path: $free bytes, $needed are needed$([ "$(stat -c %d -- "$path")" != "$(stat -c %d -- "$directory")" ] || way_out)"
 }
 
 check_space() {
@@ -651,8 +779,10 @@ encrypt_stream() {
 
 encrypt() {
     local clear blocks size again
-    cd -P -- "$directory"
+    require_mount
+    cd -P -- "$directory" 2>/dev/null || fail "$directory is no longer there"
     [ "$PWD" = "$directory" ] || fail "$directory was moved during the run"
+    check_disk
     part="$(mktemp -u ./.ostyr-XXXXXXXXXX.part)"
     mkfifo "$WORK_DIR/stream"
     remaining || failed 124 "nothing was encrypted"
@@ -666,17 +796,69 @@ encrypt() {
     read -r stream_digest _ <"$WORK_DIR/digest" || true
     again="$(bounded sha256sum -- "$part")" || failed $? "the encrypted file cannot be read again"
     [[ $stream_digest =~ $DIGEST_RE && ${again%% *} == "$stream_digest" ]] || fail "the encrypted file, read again, is not what was written"
+    written_bytes="$size"
 }
 
 publish() {
-    local name="ostyr-$run_time.tar.age"
+    local name="ostyr-$run_time.tar.age" written
     ! bounded test -e "./$name" && ! bounded test -L "./$name" || fail "$directory/$name exists already"
+    check_disk
+    enter_register "$name"
+    written="$(bounded stat -c %d:%i -- "$part")" || failed $? "the finished file cannot be read"
     bounded mv -T -- "$part" "./$name" || failed $? "the file cannot be given its name"
+    [ "$(bounded stat -c %d:%i -- "./$name")" = "$written" ] || fail "$directory/$name is not the file that was written: someone else writes in this directory"
     part="$(mktemp -u ./.ostyr-XXXXXXXXXX.part)"
     printf '%s  %s\n' "$stream_digest" "$name" | bounded dd of="$part" conv=excl,fsync status=none && bounded mv -T -- "$part" "./$name.sha256" || failed $? "the digest file cannot be written"
     part=""
     bounded sync -- . || failed $? "$directory cannot be synced to its disk"
     backup_file="$name"
+}
+
+# remove_old_files: only files of the register that are in the directory as they were written, for the key of today, are counted. Oldest is first in the register: a clock that was wrong changes nothing.
+remove_old_files() {
+    local line name size key largest=0 largest_name="" absent=0 changed=0 other_key=0 excess tried=0 result=0
+    local -a counted=()
+    [ -z "$register_fault" ] || fail "$register_fault: the backup $backup_file is good, and no old file is removed"
+    check_disk
+    look_at_files . || failed $? "the files of $directory cannot be listed: the backup $backup_file is good, and no old file is removed"
+    for line in "${register[@]}"; do
+        read -r name size _ key <<<"$line"
+        if [ -z "${in_directory[$name]:-}" ]; then
+            absent=$((absent + 1))
+        elif [ "$key" != "$recipient_digest" ]; then
+            other_key=$((other_key + 1))
+        elif [ "${in_directory[$name]}" != "f:1:$size" ]; then
+            changed=$((changed + 1))
+        else
+            counted+=("$name")
+            (( size <= largest )) || { largest="$size"; largest_name="$name"; }
+        fi
+    done
+    [ "$strangers" -eq 0 ] || say "$strangers files of $directory have the name of a backup and are not in the register of this server: they are never removed"
+    [ "$absent" -eq 0 ] || say "$absent files of the register are no longer in $directory"
+    [ "$changed" -eq 0 ] || say "$changed files of the register are not as they were written: they are not counted and never removed"
+    [ "$other_key" -eq 0 ] || say "$other_key backups are for an earlier key: they are not counted and never removed"
+    [ "${#counted[@]}" -gt 0 ] && [ "${counted[-1]}" = "$backup_file" ] || fail "$backup_file is no longer as it was written: no old file is removed"
+    if (( 2 * written_bytes < largest )); then
+        say "the new backup is less than half the size of $largest_name: no old file is removed; if that is right, remove the old ones by hand"
+        return 0
+    fi
+    excess=$((${#counted[@]} - keep))
+    for name in "${counted[@]}"; do
+        (( excess > 0 && tried < REMOVED_AT_ONCE )) || break
+        excess=$((excess - 1))
+        tried=$((tried + 1))
+        if bounded rm -f -- "./$name.sha256" "./$name" && bounded sync -- .; then
+            forget "$name"
+            write_register || failed $? "$REGISTER_FILE cannot be written"
+            say "removed $name, beyond the $keep that are kept"
+        else
+            say "error: the backup $backup_file is good; $name could not be removed"
+            result=1
+        fi
+    done
+    (( excess <= 0 )) || say "$excess more files are beyond the $keep that are kept: a run removes $REMOVED_AT_ONCE at most"
+    [ "$result" -eq 0 ] || exit 1
 }
 
 [ "$(id -u)" -eq 0 ] || fail "run as root"
@@ -704,14 +886,22 @@ fi
 install -d -m 0700 -- "$WORK_DIR"
 
 directory=/var/backups/ostyr
+keep=7
+mount_point=""
+disk=""
 public_host=""
 postgres=""
 base=""
 stream_digest=""
+recipient_digest=""
+written_bytes=0
 backup_file=""
+register=()
+register_fault=""
+strangers=0
 saved_bytes=0
 members=()
-declare -A volume_paths=() announced=()
+declare -A volume_paths=() announced=() in_directory=()
 run_time="$(date -u +%Y%m%dT%H%M%SZ)"
 readonly run_time
 check_install
@@ -720,6 +910,7 @@ check_settings_files
 read_settings
 check_recipient
 say "this run ends within $RUN_SECONDS s"
+find_disk
 check_directory
 check_commit
 refuse_other_pause
@@ -754,3 +945,5 @@ if [ "$(stat -c %d .)" = "$(stat -c %d "$WORK_DIR")" ]; then
 fi
 echo "backup: wrote $directory/$backup_file"
 echo "backup: SHA-256 $stream_digest"
+phase "removal of the old backups" "$PRUNE_SECONDS"
+remove_old_files

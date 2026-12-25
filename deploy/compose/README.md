@@ -514,6 +514,12 @@ docker compose exec postgres pg_dump -U postgres ostyr >ostyr.sql
 docker run --rm -v ostyr_state:/state -v "$PWD":/backup busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec tar -C /state -czf /backup/state.tar.gz .
 ```
 
+`config/backup.conf` holds the settings of `backup.sh`:
+
+- `directory`: where the files go. Give each server a directory of its own. It needs room for `keep` + 1 files: nothing is removed before the new backup is good. When it is full, the run says which file to remove by hand; lower `keep` after that.
+- `keep`: how many backups stay, from 2 to 60 (7 when it is absent). After a success, the oldest are removed, two at most in a run. A file that this server did not write, or wrote for an earlier key, is never removed; after a restore or on a new disk of the server, that is every file already there. When a new backup is less than half the size of the largest one, nothing is removed.
+- `mount_point`: empty, or the place where the disk of `directory` is mounted (a NAS). Without that disk the run fails and writes nothing. Mount a NAS over NFS with the option `soft`: with `hard`, a NAS that no longer answers holds the run for ever.
+
 While `backup.sh` runs:
 
 - It pauses the services that write to a saved volume for some seconds. `docker compose up -d` in that time fails with "cannot start a paused container" and does no harm: run it again after the backup.

@@ -25,7 +25,7 @@ readonly WATCH_KEYS="the stack watch settings ignore nothing and name no CA file
 readonly WATCH_ORDER="the stack watch units order themselves after nothing and never name Docker"
 readonly WATCH_RUNS="the stack watch runs every minute for at most 90 seconds and keeps its state between two runs"
 readonly WATCH_COPIES="stack-watch.sh judges directories and files with the same text as install.sh"
-readonly BACKUP_PINNED="backup.sh is executable, starts with bash -p, and keeps its paths, its limits and its one setting"
+readonly BACKUP_PINNED="backup.sh is executable, starts with bash -p, and keeps its paths, its limits and its settings"
 readonly BACKUP_VOLUMES="every volume of compose.yaml is saved by backup.sh or left out by name"
 readonly BACKUP_COPIES="backup.sh judges directories, files and the clone with the same text as stack-watch.sh"
 readonly WATCH_BUILT="build.sh builds the stack watch for the host and never into an image"
@@ -725,8 +725,8 @@ backup_runs() {
     launch file_static_run backup_root_check_dropped STATIC_TEST_BACKUP_SCRIPT "$script" 's/^    refuse_unsafe_directory \/ || return 1$/    true/' "$BACKUP_COPIES"
     launch file_static_run backup_mode_mask_narrowed STATIC_TEST_BACKUP_SCRIPT "$script" 's/8#022/8#002/' "$BACKUP_COPIES"
     launch file_static_run backup_plain_bash STATIC_TEST_BACKUP_SCRIPT "$script" '1s/ -p$//' "$BACKUP_PINNED"
-    launch config_static_run backup_setting_added backup.conf '$a keep=7' "$BACKUP_PINNED"
-    for name in PREPARE_SECONDS DUMP_SECONDS PAUSE_SECONDS UNPAUSE_SECONDS COPY_SECONDS CHECK_SECONDS ENCRYPT_SECONDS FINISH_SECONDS SECRETS_LOCK_SECONDS KILL_AFTER_SECONDS SPARE_BYTES PATCH_BYTES MANIFEST_BYTES SETTINGS_BYTES UNPAUSE_ROUNDS SETTLED_ANSWERS; do
+    launch config_static_run backup_setting_changed backup.conf 's/^keep=7$/keep=6/' "$BACKUP_PINNED"
+    for name in PREPARE_SECONDS DUMP_SECONDS PAUSE_SECONDS UNPAUSE_SECONDS COPY_SECONDS CHECK_SECONDS ENCRYPT_SECONDS FINISH_SECONDS SECRETS_LOCK_SECONDS KILL_AFTER_SECONDS SPARE_BYTES PATCH_BYTES MANIFEST_BYTES SETTINGS_BYTES UNPAUSE_ROUNDS SETTLED_ANSWERS PRUNE_SECONDS KEEP_LEAST KEEP_MOST REMOVED_AT_ONCE REGISTER_LINES REGISTER_BYTES; do
         launch file_static_run "backup_long_$name" STATIC_TEST_BACKUP_SCRIPT "$script" "s/^readonly $name=[0-9]*\$/&000/" "$BACKUP_PINNED"
     done
 }

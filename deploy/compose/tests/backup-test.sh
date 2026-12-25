@@ -22,7 +22,7 @@ readonly GONE_ID=555555555555555555555555555555555555555555555555555555555555555
 readonly WAF_ID=6666666666666666666666666666666666666666666666666666666666666666
 readonly DATABASE_BYTES=1000000
 readonly SPARE_BYTES=5368709120
-readonly WRAPPED=(age awk date dd df du find flock git ip mkfifo mv realpath sha256sum sleep stat sync tar tee test timeout)
+readonly WRAPPED=(age awk date dd df du find flock git ip mkfifo mountpoint mv realpath rm sha256sum sleep stat sync tar tee test timeout)
 readonly AWAKE="postgres=running platform=running passkeyenrol=running other=paused waf=running"
 readonly OLD_BACKUP=ostyr-20200101T000000Z.tar.age
 failures=0
@@ -389,7 +389,7 @@ order_is_kept() {
     lines=("$(line_of '^docker exec .* pg_dump .* ostyr$')" "$(line_of '^docker exec .* pg_dump .* zitadel$')" "$(line_of '^mv -T -- .*/paused.new ')" "$(line_of '^docker pause ')"
         "$(line_of '^tar --create --totals --sparse')" "$(last_line_of '^tar --create --totals --sparse .*/volume-')" "$(line_of '^docker unpause ')" "$(line_of '^flock -w 30 9$')" "$(line_of '^tar .* secrets$')" "$(line_of '^tar .* config compose.yaml$')"
         "$(line_of '^docker exec .*pg_restore -f /dev/null$')" "$(last_line_of '^tar --list')" "$(line_of '^tar --create --totals --numeric')" "$(line_of '^stat -c %s -- ./\.ostyr')" "$(line_of '^sha256sum -- ./\.ostyr')"
-        "$(line_of '^mv -T -- ./\.ostyr.*\.tar\.age$')" "$(line_of '^mv -T -- ./\.ostyr.*\.sha256$')" "$(line_of '^sync -- \.$')" "$(line_of '^sync -- .*/last-success.new$')" "$(line_of '^mv -T -- .*/last-success$')" "$(line_of '^sync -- .*/lib$')")
+        "$(line_of '^sync -- .*/written.new$')" "$(line_of '^mv -T -- .*/written.new .*/written$')" "$(line_of '^mv -T -- ./\.ostyr.*\.tar\.age$')" "$(line_of '^mv -T -- ./\.ostyr.*\.sha256$')" "$(line_of '^sync -- \.$')" "$(line_of '^sync -- .*/last-success.new$')" "$(line_of '^mv -T -- .*/last-success$')" "$(last_line_of '^sync -- .*/lib$')" "$(line_of '^find \. ')")
     for ((i = 0; i < ${#lines[@]}; i++)); do
         [[ -n "${lines[$i]}" ]] || because "step $i did not happen" || return 1
         ((i == 0)) || ((lines[i] > lines[i - 1])) || because "step $i came before step $((i - 1))" || return 1
@@ -410,6 +410,14 @@ step_lies() {
     hook "$1" '"$real" "$@"; exit 1'
     run_backup
     failed_cleanly
+}
+
+# digest_lies <member|recipient> <message>: sha256sum does its work, then exits 1, for a file of the work directory or for the recipient only.
+digest_lies() {
+    fresh || return 1
+    hook '^sha256sum $' '"$real" "$@"; [[ "$(/usr/bin/readlink "/proc/$$/fd/0")" == */work/* ]] && from=member || from=recipient; [[ "$from" != '"$1"' ]]; exit'
+    run_backup
+    failed_cleanly && said "$2"
 }
 
 # docker_lies <regex>: the same for the stub Docker.
@@ -790,7 +798,11 @@ unsynced() {
 }
 
 unsynced_file_is_no_success() {
-    unsynced '^sync -- \.$' && old_kept && unsynced '^sync -- .*/last-success.new$' && old_kept && unsynced '^sync -- .*/lib$'
+    unsynced '^sync -- \.$' && old_kept && unsynced '^sync -- .*/last-success.new$' && old_kept || return 1
+    fresh || return 1
+    hook '^sync -- .*/lib$' 'if grep -q "^mv -T -- .*/last-success.new " "$case_dir/log"; then exit 1; fi'
+    run_backup
+    [[ "$status" -eq 1 ]] && nothing_left && said "the stamp cannot be synced to its disk"
 }
 
 planted_digest_part_is_not_followed() {
@@ -1011,7 +1023,8 @@ limit_of() {
 production_limits() {
     good || return 1
     limit_of 600 'docker inspect .*Mounts' && limit_of 120 'docker ps -a --no-trunc' && limit_of 120 'docker inspect .*State.Pid' && limit_of 600 'df ' && limit_of 3600 'docker exec .* pg_dump' && limit_of 300 'tar --create --totals --sparse' && limit_of 120 'docker unpause' && limit_of 300 'docker pause' || return 1
-    limit_of 3600 'docker exec .*pg_restore' && limit_of 7200 'tar --create --totals --numeric' && limit_of 7200 'dd of=.*bs=1M' && limit_of 600 'mv -T -- ./.ostyr' && limit_of 600 'sync ' && grep -qx 'flock -w 30 9' "$case_dir/log" && said "this run ends within 16560 s"
+    limit_of 300 'find \. .*' || return 1
+    limit_of 3600 'docker exec .*pg_restore' && limit_of 7200 'tar --create --totals --numeric' && limit_of 7200 'dd of=.*bs=1M' && limit_of 600 'mv -T -- ./.ostyr' && limit_of 600 'sync ' && grep -qx 'flock -w 30 9' "$case_dir/log" && said "this run ends within 16860 s"
 }
 
 # saved_bytes: what the script must count: the allocated size of the volumes and both databases.
@@ -1152,7 +1165,7 @@ settings_refused() {
 }
 
 odd_settings_are_refused() {
-    settings_refused 'directory=%s/out\nkeep=$(id)\n' "holds a line that is not directory=" && settings_refused ' directory=%s/out\n' "holds a line that is not directory="
+    settings_refused 'directory=%s/out\nkept=7\n' "holds a line that is not directory=" && settings_refused ' directory=%s/out\n' "holds a line that is not directory="
 }
 
 odd_paths_are_refused() {
@@ -1161,7 +1174,20 @@ odd_paths_are_refused() {
 }
 
 double_setting_is_refused() {
-    settings_refused 'directory=/srv\ndirectory=%s/out\n' "holds directory twice"
+    settings_refused 'directory=/srv\ndirectory=%s/out\n' "holds directory twice" && settings_refused 'directory=%s/out\nkeep=7\nkeep=7\n' "holds keep twice" && settings_refused 'directory=%s/out\nmount_point=\nmount_point=\n' "holds mount_point twice"
+}
+
+odd_keeps_are_refused() {
+    local text
+    for text in 1 61 07 0 -7 7.0 " 7" "" 100 1000 'a[$(id)]' '$(id)'; do
+        settings_refused "directory=%s/out\nkeep=$text\n" "keep must be a number from 2 to 60" || because "keep=$text" || return 1
+    done
+    for text in 2 60; do
+        fresh || return 1
+        echo "keep=$text" >>"$compose/config/backup.conf"
+        run_backup
+        succeeded || return 1
+    done
 }
 
 overlapping_directory_is_refused() {
@@ -1484,6 +1510,451 @@ docker_silent_in_the_pause() {
     failed_cleanly && said "Docker gave no answer during the pause"
 }
 
+# earlier <number> [<bytes>]: that many files this server wrote before, each with its digest file and its line in the register.
+earlier() {
+    local i name key
+    key="$(sha256sum <"$case_dir/etc/recipient")"
+    for ((i = 1; i <= $1; i++)); do
+        name="$(printf 'ostyr-2021%04dT000000Z.tar.age' "$i")"
+        head -c "${2:-1000}" /dev/zero >"$case_dir/out/$name"
+        echo "digest $name" >"$case_dir/out/$name.sha256"
+        printf '%s %s %064d %s\n' "$name" "${2:-1000}" "$i" "${key%% *}" >>"$case_dir/lib/written"
+    done
+    chmod 0600 "$case_dir/lib/written"
+}
+
+# kept: the files of this server that are there, by the four digits earlier gives them, and "new" for each other one.
+kept() {
+    find "$case_dir/out" -maxdepth 1 -name 'ostyr-*.tar.age' ! -name "$OLD_BACKUP" -printf '%f\n' | sed -E 's/^ostyr-2021([0-9]{4})T000000Z.tar.age$/\1/; s/^ostyr-.*/new/' | sort | xargs
+}
+
+kept_is() {
+    [[ "$(kept)" == "$1" ]] || because "kept: $(kept), not $1 (status $status): $(tail -n 2 "$case_dir/stderr" | tr '\n' '|')"
+}
+
+# with_keep <number> <earlier files> [<bytes>]
+with_keep() {
+    fresh || return 1
+    echo "keep=$1" >>"$compose/config/backup.conf"
+    [[ "$2" -eq 0 ]] || earlier "${@:2}"
+}
+
+# register_is_whole: one line for each file of this server that is there, none lost, and no digest file without its file.
+register_is_whole() {
+    local file
+    for file in "$case_dir"/out/ostyr-*.tar.age; do
+        [[ "$file" == */"$OLD_BACKUP" ]] || grep -qxE "${file##*/} $(stat -c %s "$file") [0-9a-f]{64} [0-9a-f]{64}" "$case_dir/lib/written" || because "the register has no line for ${file##*/}" || return 1
+    done
+    for file in "$case_dir"/out/ostyr-*.sha256; do
+        [[ -e "${file%.sha256}" ]] || because "${file##*/} is alone" || return 1
+    done
+}
+
+# new_stamp: the new backup counts as made, whatever became of the old ones.
+new_stamp() {
+    grep -q "$(basename "$(new_file)")" "$case_dir/lib/last-success" || because "the stamp is not that of the new file"
+}
+
+old_files_go() {
+    local file line key
+    with_keep 3 3 || return 1
+    run_backup
+    succeeded && kept_is "0002 0003 new" && register_is_whole && nothing_left && said "removed ostyr-20210001T000000Z.tar.age, beyond the 3 that are kept" && said "1 files of $case_dir/out have the name of a backup and are not in the register of this server" || return 1
+    [[ "$(cat "$case_dir/out/$OLD_BACKUP")" == old && "$(wc -l <"$case_dir/lib/written")" -eq 3 && "$(stat -c %u:%a:%h "$case_dir/lib/written")" == 0:600:1 ]] || because "the register or a file of someone else is wrong" || return 1
+    file="$(new_file)"
+    key="$(sha256sum <"$case_dir/etc/recipient")"
+    line="${file##*/} $(stat -c %s "$file") $(sha256sum <"$file" | cut -d' ' -f1) ${key%% *}"
+    [[ "$(tail -n 1 "$case_dir/lib/written")" == "$line" ]] || because "the last line of the register is not the new file" || return 1
+    ! grep -qF "${key%% *}" "$case_dir/stdout" "$case_dir/stderr" "$case_dir/log" || because "the digest of the recipient is shown"
+}
+
+seven_are_kept() {
+    fresh && earlier 7 || return 1
+    run_backup
+    succeeded && kept_is "0002 0003 0004 0005 0006 0007 new"
+}
+
+# run_at <time>: a run on a clock that says so.
+run_at() {
+    hook '^date -u' "echo $1; exit 0"
+    run_backup
+    unhook
+    succeeded
+}
+
+two_servers_share_a_directory() {
+    local i server
+    with_keep 2 0 || return 1
+    mv "$case_dir/lib" "$case_dir/lib.1"
+    install -d -m 0700 "$case_dir/lib.2"
+    printf 'planted' >"$case_dir/out/ostyr-19990101T000000Z.tar.age"
+    for i in 1 2 3 4 5; do
+        for server in 1 2; do
+            mv "$case_dir/lib.$server" "$case_dir/lib"
+            run_at "2026120${i}T00000${server}Z" || return 1
+            mv "$case_dir/lib" "$case_dir/lib.$server"
+        done
+    done
+    [[ "$(find "$case_dir/out" -name 'ostyr-*.age' -printf '%f\n' | sort | xargs)" == "ostyr-19990101T000000Z.tar.age $OLD_BACKUP ostyr-20261204T000001Z.tar.age ostyr-20261204T000002Z.tar.age ostyr-20261205T000001Z.tar.age ostyr-20261205T000002Z.tar.age" ]] \
+        || because "the directory holds $(entries)"
+}
+
+clock_decides_nothing() {
+    local time
+    with_keep 2 0 || return 1
+    for time in 20990101T000000Z 20990102T000000Z 20990103T000000Z 20261224T000000Z 20261225T000000Z 20261226T000000Z; do run_at "$time" || return 1; done
+    [[ "$(find "$case_dir/out" -name 'ostyr-2[0-9]*.age' ! -name "$OLD_BACKUP" -printf '%f\n' | sort | xargs)" == "ostyr-20261225T000000Z.tar.age ostyr-20261226T000000Z.tar.age" ]] || because "after a clock ahead: $(entries)" || return 1
+    with_keep 2 0 || return 1
+    for time in 20261224T000000Z 20261225T000000Z 20251226T000000Z 20261227T000000Z; do run_at "$time" || return 1; done
+    [[ "$(find "$case_dir/out" -name 'ostyr-2[0-9]*.age' ! -name "$OLD_BACKUP" -printf '%f\n' | sort | xargs)" == "ostyr-20251226T000000Z.tar.age ostyr-20261227T000000Z.tar.age" ]] || because "after a clock set back: $(entries)"
+}
+
+# register_refused <bash text run in lib>: nothing is removed and the register stays as it is, but the backup is made.
+register_refused() {
+    local before
+    with_keep 2 4 || return 1
+    (cd "$case_dir/lib" && eval "$1")
+    before="$(sha256sum <"$case_dir/lib/written")"
+    run_backup
+    [[ "$status" -eq 1 && "$(sha256sum <"$case_dir/lib/written")" == "$before" ]] && kept_is "0001 0002 0003 0004 new" && new_stamp && nothing_left \
+        && said "$case_dir/lib/written is not the register this script writes: the backup $(basename "$(new_file)") is good, and no old file is removed" || because "$1"
+}
+
+odd_registers_are_refused() {
+    local make
+    for make in 'echo x >>written' 'sed -i "2s/ 1000 / 01000 /" written' 'sed -n 1p written >>written' 'sed -i "1s|^|../|" written' 'sed -i "1s|^|./|" written' 'sed -i "1s/^/ /" written' 'sed -i "1s/\$/ x/" written' 'sed -i "1s/ [0-9a-f]*\$//" written' 'sed -i "1s/ostyr-/-rf-/" written' \
+        'printf "\n" >>written' 'truncate -s -1 written' 'printf "\0" >>written' 'chmod 0640 written' 'chown 1000 written' 'ln written other' 'mv written x; ln -s x written' 'head -c 200001 /dev/zero >written' \
+        'awk '"'"'NR == 1 {for (i = 1; i <= 997; i++) {$1 = sprintf("ostyr-2019%04dT000000Z.tar.age", i); print}} {$1 = $1}'"'"' written >x; cat x >>written'; do
+        register_refused "$make" || return 1
+    done
+}
+
+# lines_without_files <number>: lines whose files are gone, after the first one.
+lines_without_files() {
+    awk -v count="$1" '{print} NR == 1 {for (i = 1; i <= count; i++) {$1 = sprintf("ostyr-2019%04dT000000Z.tar.age", i); print}}' "$case_dir/lib/written" >"$case_dir/longer"
+    cat "$case_dir/longer" >"$case_dir/lib/written"
+}
+
+full_register_gives_up_what_is_gone() {
+    with_keep 2 2 || return 1
+    lines_without_files 998
+    run_backup
+    succeeded && kept_is "0002 new" && said "997 files of the register are no longer in $case_dir/out" && [[ "$(wc -l <"$case_dir/lib/written")" -eq 999 ]] && ! grep -q '^ostyr-20190001T' "$case_dir/lib/written" && grep -q '^ostyr-20190002T' "$case_dir/lib/written" || because "$(wc -l <"$case_dir/lib/written") lines" || return 1
+    with_keep 60 1000 1 || return 1
+    run_backup
+    [[ "$status" -eq 1 && "$(kept | wc -w)" -eq 1001 && "$(wc -l <"$case_dir/lib/written")" -eq 1000 ]] && new_stamp && said "written is full: 1000 files of this server are in $case_dir/out: the backup"
+}
+
+name_of_a_gone_file_comes_back() {
+    with_keep 2 1 || return 1
+    rm "$case_dir"/out/ostyr-20210001T*
+    run_at 20210001T000000Z && [[ "$(grep -c '^ostyr-20210001T' "$case_dir/lib/written")" -eq 1 ]] && run_at 20261226T000000Z
+}
+
+# not_counted <bash text run in out>: of three files one is not as it was written; with keep=3 the new file makes three, so nothing goes.
+not_counted() {
+    with_keep 3 3 || return 1
+    (cd "$case_dir/out" && eval "$1")
+    run_backup
+    succeeded && register_is_there 4 && [[ -e "$case_dir/out/ostyr-20210001T000000Z.tar.age" && -e "$case_dir/out/ostyr-20210003T000000Z.tar.age" ]] && said "1 files of the register are $2" || because "$1"
+}
+
+register_is_there() {
+    [[ "$(wc -l <"$case_dir/lib/written")" -eq "$1" ]] || because "the register has $(wc -l <"$case_dir/lib/written") lines, not $1"
+}
+
+spoiled_files_are_not_counted() {
+    local file=ostyr-20210002T000000Z.tar.age
+    not_counted ": >$file" "not as they were written" && not_counted "echo x >>$file" "not as they were written" && not_counted "ln $file other" "not as they were written" && not_counted "rm $file" "no longer in" \
+        && not_counted "rm $file; ln -s 0123456789 $file; sed -i '2s/ 1000 / 10 /' ../lib/written" "not as they were written" \
+        && not_counted "rm $file; mkfifo $file; sed -i '2s/ 1000 / 1 /; 2s/ 1 / 1 /' ../lib/written" "not as they were written"
+}
+
+files_of_another_key_stay() {
+    local i
+    with_keep 2 3 || return 1
+    age-keygen -o "$case_dir/key2" 2>/dev/null
+    chmod 0600 "$case_dir/etc/recipient"
+    age-keygen -y "$case_dir/key2" >"$case_dir/etc/recipient"
+    chmod 0400 "$case_dir/etc/recipient"
+    for i in 1 2 3 4; do run_at "2026120${i}T000000Z" && said "3 backups are for an earlier key: they are not counted and never removed" || return 1; done
+    kept_is "0001 0002 0003 new new"
+}
+
+small_file_removes_nothing() {
+    local size name=ostyr-20210001T000000Z.tar.age extra
+    with_keep 2 3 || return 1
+    run_backup
+    succeeded && kept_is "0003 new" || return 1
+    size="$(stat -c %s "$(new_file)")"
+    for extra in 1 0; do
+        with_keep 2 3 || return 1
+        truncate -s $((2 * size + extra)) "$case_dir/out/$name"
+        sed -i "1s/ 1000 / $((2 * size + extra)) /" "$case_dir/lib/written"
+        run_backup
+        succeeded || return 1
+        [[ "$(stat -c %s "$(new_file)")" -eq "$size" ]] || because "the size of a backup is not steady" || return 1
+        if [[ "$extra" -eq 1 ]]; then
+            kept_is "0001 0002 0003 new" && said "the new backup is less than half the size of $name: no old file is removed; if that is right, remove the old ones by hand" || return 1
+        else
+            kept_is "0003 new" || return 1
+        fi
+    done
+}
+
+two_at_most_go_in_a_run() {
+    with_keep 2 6 || return 1
+    run_at 20261201T000000Z && kept_is "0003 0004 0005 0006 new" && said "3 more files are beyond the 2 that are kept: a run removes 2 at most" || return 1
+    run_at 20261202T000000Z && run_at 20261203T000000Z && kept_is "new new new" && run_at 20261204T000000Z && kept_is "new new" && register_is_whole
+}
+
+# cut_at <TERM or KILL> <regex> <how far the script is above the program>: a run of three files with keep=2 is cut there; the next one puts everything right.
+cut_at() {
+    with_keep 2 2 || return 1
+    hook "$2" "kill -$1 \"\$(script_pid $3)\"; /usr/bin/sleep $([[ $1 == TERM ]] && echo 3 || echo 0); exit 1"
+    run_backup
+    unhook
+    [[ "$status" -eq $([[ $1 == TERM ]] && echo 1 || echo 137) ]] || because "$1 at $2: status $status" || return 1
+    register_is_whole || because "$1 at $2" || return 1
+    sleep 1
+    run_backup
+    succeeded && [[ "$(kept | wc -w)" -eq 2 ]] && register_is_whole && nothing_left || because "after $1 at $2: $(kept)"
+}
+
+cut_runs_go_on() {
+    local signal
+    for signal in KILL TERM; do
+        cut_at "$signal" '^sync -- .*/written.new$' 1 && cut_at "$signal" '^mv -T -- .*/written.new ' 0 && cut_at "$signal" '^mv -T -- ./\.ostyr.*\.tar\.age$' 1 && cut_at "$signal" '^mv -T -- ./\.ostyr.*\.sha256$' 1 \
+            && cut_at "$signal" '^sync -- \.$' 1 && cut_at "$signal" '^mv -T -- .*/last-success.new ' 0 && cut_at "$signal" '^find \. ' 3 && cut_at "$signal" '^rm -f -- ./ostyr' 1 || return 1
+    done
+    for signal in '^sync -- \.$' '^mv -T -- .*/written.new '; do
+        cut_after_the_removal "$signal" || return 1
+    done
+}
+
+# cut_after_the_removal <regex>: the old file is gone and its line is still there.
+cut_after_the_removal() {
+    local above=1
+    [[ "$1" == *sync* ]] || above=0
+    with_keep 2 2 || return 1
+    hook "$1" "if grep -q '^rm -f -- ./ostyr' \"\$case_dir/log\"; then kill -KILL \"\$(script_pid $above)\"; exit 1; fi"
+    run_backup
+    unhook
+    [[ "$status" -eq 137 ]] && kept_is "0002 new" && register_is_there 3 && new_stamp || because "$1" || return 1
+    sleep 1
+    run_backup
+    succeeded && kept_is "new new" && said "1 files of the register are no longer in" && register_is_whole
+}
+
+stamp_comes_before_the_removal() {
+    local -a lines
+    local i
+    with_keep 2 2 || return 1
+    run_backup
+    succeeded || return 1
+    lines=("$(line_of '^sync -- .*/last-success.new$')" "$(line_of '^mv -T -- .*/last-success$')" "$(line_of '^find \. ')" "$(line_of '^rm -f -- ./ostyr-20210001T000000Z.tar.age.sha256 ./ostyr-20210001T000000Z.tar.age$')" "$(last_line_of '^sync -- \.$')" "$(last_line_of '^mv -T -- .*/written.new ')")
+    for ((i = 0; i < ${#lines[@]}; i++)); do
+        [[ -n "${lines[$i]}" ]] && ((i == 0 || lines[i] > lines[i - 1])) || because "step $i of the removal is out of its place: ${lines[*]}" || return 1
+    done
+    limit_of 300 'rm -f -- ./ostyr'
+}
+
+# removal_fails <hook on rm or sync> <bash text>: one of two files cannot be removed; the other goes, the backup stays good.
+removal_fails() {
+    with_keep 2 3 || return 1
+    echo victim >"$case_dir/victim"
+    hook "$1" "$2"
+    run_backup
+    unhook
+    [[ "$status" -eq 1 && "$(cat "$case_dir/victim")" == victim ]] && new_stamp && said "error: the backup $(basename "$(new_file)") is good; ostyr-20210001T000000Z.tar.age could not be removed" && grep -q '^ostyr-20210001T' "$case_dir/lib/written" \
+        && [[ ! -e "$case_dir/out/ostyr-20210002T000000Z.tar.age" ]] && said "removed ostyr-20210002T000000Z.tar.age" || because "$2: $(kept)"
+}
+
+failed_removal_is_named() {
+    local at='^rm -f -- ./ostyr-20210001T' file=ostyr-20210001T000000Z.tar.age
+    removal_fails "$at" 'exit 1' && removal_fails "$at" 'echo "Read-only file system" >&2; exit 1' && removal_fails "$at" "/usr/bin/rm $file; mkdir $file; echo keep >$file/keep" && [[ -s "$case_dir/out/$file/keep" ]] \
+        && removal_fails "$at" "/usr/bin/rm $file.sha256; mkdir $file.sha256; echo keep >$file.sha256/keep" && [[ -s "$case_dir/out/$file.sha256/keep" ]] \
+        && removal_fails '^sync -- \.$' "if [ \"\$(grep -c '^rm -f -- ./ostyr' \"\$case_dir/log\")\" -eq 1 ]; then exit 1; fi" || return 1
+    with_keep 2 2 || return 1
+    hook '^mv -T -- .*/written.new ' "if grep -q '^rm -f -- ./ostyr' \"\$case_dir/log\"; then exit 1; fi"
+    run_backup
+    [[ "$status" -eq 1 ]] && new_stamp && said "written cannot be written"
+}
+
+# swapped_in_the_window <bash text run in out>: the owner of the directory changes a name between the look and the removal.
+swapped_in_the_window() {
+    with_keep 2 2 || return 1
+    echo victim >"$case_dir/victim"
+    hook '^rm -f -- ./ostyr' "/usr/bin/rm ostyr-20210001T000000Z.tar.age; $1"
+    run_backup
+    unhook
+    succeeded && [[ "$(cat "$case_dir/victim")" == victim && ! -e "$case_dir/out/ostyr-20210001T000000Z.tar.age" && ! -L "$case_dir/out/ostyr-20210001T000000Z.tar.age" ]] || because "$1"
+}
+
+window_harms_nobody_else() {
+    swapped_in_the_window 'ln -s ../victim ostyr-20210001T000000Z.tar.age' && swapped_in_the_window 'ln ../victim ostyr-20210001T000000Z.tar.age' || return 1
+    with_keep 2 2 || return 1
+    hook '^rm -f -- ' 'if [[ $line == *ostyr-2021* ]]; then mv "$case_dir/out" "$case_dir/moved"; mkdir "$case_dir/out"; echo victim >"$case_dir/out/ostyr-20210001T000000Z.tar.age"; fi'
+    run_backup
+    [[ "$(cat "$case_dir/out/ostyr-20210001T000000Z.tar.age")" == victim && ! -e "$case_dir/moved/ostyr-20210001T000000Z.tar.age" ]] || because "a file of another directory was removed"
+}
+
+lost_files_are_no_reason() {
+    with_keep 2 3 || return 1
+    hook '^mv -T -- .*/last-success.new ' 'echo x >>"$(ls "$case_dir"/out/ostyr-202[2-9]*.age)"'
+    run_backup
+    [[ "$status" -eq 1 ]] && kept_is "0001 0002 0003 new" && new_stamp && said "is no longer as it was written: no old file is removed" || return 1
+    with_keep 2 3 || return 1
+    hook '^find \. ' 'exit 1'
+    run_backup
+    [[ "$status" -eq 1 ]] && kept_is "0001 0002 0003 new" && new_stamp && said "cannot be listed"
+}
+
+taken_name_is_seen() {
+    fresh || return 1
+    hook '^mv -T -- ./\.ostyr.*\.tar\.age$' '"$real" "$@"; echo x >x; /usr/bin/mv x "$4"; exit 0'
+    run_backup
+    [[ "$status" -eq 1 ]] && old_kept && said "is not the file that was written: someone else writes in this directory"
+}
+
+unwritten_register_is_no_success() {
+    fresh || return 1
+    hook '^sync -- .*/written.new$' 'echo "No space left on device" >&2; exit 1'
+    run_backup
+    failed_cleanly && said "written cannot be written"
+}
+
+full_directory_says_the_way_out() {
+    local result=0
+    with_keep 2 4 || return 1
+    hook '^df ' "printf 'Avail\n1\n'; exit 0"
+    run_backup
+    [[ "$status" -eq 1 ]] && old_kept && kept_is "0001 0002 0003 0004" && ! grep -q pg_dump "$case_dir/log" && said "; 4 backups of this server hold 4000 bytes there; remove the oldest by hand (ostyr-20210001T000000Z.tar.age), then lower keep" || return 1
+    unhook
+    mkdir "$case_dir/other"
+    mount -t tmpfs -o mode=0700,size=64m none "$case_dir/other"
+    mv "$case_dir"/out/ostyr-2021* "$case_dir/other/"
+    printf 'directory=%s/other\nkeep=2\n' "$case_dir" >"$compose/config/backup.conf"
+    hook '^df .*/other$' "printf 'Avail\n1\n'; exit 0"
+    run_backup
+    [[ "$status" -eq 1 && "$(find "$case_dir/other" -name '*.age' | wc -l)" -eq 4 ]] && said "; 4 backups of this server hold 4000 bytes there; remove the oldest by hand (ostyr-20210001T000000Z.tar.age), then lower keep" || result=1
+    hook '^df .*/lib/work$' "printf 'Avail\n1\n'; exit 0"
+    run_backup
+    [[ "$status" -eq 1 ]] && ! grep -q 'backups of this server hold' "$case_dir/stderr" || because "the work directory is on another disk, but the backups are named" || result=1
+    umount "$case_dir/other"
+    return "$result"
+}
+
+# with_disk <keep> <earlier files>: directory is on a disk of its own, seen a second time in mirror.
+with_disk() {
+    fresh || return 1
+    mkdir "$case_dir/nas" "$case_dir/mirror"
+    mount -t tmpfs -o mode=0700,size=64m none "$case_dir/nas"
+    mount --make-private "$case_dir/nas"
+    mount --bind "$case_dir/nas" "$case_dir/mirror"
+    mkdir -m 0700 "$case_dir/nas/ostyr"
+    [[ "$2" -eq 0 ]] || earlier "$2"
+    find "$case_dir/out" -name 'ostyr-2021*' -exec mv -t "$case_dir/nas/ostyr" {} +
+    printf 'directory=%s/nas/ostyr\nkeep=%s\nmount_point=%s/nas\n' "$case_dir" "$1" "$case_dir" >"$compose/config/backup.conf"
+}
+
+drop_disks() {
+    local i
+    unhook
+    for i in 1 2 3; do umount -l "$case_dir/nas" 2>/dev/null || true; done
+    umount -l "$case_dir/mirror" 2>/dev/null || true
+    umount -l "$case_dir/nas/ostyr" 2>/dev/null || true
+}
+
+# disk_goes <regex> <bash text> <text said>: what happens to the disk before the program that matches; nothing reaches the disk below.
+disk_goes() {
+    local result=0
+    with_disk 2 3 || return 1
+    hook "$1" "$2"
+    run_backup
+    [[ "$status" -eq 1 ]] && said "$3" || result=1
+    [[ "$(find "$case_dir/mirror/ostyr" -name 'ostyr-2021*.age' | wc -l)" -eq 3 ]] || because "an old file was removed ($1)" || result=1
+    drop_disks
+    [[ -z "$(find "$case_dir/nas" -mindepth 1)" ]] || because "something was written on the disk below" || result=1
+    return "$result"
+}
+
+readonly SECOND_DISK='mount -t tmpfs -o mode=0700,size=64m none "$case_dir/nas"; mkdir -m 0700 "$case_dir/nas/ostyr"'
+
+absent_disk_is_refused() {
+    local text
+    with_disk 2 0 || return 1
+    drop_disks
+    run_backup
+    failed_cleanly && said "the disk of $case_dir/nas is not mounted" && [[ -z "$(find "$case_dir/nas" -mindepth 1)" ]] || because "the directory was made on the disk below" || return 1
+    mkdir "$case_dir/nas/ostyr"
+    : >"$case_dir/nas/ostyr/.ostyr-ABCdef0123.part"
+    run_backup
+    failed_cleanly && said "the disk of $case_dir/nas is not mounted" && [[ -e "$case_dir/nas/ostyr/.ostyr-ABCdef0123.part" ]] || because "a file of the disk below was removed" || return 1
+    for text in 'echo autofs; exit 0' 'echo "No such device" >&2; exit 1'; do
+        with_disk 2 0 || return 1
+        hook '^stat -f ' "$text"
+        run_backup
+        drop_disks
+        failed_cleanly && said "the disk of $case_dir/nas is not mounted" || because "$text" || return 1
+    done
+}
+
+mounted_disk_is_used() {
+    local result=0
+    with_disk 2 3 || return 1
+    run_backup
+    succeeded && nothing_left && [[ "$(find "$case_dir/mirror/ostyr" -name 'ostyr-*.age' | wc -l)" -eq 2 ]] && ! grep -q 'copy it elsewhere' "$case_dir/stderr" || result=1
+    drop_disks
+    with_disk 2 0 || return 1
+    sed -i "s|^mount_point=.*|mount_point=$case_dir/nas/ostyr|" "$compose/config/backup.conf"
+    mount -t tmpfs -o mode=0700,size=64m none "$case_dir/nas/ostyr"
+    run_backup
+    succeeded || result=1
+    umount -l "$case_dir/nas/ostyr"
+    drop_disks
+    return "$result"
+}
+
+# disk_leaves_before_the_encryption: only the first of the three looks can see it before a byte is written.
+disk_leaves_before_the_encryption() {
+    disk_goes '^ip ' 'umount -l "$case_dir/nas"' "the disk of $case_dir/nas is not mounted" && ! grep -q '^dd of=' "$case_dir/log" || return 1
+    disk_goes '^ip ' "$SECOND_DISK" "the disk of $case_dir/nas was changed during the run" && ! grep -q '^dd of=' "$case_dir/log"
+}
+
+disk_leaves_before_the_name() {
+    disk_goes '^sha256sum -- ./\.ostyr' 'umount -l "$case_dir/nas"' "the disk of $case_dir/nas is not mounted" && old_stamp && disk_goes '^sha256sum -- ./\.ostyr' "$SECOND_DISK" "$case_dir/nas/ostyr was changed during the run" && old_stamp
+}
+
+disk_leaves_before_the_removal() {
+    disk_goes '^mv -T -- .*/last-success.new ' 'umount -l "$case_dir/nas"' "the disk of $case_dir/nas is not mounted" && ! grep -qx old "$case_dir/lib/last-success" && disk_goes '^mv -T -- .*/last-success.new ' "$SECOND_DISK" "$case_dir/nas/ostyr was changed during the run" && ! grep -qx old "$case_dir/lib/last-success"
+}
+
+old_stamp() {
+    [[ "$(cat "$case_dir/lib/last-success")" == old ]] || because "the stamp was changed"
+}
+
+odd_mount_points_are_refused() {
+    local result=0
+    settings_refused 'directory=%s/out\nmount_point=/etc\n' "mount_point must be empty, directory itself or one of its parents" && settings_refused 'directory=%s/out\nmount_point=/\n' "mount_point must be empty" && settings_refused 'directory=%s/out\nmount_point=$(id)\n' "mount_point must be empty" || return 1
+    fresh || return 1
+    printf 'directory=%s/out\nmount_point=%s/o\n' "$case_dir" "$case_dir" >"$compose/config/backup.conf"
+    run_backup
+    failed_cleanly && said "mount_point must be empty" || return 1
+    with_disk 2 0 || return 1
+    ln -s nas "$case_dir/link"
+    printf 'directory=%s/link/ostyr\nmount_point=%s/link\n' "$case_dir" "$case_dir" >"$compose/config/backup.conf"
+    run_backup
+    failed_cleanly && said "mount_point must exist and be reached through no link" || result=1
+    printf 'directory=%s/nas/ostyr\nmount_point=%s/nas\n' "$case_dir" "$case_dir" >"$compose/config/backup.conf"
+    mount -t tmpfs -o mode=0700,size=64m none "$case_dir/nas/ostyr"
+    run_backup
+    failed_cleanly && said "is not on the disk of $case_dir/nas: another disk is mounted between them" || result=1
+    umount "$case_dir/nas/ostyr"
+    drop_disks
+    return "$result"
+}
+
 caller_is_checked() {
     fresh || return 1
     run_backup --install
@@ -1515,7 +1986,8 @@ run_checks() {
     expect fail_patch step_lies '^git .* diff '
     expect fail_restore_check docker_lies '^docker exec .*pg_restore'
     expect fail_tar_check step_lies '^tar --list .*volume-state.tar'
-    expect fail_member_digest step_lies '^sha256sum $'
+    expect fail_member_digest digest_lies member "cannot be made"
+    expect fail_recipient_digest digest_lies recipient "there is no usable backup key"
     expect fail_outer_tar step_lies '^tar --create --totals --numeric'
     expect fail_age_trial step_fails '^age -R' "age refuses the recipient"
     expect fail_age late_age_is_heard
@@ -1654,6 +2126,32 @@ run_checks() {
     expect silent_in_the_pause docker_silent_in_the_pause
     expect fail_manifest step_lies '^awk NF'
     expect caller caller_is_checked
+    expect odd_keep odd_keeps_are_refused
+    expect old_files old_files_go
+    expect default_keep seven_are_kept
+    expect two_servers two_servers_share_a_directory
+    expect clock clock_decides_nothing
+    expect odd_register odd_registers_are_refused
+    expect full_register full_register_gives_up_what_is_gone
+    expect name_again name_of_a_gone_file_comes_back
+    expect not_counted spoiled_files_are_not_counted
+    expect other_key files_of_another_key_stay
+    expect small_file small_file_removes_nothing
+    expect two_at_most two_at_most_go_in_a_run
+    expect cut_runs cut_runs_go_on
+    expect stamp_first stamp_comes_before_the_removal
+    expect failed_removal failed_removal_is_named
+    expect window window_harms_nobody_else
+    expect lost_file lost_files_are_no_reason
+    expect taken_name taken_name_is_seen
+    expect register_unwritten unwritten_register_is_no_success
+    expect way_out full_directory_says_the_way_out
+    expect absent_disk absent_disk_is_refused
+    expect mounted_disk mounted_disk_is_used
+    expect disk_before_encryption disk_leaves_before_the_encryption
+    expect disk_before_name disk_leaves_before_the_name
+    expect disk_before_removal disk_leaves_before_the_removal
+    expect odd_mount_point odd_mount_points_are_refused
     rm -rf -- "${work:?}"
 }
 
@@ -1705,6 +2203,7 @@ run_mutants() {
     run_mutant tar_check_ignored fail_tar_check 'tar --list -f "$WORK_DIR/$name" >/dev/null &&' 'tar --list -f "$WORK_DIR/$name" >/dev/null || true;'
     run_mutant tar_size_unchecked cut_archive '= "${announced[$name]}" ]' '!= "" ]'
     run_mutant member_digest_ignored fail_member_digest 'digest="$(bounded sha256sum <"$WORK_DIR/$name")" &&' 'digest="$(bounded sha256sum <"$WORK_DIR/$name")" || true;'
+    run_mutant recipient_digest_ignored fail_recipient_digest 'recipient_digest="$(sha256sum <"$RECIPIENT_FILE")" ||' 'recipient_digest="$(sha256sum <"$RECIPIENT_FILE")" || true ||'
     run_mutant member_digest_of_another good_run 'digest="$(bounded sha256sum <"$WORK_DIR/$name")"' 'digest="$(bounded sha256sum <"$WORK_DIR/ostyr.dump")"'
     run_mutant member_size_zero good_run "printf 'member %s %s %s\\n' \"\$name\" \"\$size\"" "printf 'member %s %s %s\\n' \"\$name\" 0"
     run_mutant outer_tar_ignored fail_outer_tar 'codes=("${PIPESTATUS[@]}")' 'codes=(0 "${PIPESTATUS[@]:1}")'
@@ -1805,7 +2304,7 @@ run_mutants() {
     run_mutant settings_sourced odd_settings '    mapfile -t lines <"$SETTINGS_FILE"' $'    . "$SETTINGS_FILE"\n    return 0'
     run_mutant setting_line_unchecked odd_settings '[[ $line =~ $SETTING_RE ]] || fail' '[[ $line =~ $SETTING_RE ]] || continue; true || fail'
     run_mutant setting_path_unchecked odd_paths '[[ $directory =~ $SETTING_PATH_RE ]] ||' 'true ||'
-    run_mutant double_setting_accepted double_setting '[ "$seen" -le 1 ] ||' 'true ||'
+    run_mutant double_setting_accepted double_setting '[ -z "${given[$name]+given}" ] ||' 'true ||'
     run_mutant overlap_accepted overlap '[[ "$directory/" != "$WORK_DIR/"* && "$WORK_DIR/" != "$directory/"* ]] ||' 'true ||'
     run_mutant overlap_one_way overlap ' && "$WORK_DIR/" != "$directory/"* ]] ||' ' ]] ||'
     run_mutant clone_as_directory_accepted in_the_clone '[[ "$directory/" != "$COMPOSE_DIR/"* ]] ||' 'true ||'
@@ -1992,6 +2491,81 @@ left_out'
     run_mutant processes_limit_accepted unread_processes '{ [ "$status" -ne 1 ] || ! only_says "$GONE_RE"; }' '! only_says "$GONE_RE"'
     run_mutant processes_error_accepted unread_processes '{ [ "$status" -ne 1 ] || ! only_says "$GONE_RE"; }' '[ "$status" -ne 1 ]'
     run_mutant stopped_container_refused unread_processes '[ "${pid:-0}" != 0 ] || continue' 'true'
+    run_mutant keep_grammar_dropped odd_keep '[[ $keep =~ $KEEP_RE ]] && ((' '(('
+    run_mutant keep_least_x1000 odd_keep 'readonly KEEP_LEAST=2' 'readonly KEEP_LEAST=2000'
+    run_mutant keep_least_one odd_keep 'readonly KEEP_LEAST=2' 'readonly KEEP_LEAST=1'
+    run_mutant keep_most_x1000 odd_keep 'readonly KEEP_MOST=60' 'readonly KEEP_MOST=60000'
+    run_mutant keep_default default_keep $'\nkeep=7\n' $'\nkeep=14\n'
+    run_mutant register_by_listing two_servers '    read_register
+    [ -z "$register_fault" ] || return 0
+    forget "$1"' '    mapfile -t register < <(find . -maxdepth 1 -name "ostyr-*.tar.age" -printf "%f %s 0 $recipient_digest\n" | sort)
+    forget "$1"'
+    run_mutant line_after_the_name cut_runs $'    enter_register "$name"\n    written="$(bounded stat -c %d:%i -- "$part")" || failed $? "the finished file cannot be read"\n    bounded mv -T -- "$part" "./$name" || failed $? "the file cannot be given its name"\n' $'    written="$(bounded stat -c %d:%i -- "$part")" || failed $? "the finished file cannot be read"\n    bounded mv -T -- "$part" "./$name" || failed $? "the file cannot be given its name"\n    enter_register "$name"\n'
+    run_mutant register_grammar_dropped odd_register '[[ $line =~ $REGISTER_LINE_RE ]] && [ -z' '[ -z'
+    run_mutant register_start_unanchored odd_register 'REGISTER_LINE_RE="^(' 'REGISTER_LINE_RE="('
+    run_mutant register_end_unanchored odd_register '[0-9a-f]{64} [0-9a-f]{64}\$"' '[0-9a-f]{64} [0-9a-f]{64}"'
+    run_mutant register_name_twice odd_register ' && [ -z "${names[${line%% *}]+seen}" ] || return 0' ' || return 0'
+    run_mutant register_text_uncompared odd_register "printf '%s\\n' \"\${register[@]}\" | cmp -s - \"\$REGISTER_FILE\" || return 0" 'true'
+    run_mutant register_lines_x1000 odd_register 'readonly REGISTER_LINES=1000' 'readonly REGISTER_LINES=1000000'
+    run_mutant register_owner_unchecked odd_register '[ "$(stat -c %u:%a:%h "$REGISTER_FILE")" = 0:600:1 ]' 'true'
+    run_mutant register_link_accepted odd_register '[ ! -L "$REGISTER_FILE" ] && [ -f "$REGISTER_FILE" ] && [ "$(stat -c' '[ -f "$REGISTER_FILE" ] && [ "$(stat -L -c'
+    run_mutant register_fault_forgotten odd_register '[ -z "$register_fault" ] || fail "$register_fault: the backup' '[ -z "$register_fault" ] || register=(); true || fail "$register_fault: the backup'
+    run_mutant register_replaced odd_register $'    read_register\n    [ -z "$register_fault" ] || return 0\n    forget' $'    read_register\n    register_fault=""\n    forget'
+    run_mutant register_full_forever full_register '        forget "$oldest"' '        register_fault=full; return 0'
+    run_mutant register_drops_the_first full_register '            [ -z "${in_directory[${line%% *}]:-}" ] || continue' '            true'
+    run_mutant register_name_kept_twice name_again $'    forget "$1"\n' ''
+    run_mutant oldest_by_name clock '    for line in "${register[@]}"; do
+        read -r name size _ key' '    mapfile -t register < <(printf "%s\n" "${register[@]}" | sort)
+    for line in "${register[@]}"; do
+        read -r name size _ key'
+    run_mutant new_line_first clock '    register+=("$1 $written_bytes $stream_digest $recipient_digest")' '    register=("$1 $written_bytes $stream_digest $recipient_digest" "${register[@]}")'
+    run_mutant count_of_the_absent not_counted $'            absent=$((absent + 1))\n' $'            absent=$((absent + 1)); counted+=("$name")\n'
+    run_mutant count_of_any_kind not_counted '!= "f:1:$size" ]; then' '!= "${in_directory[$name]%%:*}:1:$size" ]; then'
+    run_mutant count_of_any_links not_counted '!= "f:1:$size" ]; then' '!= "f:$(cut -d: -f2 <<<"${in_directory[$name]}"):$size" ]; then'
+    run_mutant count_of_any_size not_counted '!= "f:1:$size" ]; then' '!= "f:1:${in_directory[$name]##*:}" ]; then'
+    run_mutant count_of_any_key other_key 'elif [ "$key" != "$recipient_digest" ]; then' 'elif false; then'
+    run_mutant count_of_lines not_counted 'excess=$((${#counted[@]} - keep))' 'excess=$((${#register[@]} - keep))'
+    run_mutant small_file_unseen small_file 'if (( 2 * written_bytes < largest )); then' 'if (( 0 * written_bytes < 0 )); then'
+    run_mutant small_file_turned_round small_file '2 * written_bytes < largest' '2 * written_bytes > largest'
+    run_mutant small_file_or_equal small_file '2 * written_bytes < largest' '2 * written_bytes <= largest'
+    run_mutant removed_at_once_x1000 two_at_most 'readonly REMOVED_AT_ONCE=2' 'readonly REMOVED_AT_ONCE=2000'
+    run_mutant left_over_unsaid two_at_most '(( excess <= 0 )) || say' 'true || say'
+    run_mutant removal_before_the_stamp stamp_first $'publish\nprintf' $'publish\nremove_old_files\nprintf'
+    run_mutant removal_before_the_run way_out $'check_images\ncheck_space\n' $'check_images\nread_register\ncd -- "$directory"\nlook_at_files .\nrm -f -- "${register[0]%% *}"\ncheck_space\n'
+    run_mutant line_leaves_first cut_runs $'        if bounded rm -f' $'        forget "$name"; write_register\n        if bounded rm -f'
+    run_mutant file_before_its_digest stamp_first '"./$name.sha256" "./$name" &&' '"./$name" "./$name.sha256" &&'
+    run_mutant removal_status_ignored failed_removal '"./$name.sha256" "./$name" && bounded sync -- .; then' '"./$name.sha256" "./$name"; bounded sync -- . || true; true; then'
+    run_mutant removal_unsynced failed_removal '"./$name" && bounded sync -- .; then' '"./$name"; then'
+    run_mutant removal_failure_fatal failed_removal $'could not be removed"\n            result=1' $'could not be removed"\n            exit 1'
+    run_mutant removal_failure_success failed_removal $'could not be removed"\n            result=1' $'could not be removed"'
+    run_mutant removal_line_unwritten failed_removal $'            write_register || failed $? "$REGISTER_FILE cannot be written"\n            say' $'            write_register || true\n            say'
+    run_mutant removal_recursive failed_removal 'bounded rm -f -- "./$name.sha256"' 'bounded rm -rf -- "./$name.sha256"'
+    run_mutant removal_by_path window '"./$name.sha256" "./$name" &&' '"$directory/$name.sha256" "$directory/$name" &&'
+    run_mutant prune_limit_x1000 stamp_first 'readonly PRUNE_SECONDS=300' 'readonly PRUNE_SECONDS=300000'
+    run_mutant prune_not_in_the_sum limits 'FINISH_SECONDS + PRUNE_SECONDS +' 'FINISH_SECONDS +'
+    run_mutant prune_no_phase stamp_first $'phase "removal of the old backups" "$PRUNE_SECONDS"\n' ''
+    run_mutant lost_new_file_ignored lost_file '[ "${#counted[@]}" -gt 0 ] && [ "${counted[-1]}" = "$backup_file" ] || fail' 'true || fail'
+    run_mutant unread_directory_ignored lost_file '|| failed $? "the files of $directory cannot be listed: the backup' '|| return 0; true "the files of $directory cannot be listed: the backup'
+    run_mutant taken_name_unseen taken_name '= "$written" ] || fail' '!= "" ] || fail'
+    run_mutant register_failure_ignored register_unwritten $'    write_register || failed $? "$REGISTER_FILE cannot be written"\n}' $'    write_register || true\n}'
+    run_mutant way_out_unsaid way_out '|| way_out)"' '|| true)"'
+    run_mutant way_out_of_another_disk way_out '$([ "$(stat -c %d -- "$path")" != "$(stat -c %d -- "$directory")" ] || way_out)' '$(way_out)'
+    run_mutant recipient_digest_shown old_files 'say "removed $name' 'say "$recipient_digest"; say "removed $name'
+    run_mutant disk_unread_at_the_start absent_disk $'find_disk\ncheck_directory\n' $'disk="$(stat -c %d -- "${mount_point:-/}")"\ncheck_directory\n'
+    run_mutant disk_read_after_the_directory absent_disk $'find_disk\ncheck_directory\n' $'disk="$(stat -c %d -- "${mount_point:-/}")"\ncheck_directory\nfind_disk\n'
+    run_mutant disk_absent_autofs_accepted absent_disk '[ "$kind" != autofs ] ||' 'true ||'
+    run_mutant disk_kind_unread_accepted absent_disk 'kind="$(bounded stat -f -c %T -- "$mount_point")" || failed $? "the disk of $mount_point is not mounted"' 'kind="$(bounded stat -f -c %T -- "$mount_point")" || true'
+    run_mutant disk_unread_before_the_way_in disk_before_encryption $'    require_mount\n    cd -P' $'    cd -P'
+    run_mutant disk_unread_before_encryption disk_before_encryption $'was moved during the run"\n    check_disk\n' $'was moved during the run"\n'
+    run_mutant disk_unread_before_the_name disk_before_name $'    check_disk\n    enter_register' $'    enter_register'
+    run_mutant disk_unread_before_the_removal disk_before_removal $'    check_disk\n    look_at_files' $'    look_at_files'
+    run_mutant disk_compared_with_itself disk_before_encryption '[ "${here%%:*}" = "$disk" ]' '[ "${here%%:*}" = "${here%%:*}" ]'
+    run_mutant disk_place_unread disk_before_name '&& [ "$there" = "$here" ] || fail' '|| fail'
+    run_mutant disk_mount_unread disk_before_removal $'        require_mount\n        [' $'        ['
+    run_mutant mount_point_anywhere odd_mount_point ' && "$directory/" == "$mount_point/"* ]]' ' ]]'
+    run_mutant mount_point_by_its_start odd_mount_point '"$directory/" == "$mount_point/"*' '"$directory/" == "$mount_point"*'
+    run_mutant mount_point_linked odd_mount_point '[ "$(bounded realpath -e -- "$mount_point")" = "$mount_point" ] ||' 'true ||'
+    run_mutant mount_point_with_a_disk_between odd_mount_point '[ -z "$mount_point" ] || [ "$(bounded stat -c %d -- "$directory")" = "$disk" ] ||' 'true ||'
     printf '%s mutants run\n' "$count"
 }
 
