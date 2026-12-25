@@ -41,10 +41,10 @@ const CLAIM_LINE: &str = "payload claims on authoritative or case-variant column
 const DAY_SECONDS: f64 = 86_400.0;
 
 
-const DAYS_KEPT: i64 = 31;
+const DAYS_KEPT: i64 = 7;
 
 
-const DAYS_TOUCHED: usize = 33;
+const DAYS_TOUCHED: usize = 9;
 
 
 const BATCH: i64 = 1_000;
@@ -56,7 +56,7 @@ const HALF_BATCH: i64 = 500;
 const MOVED_IN_BATCH: usize = 7;
 
 
-const TWENTY_DAYS: i64 = 20;
+const FIVE_DAYS: i64 = 5;
 
 
 const FORTY_DAYS: i64 = 40;
@@ -168,7 +168,7 @@ fn a_date_on_a_bound_is_kept_and_one_past_it_is_moved() -> TestResult {
 
 /// One date a day over almost three years around the receipt: the insert touches the days of the bounds and no other.
 #[test]
-fn a_thousand_dates_touch_at_most_thirty_three_days() -> TestResult {
+fn a_thousand_dates_touch_at_most_nine_days() -> TestResult {
     let documents = (0..BATCH)
         .map(|day| shifted(Duration::days(day - HALF_BATCH)))
         .collect::<Result<Vec<_>, _>>()?;
@@ -264,7 +264,7 @@ fn two_claims_on_the_date_of_the_sender_are_counted_and_logged_without_their_val
 
 #[test]
 fn each_row_is_judged_by_its_own_time_of_receipt() -> TestResult {
-    let sent = received()? - Duration::days(TWENTY_DAYS);
+    let sent = received()? - Duration::days(FIVE_DAYS);
     let early = || dated(&sent.format(&Rfc3339)?, "", identity_at(received()?)?);
     let late = || dated(&sent.format(&Rfc3339)?, "", identity_at(sent + Duration::days(FORTY_DAYS))?);
     let sent_seconds = sent.unix_timestamp() as f64;
