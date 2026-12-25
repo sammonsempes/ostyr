@@ -13,6 +13,7 @@ mod entry;
 mod finish;
 #[cfg(unix)]
 mod live;
+mod page;
 mod recorded;
 mod registry;
 mod selfcheck;
