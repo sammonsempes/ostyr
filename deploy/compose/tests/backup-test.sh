@@ -1088,6 +1088,34 @@ secrets_stay_inside() {
     ! grep -rqa MARKER-SECRET "$case_dir/stdout" "$case_dir/stderr" "$case_dir/log" "$case_dir/out" "$case_dir/lib" "$case_dir/run" || because "a secret is outside the encrypted file"
 }
 
+# list_tree <directory>: each entry below it with its kind, mode, owner and digest.
+list_tree() {
+    (cd "$1" && find . -mindepth 1 -printf '%P %y %m %U:%G\n' | sort && find . -type f -exec sha256sum -- {} + | sort -k 2)
+}
+
+# The folders init.sh and install.sh make in secrets/, and those of config/, each with a file and a folder that holds another file.
+nested_files_are_saved() {
+    local folder top
+    fresh || return 1
+    for folder in secrets/{admin-work,passkey-rp,waf,zitadel-out,zitadel-passkey,zitadel-settings} config/{crowdsec,relay}; do
+        mkdir -p "$compose/$folder/deeper"
+        echo "one of $folder" >"$compose/$folder/one"
+        echo "two of $folder" >"$compose/$folder/deeper/two"
+        chmod 0600 "$compose/$folder/one"
+        chown -R 61999:61998 "$compose/$folder/deeper"
+    done
+    run_backup
+    succeeded && open_backup || return 1
+    mkdir "$case_dir/back"
+    for top in secrets config; do
+        tar -C "$case_dir/back" --same-permissions --numeric-owner -xf "$case_dir/clear/$top.tar"
+        list_tree "$compose/$top" >"$case_dir/$top.saved"
+        list_tree "$case_dir/back/$top" >"$case_dir/$top.back"
+        [[ "$(grep -c '/deeper/two f ' "$case_dir/$top.saved")" -ge 2 ]] || because "$top/ holds no nested file to compare" || return 1
+        cmp -s "$case_dir/$top.saved" "$case_dir/$top.back" || because "$top/ comes back otherwise: $(diff "$case_dir/$top.saved" "$case_dir/$top.back" | sed -n 2p)" || return 1
+    done
+}
+
 recipient_is_never_shown() {
     local recipient last=q
     recipient="$(cat "$work/recipient")"
@@ -2089,6 +2117,7 @@ run_checks() {
     expect same_disk same_disk_is_said
     expect fourth_database fourth_database_is_refused
     expect secrets secrets_stay_inside
+    expect nested_files nested_files_are_saved
     expect recipient_hidden recipient_is_never_shown
     expect odd_recipient odd_recipients_are_refused
     expect shared_recipient shared_recipient_is_refused
@@ -2199,6 +2228,10 @@ run_mutants() {
     run_mutant archive_status_ignored fail_volume '|| failed $? "the archive of the volume $name failed"' '|| true'
     run_mutant archive_return_dropped fail_volume '-f "$WORK_DIR/$name" "$@" || return' '-f "$WORK_DIR/$name" "$@" || true'
     run_mutant secrets_status_ignored fail_secrets 'secrets || failed $?' 'secrets || true $?'
+    run_mutant nested_secrets_left_out nested_files 'make_archive secrets.tar -C "$COMPOSE_DIR" secrets' 'make_archive secrets.tar -C "$COMPOSE_DIR" --exclude="secrets/*/*" secrets'
+    run_mutant secrets_not_recursive nested_files 'make_archive secrets.tar -C "$COMPOSE_DIR" secrets' 'make_archive secrets.tar -C "$COMPOSE_DIR" --no-recursion secrets'
+    run_mutant one_secrets_folder_left_out nested_files 'make_archive secrets.tar -C "$COMPOSE_DIR" secrets' 'make_archive secrets.tar -C "$COMPOSE_DIR" --exclude="secrets/waf" secrets'
+    run_mutant nested_settings_left_out nested_files 'config.tar -C "$COMPOSE_DIR" "${present[@]}"' 'config.tar -C "$COMPOSE_DIR" --exclude="config/*/*" "${present[@]}"'
     run_mutant config_status_ignored fail_config '"${present[@]}" || failed $?' '"${present[@]}" || true $?'
     run_mutant digests_status_ignored fail_digests '|| fail "the digests of config/ cannot be made"' '|| true'
     run_mutant pipefail_dropped fail_digests 'set -euo pipefail' 'set -eu'
