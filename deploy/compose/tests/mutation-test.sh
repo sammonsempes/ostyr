@@ -26,6 +26,9 @@ readonly WATCH_ORDER="the stack watch units order themselves after nothing and n
 readonly WATCH_RUNS="the stack watch runs every minute for at most 90 seconds and keeps its state between two runs"
 readonly WATCH_COPIES="stack-watch.sh judges directories and files with the same text as install.sh"
 readonly BACKUP_PINNED="backup.sh is executable, starts with bash -p, and keeps its paths, its limits and its settings"
+readonly RESTORE_PINNED="restore.sh is executable, starts with bash -p, keeps its limits, gives tar one constant command and takes the key at the terminal only"
+readonly RESTORE_COPIES="restore.sh judges files and waits with the text, the lists and the limits of backup.sh and install.sh"
+readonly RESTORE_REPAIR="the repair of a restore is one bounded transaction of the service role"
 readonly BACKUP_VOLUMES="every volume of compose.yaml is saved by backup.sh or left out by name"
 readonly BACKUP_COPIES="backup.sh judges directories, files and the clone with the same text as stack-watch.sh"
 readonly WATCH_BUILT="build.sh builds the stack watch for the host and never into an image"
@@ -735,6 +738,36 @@ backup_runs() {
     done
 }
 
+restore_runs() {
+    local script="$COMPOSE_DIR/restore.sh" name
+    launch file_static_run restore_plain_bash STATIC_TEST_RESTORE_SCRIPT "$script" '1s/ -p$//' "$RESTORE_PINNED"
+    launch file_static_run restore_silence_long STATIC_TEST_RESTORE_SCRIPT "$script" 's/^readonly PASTE_SILENCE_SECONDS=0.3$/readonly PASTE_SILENCE_SECONDS=300/' "$RESTORE_PINNED"
+    launch file_static_run restore_command_built STATIC_TEST_RESTORE_SCRIPT "$script" 's/--to-command="$MEMBER_COMMAND"/--to-command="$MEMBER_COMMAND $key"/' "$RESTORE_PINNED"
+    launch file_static_run restore_key_from_a_here_string STATIC_TEST_RESTORE_SCRIPT "$script" '$a age -d -i - x <<<"$key"' "$RESTORE_PINNED"
+    launch file_static_run restore_manifest_here_string STATIC_TEST_RESTORE_SCRIPT "$script" 's/^    mapfile -t lines < .*/    mapfile -t lines <<<"$manifest"/' "$RESTORE_PINNED"
+    launch file_static_run restore_key_from_the_input STATIC_TEST_RESTORE_SCRIPT "$script" 's/read -r key <&"$terminal"/read -r key/' "$RESTORE_PINNED"
+    launch file_static_run restore_temporary_file STATIC_TEST_RESTORE_SCRIPT "$script" '$a work="$(mktemp -d)"' "$RESTORE_PINNED"
+    launch file_static_run restore_core_allowed STATIC_TEST_RESTORE_SCRIPT "$script" '/^ulimit -c 0$/d' "$RESTORE_PINNED"
+    for name in PASTE_LINES PASTE_LINE_BYTES MANIFEST_BYTES TAR_SPARE_BYTES TAR_MEMORY_KIB LISTED_LINE_BYTES AGE_SECONDS AHEAD_SECONDS BUILD_BYTES DEFAULT_MARGIN MOST_MARGIN LEDGER_BYTES MARKER_BYTES PROBE_SECONDS PROBES SHOWN_LINES \
+        KILL_AFTER_SECONDS PREPARE_SECONDS OPEN_SECONDS FILES_SECONDS INIT_SECONDS BUILD_SECONDS CREATE_SECONDS VOLUMES_SECONDS POSTGRES_SECONDS DATABASES_SECONDS REPAIR_SECONDS UP_SECONDS AFTER_SECONDS STOP_SECONDS STOP_GRACE_SECONDS \
+        COMPOSE_CALL_SECONDS DISCARD_SECONDS POSTGRES_ROUNDS; do
+        launch file_static_run "restore_long_$name" STATIC_TEST_RESTORE_SCRIPT "$script" "s/^readonly $name=[0-9]*\$/&000/" "$RESTORE_PINNED"
+    done
+    launch file_static_run restore_clone_check_drifted STATIC_TEST_RESTORE_SCRIPT "$script" 's/ && refuse_unsafe_directory "$path" || return 1$/ || return 1/' "$RESTORE_COPIES"
+    launch file_static_run restore_volume_forgotten STATIC_TEST_RESTORE_SCRIPT "$script" '/^    intelstate$/d' "$RESTORE_COPIES"
+    launch file_static_run restore_left_out_forgotten STATIC_TEST_RESTORE_SCRIPT "$script" '/^    "natsdata /d' "$RESTORE_COPIES"
+    launch file_static_run restore_override_forgotten STATIC_TEST_RESTORE_SCRIPT "$script" 's/^\(readonly OPTIONAL_FILES=(\)\.env /\1/' "$RESTORE_COPIES"
+    launch file_static_run restore_service_unwaited STATIC_TEST_RESTORE_SCRIPT "$script" 's/^\(readonly RUNNING_SERVICES=(postgres\) platform/\1/' "$RESTORE_COPIES"
+    launch file_static_run restore_waits_less STATIC_TEST_RESTORE_SCRIPT "$script" 's/^readonly READY_ATTEMPTS=150$/readonly READY_ATTEMPTS=1/' "$RESTORE_COPIES"
+    launch file_static_run restore_readiness_drifted STATIC_TEST_RESTORE_SCRIPT "$script" '/^all_ready() {$/,/^}$/s/|| return 1$/|| true/' "$RESTORE_COPIES"
+    launch file_static_run restore_statement_drifted STATIC_TEST_RESTORE_SCRIPT "$script" '/^readonly RAISE_STATEMENT=/s/500, 500/500, 0/' "$RESTORE_COPIES"
+    launch file_static_run restore_marker_elsewhere STATIC_TEST_INSTALL_FILE "$COMPOSE_DIR/install.sh" 's#^readonly RESTORE_MARKER=.*#readonly RESTORE_MARKER=/var/lib/ostyr-restore/begun#' "$RESTORE_COPIES"
+    launch config_static_run repair_without_a_transaction restore-repair.sql '/^BEGIN;$/d' "$RESTORE_REPAIR"
+    launch config_static_run repair_unbounded restore-repair.sql '/statement_timeout/d' "$RESTORE_REPAIR"
+    launch config_static_run repair_second_copy restore-repair.sql 's/^COPY .*/&\n\\.\n&/' "$RESTORE_REPAIR"
+    launch file_static_run repair_as_superuser STATIC_TEST_RESTORE_SCRIPT "$script" 's/psql -X -q -At -U ostyr_service/psql -X -q -At -U postgres/' "$RESTORE_REPAIR"
+}
+
 reload_runs() {
     local script="$COMPOSE_DIR/reload.sh" readme="$COMPOSE_DIR/README.md" compose="$COMPOSE_DIR/compose.yaml"
     launch file_static_run reload_docker_seconds_long STATIC_TEST_RELOAD_SCRIPT "$script" 's/^readonly DOCKER_SECONDS=15$/&000/' "$RELOAD_PINNED"
@@ -762,6 +795,7 @@ reload_runs() {
 file_static_runs() {
     stack_watch_runs
     backup_runs
+    restore_runs
     reload_runs
     local init="$COMPOSE_DIR/init.sh" compose="$COMPOSE_DIR/compose.yaml" config="$COMPOSE_DIR/config/clickhouse-config.xml" schema="$COMPOSE_DIR/config/clickhouse-schema.sql"
     launch file_static_run metrics_select_granted STATIC_TEST_INIT_FILE "$init" 's|GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples|GRANT INSERT, SELECT ON $CLICKHOUSE_DATABASE.metric_samples|' "$CH_USERS"
@@ -806,9 +840,12 @@ file_static_runs() {
     launch file_static_run forwarded_address_trusted STATIC_TEST_CH_CONFIG_FILE "$config" 's|^    <https_port>.*|&\n    <auth_use_forwarded_address>1</auth_use_forwarded_address>|' "$CH_GOLDEN"
     launch file_static_run masking_rule_removed STATIC_TEST_CH_CONFIG_FILE "$config" '/^    <query_masking_rules>$/,/^    <\/query_masking_rules>$/d' "$CH_MASKING"
     launch file_static_run masking_newline_missed STATIC_TEST_CH_CONFIG_FILE "$config" 's|<regexp>(?s)|<regexp>|' "$CH_MASKING"
-    launch file_static_run masking_escaped_quote_missed STATIC_TEST_CH_CONFIG_FILE "$config" '/<regexp>/s/|[^)]*)/)/' "$CH_MASKING"
+    launch file_static_run masking_stops_at_the_quote STATIC_TEST_CH_CONFIG_FILE "$config" '/<regexp>/s|(\.\*|([^'"'"']*'"'"'|' "$CH_MASKING"
+    launch file_static_run masking_one_column_only STATIC_TEST_CH_CONFIG_FILE "$config" '/<regexp>/s|(\.\*<|(message.*<|' "$CH_MASKING"
+    launch file_static_run masking_parse_rule_removed STATIC_TEST_CH_CONFIG_FILE "$config" '/<regexp>.*cannot be parsed/d' "$CH_MASKING"
+    launch file_static_run masking_parse_capital_missed STATIC_TEST_CH_CONFIG_FILE "$config" 's|\[Vv\]alue|value|' "$CH_MASKING"
+    launch file_static_run masking_parse_reason_kept STATIC_TEST_CH_CONFIG_FILE "$config" '/cannot be parsed/s|'"'"'text'"'"'\.\*<|'"'"'text'"'"'<|' "$CH_MASKING"
     launch file_static_run masking_text_kept STATIC_TEST_CH_CONFIG_FILE "$config" '/<replace>/s|>.*<|>\\0<|' "$CH_MASKING"
-    launch file_static_run masking_other_column STATIC_TEST_CH_CONFIG_FILE "$config" '/<regexp>/s|message|host|' "$CH_MASKING"
     launch file_static_run masking_in_a_comment STATIC_TEST_CH_CONFIG_FILE "$config" 's|^    <query_masking_rules>$|    <!-- <query_masking_rules>|;s|^    </query_masking_rules>$|    </query_masking_rules> -->|' "$CH_MASKING"
     launch file_static_run user_scripts_moved STATIC_TEST_CH_CONFIG_FILE "$config" 's|^    <user_files_path>.*|&\n    <user_scripts_path>/usr/bin/</user_scripts_path>|' "$CH_GOLDEN"
     launch file_static_run spaced_protocols_http STATIC_TEST_CH_CONFIG_FILE "$config" 's|^    <https_port>.*|&\n    <protocols ><web><type>http</type><port >8123</port ></web></protocols >|' "$CH_GOLDEN"

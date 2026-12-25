@@ -1857,6 +1857,8 @@ readonly PLANTED_FILE="${STATIC_TEST_PLANTED_FILE:-/dev/null}"
 readonly DOCKER_HUP_RE='(docker|compose)[^|;&]*[[:space:]"]kill[[:space:]][^|;&]*(-s|--signal)[ =]*["'"'"']?(sig)?(hup|1)([^0-9a-z]|$)'
 readonly DOCKER_HUP_FILES="crates/detection/tests/heartbeat-live.sh deploy/compose/tests/fetch-feeds-static-mutants.sh deploy/compose/tests/mutation-test.sh deploy/compose/tests/reload-proof.sh deploy/compose/tests/reload-test.sh"
 readonly BACKUP_SCRIPT="${STATIC_TEST_BACKUP_SCRIPT:-$COMPOSE_DIR/backup.sh}"
+readonly RESTORE_SCRIPT="${STATIC_TEST_RESTORE_SCRIPT:-$COMPOSE_DIR/restore.sh}"
+readonly REPAIR_FILE="${STATIC_TEST_REPAIR_FILE:-$CONFIG_DIR/restore-repair.sql}"
 readonly WATCH_SERVICE_FILE="${STATIC_TEST_WATCH_SERVICE_FILE:-$TESTS_DIR/expected/ostyr-stack-watch.service}"
 readonly WATCH_TIMER_FILE="${STATIC_TEST_WATCH_TIMER_FILE:-$TESTS_DIR/expected/ostyr-stack-watch.timer}"
 readonly ONE_SHOT_SERVICES="chschema crowdsecinit natsinit zitadeladmin zitadelinit zitadelschema zitadelsetup"
@@ -1900,6 +1902,70 @@ backup_script_is_pinned() {
         PRUNE_SECONDS=300 KEEP_LEAST=2 KEEP_MOST=60 REMOVED_AT_ONCE=2 REGISTER_LINES=1000 REGISTER_BYTES=200000; do
         grep -qxF "readonly $limit" "$BACKUP_SCRIPT" || return 1
     done
+}
+
+restore_script_is_pinned() {
+    local line
+    [[ -x "$COMPOSE_DIR/restore.sh" && "$(head -n 1 "$RESTORE_SCRIPT")" == '#!/bin/bash -p' ]] || return 1
+    for line in "readonly KEY_RE='^AGE-SECRET-KEY-1[02-9AC-HJ-NP-Z]{58}\$'" 'readonly PASTE_LINES=50' 'readonly PASTE_LINE_BYTES=4096' 'readonly PASTE_SILENCE_SECONDS=0.3' 'readonly MANIFEST_BYTES=65536' \
+        'readonly TAR_SPARE_BYTES=4096' 'readonly TAR_MEMORY_KIB=524288' 'readonly LISTED_LINE_BYTES=4096' 'readonly MEMBER_COMMAND='\''printf "%s %s " "$TAR_FILENAME" "$TAR_SIZE"; exec sha256sum'\''' 'ulimit -c 0' 'exec </dev/null'; do
+        grep -qxF -- "$line" "$RESTORE_SCRIPT" || return 1
+    done
+    [[ "$(grep -c -e '--to-command' "$RESTORE_SCRIPT")" -eq 1 && "$(grep -c -F -e '--to-command="$MEMBER_COMMAND"' "$RESTORE_SCRIPT")" -eq 1 && "$(grep -cE '(^| )read .*[^a-z]key( |$)' "$RESTORE_SCRIPT")" -eq 1 ]] \
+        && grep -qF 'read -r key <&"$terminal"' "$RESTORE_SCRIPT" && ! grep -qE 'export key|mktemp|/tmp' "$RESTORE_SCRIPT" || return 1
+    # A here-string can lie in a file: only the functions copied from backup.sh and install.sh have one, on names, modes and states.
+    ! grep -qF '<<' <<<"$(sed -E '/^(check_clone|refuse_unsafe_destination|all_ready|service_line)\(\) \{$/,/^\}$/d' "$RESTORE_SCRIPT")" || return 1
+    for line in STATE_DIR=/var/lib/ostyr-restore 'WORK_DIR="$STATE_DIR/work"' 'MARKER_FILE="$STATE_DIR/started"' RECIPIENT_FILE=/etc/ostyr-backup/recipient RUN_DIR=/run/ostyr-backup UPTIME_FILE=/proc/uptime CARGO_FILE=/root/.cargo/bin/cargo NFT_FILE=/usr/sbin/nft \
+        AGE_SECONDS=604800 AHEAD_SECONDS=300 BUILD_BYTES=16106127360 DEFAULT_MARGIN=500 MOST_MARGIN=899 LEDGER_BYTES=1048576 MARKER_BYTES=65536 PROBE_SECONDS=5 PROBES=8 SHOWN_LINES=20 KILL_AFTER_SECONDS=10 PREPARE_SECONDS=600 OPEN_SECONDS=7200 \
+        FILES_SECONDS=600 INIT_SECONDS=300 BUILD_SECONDS=10800 CREATE_SECONDS=3600 VOLUMES_SECONDS=3600 POSTGRES_SECONDS=600 DATABASES_SECONDS=14400 REPAIR_SECONDS=600 UP_SECONDS=3600 AFTER_SECONDS=900 STOP_SECONDS=300 STOP_GRACE_SECONDS=60 \
+        COMPOSE_CALL_SECONDS=60 DISCARD_SECONDS=600 POSTGRES_ROUNDS=300; do
+        grep -qxF -- "readonly $line" "$RESTORE_SCRIPT" || return 1
+    done
+}
+
+# list_text <file> <name>: a list constant, on one line or on several.
+list_text() {
+    awk -v start="readonly $2=(" 'index($0, start) == 1 {inside = 1} inside {print} inside && /\)$/ {exit}' "$1"
+}
+
+restore_copies_agree() {
+    local name text
+    for name in phase remaining start_job wait_job bounded refuse_unsafe_directory refuse_unsafe_destination require_present check_clone git_clone check_install; do
+        text="$(shared_function "$BACKUP_SCRIPT" "$name" backup)"
+        [[ -n "$text" && "$text" == "$(shared_function "$RESTORE_SCRIPT" "$name" restore)" ]] || return 1
+    done
+    for name in service_line all_ready wait_ready; do
+        text="$(shared_function "$INSTALL_FILE" "$name" install)"
+        [[ -n "$text" && "$text" == "$(shared_function "$RESTORE_SCRIPT" "$name" restore)" ]] || return 1
+    done
+    for name in SAVED_VOLUMES LEFT_OUT_VOLUMES OPTIONAL_FILES; do
+        text="$(list_text "$BACKUP_SCRIPT" "$name")"
+        [[ -n "$text" && "$text" == "$(list_text "$RESTORE_SCRIPT" "$name")" ]] || return 1
+    done
+    for name in COMPLETED_SERVICES RUNNING_SERVICES RUNNING_WITHOUT_HEALTH_SERVICES; do
+        text="$(list_text "$INSTALL_FILE" "$name")"
+        [[ -n "$text" && "$text" == "$(list_text "$RESTORE_SCRIPT" "$name")" ]] || return 1
+    done
+    for name in PATH_RE HOST_LINE_RE GROUP_OTHER_WRITE; do
+        text="$(grep "^readonly $name=" "$BACKUP_SCRIPT")"
+        [[ -n "$text" && "$text" == "$(grep "^readonly $name=" "$RESTORE_SCRIPT")" ]] || return 1
+    done
+    for name in API_PORT PASSKEY_PORT READY_ATTEMPTS READY_PAUSE_SECONDS STABLE_PAUSE_SECONDS; do
+        text="$(grep "^readonly $name=" "$INSTALL_FILE")"
+        [[ -n "$text" && "$text" == "$(grep "^readonly $name=" "$RESTORE_SCRIPT")" ]] || return 1
+    done
+    text="$(sed -n 's/^readonly RAISE_STATEMENT="\(.*\)"$/\1/p' "$RESTORE_SCRIPT")"
+    for name in routine sensitive; do
+        [[ -n "$text" ]] && grep -qxF -- "sudo docker compose exec -T postgres psql -X -U ostyr_service -d ostyr -c \"${text/<class>/$name}\"" "$COMPOSE_DIR/README.md" || return 1
+    done
+    grep -qxF 'readonly extra_services=(passkeyenrol)' "$RESTORE_SCRIPT" && grep -qxF 'readonly PASSKEY_SERVICE=passkeyenrol' "$INSTALL_FILE" && grep -qxF 'readonly RESTORE_MARKER=/var/lib/ostyr-restore/started' "$INSTALL_FILE"
+}
+
+# Every word that a superuser would run with the rows of a stranger's dump: none, and the repair is one transaction with one place for the ledger.
+restore_repair_is_pinned() {
+    [[ "$(grep -c '^BEGIN;$' "$REPAIR_FILE")" -eq 1 && "$(grep -c '^COMMIT;$' "$REPAIR_FILE")" -eq 1 && "$(tail -n 1 "$REPAIR_FILE")" == 'COMMIT;' && "$(grep -c '^COPY ' "$REPAIR_FILE")" -eq 1 && "$(sed -n '/^COPY /{n;p}' "$REPAIR_FILE")" == '\.' ]] \
+        && grep -qxF "SET LOCAL statement_timeout = '300s';" "$REPAIR_FILE" && ! grep -qiE 'superuser|set role|session authorization' "$REPAIR_FILE" \
+        && [[ "$(grep -c -- ' -U postgres' "$RESTORE_SCRIPT")" -eq 1 && "$(grep -c -- 'pg_isready -q -h 127.0.0.1 -U postgres' "$RESTORE_SCRIPT")" -eq 1 ]]
 }
 
 # Every volume of compose.yaml is in exactly one of the two lists of backup.sh: a new one is saved, or left out with a reason, never forgotten.
@@ -3006,9 +3072,14 @@ clickhouse_allow_list_is_loopback() {
 clickhouse_masks_the_searched_text() {
     [[ "$(grep -c 'query_masking_rules' "$CH_CONFIG_FILE")" -eq 2 && "$(clickhouse_config_section query_masking_rules)" == '    <query_masking_rules>
         <rule>
+            <name>searched text that cannot be parsed</name>
+            <regexp>(?s)[Vv]alue .* cannot be parsed as String for query parameter '"'"'text'"'"'.*</regexp>
+            <replace>value '"'"'***'"'"' cannot be parsed as String for query parameter '"'"'text'"'"' ***</replace>
+        </rule>
+        <rule>
             <name>searched text of the events page</name>
-            <regexp>(?s)positionCaseInsensitive\(message, '"'(?:[^'\\\\]|\\\\.)*'"'</regexp>
-            <replace>positionCaseInsensitive(message, '"'***'"'</replace>
+            <regexp>(?s)positionCaseInsensitive\(.*</regexp>
+            <replace>positionCaseInsensitive(***</replace>
         </rule>
     </query_masking_rules>' ]]
 }
@@ -4368,6 +4439,9 @@ expect "stack-watch.sh judges directories and files with the same text as instal
 expect "backup.sh is executable, starts with bash -p, and keeps its paths, its limits and its settings" backup_script_is_pinned
 expect "every volume of compose.yaml is saved by backup.sh or left out by name" backup_knows_every_volume
 expect "backup.sh judges directories, files and the clone with the same text as stack-watch.sh" backup_judges_files_like_the_watch
+expect "restore.sh is executable, starts with bash -p, keeps its limits, gives tar one constant command and takes the key at the terminal only" restore_script_is_pinned
+expect "restore.sh judges files and waits with the text, the lists and the limits of backup.sh and install.sh" restore_copies_agree
+expect "the repair of a restore is one bounded transaction of the service role" restore_repair_is_pinned
 expect "build.sh builds the stack watch for the host and never into an image" build_makes_the_watch
 expect "the compose project is named ostyr, the name the stack watch asks Docker for" test "$(grep -n '^name:' "$COMPOSE_FILE")" = "1:name: ostyr"
 expect "no service gets the Docker socket" absent grep -niE 'docker\.sock|/run/docker|/var/run' "$COMPOSE_FILE"
@@ -4380,7 +4454,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/intel-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/stack-watch.sh" "$TESTS_DIR/stack-watch-test.sh" "$COMPOSE_DIR/reload.sh" "$TESTS_DIR/reload-test.sh" "$TESTS_DIR/reload-proof.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh" "$COMPOSE_DIR/backup.sh" "$TESTS_DIR/backup-test.sh" "$TESTS_DIR/backup-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/intel-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/stack-watch.sh" "$TESTS_DIR/stack-watch-test.sh" "$COMPOSE_DIR/reload.sh" "$TESTS_DIR/reload-test.sh" "$TESTS_DIR/reload-proof.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh" "$COMPOSE_DIR/backup.sh" "$TESTS_DIR/backup-test.sh" "$TESTS_DIR/backup-proof.sh" "$COMPOSE_DIR/restore.sh" "$TESTS_DIR/restore-test.sh" "$TESTS_DIR/restore-run-test.sh" "$TESTS_DIR/restore-run-mutants.sh" "$TESTS_DIR/restore-sql-test.sh" "$TESTS_DIR/at-terminal.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -4558,6 +4632,12 @@ else
         expect "backup.sh passes its behaviour checks (order, failures, pause, signals, space, refusals)" "$TESTS_DIR/backup-test.sh"
     else
         printf 'skipped backup.sh behaviour checks: tests/backup-test.sh runs as root in a lab VM with age only\n'
+    fi
+    if [[ "$(id -u)" -eq 0 ]] && command -v age >/dev/null && python3 -c 'import pexpect' 2>/dev/null && systemd-detect-virt --quiet --vm; then
+        expect "restore.sh --check passes its behaviour checks (key, paste, signals, damage, hostile archives, nothing written)" "$TESTS_DIR/restore-test.sh"
+        expect "restore.sh passes its behaviour checks (refusals, order of the calls, failures, start, discard)" "$TESTS_DIR/restore-run-test.sh"
+    else
+        printf 'skipped restore.sh behaviour checks: tests/restore-test.sh runs as root in a lab VM with age and python3-pexpect only\n'
     fi
 fi
 expect "install-proof.sh reads the administrator back before and after the enrolment, in that order, and exits non-zero unless it is active with no method, then exactly one passkey" proof_reads_the_administrator_back

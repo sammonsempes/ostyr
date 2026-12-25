@@ -26,6 +26,7 @@ readonly ADMIN_USER_FILE="$SECRETS_DIR/admin-user"
 readonly OLD_CREDENTIALS_FILE="$SECRETS_DIR/admin-credentials"
 readonly ZITADEL_CONFIG="$COMPOSE_DIR/config/zitadel.yaml"
 readonly DONE_FILE="$SECRETS_DIR/install-done"
+readonly RESTORE_MARKER=/var/lib/ostyr-restore/started
 readonly BASH_BIN=/bin/bash
 readonly DOCKER=/usr/bin/docker
 readonly CURL=/usr/bin/curl
@@ -103,6 +104,9 @@ if [ $# -eq 2 ]; then
 fi
 readonly new_link
 [ "$(id -u)" -eq 0 ] || fail "run as root"
+if [ -e "$RESTORE_MARKER" ] || [ -L "$RESTORE_MARKER" ]; then
+    fail "a restore was begun here and is not finished: run restore.sh --start or restore.sh --discard-failed-restore, nothing was changed"
+fi
 if [[ ! $PUBLIC_HOST =~ $HOST_RE ]]; then
     fail "the public host must be a DNS name of letters, digits, '.' and '-', not starting or ending with '-' (253 characters at most)"
 fi
