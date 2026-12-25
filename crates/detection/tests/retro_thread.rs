@@ -264,6 +264,7 @@ fn alert(tenant: &str) -> AlertRecord {
         last_ms: 0,
         event_ids: vec!["e".to_owned()],
         dedupe: None,
+        agent_id: None,
     }
 }
 

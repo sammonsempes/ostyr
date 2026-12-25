@@ -36,6 +36,7 @@ fn record(host: Option<&str>, user: Option<&str>) -> AlertRecord {
         last_ms: 1,
         event_ids: vec!["e1".to_owned()],
         dedupe: None,
+        agent_id: None,
     }
 }
 

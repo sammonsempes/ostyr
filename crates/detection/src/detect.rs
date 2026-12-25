@@ -2,12 +2,13 @@ use crate::error::{DetectionError, SinkError};
 use crate::events_lost::note_tenant;
 use crate::id::event_identity;
 use crate::model::{
-    AlertRecord, AlertStore, CommitPolicy, Detector, LossReport, LossTiming, Losses, LostEvents, ACK_WAIT_DIVISOR, DEDUPE_REFUSED_KIND,
-    EXCEPTIONS_REPORT_SECONDS, HOST_FIELD, LOSS_REPORT_SECONDS, NANOS_PER_MILLI, USER_FIELD,
+    AlertRecord, AlertStore, BatchCut, CommitPolicy, Detector, LossReport, LossTiming, Losses, LostEvents, ACK_WAIT_DIVISOR, DEDUPE_REFUSED_KIND,
+    EXCEPTIONS_REPORT_SECONDS, HOST_FIELD, LOSS_REPORT_SECONDS, NANOS_PER_MILLI, SHARES_PER_BATCH, USER_FIELD,
 };
 use crate::pg::{dedupe_input, entity_refused, screen_records};
 use crate::retro_step::MILLIS_PER_SECOND;
-use crate::types::{AlertSinkFn, EngineMap, KindCounts, LossMap, SuppressedCounts};
+use crate::share::{names_of, share_out};
+use crate::types::{AlertSinkFn, EngineMap, KindCounts, LossMap, SourcedAlert, SuppressedCounts};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use core_config::heartbeat::StoreName;
@@ -147,13 +148,30 @@ pub fn process_with(engine: &Engine, rules: &RuleSet, event_id: &str, received: 
 }
 
 
-/// The alerts of every document; a payload that is not JSON is counted and skipped (the bus adapter already refuses those). The payload's own `tenant` is never read.
-pub fn collect_alerts(engine: &Engine, documents: &[Document], invalid: &AtomicU64) -> Vec<Alert> {
+/// The agent an alert names: the certificate that sent its only event. An alert of several events names none: its last sender may not be the others'.
+pub fn agent_of(alert: &Alert, event_id: &str, sender: Option<&str>) -> Option<String> {
+    sender
+        .filter(|_| alert.event_ids.iter().all(|counted| counted == event_id))
+        .map(str::to_owned)
+}
+
+
+/// The alerts of every document, each with its agent; a payload that is not JSON is counted and skipped (the bus adapter already refuses those). The payload's own `tenant` and `agent.id` are never read.
+pub fn collect_alerts(engine: &Engine, documents: &[Document], invalid: &AtomicU64) -> Vec<SourcedAlert> {
     let rules = current_config(&engine.rules);
     documents
         .iter()
         .flat_map(|document| match serde_json::from_slice::<Value>(&document.payload) {
-            Ok(event) => process_with(engine, &rules, &identity_of(&event, &document.payload), received_ms(document), &event),
+            Ok(event) => {
+                let event_id = identity_of(&event, &document.payload);
+                process_with(engine, &rules, &event_id, received_ms(document), &event)
+                    .into_iter()
+                    .map(|alert| {
+                        let agent_id = agent_of(&alert, &event_id, document.agent_id.as_deref());
+                        (alert, agent_id)
+                    })
+                    .collect()
+            }
             Err(error) => {
                 warn!(%error, "document ignored: not JSON");
                 invalid.fetch_add(1, Ordering::SeqCst);
@@ -164,7 +182,7 @@ pub fn collect_alerts(engine: &Engine, documents: &[Document], invalid: &AtomicU
 }
 
 
-pub fn record_of(tenant: &str, alert: Alert) -> AlertRecord {
+pub fn record_of(tenant: &str, (alert, agent_id): SourcedAlert) -> AlertRecord {
     AlertRecord {
         id: alert_id(tenant, &alert.rule_id, &alert.event_ids),
         tenant: tenant.to_owned(),
@@ -176,6 +194,7 @@ pub fn record_of(tenant: &str, alert: Alert) -> AlertRecord {
         last_ms: alert.last_ms,
         event_ids: alert.event_ids,
         dedupe: alert.dedupe,
+        agent_id,
     }
 }
 
@@ -379,7 +398,7 @@ pub fn retry_in_place(detector: &Detector, tenant: &str, records: &[AlertRecord]
 }
 
 
-/// One batch of one tenant: the engine runs, the alerts (at most `max_alerts`, the excess counted and logged) are committed, and a commit failure restores the windows.
+/// One batch of one tenant: the engine runs, the alerts (each agent's share of the batch, the excess counted and logged) are committed, and a commit failure restores the windows.
 pub fn detect_batch(detector: &Detector, tenant: &str, documents: &[Document]) -> Result<(), BoxError> {
     if valid_tenant(tenant) {
         note_tenant(detector, tenant);
@@ -512,20 +531,27 @@ pub fn tell_repeated(tenant: &str, before: &Counters, after: &Counters) {
 }
 
 
+/// Counts what the limits of a committed batch refused, in one line that names the agents cut and tells the share from the total.
+pub fn tell_cut(detector: &Detector, tenant: &str, cut: &BatchCut) {
+    let BatchCut { over_share, over_total, .. } = *cut;
+    let refused = over_share + over_total;
+    if refused > 0 {
+        let names = names_of(cut);
+        let (agents, others) = (names.named, format!("{} agents, {} alerts", names.other_agents, names.other_alerts));
+        warn!(tenant, over_share, over_total, agents, others, "alerts over the batch limits refused");
+        detector.refused.fetch_add(refused as u64, Ordering::SeqCst);
+    }
+}
+
+
 pub fn detect_with_engine(detector: &Detector, engine: &Engine, tenant: &str, documents: &[Document]) -> Result<(), BoxError> {
     let saved = snapshot(engine);
     let alerts = collect_alerts(engine, documents, &detector.invalid);
     trim_windows(engine, detector.budget);
-    let total = alerts.len();
-    let records: Vec<AlertRecord> = alerts
-        .into_iter()
-        .take(detector.max_alerts)
-        .map(|alert| record_of(tenant, alert))
-        .collect();
-    let refused = total - records.len();
+    let found: Vec<AlertRecord> = alerts.into_iter().map(|sourced| record_of(tenant, sourced)).collect();
+    let (records, cut) = share_out(found, detector.max_alerts, detector.max_alerts.saturating_mul(SHARES_PER_BATCH));
     match commit_in_place(detector, tenant, &records) {
         Ok(stored) => {
-            let cap = detector.max_alerts;
             let counters = counters_of(engine);
             let cut_texts = counters.cut_texts.saturating_sub(saved.counters.cut_texts);
             let unstamped = documents.iter().filter(|document| received_ms(document).is_none()).count() as u64;
@@ -533,9 +559,7 @@ pub fn detect_with_engine(detector: &Detector, engine: &Engine, tenant: &str, do
                 unstamped,
                 ..losses_between(&saved.counters, &counters)
             };
-            if refused > 0 {
-                warn!(tenant, refused, cap, "alerts over the per-batch cap were refused");
-            }
+            tell_cut(detector, tenant, &cut);
             if cut_texts > 0 {
                 warn!(tenant, cut_texts, "events with a text cut in the windows");
             }
@@ -544,7 +568,6 @@ pub fn detect_with_engine(detector: &Detector, engine: &Engine, tenant: &str, do
             detector.late.fetch_add(lost.late, Ordering::SeqCst);
             detector.ahead.fetch_add(lost.ahead, Ordering::SeqCst);
             detector.unstamped.fetch_add(unstamped, Ordering::SeqCst);
-            detector.refused.fetch_add(refused as u64, Ordering::SeqCst);
             detector.dirty.store(true, Ordering::SeqCst);
             report_suppressed(detector);
             debug!(tenant, stored, "batch committed");
