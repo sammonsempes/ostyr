@@ -555,6 +555,7 @@ services:
     user: 65526:65526
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 60s
     command: ["/usr/local/bin/ostyr-detect", "/etc/ostyr/detection.yaml"]
     depends_on:
       postgres:

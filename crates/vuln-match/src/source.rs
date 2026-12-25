@@ -146,6 +146,7 @@ pub struct Call {
 /// Why a device has no inventory, or why its newest run was not the one used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Gap {
+    Moved,
     NotOk(&'static str),
     Truncated,
     Skipped,
@@ -165,6 +166,7 @@ pub enum Gap {
 impl fmt::Display for Gap {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Gap::Moved => formatter.write_str("moved"),
             Gap::NotOk(outcome) => write!(formatter, "not_ok:{outcome}"),
             Gap::Truncated => formatter.write_str("truncated"),
             Gap::Skipped => formatter.write_str("skipped"),
@@ -231,6 +233,7 @@ pub struct SummaryRow {
     pub out_agent: String,
     pub out_devices: String,
     pub out_summaries: String,
+    pub out_newest_moved: String,
     pub out_newest_outcome: String,
     pub out_newest_truncated: String,
     pub out_newest_skipped: String,
@@ -302,7 +305,7 @@ pub fn window_ms(now_secs: i64, max_age_secs: i64) -> Result<(i64, i64), SourceE
 }
 
 
-/// Pass A: one row per device, newest summary and newest complete summary, tenant and window as typed parameters.
+/// Pass A: one row per device, newest summary (any kept date before a moved one) and newest complete summary, tenant and window as typed parameters.
 pub fn summary_statement(limits: &ReadLimits) -> String {
     let skipped = COUNTED_SKIPS
         .iter()
@@ -316,11 +319,12 @@ pub fn summary_statement(limits: &ReadLimits) -> String {
 substring(a_agent, 1, {FIELD_CUT}) AS out_agent,
 toString(count() OVER ()) AS out_devices,
 toString(count()) AS out_summaries,
-toValidUTF8(substring(argMax(a_outcome, a_ts), 1, {OUTCOME_CUT})) AS out_newest_outcome,
-toString(argMax(a_truncated, a_ts)) AS out_newest_truncated,
-toString(argMax(a_skipped, a_ts)) AS out_newest_skipped,
-toString(argMax(a_count, a_ts)) AS out_newest_count,
-toString(argMax(a_complete, a_ts)) AS out_newest_complete,
+toString(argMax(a_kept, (a_kept, a_ts)) = 0) AS out_newest_moved,
+toValidUTF8(substring(argMax(a_outcome, (a_kept, a_ts)), 1, {OUTCOME_CUT})) AS out_newest_outcome,
+toString(argMax(a_truncated, (a_kept, a_ts))) AS out_newest_truncated,
+toString(argMax(a_skipped, (a_kept, a_ts))) AS out_newest_skipped,
+toString(argMax(a_count, (a_kept, a_ts))) AS out_newest_count,
+toString(argMax(a_complete, (a_kept, a_ts))) AS out_newest_complete,
 toString(countIf(a_complete = 1)) AS out_complete_rows,
 toString(toUnixTimestamp64Milli(maxIf(a_ts, a_complete = 1))) AS out_stamp_ms,
 toString(argMaxIf(a_run, a_ts, a_complete = 1)) AS out_run_id,
@@ -338,7 +342,8 @@ SELECT
 `ostyr.package.run_id` AS a_run,
 `host.os.platform` AS a_platform,
 `host.os.version` AS a_version,
-(a_outcome = '{OUTCOME_OK}' AND a_truncated = 0 AND a_skipped = 0 AND a_count >= 1) AS a_complete
+`ostyr.sent_at` = toDateTime64(0, 3, 'UTC') AS a_kept,
+(a_outcome = '{OUTCOME_OK}' AND a_truncated = 0 AND a_skipped = 0 AND a_count >= 1 AND a_kept = 1) AS a_complete
 FROM events
 WHERE tenant = {{tenant:String}}
 AND `event.dataset` = '{SUMMARY_DATASET}'
@@ -352,7 +357,7 @@ LIMIT {rows}{pins} FORMAT JSONEachRow"
 }
 
 
-/// Pass B: the distinct package tuples of one run, a point read on the run's stamp, texts cut one byte past the grammar.
+/// Pass B: the distinct package tuples of one run whose date was kept, a point read on its stamp, texts cut one byte past the grammar.
 pub fn run_statement(limits: &ReadLimits) -> String {
     let rows = limits.max_packages.saturating_add(1);
     let pins = pin_clause(&run_pins(limits), rows as u64);
@@ -369,6 +374,7 @@ AND `@timestamp` = fromUnixTimestamp64Milli({{stamp_ms:Int64}}, 'UTC')
 AND `agent.id` = {{agent:String}}
 AND `ostyr.package.run_id` = {{run_id:UInt64}}
 AND `event.dataset` = '{PACKAGES_DATASET}'
+AND `ostyr.sent_at` = toDateTime64(0, 3, 'UTC')
 ORDER BY out_name, out_architecture, out_version, out_source_name, out_source_version
 LIMIT {rows}{pins} FORMAT JSONEachRow"
     )
@@ -430,8 +436,10 @@ pub fn outcome_name(outcome: &str) -> &'static str {
 
 
 /// Why a summary is not a complete run, in a fixed order; `None` when it is complete by these fields.
-pub fn incomplete_reason(outcome: &str, truncated: u64, skipped: u64, count: u64) -> Option<Gap> {
-    if outcome != OUTCOME_OK {
+pub fn incomplete_reason(moved: bool, outcome: &str, truncated: u64, skipped: u64, count: u64) -> Option<Gap> {
+    if moved {
+        Some(Gap::Moved)
+    } else if outcome != OUTCOME_OK {
         Some(Gap::NotOk(outcome_name(outcome)))
     } else if truncated > 0 {
         Some(Gap::Truncated)
@@ -449,6 +457,7 @@ pub fn incomplete_reason(outcome: &str, truncated: u64, skipped: u64, count: u64
 pub fn summary_of(row: SummaryRow) -> Result<Summary, SourceError> {
     let newest_complete = flag(&row.out_newest_complete)?;
     let reason = incomplete_reason(
+        flag(&row.out_newest_moved)?,
         &row.out_newest_outcome,
         number(&row.out_newest_truncated)?,
         number(&row.out_newest_skipped)?,

@@ -307,7 +307,7 @@ MUTANTS = {
     "new_service_reuses_65532": lambda text: replace_once(text, "    user: 65522:65522\n", "    user: 65532:65532\n"),
     "grc_stop_grace_dropped": lambda text: replace_once(text, "    stop_grace_period: 755s\n", ""),
     "grc_stop_grace_shortened": lambda text: replace_once(text, "    stop_grace_period: 755s\n", "    stop_grace_period: 10s\n"),
-    "attackpaths_stop_grace_dropped": lambda text: replace_once(text, "    stop_grace_period: 60s\n", ""),
+    "attackpaths_stop_grace_dropped": lambda text: replace_in_whole_service(text, "\n  attackpaths:\n", "    stop_grace_period: 60s\n", ""),
     "grc_postgres_wait_dropped": lambda text: replace_in_whole_service(
         text, "\n  grc:\n", "    depends_on:\n      postgres:\n        condition: service_healthy\n", ""
     ),
@@ -423,6 +423,10 @@ MUTANTS = {
     "oncall_stop_grace_dropped": lambda text: replace_once(text, "    stop_grace_period: 40s\n", ""),
     "oncall_postgres_wait_dropped": lambda text: replace_in_whole_service(
         text, "\n  oncall:\n", "    depends_on:\n      postgres:\n        condition: service_healthy\n", ""
+    ),
+    "detection_stop_grace_dropped": lambda text: replace_in_whole_service(text, "\n  detection:\n", "    stop_grace_period: 60s\n", ""),
+    "detection_stop_grace_too_small": lambda text: replace_in_whole_service(
+        text, "\n  detection:\n", "    stop_grace_period: 60s\n", "    stop_grace_period: 59s\n"
     ),
     "detection_cap_add": lambda text: replace_once(text, DETECTION_SECRETS, DETECTION_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
     "detection_publish": lambda text: replace_once(text, DETECTION_SECRETS, DETECTION_SECRETS + '    ports:\n      - "0.0.0.0:7003:7003"\n'),
