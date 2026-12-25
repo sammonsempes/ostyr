@@ -10,6 +10,7 @@
 # R01CL3H: /etc/logrotate.d/ostyr-suricata renames eve.json (the package's rule copies and truncates it, which loses alerts); an operator's rule wins and is named.
 # R01IN5D: on Debian 11 default-rule-path is not where suricata-update writes: the entry suricata.rules of rule-files then becomes the absolute path, nothing else changes.
 # R01AV8A: ostyr-suricata-rules.timer refreshes the rules every day (the job: rules_job_text). The rights of a rule are pinned in suricata.yaml (pin_rule_rights).
+# R01AV8A cycle 3: the download runs as a user without rights, and each rule is judged alone: what is not surely understood is left out, and counted.
 # R01AV8D: this script never runs suricata-update: on a machine without ET rules it leaves a request (first-fetch) and starts the same job, in the same sandbox (first_fetch).
 # R01AZ5: one line in /etc/suricata/disable.conf turns the SURICATA STREAM rules off: one large upload made 61 700 of these lines, and the alerts of attacks waited behind them.
 # --uninstall removes what this script placed (the table REMOVED, and its own section of linux.yaml), never the package, its rules, its logs or suricata.yaml.
@@ -53,6 +54,8 @@ readonly EVE_MODE=640
 readonly AGENT_SECTION=$'suricata:\n  enabled: true\n  eve_path: '"$EVE_PATH_TEXT"
 readonly AGENT_SECTION_LINES=3
 readonly TEST_LOG_LINES=5
+# The whole start of a line that suricata -T -v prints, version 6 or 7.
+readonly TEST_LINE_START='^([0-9/]+ -- [0-9:]+ - <(Info|Warning)> - (\[ERRCODE: [A-Z_0-9()]+\] - )?|(Info|Warning): detect: )'
 readonly LOGROTATE_CONF="$DEST/etc/logrotate.conf"
 readonly LOGROTATE_DIR="$DEST/etc/logrotate.d"
 readonly PACKAGE_RULE="$LOGROTATE_DIR/suricata"
@@ -68,7 +71,6 @@ readonly FETCH_SERVICE=ostyr-suricata-rules-fetch.service
 readonly STATE_DIR="$DEST/var/lib/ostyr-suricata-rules"
 readonly UPDATED_FILE="$STATE_DIR/updated"
 readonly RULES_COPY="$STATE_DIR/previous.rules"
-readonly FETCH_DIR="$STATE_DIR/fetch"
 readonly FIRST_FETCH="$STATE_DIR/first-fetch"
 readonly LOCK_SECONDS=60
 readonly DISABLE_LIST="$CONF_DIR/disable.conf"
@@ -87,7 +89,7 @@ readonly REMOVED=(
     "$CONF_DIR" "[.]disable[.]conf[.]$RANDOM_RE"
     "$UNIT_DIR" 'ostyr-suricata-rules([.]timer|(-fetch)?[.]service)'
     "$JOB_DIR" 'ostyr-suricata-rules'
-    "$STATE_DIR" '(updated|previous[.]rules)([.]new)?|accept-fewer|first-fetch'
+    "$STATE_DIR" '(updated|previous[.]rules)([.]new)?|accept-fewer|first-fetch|fetch-input[.]tar|fetched[.]rules'
     "${RULES_FILE%/*}" 'suricata[.]rules[.]ostyr-new'
     "$DEST/var/lib/systemd/timers" 'stamp-ostyr-suricata-rules[.]timer'
 )
@@ -205,7 +207,6 @@ remove_job() {
     if [ -x "$SYSTEMCTL_PROGRAM" ] && is_present "$UNIT_DIR/$FETCH_SERVICE"; then
         "$SYSTEMCTL_PROGRAM" stop "$FETCH_SERVICE" >/dev/null 2>&1 || fail "systemctl stop $FETCH_SERVICE failed"
     fi
-    if is_present "$FETCH_DIR"; then rm -rf --one-file-system -- "$FETCH_DIR"; fi
     if [ -f "$RULES_COPY" ] && [ -d "${RULES_FILE%/*}" ]; then
         cp -p "$RULES_COPY" "$RULES_FILE.ostyr-new"
         mv -fT "$RULES_FILE.ostyr-new" "$RULES_FILE"
@@ -338,7 +339,7 @@ rules_job_text() {
     cat <<'JOB' | sed "s#^readonly ROOT=\$#readonly ROOT=$DEST#"
 #!/bin/bash -p
 # Written by suricata.sh: a rerun replaces this file. ostyr-suricata-rules.service runs it once a day; by hand: systemctl start ostyr-suricata-rules.service
-# Order: fetch (in a unit of its own, into a private directory), write the set, look for Lua, suricata -T, count, copy of the old set, place, reload, line of the log, date.
+# Order: fetch (in a unit of its own, as a user without rights), take its one file, write the set line by line, suricata -T, count, copy of the old set, place, reload, line of the log, date.
 # The copy is there only while a run is not finished: a run that finds one puts it back first.
 set -euo pipefail
 PATH=/usr/bin:/bin
@@ -358,9 +359,11 @@ readonly LOG="$ROOT/var/log/suricata/suricata.log"
 readonly UPDATE_DIR="$ROOT/var/lib/suricata/update"
 readonly STATE_DIR="$ROOT/var/lib/ostyr-suricata-rules"
 readonly FETCH_SERVICE=ostyr-suricata-rules-fetch.service
-readonly FETCH_DIR="$STATE_DIR/fetch"
-readonly FETCHED="$FETCH_DIR/rules/suricata.rules"
-readonly OUTPUT="$FETCH_DIR/output"
+readonly SETTINGS_DIR="$ROOT/etc/suricata"
+# systemd opens both for the download, as root: its user has no other way in or out.
+readonly FETCH_INPUT="$STATE_DIR/fetch-input.tar"
+readonly FETCHED="$STATE_DIR/fetched.rules"
+readonly FETCHED_BYTES=268435456
 readonly COPY="$STATE_DIR/previous.rules"
 readonly UPDATED="$STATE_DIR/updated"
 readonly ACCEPT="$STATE_DIR/accept-fewer"
@@ -371,20 +374,26 @@ readonly LOAD_ATTEMPTS=60
 readonly LOAD_PAUSE_SECONDS=5
 readonly SHOWN_LINES=5
 readonly SHOWN_BYTES=300
+readonly SHOWN_LEFT_OUT=5
+readonly LEFT_OUT_SHARE=10
 readonly ON='^(alert|drop|reject|pass) '
 # Suricata reads 8191 bytes of a line and takes the rest for the next one.
 readonly LINE_BYTES=8000
+# The lists of suricata-update: <name>.conf in $SETTINGS_DIR, or where <name>-conf of update.yaml says.
+readonly LISTS=(disable enable modify drop)
 # What a rule may not do, for a suricata.yaml that does not say it yet, and for Suricata 6, whose own file has no such lines.
 readonly PINS=(--set datasets.rules.allow-absolute-filenames=false --set datasets.rules.allow-write=false --set security.lua.allow-rules=false)
-# An option of a rule ends with a semicolon that no backslash precedes: a text in a rule that only names Lua is not one.
-readonly LUA_RE='^[^#]([^(]*[(][([:space:]]*|.*[^\];[[:space:]]*)lua(jit)?[[:space:]]*:'
+# What a rule may not name: these run a program, write, read a file, change packets or make Suricata look away. Suricata reads an option after a parenthesis, a semicolon or a blank.
+readonly FORBIDDEN='[(; \t](luajit|luaxform|lua|dataset|datarep|filemd5|filesha1|filesha256|filestore|replace|bypass|config)[ \t]*[:;]'
 # The whole start of a line of Suricata 6 or 7: the text of a downloaded rule, quoted in an error line, cannot pass for one.
 readonly LOG_START='^(\[[0-9]+ - [A-Za-z0-9#._-]+\] [0-9: -]+ (Info|Notice): detect: |[0-9/]+ -- [0-9:]+ - <(Info|Notice)> - )'
 loaded=0
 touched=false
 placed=false
 first=false
+failed=0
 ending="the old rules are kept"
+lift="if you want that: touch $ACCEPT && systemctl start ostyr-suricata-rules.service"
 
 fail() {
     echo "suricata rules: $1" >&2
@@ -453,48 +462,127 @@ keep_old() {
     fail "$1; $ending"
 }
 
-# show_output <file>: its last lines, bounded, without the addresses: the one of a paid source holds its key.
-show_output() {
-    if [ ! -f "$1" ] || [ -L "$1" ]; then return 0; fi
-    tail -n "$SHOWN_LINES" "$1" | cut -c "1-$SHOWN_BYTES" | tr -cd '[:print:]\n' | sed -E 's#[a-z]+://[^ ]*#<address>#g' >&2
+# show_lines: standard input, bounded, without the addresses and the headers of a source: they hold the key of a paid one.
+show_lines() {
+    cut -c "1-$SHOWN_BYTES" | tr -cd '[:print:]\n' | sed -E 's#[A-Za-z]+://[^ ]*#<address>#g; s#(http-header).*#\1 <not shown>#' >&2
 }
 
-# fetch_set: the only call of suricata-update. It runs in $FETCH_SERVICE, which can write in $FETCH_DIR and nowhere else: a name of the archive that holds ../ stays inside.
+show_output() {
+    tail -n "$SHOWN_LINES" "$1" | show_lines
+}
+
+# show_cause <output of suricata-update>: its end, then the line that says why: a file it could not open, or the first error.
+show_cause() {
+    show_output "$1"
+    { grep -am 1 'Failed to open ' "$1" || grep -aEm 1 'Error|error|Exception' "$1" || grep -am 1 'Failed to fetch' "$1" || true; } | show_lines
+}
+
+# check_own_paths <update.yaml>: each file of rules and each list it names is there and readable by this user. suricata-update goes on without a list, or with an empty directory, that it cannot read: rules that the owner
+# has switched off came back on. A pattern is left to suricata-update, which names it.
+check_own_paths() {
+    local path
+    local -a paths
+    mapfile -t paths < <(sed -nE "s,^[[:blank:]]*(-|[\"']?(local|(disable|enable|modify|drop)-conf)[\"']?[[:blank:]]*:)[[:blank:]]*[\"']?(/[^\"'#]*[^\"'#[:blank:]])[\"']?[[:blank:]]*(#.*)?\$,\4,p" "$1")
+    for path in "${paths[@]}"; do
+        if [[ $path != *[*?[]* ]] && [ -n "$(find -L "$path" ! -readable -print -quit 2>&1)" ]; then fail "update.yaml names $path: it is not there, or a user without rights cannot read it, as the download must"; fi
+    done
+}
+
+# fetch_set <private directory>: the only call of suricata-update, in $FETCH_SERVICE, as a user that systemd makes for the run and that owns nothing. Standard input is the tar of the job,
+# standard output the one file it reads. All the rest stays in the private /tmp of the unit, and goes with it.
 # --now: suricata-update asks the source, whatever it has stored. --no-test: Suricata 6 runs the Lua of a rule while it tests, so its test comes after our look at the rules.
-# suricata-update 1.2.1 (Debian 11) has no --fail and ends 0 when the fetch fails: only its text tells.
+# --no-reload: the job reloads. suricata-update 1.2.1 (Debian 11) has no --fail and ends 0 when the fetch fails, and each version goes on without a local file it cannot open: only the text tells.
 fetch_set() {
-    local -a arguments=(--now --no-test -D "$FETCH_DIR/data" -o "$FETCH_DIR/rules")
+    local -a arguments=(--now --no-test --no-reload -D "$1/data" -o "$1/rules")
+    local list settings="$1/in/suricata" output="$1/output"
+    { mkdir -- "$1/in" "$1/data" "$1/rules" && tar -xf - -C "$1/in" --no-same-owner --no-same-permissions && mv -- "$1/in/update" "$1/data/update"; } ||
+        fail "the settings of the download cannot be read"
     if grep -q -e '--fail' <<<"$("$SURICATA_UPDATE_PROGRAM" --help 2>&1)"; then arguments+=(--fail); fi
-    "$SURICATA_UPDATE_PROGRAM" "${arguments[@]}" >"$OUTPUT" 2>&1 && ! grep -aq 'Failed to fetch' "$OUTPUT"
+    if [ -f "$settings/update.yaml" ]; then
+        check_own_paths "$settings/update.yaml"
+        arguments+=(-c "$settings/update.yaml")
+    fi
+    for list in "${LISTS[@]}"; do
+        if [ -f "$settings/$list.conf" ] && ! grep -qsE "^[\"']?$list-conf[\"']?[[:blank:]]*:" "$settings/update.yaml"; then arguments+=("--$list-conf" "$settings/$list.conf"); fi
+    done
+    if ! "$SURICATA_UPDATE_PROGRAM" "${arguments[@]}" >"$output" 2>&1 </dev/null || grep -aqE 'Failed to (fetch|open) ' "$output"; then
+        show_cause "$output"
+        exit 1
+    fi
+    { [ -f "$1/rules/suricata.rules" ] && [ ! -L "$1/rules/suricata.rules" ]; } || fail "suricata-update wrote no file of rules"
+    cat -- "$1/rules/suricata.rules"
 }
 
 clear_fetch() {
-    rm -rf --one-file-system -- "$FETCH_DIR"
+    rm -rf --one-file-system -- "$FETCH_INPUT" "$FETCHED"
 }
 
-# prepare_fetch: a new private directory with the sources the owner switched on and their index. A fetch that outlived a killed run is stopped first.
+# prepare_fetch: a tar that only root and the download read, with the owner's settings of suricata-update: some hold the key of a paid source. A fetch that outlived a killed run is stopped first.
 prepare_fetch() {
+    local name input="$work/input"
     "$SYSTEMCTL_PROGRAM" stop "$FETCH_SERVICE" >/dev/null 2>&1 || true
-    clear_fetch && mkdir -m 0700 -- "$FETCH_DIR" && mkdir -p -- "$FETCH_DIR/data/update/cache" &&
-        { [ ! -d "$UPDATE_DIR/sources" ] || cp -rL -- "$UPDATE_DIR/sources" "$FETCH_DIR/data/update/sources"; } &&
-        { [ ! -f "$UPDATE_DIR/cache/index.yaml" ] || cp -- "$UPDATE_DIR/cache/index.yaml" "$FETCH_DIR/data/update/cache/index.yaml"; }
+    clear_fetch && mkdir -p -- "$input/update/cache" "$input/suricata" &&
+        { [ ! -d "$UPDATE_DIR/sources" ] || cp -rL -- "$UPDATE_DIR/sources" "$input/update/sources"; } &&
+        { [ ! -f "$UPDATE_DIR/cache/index.yaml" ] || cp -- "$UPDATE_DIR/cache/index.yaml" "$input/update/cache/index.yaml"; } || return 1
+    for name in update.yaml "${LISTS[@]/%/.conf}"; do
+        if [ -f "$SETTINGS_DIR/$name" ]; then cp -- "$SETTINGS_DIR/$name" "$input/suricata/$name" || return 1; fi
+    done
+    (umask 077 && tar -cf "$FETCH_INPUT" -C "$input" --mode=u+rwX .) && rm -rf -- "$input"
 }
 
-# write_set: $new from one reading of the download, without the rules that are off. A line of any other kind refuses the whole set: its number and the reason are printed, never its text.
+# write_set: $new from the download, only the lines that are surely understood; the others are left out. First line printed: lines on, lines left out. Then the first of these: number and reason, never the text.
 write_set() {
     : >"$new"
-    tr '\000' '\001' <"$FETCHED" | awk -v new="$new" -v most="$LINE_BYTES" '
-        function refuse(reason) { if (!refused) print "line " NR " " reason; refused = 1 }
+    tr '\000' '\001' <"$work/fetched" | awk -v new="$new" -v most="$LINE_BYTES" -v shown="$SHOWN_LEFT_OUT" -v forbidden="$FORBIDDEN" '
+        function leave(reason) { if (++left <= shown) told = told "\n" "line " NR ": " reason }
+        function balanced(field, i, depth, c) {
+            for (i = 1; i <= length(field); i++) {
+                c = substr(field, i, 1)
+                if (c == "[") depth++
+                if (c == "]" && --depth < 0) return 0
+            }
+            return depth == 0
+        }
         /^#/ || /^$/ { next }
-        /[\001-\010\013-\037\177]/ { refuse("holds a control character"); next }
-        length($0) > most { refuse("is longer than " most " bytes"); next }
-        !/^(alert|drop|pass) / { refuse("does not start with alert, drop or pass"); next }
-        !/[)]$/ { refuse("does not end with a parenthesis"); next }
-        { print >new }'
+        { on++ }
+        /[^\t -~]/ { leave("a character that is not printable ASCII"); next }
+        length($0) > most { leave("longer than " most " bytes"); next }
+        !/^(alert|drop) / { leave("does not start with alert or drop"); next }
+        !/^[a-z]+ +[a-z0-9_.-]+ +[][A-Za-z0-9_$!,.:\/-]+ +[][A-Za-z0-9_$!,.:\/-]+ +(->|<>) +[][A-Za-z0-9_$!,.:\/-]+ +[][A-Za-z0-9_$!,.:\/-]+ +[(]/ { leave("the part before the parenthesis is not understood"); next }
+        !/[)]$/ { leave("does not end with a parenthesis"); next }
+        {
+            split($0, part, / +/)
+            if (!(balanced(part[3]) && balanced(part[4]) && balanced(part[6]) && balanced(part[7]))) { leave("a bracket is not closed"); next }
+            if (tolower($0) ~ forbidden) { leave("an option that no rule may use"); next }
+            print >new
+        }
+        END { print on + 0, left + 0 told }'
+}
+
+# too_many <lines left out>: the bound, unless the owner lifted it for this run.
+too_many() {
+    [ $(($1 * LEFT_OUT_SHARE)) -gt "$on" ] && [ ! -e "$ACCEPT" ]
+}
+
+# test_set: Suricata judges the whole. A rule it does not know makes suricata -T end 1, and the service runs with the others: then the line of its own log counts them.
+test_set() {
+    local status=0 line
+    "$SURICATA_PROGRAM" -T -l "$work" -c "$CONF" "${PINS[@]}" -S "$new" >"$work/output" 2>&1 || status=$?
+    if [ "$status" -eq 0 ]; then return 0; fi
+    if [ "$status" -ne 1 ]; then return 1; fi
+    line="$(grep -saoE "${LOG_START}[0-9]+ rule files processed[.] [0-9]+ rules successfully loaded, [0-9]+ rules failed" "$work/suricata.log" | tail -n 1)" || return 1
+    line="${line#*processed. }"
+    failed="${line#*loaded, }"
+    failed="${failed%% *}"
+    [ "$failed" -gt 0 ] && [ $((${line%% *} * 2)) -ge "$written" ]
 }
 
 if [ "${1:-}" = fetch ]; then
-    fetch_set || fail "suricata-update failed"
+    work="$(mktemp -d)"
+    trap 'rm -rf -- "$work"' EXIT
+    export HOME="$work"
+    cd "$work"
+    fetch_set "$work"
     exit 0
 fi
 
@@ -508,6 +596,8 @@ check_dir "$RULES_DIR"
 work="$(mktemp -d)"
 new="$work/suricata.rules"
 trap 'rm -rf -- "$work"; clear_fetch' EXIT
+# systemctl stop sends TERM more than once, also to the rm of the line above: without the inner trap both files of the download stayed, and one holds the owner's settings.
+trap 'trap "" TERM; exit 1' TERM
 
 if [ -f "$COPY" ] && [ ! -L "$COPY" ]; then
     check_file "$COPY"
@@ -528,29 +618,37 @@ if is_present "$REQUEST"; then
 fi
 if [ "$first" = true ]; then
     ending="no rule is placed"
+    lift="if you want that: touch $ACCEPT, then run suricata.sh again"
 else
     "$SYSTEMCTL_PROGRAM" is-active --quiet suricata.service || fail "Suricata does not run: nothing is fetched"
 fi
 
-prepare_fetch || keep_old "$FETCH_DIR cannot be made"
-if ! "$SYSTEMCTL_PROGRAM" start "$FETCH_SERVICE" >/dev/null 2>&1; then
-    show_output "$OUTPUT"
-    keep_old "suricata-update failed"
-fi
-if [ ! -f "$FETCHED" ] || [ -L "$FETCHED" ]; then keep_old "suricata-update wrote no file of rules"; fi
-refused="$(write_set)" || keep_old "the new set cannot be read"
-[ -z "$refused" ] || keep_old "$refused in the new set, no such line is accepted"
+prepare_fetch || keep_old "the settings of suricata-update cannot be copied"
+fetch_ended=true
+"$SYSTEMCTL_PROGRAM" start "$FETCH_SERVICE" >/dev/null 2>&1 || fetch_ended=false
+# It comes back when the last process of the download is gone: nobody writes in the file any more.
+"$SYSTEMCTL_PROGRAM" stop "$FETCH_SERVICE" >/dev/null 2>&1 || keep_old "the download cannot be stopped"
+[ "$fetch_ended" = true ] || keep_old "suricata-update failed"
+if [ ! -f "$FETCHED" ] || [ -L "$FETCHED" ]; then keep_old "the download left no file of rules"; fi
+head -c "$((FETCHED_BYTES + 1))" -- "$FETCHED" >"$work/fetched" || keep_old "the new set cannot be read"
 clear_fetch
-if grep -aiqE "$LUA_RE" "$new"; then keep_old "a rule of the new set runs a Lua program, no such rule is accepted"; fi
-if ! "$SURICATA_PROGRAM" -T -l "$work" -c "$CONF" "${PINS[@]}" -S "$new" >"$work/output" 2>&1; then
+[ "$(stat -c %s "$work/fetched")" -le "$FETCHED_BYTES" ] || keep_old "the new set is larger than $FETCHED_BYTES bytes"
+told="$(write_set)" || keep_old "the new set cannot be read"
+read -r on left <<<"$told"
+written=$((on - left))
+if [ "$left" -gt 0 ]; then echo "suricata rules: $left of $on lines are left out, the first: $(tail -n +2 <<<"$told" | paste -sd ';' | sed 's/;/; /g')"; fi
+if too_many "$left"; then keep_old "$left of the $on lines that are on would be left out, more than one in $LEFT_OUT_SHARE; $lift"; fi
+if ! test_set; then
     show_output "$work/output"
     keep_old "suricata -T refuses the new set"
 fi
+if [ "$failed" -gt 0 ]; then echo "suricata rules: Suricata does not load $failed of the $written others"; fi
+if too_many "$((left + failed))"; then keep_old "Suricata would not load $((left + failed)) of the $on lines that are on, more than one in $LEFT_OUT_SHARE; $lift"; fi
 fetched="$(count_lines "$ON.*msg:\"ET " "$new")"
 [ "$fetched" -gt 0 ] || keep_old "the new set holds no ET rule that is on"
 if [ -e "$ACCEPT" ]; then previous=0; fi
 [ $((fetched * 2)) -ge "$previous" ] ||
-    keep_old "the new set holds $fetched ET rules that are on, fewer than half of the $previous before; if you want that: touch $ACCEPT && systemctl start ostyr-suricata-rules.service"
+    keep_old "the new set holds $fetched ET rules that are on, fewer than half of the $previous before; $lift"
 
 if [ "$first" = true ]; then
     copy_whole "$new" "$RULES" "$RULES.ostyr-new"
@@ -575,19 +673,20 @@ echo "suricata rules: refreshed, $fetched ET rules on, $loaded rules loaded"
 JOB
 }
 
-# The sandbox of both services. strict: suricata-update 1.2.1 and 1.3.0 write a file of the archive outside their directory when its name holds ../ (measured: /etc/cron.d).
-# MemoryMax and LimitFSIZE bound a source that sends for ever.
+# The sandbox of both services: nothing is writable but what each one says. A place that all may write (/dev/shm, /run/lock) counts too: a file left there served a later step.
+# On systemd 255 and 257 /sys stays writable for root: the download is not root, and the job runs nothing of the archive. MemoryMax and LimitFSIZE bound a source that sends for ever.
 sandbox_text() {
     cat <<'UNIT'
 ProtectSystem=strict
 ProtectHome=read-only
+ReadOnlyPaths=/run
+TemporaryFileSystem=/dev/shm:ro /dev/mqueue:ro
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
 LimitFSIZE=512M
 MemoryMax=3G
 MemorySwapMax=0
@@ -615,23 +714,31 @@ RuntimeDirectory=ostyr-suricata
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
 ReadWritePaths=/var/lib/suricata
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
 UNIT
     sandbox_text
 }
 
-# The download, apart: the one directory it can write is made new by the job and removed by it. It ends before the job does.
+# The download, apart: a user without rights, whom systemd makes for the run. It writes in its private /tmp only; the job's two files are opened by systemd, before the user changes.
 fetch_service_text() {
     cat <<'UNIT'
 # Written by suricata.sh: a rerun replaces this file. Only ostyr-suricata-rules.service starts it, and judges what it leaves.
 [Unit]
-Description=Ostyr: download the rules of Suricata into a private directory
+Description=Ostyr: download the rules of Suricata, as a user without rights
 StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/ostyr-suricata-rules fetch
 TimeoutStartSec=10min
-ReadWritePaths=/var/lib/ostyr-suricata-rules/fetch
+DynamicUser=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+StandardInput=file:/var/lib/ostyr-suricata-rules/fetch-input.tar
+StandardOutput=file:/var/lib/ostyr-suricata-rules/fetched.rules
+StandardError=journal
 UNIT
     sandbox_text
 }
@@ -690,7 +797,8 @@ first_fetch() {
     echo "rules: a first download runs now, 15 minutes at most"
     exec 9>&-
     if ! "$SYSTEMCTL_PROGRAM" start "$JOB_SERVICE"; then
-        "$JOURNALCTL_PROGRAM" -q -o cat -n "$TEST_LOG_LINES" --since "@$started" -u "$JOB_SERVICE" -t "${JOB##*/}" >&2 || echo "note: journalctl -u $JOB_SERVICE failed" >&2
+        "$JOURNALCTL_PROGRAM" --sync >/dev/null 2>&1 || true
+        "$JOURNALCTL_PROGRAM" -q -o cat -n "$TEST_LOG_LINES" --since "@$started" -u "$JOB_SERVICE" -u "$FETCH_SERVICE" -t "${JOB##*/}" >&2 || echo "note: journalctl -u $JOB_SERVICE failed" >&2
         fail "the first download of the ET Open rules failed, suricata.yaml is unchanged: run again (journalctl -u $JOB_SERVICE -u $FETCH_SERVICE)"
     fi
     take_lock -w "$LOCK_SECONDS"
@@ -820,7 +928,25 @@ fi
 chmod "$conf_mode" "$new_conf"
 make_temporary "$CONF_DIR" suricata-test
 test_log="$MADE_TEMPORARY"
-if ! "$SURICATA_PROGRAM" -T -c "$new_conf" >"$test_log" 2>&1; then
+
+# conf_accepted: a rule that this Suricata does not know makes suricata -T end 1, though the service runs with the others and the job has judged the set. That alone is let through:
+# the log counts such rules, half of them at most, no file of rules is missing, and the same configuration without any rule is good.
+conf_accepted() {
+    local line good bad
+    if "$SURICATA_PROGRAM" -T -c "$new_conf" -v >"$test_log" 2>&1; then return 0; fi
+    if grep -aqE "${TEST_LINE_START}No rule files match" "$test_log"; then return 1; fi
+    line="$(grep -aoE "${TEST_LINE_START}[0-9]+ rule files processed[.] [0-9]+ rules successfully loaded, [0-9]+ rules failed" "$test_log" | tail -n 1)" || return 1
+    line="${line#*processed. }"
+    good="${line%% *}"
+    bad="${line#*loaded, }"
+    bad="${bad%% *}"
+    { [ "$bad" -gt 0 ] && [ "$good" -ge "$bad" ]; } || return 1
+    make_temporary "$CONF_DIR" suricata-test
+    "$SURICATA_PROGRAM" -T -c "$new_conf" -S "$MADE_TEMPORARY" >>"$test_log" 2>&1 || return 1
+    echo "note: Suricata does not load $bad of $((good + bad)) rules (suricata -T -v names them)"
+}
+
+if ! conf_accepted; then
     tail -n "$TEST_LOG_LINES" "$test_log" >&2
     fail "suricata -T refused the new configuration, $CONF is unchanged"
 fi
