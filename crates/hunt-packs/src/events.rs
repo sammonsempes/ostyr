@@ -182,8 +182,8 @@ pub const LAZY_PINS: [(&str, u64); 2] = [
 pub const HOST_PINS: [(&str, u64); 1] = [("read_in_order_use_buffering", 0)];
 
 
-/// The server sends its status once the whole reply is known, so a limit met late is an error code and never a cut 200.
-pub const WAIT_FOR_END: [(&str, &str); 1] = [("wait_end_of_query", "1")];
+/// The server sends its status once the whole reply is known, and holds any reply `read_body` accepts in memory: a full disk refuses no read.
+pub const WAIT_FOR_END: [(&str, &str); 2] = [("wait_end_of_query", "1"), ("buffer_size", "1048576")];
 
 
 pub const FORMAT_JSON: &str = " FORMAT JSONEachRow";
@@ -747,6 +747,15 @@ impl From<RunError> for EventsError {
 }
 
 
+/// A host name over `MAX_HOST_BYTES` is `BadRequest` before any I/O: `ureq` panics on a URL that is too long.
+pub fn check_host_length(filter: &Filter) -> Result<(), EventsError> {
+    match filter {
+        Filter::Host(name) if name.len() > MAX_HOST_BYTES => Err(EventsError::BadRequest),
+        Filter::None | Filter::Host(_) | Filter::Ip(_) => Ok(()),
+    }
+}
+
+
 /// The settings check first, then the read, under one deadline (`budget` is the time left). The tenant is only the argument, sent as `param_tenant`.
 pub fn read_events(
     agent: &Agent,
@@ -757,6 +766,7 @@ pub fn read_events(
     budget: &dyn Fn() -> Duration,
 ) -> Result<Vec<EventView>, EventsError> {
     let scope = tenant_scope(tenant).map_err(|_source| EventsError::Tenant)?;
+    check_host_length(&request.filter)?;
     let upper_ms = request.cursor.before_ms.checked_add(IP_SKEW_MS).ok_or(EventsError::Clock)?.to_string();
     check_profile(agent, settings, password, &limits(), left_of(budget)?)?;
     let from_ms = request.cursor.from_ms.to_string();

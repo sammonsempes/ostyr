@@ -8,8 +8,8 @@ use hunt_packs::events::{
     canonical, failure_of, fetch_events, first_cursor, in_order, ip_of, load_events_settings, next_page, parse_body, parse_cursor, parse_query,
     read_body, read_events, read_pins, render_cursor, statement, validate_events_settings, Cursor, EventView, EventsError, EventsRequest,
     EventsSettingsError, Filter, LimitKind, ACTION_CUT, CATEGORY_CUT, CODE_ROWS, DATASET_CUT, DESTINATION_IP_CUT, EVENTS_DATABASE, FETCH_ROWS,
-    HOST_CUT, IP_SKEW_MS, KIND_CUT, LAZY_PINS, LIMITS, MAX_BODY_BYTES, MAX_CATEGORIES, MAX_LINE_BYTES, MAX_TIE_SKIP, MESSAGE_CUT, MIN_TIMEOUT_MS,
-    OUTCOME_CUT, PAGE_ROWS, PROCESS_CUT, SELECT_LIST, SOURCE_IP_CUT, USER_CUT,
+    HOST_CUT, HOST_PINS, IP_SKEW_MS, KIND_CUT, LAZY_PINS, LIMITS, MAX_BODY_BYTES, MAX_CATEGORIES, MAX_LINE_BYTES, MAX_TIE_SKIP, MESSAGE_CUT,
+    MIN_TIMEOUT_MS, OUTCOME_CUT, PAGE_ROWS, PROCESS_CUT, SELECT_LIST, SOURCE_IP_CUT, USER_CUT, WAIT_FOR_END,
 };
 use hunt_packs::run::RunError;
 use metric_alerts::fetch::agent_for;
@@ -109,6 +109,9 @@ const HOSTILE_HOST: usize = 129;
 
 
 const HOSTILE_ENTRY: usize = 65;
+
+
+const OVER_URL: usize = 70_000;
 
 
 const TWO: usize = 2;
@@ -683,15 +686,18 @@ fn the_settings_check_allows_the_readers_own_limits_and_nothing_else() -> TestRe
     let refused = spawn(move || serve(accept_guarded(&stray)?, OK, "", outside.as_bytes()));
     assert_eq!(read_at(stray_port, &request(None, 0), TENANT, LONG), Err(EventsError::ProfileChanged(1)));
     finished(refused)?;
-    let (lazy, lazy_port) = bound()?;
-    let lazy_names: Vec<&str> = LAZY_PINS.iter().map(|(name, _)| *name).collect();
-    let changed = format!("{}\n{}\n", CLEAN_NAMES.join("\n"), lazy_names.join("\n"));
-    let lazy_refused = spawn(move || serve(accept_guarded(&lazy)?, OK, "", changed.as_bytes()));
-    assert_eq!(
-        read_at(lazy_port, &request(None, 0), TENANT, LONG),
-        Err(EventsError::ProfileChanged(LAZY_PINS.len()))
-    );
-    finished(lazy_refused)?;
+    for (pins, host) in [(&LAZY_PINS[..], None), (&HOST_PINS[..], Some("web-01"))] {
+        let (pinned, pinned_port) = bound()?;
+        let pin_names: Vec<&str> = pins.iter().map(|(name, _)| *name).collect();
+        let changed = format!("{}\n{}\n", CLEAN_NAMES.join("\n"), pin_names.join("\n"));
+        let pin_refused = spawn(move || serve(accept_guarded(&pinned)?, OK, "", changed.as_bytes()));
+        assert_eq!(
+            read_at(pinned_port, &request(host, 0), TENANT, LONG),
+            Err(EventsError::ProfileChanged(pins.len())),
+            "{pin_names:?}"
+        );
+        finished(pin_refused)?;
+    }
     Ok(())
 }
 
@@ -929,6 +935,26 @@ fn a_dead_server_a_spent_budget_and_a_bad_tenant_never_read() -> TestResult {
     assert_eq!(read_at(live, &request(None, 0), "-x", LONG), Err(EventsError::Tenant));
     assert_eq!(read_at(live, &request(None, 0), "", LONG), Err(EventsError::Tenant));
     assert!(untouched(&listener)?);
+    Ok(())
+}
+
+
+#[test]
+fn a_host_name_over_the_routes_length_is_refused_before_any_read() -> TestResult {
+    let (listener, port) = bound()?;
+    for name in ["h".repeat(HOSTILE_HOST), "\u{e9}".repeat(HOSTILE_ENTRY), "h".repeat(OVER_URL)] {
+        assert_eq!(
+            read_at(port, &request(Some(&name), 0), TENANT, SHORT),
+            Err(EventsError::BadRequest),
+            "{} bytes",
+            name.len()
+        );
+    }
+    assert!(untouched(&listener)?);
+    let (longest_port, handle) = served(OK, "", Vec::new())?;
+    let longest = "h".repeat(HOST_MAX);
+    assert!(read_at(longest_port, &request(Some(&longest), 0), TENANT, LONG)?.is_empty());
+    assert_eq!(param(&finished(handle)?, "param_host")?, longest);
     Ok(())
 }
 
@@ -1573,13 +1599,22 @@ fn every_event_read_waits_for_the_end_and_its_settings_check_does_not() -> TestR
         let waits = |seen: &str| -> Result<Vec<String>, Box<dyn std::error::Error>> {
             Ok(sent_params(seen)?
                 .into_iter()
-                .filter(|(name, _)| name.contains("wait"))
+                .filter(|(name, _)| ["wait", "buffer"].iter().any(|word| name.contains(word)))
                 .map(|(name, value)| format!("{name}={value}"))
                 .collect())
         };
-        assert_eq!(waits(&read)?, ["wait_end_of_query=1"], "{:?}", asked.filter);
+        assert_eq!(waits(&read)?, ["wait_end_of_query=1", "buffer_size=1048576"], "{:?}", asked.filter);
         assert!(waits(&check)?.is_empty(), "{check}");
     }
+    Ok(())
+}
+
+
+/// ClickHouse writes what passes the buffer to its disk: a reply that fits is served when that disk is full.
+#[test]
+fn the_server_holds_the_largest_body_in_memory() -> TestResult {
+    let (_, size) = WAIT_FOR_END.iter().find(|(name, _)| *name == "buffer_size").ok_or("no buffer")?;
+    assert!(size.parse::<u64>()? > MAX_BODY_BYTES, "{size} {MAX_BODY_BYTES}");
     Ok(())
 }
 
