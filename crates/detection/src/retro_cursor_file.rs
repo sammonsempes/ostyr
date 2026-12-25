@@ -9,9 +9,6 @@ use std::fs::File;
 use std::io;
 
 
-pub const CURSOR_FILE: &str = "retro-cursors.json";
-
-
 pub const NEW_SUFFIX: &str = ".new";
 
 

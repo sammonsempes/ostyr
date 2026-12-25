@@ -1,7 +1,7 @@
 use crate::retro::RetroSettings;
 use crate::types::{
     AlertSinkFn, AlertSyncFn, AlertWriter, ClockFn, EngineMap, InstantFn, KindCounts, LossMap, MicrosFn, RetroCommitFn, RetroWindowFn, RotateFn,
-    SharedStopFn, SleepFn, StateDir,
+    SharedStopFn, SleepFn, StateDir, UnopenedTenants,
 };
 use core_config::reload::ReloadEngine;
 use core_pg::settings::PgSettings;
@@ -371,6 +371,7 @@ pub struct Detector {
     pub loss_timing: LossTiming,
     pub wall: ClockFn,
     pub lost_events: Mutex<LostEvents>,
+    pub unopened: UnopenedTenants,
 }
 
 

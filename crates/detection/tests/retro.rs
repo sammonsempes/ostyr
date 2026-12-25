@@ -1192,6 +1192,15 @@ fn the_hashed_columns_are_the_schema_columns_without_tenant_tier_and_time() -> T
 }
 
 
+/// The bus writes this time at each storage, so with it one event read twice would have two identities.
+#[test]
+fn the_time_of_ingestion_is_never_hashed() -> TestResult {
+    assert!(HASH_COLUMNS.iter().all(|(name, _)| *name != "event.ingested"));
+    assert!(!hash_expression().contains("event.ingested"));
+    Ok(())
+}
+
+
 #[test]
 fn an_event_id_with_a_private_use_unassigned_variation_selector_or_late_blank_is_refused_alone() -> TestResult {
     ["\u{e000}", "\u{378}", "\u{fe0f}", "\u{e0100}", "\u{180b}", "\u{1d159}", "\u{16fe4}"]

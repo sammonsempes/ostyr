@@ -1,4 +1,4 @@
-use crate::detect::{checkpoint_if_dirty, detection_sink, new_detector, save_all, tell_held_losses};
+use crate::detect::{check_saved_states, checkpoint_if_dirty, detection_sink, new_detector, save_all, tell_held_losses};
 use crate::error::DetectionError;
 use crate::events_lost::{tell_lost_events, LOSS_TIMING};
 use crate::heartbeat::{boundary, real_now, Beating, Pulse};
@@ -58,6 +58,7 @@ pub fn run_detection(pipeline: &mut Pipeline, detector: Arc<Detector>, stop: Box
         touch: beat,
         record: Arc::new(Mutex::new(round_start())),
         retro_ended: None,
+        unopened: Arc::clone(&detector.unopened),
     };
     run_detection_beating(pipeline, detector, stop, beating)
 }
@@ -205,6 +206,7 @@ pub fn run_service_with(
         policy,
         (Arc::clone(&wiring.pulls), timing),
     ));
+    check_saved_states(&detector);
     let ingest_watch = watch_files(Arc::clone(&ingest), &[path.to_path_buf()], debounce())?;
     let rules_watch = watch_source(&rules, (&source, path, file.exceptions_file.as_deref()), true)?;
     let pg_watch = pg_engine
@@ -254,6 +256,7 @@ pub fn run_service_with(
             touch: beat,
             record: Arc::clone(&record),
             retro_ended: retro_handle.as_ref().map(|handle| Arc::clone(&handle.ended)),
+            unopened: Arc::clone(&detector.unopened),
         };
         let loop_outcome = run_detection_beating(&mut pipeline, detector, Box::new(move || (*shared_stop)()), beating);
         finish_retro(retro_handle);
