@@ -307,6 +307,56 @@ pub const MAX_PER_ROUND_CAP: u64 = 100;
 pub const MAX_ATTEMPTS_CAP: u64 = 10;
 
 
+/// Seconds before an alert whose delivery is not known is sent again; doubled after each try.
+pub const FIRST_WAIT_SECONDS: i64 = 60;
+
+
+pub const WAIT_FACTOR: i64 = 2;
+
+
+pub const MAX_WAIT_SECONDS: i64 = 900;
+
+
+/// Alerts of one channel whose delivery is not known; at this number a new one that fails takes no place.
+pub const MAX_HELD_ALERTS: usize = 32;
+
+
+/// Seconds between two lines that say a channel stopped taking messages.
+pub const AWAY_LINE_SECONDS: i64 = 600;
+
+
+/// With a full list, seconds without a try of an alert that is not held after one that failed.
+pub const NEWCOMER_PAUSE_SECONDS: i64 = 60;
+
+
+/// With a full list, seconds at least between two starts at the oldest alert that is not held.
+pub const SWEEP_SECONDS: i64 = 900;
+
+
+/// Seconds between two lines that say the list of a channel is full.
+pub const FULL_LINE_SECONDS: i64 = 3_600;
+
+
+/// A cut at least this long is told in one line when the channel takes messages again.
+pub const LATE_NOTICE_SECONDS: i64 = 300;
+
+
+/// An alert opened less than this long before the return is not late.
+pub const LATE_ALERT_SECONDS: i64 = 60;
+
+
+/// Late alerts are counted up to one more than this.
+pub const MAX_LATE_COUNT: usize = 1_000;
+
+
+/// Seconds between two lines about a certificate that stays refused.
+pub const CERTIFICATE_LINE_SECONDS: i64 = 3_600;
+
+
+/// The resolve and the connect get the total deadline less this part of it, so the stage of a timeout is told.
+pub const PHASE_RESERVE: u32 = 4;
+
+
 /// Container lines read per run of the stack watch; every further line counts as refused.
 pub const MAX_CONTAINERS: usize = 128;
 
@@ -369,15 +419,26 @@ pub const MAX_WATCH_SECONDS: u64 = 604_800;
 pub const MAX_STATE_BYTES: u64 = 131_072;
 
 
-/// Records of a state: 128 expected names, 128 containers, the three reserved names and 8 files.
-pub const MAX_STATE_RECORDS: usize = 267;
+/// Records of a state: 128 expected names, 128 containers, the three reserved names, 8 files and 4 disks.
+pub const MAX_STATE_RECORDS: usize = 271;
 
 
 /// Files whose age is judged.
 pub const MAX_WATCH_FILES: u64 = 8;
 
 
-/// Path of a watched file, bytes: 8 of the general `MAX_PATH_LEN` would pass the settings file and the state file.
+/// Disks whose free space is judged.
+pub const MAX_WATCH_DISKS: u64 = 4;
+
+
+/// Bounds of the free space a disk must keep: 1 GiB and 16 TiB.
+pub const MIN_FREE_BYTES: u64 = 1_073_741_824;
+
+
+pub const MAX_FREE_BYTES: u64 = 17_592_186_044_416;
+
+
+/// Path of a watched file or disk, bytes: 8 of the general `MAX_PATH_LEN` would pass the settings file and the state file.
 pub const MAX_WATCH_FILE_PATH: u64 = 256;
 
 
@@ -404,3 +465,15 @@ pub const SEND_WAIT_SECONDS: [u64; 5] = [0, 0, 120, 240, 480];
 
 
 pub const SEND_WAIT_MAX_SECONDS: u64 = 900;
+
+
+/// The text of an event's time, in bytes: the bound of `alerts`. The due statement reads one character more, so that a longer one is seen.
+pub const MAX_EVENT_TIME_BYTES: usize = 64;
+
+
+/// The years of an event's time that is shown.
+pub const EVENT_YEARS: std::ops::RangeInclusive<i32> = 2_000..=9_999;
+
+
+/// Above this distance between the event and the alert, both times are shown.
+pub const SEEN_APART_SECONDS: i64 = 300;

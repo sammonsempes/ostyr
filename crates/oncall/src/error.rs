@@ -58,6 +58,8 @@ pub enum TransportError {
     Status,
     #[error("the receiver rate-limited the request")]
     RateLimited,
+    #[error("the receiver answered with a server error")]
+    ServerFault,
     #[error("the settings have no smtp section")]
     SmtpNotConfigured,
     #[error("the address is refused")]
@@ -74,6 +76,10 @@ pub enum TransportError {
     TlsSetup(#[source] rustls::Error),
     #[error("the TLS exchange with the relay failed")]
     Handshake,
+    #[error("the certificate of the relay is refused")]
+    Untrusted,
+    #[error("the relay did not confirm the mail: {0}")]
+    Unconfirmed(#[source] Box<TransportError>),
     #[error("the CA certificate is refused")]
     SmtpCertificate(#[source] rustls_pki_types::pem::Error),
     #[error("the CA file holds no certificate")]
@@ -209,21 +215,39 @@ pub enum HolderError {
 pub enum TransportKind {
     #[error("the request timed out")]
     Timeout,
-    #[error("the TLS handshake was refused")]
+    #[error("no connection was made in time")]
+    ConnectTimeout,
+    #[error("the TLS exchange failed")]
     Tls,
+    #[error("the certificate of the receiver is refused")]
+    Certificate,
     #[error("the connection could not be made")]
     Connect,
     #[error("an I/O failure ({kind})")]
     Io { kind: std::io::ErrorKind },
     #[error("the HTTP exchange was refused")]
     Protocol,
+    #[error("the request could not be built")]
+    Unbuilt,
 }
 
 
-/// A certificate refusal is a ureq `Io` of kind `InvalidData`.
+/// A certificate refusal comes before any byte of the request; a broken record has the same kind and can come after the body.
+pub fn is_certificate(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(|inner| matches!(inner, rustls::Error::InvalidCertificate(_)))
+}
+
+
+/// Only `ConnectTimeout`, `Certificate`, `Connect` and the `Io` kinds of a connect tell that nothing was sent.
 pub fn transport_kind(error: &ureq::Error) -> TransportKind {
     match error {
+        ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => TransportKind::ConnectTimeout,
         ureq::Error::Timeout(_) => TransportKind::Timeout,
+        ureq::Error::Io(source) if is_certificate(source) => TransportKind::Certificate,
+        ureq::Error::Http(_) | ureq::Error::BadUri(_) | ureq::Error::RequireHttpsOnly(_) | ureq::Error::BodyExceedsLimit(_) => TransportKind::Unbuilt,
         ureq::Error::Tls(_) => TransportKind::Tls,
         ureq::Error::Io(source) if source.kind() == std::io::ErrorKind::InvalidData => TransportKind::Tls,
         ureq::Error::Io(source) => TransportKind::Io { kind: source.kind() },
@@ -245,7 +269,7 @@ pub enum ReadError {
 }
 
 
-/// Why the file of a job is not a recent success: `Old` is told as such, the others as a file that cannot be trusted.
+/// Why the file of a job is not a recent success: `Old` is told as such, the others as a file that cannot be trusted. A disk has `Read` only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum FileFault {
     #[error("older than its limit")]

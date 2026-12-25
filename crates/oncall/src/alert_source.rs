@@ -7,7 +7,7 @@ use crate::limits::{
     LEASE_FACTOR, MAX_FINGERPRINT_BYTES, MAX_PURGE_PER_ROUND, MAX_SKIP_PER_POLL, MAX_SOURCE_INTERVAL_SECONDS, MAX_SOURCE_TENANTS,
     MAX_SOURCE_TEXT_CHARS, PURGE_IDLE_TIMEOUT_MILLIS, PURGE_SERVER_TIMEOUT_MILLIS, SEVERITY_COUNT,
 };
-use crate::model::AlertNotice;
+use crate::model::{AlertNotice, NoticeTime};
 use crate::rows::{cell_int, cell_text};
 use crate::store::{run, valid_text};
 use crate::types::{AuditPurgeFn, BeatFn, DispatchHook, LiveSettingsFn, NowFn, PurgedCounts, ReportFn, Row, TenantOutcome, WaitFn};
@@ -601,7 +601,7 @@ where
 
 
 /// The notice that goes through `render`, which does the per-channel escaping: no alert text reaches a channel any other way.
-pub fn alert_notice(tenant: &str, details: &SourceDetails) -> AlertNotice {
+pub fn alert_notice(tenant: &str, details: &SourceDetails, time: NoticeTime) -> AlertNotice {
     let labels = std::iter::once(("severity".to_owned(), details.severity.clone()))
         .chain(details.host.iter().map(|host| ("host".to_owned(), host.clone())))
         .chain(details.user.iter().map(|user| ("user".to_owned(), user.clone())))
@@ -611,5 +611,7 @@ pub fn alert_notice(tenant: &str, details: &SourceDetails) -> AlertNotice {
         name: details.title.clone(),
         labels,
         annotations: BTreeMap::new(),
+        time: Some(time),
+        text: None,
     }
 }

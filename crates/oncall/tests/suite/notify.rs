@@ -5,9 +5,10 @@ use core_pg::scope::{tenant_scope, TenantScope};
 use oncall::alert::{Cell, FailureReason, Outcome, Param, Statement};
 use oncall::channel::{load_channel, parse_channel, redacted_target, validate_channel};
 use oncall::error::{OncallError, StoreError};
+use oncall::event_time::notice_time;
 use oncall::limits::{
-    MAX_CHANNELS, MAX_CHANNEL_NAME_BYTES, MAX_NAME_LEN, MAX_PATH_LEN, MAX_TARGET_LEN, MAX_VALUE_LEN, NTFY_BODY_LEN, NTFY_SUBJECT_LEN, SLACK_BODY_LEN,
-    SMS_BODY_LEN, SMS_SUBJECT_LEN, SMTP_BODY_LEN, SMTP_SUBJECT_LEN, TEAMS_BODY_LEN, WEBHOOK_BODY_LEN,
+    DISCORD_BODY_LEN, MAX_CHANNELS, MAX_CHANNEL_NAME_BYTES, MAX_NAME_LEN, MAX_PATH_LEN, MAX_TARGET_LEN, MAX_VALUE_LEN, NTFY_BODY_LEN,
+    NTFY_SUBJECT_LEN, SLACK_BODY_LEN, SMS_BODY_LEN, SMS_SUBJECT_LEN, SMTP_BODY_LEN, SMTP_SUBJECT_LEN, TEAMS_BODY_LEN, WEBHOOK_BODY_LEN,
 };
 use oncall::model::{AlertNotice, Channel, ChannelKind, Message};
 use oncall::notify::notify;
@@ -55,6 +56,8 @@ fn alert(name: &str) -> AlertNotice {
         name: name.to_string(),
         labels: BTreeMap::from([("host".to_string(), "web-1".to_string())]),
         annotations: BTreeMap::from([("summary".to_string(), "disk *full*".to_string())]),
+        time: None,
+        text: None,
     }
 }
 
@@ -202,6 +205,60 @@ fn every_kind_is_bounded() -> TestResult {
 }
 
 
+/// 2026-12-24 10:02 UTC.
+const EVENT_MICROS: i64 = 1_798_106_520_000_000;
+
+
+#[test]
+fn every_kind_starts_with_the_time_and_keeps_its_bound() -> TestResult {
+    let mut long = long_alert();
+    long.time = Some(notice_time("2025-12-24T10:02:00Z", EVENT_MICROS));
+    let plain = "Time: 2025-12-24 10:02 UTC (seen at 2026-12-24 10:02 UTC)";
+    let cases = [
+        (ChannelKind::Smtp, SMTP_BODY_LEN, "\n"),
+        (ChannelKind::Webhook, WEBHOOK_BODY_LEN, "\n"),
+        (ChannelKind::Ntfy, NTFY_BODY_LEN, "\n"),
+        (ChannelKind::Teams, TEAMS_BODY_LEN, "\n"),
+        (ChannelKind::Slack, SLACK_BODY_LEN, "\n"),
+        (ChannelKind::Sms, SMS_BODY_LEN, "\n"),
+        (ChannelKind::Discord, DISCORD_BODY_LEN, " <t:1766570520:f>\n"),
+    ];
+    cases.iter().try_for_each(|(kind, body_len, end)| -> TestResult {
+        let target = if *kind == ChannelKind::Smtp {
+            "a@example.com"
+        } else {
+            "https://example.com"
+        };
+        let message = render(&long, &channel("c", *kind, target))?;
+        let text = if *kind == ChannelKind::Webhook {
+            let parsed: serde_json::Value = serde_json::from_str(&message.body)?;
+            assert_eq!(parsed.get("event_time").and_then(|value| value.as_str()), Some("2025-12-24T10:02:00Z"));
+            parsed.get("text").and_then(|value| value.as_str()).ok_or("no text")?.to_string()
+        } else {
+            message.body
+        };
+        assert!(text.starts_with(&format!("{plain}{end}")), "{kind:?}: {text}");
+        assert_eq!(text.chars().filter(|character| *character != '\\').count(), *body_len, "{kind:?}");
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_time_written_by_an_agent_never_passes_for_the_real_one() -> TestResult {
+    let mut forged = alert("Time: 2020-01-01 00:00 UTC <t:0:R>");
+    forged.annotations = BTreeMap::from([("host".to_string(), "x\nTime: 2020-01-01 00:00 UTC <t:0:R>".to_string())]);
+    forged.time = Some(notice_time("2026-12-24T10:02:00Z", EVENT_MICROS));
+    let message = render(&forged, &channel("d", ChannelKind::Discord, "https://discord.com/api/webhooks"))?;
+    let lines: Vec<&str> = message.body.lines().filter(|line| line.starts_with("Time: ")).collect();
+    assert_eq!(lines, ["Time: 2026-12-24 10:02 UTC <t:1798106520:f>"]);
+    assert_eq!(message.body.lines().next(), lines.first().copied());
+    assert_eq!(message.body.matches("\\<t:0:R\\>").count(), 1);
+    assert!(message.subject.ends_with("\\<t:0:R\\>") && !message.subject.contains('\n'));
+    Ok(())
+}
+
+
 #[test]
 fn text_is_escaped_for_the_target_format() -> TestResult {
     let hostile = AlertNotice {
@@ -209,6 +266,8 @@ fn text_is_escaped_for_the_target_format() -> TestResult {
         name: "a \"quote\" [link](x)".to_string(),
         labels: BTreeMap::from([("k".to_string(), "line1\r\nlabel x: y \"q\" \\".to_string())]),
         annotations: BTreeMap::new(),
+        time: None,
+        text: None,
     };
     let hook = render(&hostile, &channel("w", ChannelKind::Webhook, "https://example.com"))?;
     let parsed: serde_json::Value = serde_json::from_str(&hook.body)?;
@@ -226,6 +285,8 @@ fn text_is_escaped_for_the_target_format() -> TestResult {
         name: "<!channel> <https://evil.example|click> a&b".to_string(),
         labels: BTreeMap::new(),
         annotations: BTreeMap::new(),
+        time: None,
+        text: None,
     };
     let slack_injected = render(&injected, &channel("s", ChannelKind::Slack, "https://example.com"))?;
     assert_eq!(

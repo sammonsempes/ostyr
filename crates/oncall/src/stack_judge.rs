@@ -1,6 +1,7 @@
 use crate::error::FileFault;
 use crate::stack_model::{
-    Cause, Container, ContainerState, FileView, Health, Judged, Parsed, Problem, Reading, RestartPolicy, ServiceRecord, StackSettings, StackView,
+    Cause, Container, ContainerState, DiskView, FileView, Health, Judged, Parsed, Problem, Reading, RestartPolicy, ServiceRecord, StackSettings,
+    StackView,
 };
 use crate::types::StackRecords;
 use std::collections::BTreeMap;
@@ -116,7 +117,7 @@ pub fn read_reserved(records: &StackRecords, name: &str, bad: bool, unhealthy: b
 }
 
 
-/// The recorded and shown name of a watched file: in parentheses, so it never meets a service.
+/// The recorded and shown name of a watched disk or file: in parentheses, so it never meets a service.
 pub fn file_record(name: &str) -> String {
     format!("({name})")
 }
@@ -130,6 +131,16 @@ pub fn read_file_view(records: &StackRecords, file: &FileView) -> Reading {
         Cause::FileUnread
     };
     read_reserved(records, &file_record(&file.name), file.fault.is_some(), false, cause)
+}
+
+
+/// Under its limit a disk is `unhealthy`, so it is told by the shorter time; one that cannot be read is told by the not-serving time.
+pub fn read_disk_view(records: &StackRecords, disk: &DiskView) -> Reading {
+    let (bad, unhealthy, cause) = match disk.free {
+        Ok(free) => (free < disk.min_free_bytes, free < disk.min_free_bytes, Cause::DiskLow),
+        Err(_) => (true, false, Cause::DiskUnread),
+    };
+    read_reserved(records, &file_record(&disk.name), bad, unhealthy, cause)
 }
 
 
@@ -210,6 +221,7 @@ pub fn judge(records: &StackRecords, view: &StackView, settings: &StackSettings,
         let lines = read_reserved(records, LINES_NAME, parsed.refused > 0, parsed.refused > 0, Cause::LinesRefused);
         std::iter::once(lines).chain(read_services(records, parsed, settings)).collect()
     });
+    let disks = view.disks.iter().map(|disk| read_disk_view(records, disk));
     let files = view.files.iter().map(|file| read_file_view(records, file));
     let start = Judged {
         records: if unread { unread_records(records) } else { StackRecords::new() },
@@ -218,6 +230,7 @@ pub fn judge(records: &StackRecords, view: &StackView, settings: &StackSettings,
     };
     [docker, refused]
         .into_iter()
+        .chain(disks)
         .chain(files)
         .chain(from_docker)
         .fold(start, |mut judged, reading| {

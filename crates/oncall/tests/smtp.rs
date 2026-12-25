@@ -8,17 +8,19 @@ mod private;
 mod types;
 
 
-use mailsink::{spawn_drip, spawn_flood, spawn_relay, Delivered, Mode};
+use mailsink::{spawn_cut_relay, spawn_drip, spawn_flood, spawn_relay, Delivered, Mode};
 use oncall::channel::validate_channel;
+use oncall::dispatch::{cause_of, Cause};
 use oncall::error::TransportError;
 use oncall::limits::{MAX_HOST_LEN, MAX_MAIL_BODY_BYTES, MAX_MAIL_SUBJECT_BYTES, MAX_USERNAME_LEN};
 use oncall::model::{AlertNotice, Channel, ChannelKind, Message};
 use oncall::notify::notify;
+use oncall::outage::Absence;
 use oncall::settings::{parse_settings, validate_smtp, SmtpSettings, SmtpTls, TransportSettings};
-use oncall::smtp::{data_block, offers_plain, offers_starttls, parse_address, resolve, send_mail, send_mail_with};
+use oncall::smtp::{converse, data_block, offers_plain, offers_starttls, parse_address, resolve, send_mail, send_mail_with, tls_plan, Envelope};
 use oncall::store::reason_text;
 use oncall::transport::{send_one, FORBIDDEN_CHARS};
-use oncall::wire::Reply;
+use oncall::wire::{Link, Reply};
 use pki::{release_silent, spawn_silent, test_pki};
 use private::write_private;
 use std::collections::BTreeMap;
@@ -68,6 +70,18 @@ const REFUSED_CODE: u16 = 554;
 
 
 const RCPT_REFUSED_CODE: u16 = 550;
+
+
+const LAST_BEFORE_TRANSIENT: u16 = 399;
+
+
+const FIRST_TRANSIENT: u16 = 400;
+
+
+const LAST_TRANSIENT: u16 = 499;
+
+
+const FIRST_PERMANENT: u16 = 500;
 
 
 const CAPABILITIES_CODE: u16 = 250;
@@ -150,6 +164,8 @@ fn alert() -> AlertNotice {
         name: "disk".to_string(),
         labels: BTreeMap::new(),
         annotations: BTreeMap::new(),
+        time: None,
+        text: None,
     }
 }
 
@@ -224,14 +240,14 @@ fn a_certificate_outside_the_configured_ca_or_the_system_roots_is_refused() -> T
     )?;
     assert!(matches!(
         send_one(&wrong_ca.settings, &mail_channel(RECIPIENT, None), &message()),
-        Err(TransportError::Handshake)
+        Err(TransportError::Untrusted)
     ));
     assert!(relay.done.join().is_ok());
     let system_roots = spawn_relay(server_pki.server_config.clone(), Mode::Implicit, None)?;
     let no_ca = make_fixture(None, Some(smtp_settings(system_roots.port, SmtpTls::Implicit, None)), TIMEOUT_MILLIS)?;
     assert!(matches!(
         send_one(&no_ca.settings, &mail_channel(RECIPIENT, None), &message()),
-        Err(TransportError::Handshake)
+        Err(TransportError::Untrusted)
     ));
     assert!(system_roots.done.join().is_ok());
     Ok(())
@@ -470,6 +486,84 @@ fn a_server_that_hangs_up_after_accepting_the_mail_still_counts_as_delivered() -
     let Attempt { outcome, delivered } = attempt(Mode::ImplicitHangUp, SmtpTls::Implicit, None, None)?;
     outcome?;
     assert!(delivered.data.contains("label host: web-1"));
+    Ok(())
+}
+
+
+#[test]
+fn a_server_that_speaks_no_tls_sent_nothing() -> TestResult {
+    let (release, wait) = signal();
+    let flood = spawn_flood(wait, b"HTTP/1.1 400 no\r\n\r\n".to_vec())?;
+    let settings = smtp_settings(flood.port, SmtpTls::Implicit, None);
+    let fixture = make_fixture(None, Some(settings), LONG_TIMEOUT_MILLIS)?;
+    let outcome = send_one(&fixture.settings, &mail_channel(RECIPIENT, None), &message());
+    release.send(())?;
+    flood.held.join().map_err(|_panic| "the server panicked")??;
+    let error = outcome.err().ok_or("the mail was accepted")?;
+    assert!(matches!(error, TransportError::Handshake), "{error:?}");
+    assert_eq!(cause_of(&error), Cause::Away(Absence::Unreachable));
+    Ok(())
+}
+
+
+fn cause_with(mode: Mode) -> Result<(Cause, String), Box<dyn Error>> {
+    let Attempt { outcome, delivered } = attempt(mode, SmtpTls::Implicit, None, None)?;
+    Ok((cause_of(&outcome.err().ok_or("the mail was accepted")?), delivered.data))
+}
+
+
+#[test]
+fn a_close_before_the_text_sent_nothing_and_a_close_after_it_may_have_delivered() -> TestResult {
+    let (before, none) = cause_with(Mode::ImplicitCloseAtText)?;
+    assert_eq!((before, none.as_str()), (Cause::Away(Absence::Unreachable), ""));
+    let (after, text) = cause_with(Mode::ImplicitTextReply(""))?;
+    assert_eq!(after, Cause::Away(Absence::Unanswered));
+    assert!(text.contains("label host: web-1"));
+    let (garbled, _data) = cause_with(Mode::ImplicitTextReply("nonsense\r\n"))?;
+    assert_eq!(garbled, Cause::Away(Absence::Unanswered));
+    Ok(())
+}
+
+
+#[test]
+fn a_connection_cut_while_the_text_is_written_may_have_delivered() -> TestResult {
+    let pki = test_pki()?;
+    let (tcp, relay) = spawn_cut_relay(pki.server_config.clone())?;
+    let smtp = smtp_settings(tcp.peer_addr()?.port(), SmtpTls::Implicit, None);
+    let fixture = make_fixture(Some(&pki.ca_pem), Some(smtp.clone()), LONG_TIMEOUT_MILLIS)?;
+    let plan = tls_plan(&fixture.settings, &smtp)?;
+    let mut link = Link {
+        tcp,
+        tls: None,
+        deadline: Instant::now() + Duration::from_millis(LONG_TIMEOUT_MILLIS),
+        clock: &Instant::now,
+    };
+    let envelope = Envelope {
+        sender: SENDER.to_string(),
+        recipient: RECIPIENT.to_string(),
+        data: data_block(b"label host: web-1"),
+    };
+    let error = converse(&mut link, &plan, None, &envelope).err().ok_or("the mail was accepted")?;
+    drop(link);
+    assert!(has_command(&relay.join().map_err(|_panic| "relay panicked")??, "DATA"));
+    assert_eq!(cause_of(&error), Cause::Away(Absence::Unanswered), "{error:?}");
+    Ok(())
+}
+
+
+#[test]
+fn a_transient_code_holds_the_alert_and_a_permanent_one_is_an_attempt() -> TestResult {
+    assert_eq!(cause_with(Mode::ImplicitTextReply("421 later\r\n"))?.0, Cause::Away(Absence::Unanswered));
+    assert_eq!(cause_with(Mode::ImplicitTextReply("550 never\r\n"))?.0, Cause::Refused);
+    let codes = [
+        (LAST_BEFORE_TRANSIENT, false),
+        (FIRST_TRANSIENT, true),
+        (LAST_TRANSIENT, true),
+        (FIRST_PERMANENT, false),
+    ];
+    assert!(codes
+        .iter()
+        .all(|(code, held)| (cause_of(&TransportError::Rejected { code: *code }) == Cause::Away(Absence::Unanswered)) == *held));
     Ok(())
 }
 

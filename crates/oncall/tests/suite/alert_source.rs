@@ -21,7 +21,7 @@ use oncall::limits::{
     LEASE_FACTOR, MAX_PURGE_PER_ROUND, MAX_SKIP_PER_POLL, MAX_SOURCE_TEXT_CHARS, PURGE_CLIENT_DEADLINE_MILLIS, PURGE_IDLE_TIMEOUT_MILLIS,
     PURGE_SERVER_TIMEOUT_MILLIS,
 };
-use oncall::model::{Channel, ChannelKind};
+use oncall::model::{Channel, ChannelKind, EventTime, NoticeTime};
 use oncall::render::render;
 use oncall::store::MIGRATIONS;
 use oncall::types::Row;
@@ -129,6 +129,12 @@ struct Db {
     record_rows: Option<Vec<Row>>,
     details_rows: Option<Vec<Row>>,
 }
+
+
+const UNKNOWN_TIME: NoticeTime = NoticeTime {
+    event: EventTime::Unknown,
+    seen: None,
+};
 
 
 fn lock<Guarded>(mutex: &Mutex<Guarded>) -> MutexGuard<'_, Guarded> {
@@ -683,7 +689,7 @@ async fn alert_text_is_cleaned_stored_and_escaped_when_rendered() -> TestResult 
     assert_eq!(details.user.as_deref(), Some("root "));
     assert!(details.title.contains("[cut, ") && details.title.chars().count() < MAX_SOURCE_TEXT_CHARS + MAX_SOURCE_TEXT_CHARS / TWICE);
     assert!(!details.title.chars().any(|character| character.is_control() || character == '\u{2028}'));
-    let notice = alert_notice("acme", &details);
+    let notice = alert_notice("acme", &details, UNKNOWN_TIME);
     let slack = Channel {
         name: "ops".to_owned(),
         tenant: "acme".to_owned(),

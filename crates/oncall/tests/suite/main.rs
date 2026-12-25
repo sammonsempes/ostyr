@@ -2,6 +2,7 @@ mod alert_source;
 #[path = "../common/capture.rs"]
 mod capture;
 mod escalation;
+mod event_time;
 mod holder;
 mod lifecycle;
 mod link;

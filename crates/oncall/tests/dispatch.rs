@@ -1,15 +1,27 @@
 #[path = "common/capture.rs"]
 mod capture;
+#[path = "outage/closed.rs"]
+mod closed;
+#[path = "outage/line.rs"]
+mod line;
 #[path = "common/localhost.rs"]
 mod localhost;
+#[path = "outage/peer.rs"]
+mod peer;
+#[path = "outage/types.rs"]
+mod peer_types;
 #[path = "common/sink.rs"]
 mod sink;
+#[path = "outage/state.rs"]
+mod state;
+#[path = "outage/turns.rs"]
+mod turns;
 #[path = "common/types.rs"]
 mod types;
 
 
 use capture::{Capture, ANCHOR};
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use core_audit::error::AuditError;
 use core_audit::model::NewEntry;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
@@ -20,14 +32,15 @@ use oncall::alert_source::{SourceSettings, LEASE_SQL};
 use oncall::dispatch::read_channel;
 use oncall::dispatch::{
     attempt, cause_of, counts_line, dispatch_round, due_of_row, gave_up_entry, is_one_name, load_channels, validate_notify, Attempt, Cause,
-    DispatchContext, DispatchCounts, NotifySettings, DUE_SQL, GAVE_UP_ACTION,
+    DispatchContext, DispatchCounts, NotifySettings, CLOSED_SQL, DUE_NEWEST_SQL, DUE_SQL, GAVE_UP_ACTION, LATE_SQL, START_SQL,
 };
 use oncall::error::{StoreError, TransportError, TransportKind};
 use oncall::limits::{MAX_ATTEMPTS_CAP, MAX_NOTIFY_CHANNELS, MAX_PER_ROUND_CAP, MAX_SEND_NAMES};
-use oncall::model::{AlertNotice, Channel, ChannelKind, Message};
+use oncall::model::{AlertNotice, Channel, ChannelKind, EventTime, Message};
+use oncall::outage::Absence;
 use oncall::settings::TransportSettings;
 use oncall::store::NOTIFY_SQL;
-use oncall::types::{AppendFn, Row, SendFn};
+use oncall::types::{AppendFn, DispatchMemory, Row, SendFn};
 use sink::spawn_sink;
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::BTreeMap;
@@ -85,6 +98,9 @@ const FOUR: usize = 4;
 const FIVE: usize = 5;
 
 
+const EIGHT: usize = 8;
+
+
 const OVER_BUDGET: usize = 11;
 
 
@@ -104,6 +120,10 @@ const OVERSIZE: usize = 300_000;
 const NEGATIVE: i64 = -1;
 
 
+/// 2026-12-24 10:09 UTC.
+const OPENED_MICROS: i64 = 1_798_106_940_000_000;
+
+
 #[derive(Clone)]
 struct StoredAlert {
     tenant: &'static str,
@@ -112,6 +132,10 @@ struct StoredAlert {
     title: String,
     resolved: bool,
     unreadable: bool,
+    opened: DateTime<Utc>,
+    event: &'static str,
+    created: i64,
+    triage: Option<(&'static str, DateTime<Utc>)>,
 }
 
 
@@ -119,6 +143,7 @@ struct Note {
     alert: i64,
     channel: String,
     outcome: String,
+    at: DateTime<Utc>,
 }
 
 
@@ -130,10 +155,17 @@ struct Db {
     fail_notify: bool,
     fail_due: bool,
     negative_failed: bool,
+    fail_late: bool,
+    negative_late: bool,
+    fail_start: bool,
+    fail_closed: bool,
+    negative_closed: bool,
+    leases: Option<usize>,
     events: Vec<&'static str>,
 }
 
 
+/// Opened at the end of time: never late, so a test about something else sees no line about late alerts.
 fn alert(id: i64, severity: &'static str, title: &str) -> StoredAlert {
     StoredAlert {
         tenant: "acme",
@@ -142,6 +174,10 @@ fn alert(id: i64, severity: &'static str, title: &str) -> StoredAlert {
         title: title.to_owned(),
         resolved: false,
         unreadable: false,
+        opened: DateTime::<Utc>::MAX_UTC,
+        event: "",
+        created: 0,
+        triage: None,
     }
 }
 
@@ -170,15 +206,87 @@ fn int_param(statement: &Statement, index: usize) -> i64 {
 }
 
 
-fn due_rows(db: &Db, scope: &TenantScope, statement: &Statement) -> Vec<Row> {
+fn time_param(statement: &Statement, index: usize) -> DateTime<Utc> {
+    match statement.params.get(index) {
+        Some(Param::Time(Some(value))) => *value,
+        _ => DateTime::<Utc>::MIN_UTC,
+    }
+}
+
+
+fn is_closed(stored: &StoredAlert) -> bool {
+    stored.triage.is_some_and(|(status, _at)| ["closed", "false_positive"].contains(&status))
+}
+
+
+/// The conditions that every read of the due alerts shares.
+fn is_due(db: &Db, scope: &TenantScope, statement: &Statement, stored: &StoredAlert) -> bool {
+    is_unsent(db, scope, statement, stored) && !is_closed(stored)
+}
+
+
+fn closed_row(db: &Db, scope: &TenantScope, statement: &Statement) -> Row {
+    let since = int_param(statement, P_BOUND);
+    let limit = usize::try_from(int_param(statement, 0)).unwrap_or(0);
+    let count = db
+        .alerts
+        .iter()
+        .filter(|stored| is_unsent(db, scope, statement, stored) && is_closed(stored))
+        .filter(|stored| stored.triage.is_some_and(|(_status, at)| at.timestamp_micros() >= since))
+        .take(limit)
+        .count();
+    vec![Cell::Int(count as i64)]
+}
+
+
+fn is_unsent(db: &Db, scope: &TenantScope, statement: &Statement, stored: &StoredAlert) -> bool {
     let names: Vec<String> = serde_json::from_str(&text_param(statement, P_NAMES)).unwrap_or_else(|_bad| Vec::new());
     let channel = text_param(statement, P_CHANNEL);
-    let attempts = int_param(statement, P_ATTEMPTS);
+    stored.tenant == tenant_of(scope)
+        && !stored.resolved
+        && names.iter().any(|name| name == stored.severity)
+        && count_notes(db, stored.id, &channel, "sent") == 0
+        && count_notes(db, stored.id, &channel, "failed") < int_param(statement, P_ATTEMPTS)
+}
+
+
+fn late_row(db: &Db, scope: &TenantScope, statement: &Statement) -> Row {
+    let bound = time_param(statement, P_BOUND);
     let limit = usize::try_from(int_param(statement, 0)).unwrap_or(0);
-    db.alerts
+    let late: Vec<DateTime<Utc>> = db
+        .alerts
         .iter()
-        .filter(|stored| stored.tenant == tenant_of(scope) && !stored.resolved && names.iter().any(|name| name == stored.severity))
-        .filter(|stored| count_notes(db, stored.id, &channel, "sent") == 0 && count_notes(db, stored.id, &channel, "failed") < attempts)
+        .filter(|stored| stored.opened <= bound && is_due(db, scope, statement, stored))
+        .map(|stored| stored.opened)
+        .take(limit)
+        .collect();
+    vec![Cell::Int(late.len() as i64), Cell::Time(late.iter().min().copied())]
+}
+
+
+fn start_row(db: &Db, scope: &TenantScope, statement: &Statement) -> Row {
+    let channel = text_param(statement, P_CHANNEL);
+    let last = db.notes.iter().rfind(|note| note.channel == channel && note.outcome == "sent");
+    let oldest = db.alerts.iter().find(|stored| is_due(db, scope, statement, stored));
+    vec![Cell::Time(last.map(|note| note.at)), Cell::Time(oldest.map(|stored| stored.opened))]
+}
+
+
+fn due_rows(db: &Db, scope: &TenantScope, statement: &Statement) -> Vec<Row> {
+    let channel = text_param(statement, P_CHANNEL);
+    let limit = usize::try_from(int_param(statement, 0)).unwrap_or(0);
+    let picked: Vec<i64> = serde_json::from_str(&text_param(statement, P_PICKED)).unwrap_or_else(|_bad| Vec::new());
+    let only = int_param(statement, P_ONLY) == 1;
+    let ids = int_param(statement, P_AFTER).saturating_add(1)..=int_param(statement, P_UP_TO);
+    let mut ordered: Vec<&StoredAlert> = db.alerts.iter().collect();
+    if statement.sql == DUE_NEWEST_SQL {
+        ordered.reverse();
+    }
+    ordered
+        .into_iter()
+        .filter(|stored| ids.contains(&stored.id))
+        .filter(|stored| picked.contains(&stored.id) == only)
+        .filter(|stored| is_due(db, scope, statement, stored))
         .take(limit)
         .map(|stored| {
             let failed = if db.negative_failed {
@@ -197,6 +305,9 @@ fn due_rows(db: &Db, scope: &TenantScope, statement: &Statement) -> Vec<Row> {
                 Cell::Text(String::new()),
                 Cell::Text("root".to_owned()),
                 Cell::Int(failed),
+                Cell::Time(Some(stored.opened)),
+                Cell::Text(stored.event.to_owned()),
+                Cell::Int(stored.created),
             ]
         })
         .collect()
@@ -215,19 +326,67 @@ const P_ATTEMPTS: usize = 2;
 const P_NAMES: usize = 3;
 
 
+const P_PICKED: usize = 4;
+
+
+const P_ONLY: usize = 5;
+
+
+const P_AFTER: usize = 6;
+
+
+const P_UP_TO: usize = 7;
+
+
 const P_OUTCOME: usize = 2;
+
+
+const P_AT: usize = 4;
+
+
+const P_BOUND: usize = 4;
 
 
 fn answer(db: &mut Db, scope: &TenantScope, statement: &Statement) -> Result<Vec<Row>, StoreError> {
     if statement.sql == LEASE_SQL {
         db.events.push("lease");
-        Ok(if db.lease_lost { Vec::new() } else { vec![vec![Cell::Bool(true)]] })
-    } else if statement.sql == DUE_SQL {
+        let taken = db.events.iter().filter(|event| **event == "lease").count();
+        Ok(if db.lease_lost || db.leases.is_some_and(|granted| taken > granted) {
+            Vec::new()
+        } else {
+            vec![vec![Cell::Bool(true)]]
+        })
+    } else if statement.sql == DUE_SQL || statement.sql == DUE_NEWEST_SQL {
         db.events.push("due");
         if db.fail_due {
             Err(StoreError::NotFound)
         } else {
             Ok(due_rows(db, scope, statement))
+        }
+    } else if statement.sql == LATE_SQL {
+        db.events.push("late");
+        if db.fail_late {
+            Err(StoreError::NotFound)
+        } else if db.negative_late {
+            Ok(vec![vec![Cell::Int(NEGATIVE), Cell::Time(None)]])
+        } else {
+            Ok(vec![late_row(db, scope, statement)])
+        }
+    } else if statement.sql == CLOSED_SQL {
+        db.events.push("closed");
+        if db.fail_closed {
+            Err(StoreError::NotFound)
+        } else if db.negative_closed {
+            Ok(vec![vec![Cell::Int(NEGATIVE)]])
+        } else {
+            Ok(vec![closed_row(db, scope, statement)])
+        }
+    } else if statement.sql == START_SQL {
+        db.events.push("start");
+        if db.fail_start {
+            Err(StoreError::NotFound)
+        } else {
+            Ok(vec![start_row(db, scope, statement)])
         }
     } else if statement.sql == NOTIFY_SQL {
         db.events.push("notify");
@@ -238,6 +397,7 @@ fn answer(db: &mut Db, scope: &TenantScope, statement: &Statement) -> Result<Vec
                 alert: int_param(statement, 0),
                 channel: text_param(statement, P_CHANNEL),
                 outcome: text_param(statement, P_OUTCOME),
+                at: time_param(statement, P_AT),
             });
             Ok(vec![vec![Cell::Int(db.notes.len() as i64)]])
         }
@@ -269,11 +429,6 @@ fn limited_send(_transport: &TransportSettings, _channel: &Channel, _message: &M
 
 fn timeout_send(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
     Err(TransportError::Request(TransportKind::Timeout))
-}
-
-
-fn deadline_send(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
-    Err(TransportError::Deadline)
 }
 
 
@@ -347,9 +502,11 @@ async fn round_with(db: &RefCell<Db>, run: &Run, enabled: &dyn Fn() -> bool, aud
         source: &source,
         holder: HOLDER,
         send: run.send,
-        now: Utc::now,
+        now: &Utc::now,
         rounds: &StdCell::new(0),
+        memory: &RefCell::new(DispatchMemory::new()),
         still_enabled: enabled,
+        explain: false,
         audit,
     };
     let mut exec = exec_for(db);
@@ -497,20 +654,6 @@ async fn a_rate_limit_writes_no_row_stops_the_channel_and_never_gives_up() -> Te
 
 
 #[tokio::test]
-async fn a_timeout_is_one_failed_attempt_and_skips_the_channel_for_the_round() -> TestResult {
-    LazyLock::force(&SUBSCRIBER);
-    for send in [timeout_send as SendFn, deadline_send] {
-        let (_dir, run) = one_channel(send)?;
-        let db = db_with(vec![alert(1, "page", "a"), alert(SECOND, "page", "b")]);
-        let counts = round(&db, &run).await;
-        assert_eq!((counts.failed, counts.sent), (1, 0));
-        assert_eq!(db.borrow().notes.len(), 1);
-    }
-    Ok(())
-}
-
-
-#[tokio::test]
 async fn a_send_that_unwinds_is_one_failed_attempt() -> TestResult {
     LazyLock::force(&SUBSCRIBER);
     let (_dir, run) = one_channel(unwinding_send)?;
@@ -552,7 +695,7 @@ async fn a_switch_turned_off_during_the_round_starts_no_new_send() -> TestResult
 
 
 #[tokio::test]
-async fn a_failed_ledger_write_stops_the_round_and_a_failed_read_too() -> TestResult {
+async fn a_failed_ledger_write_leaves_the_others_and_a_failed_read_stops_the_round() -> TestResult {
     LazyLock::force(&SUBSCRIBER);
     let dir = tempdir()?;
     write_channel(dir.path(), "a.yaml", "first", "acme", "webhook", 1)?;
@@ -565,11 +708,29 @@ async fn a_failed_ledger_write_stops_the_round_and_a_failed_read_too() -> TestRe
     db.borrow_mut().fail_notify = true;
     let counts = round(&db, &run).await;
     assert_eq!(counts.sent, 0);
-    assert_eq!(db.borrow().events.iter().filter(|event| **event == "notify").count(), 1);
+    assert_eq!(db.borrow().events.iter().filter(|event| **event == "notify").count(), FOUR);
     let unread = db_with(vec![alert(1, "page", "a")]);
     unread.borrow_mut().fail_due = true;
     assert_eq!(round(&unread, &run).await, DispatchCounts::default());
     assert_eq!(unread.borrow().events.iter().filter(|event| **event == "due").count(), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_lost_lease_is_asked_for_once_and_no_channel_sends() -> TestResult {
+    LazyLock::force(&SUBSCRIBER);
+    let dir = tempdir()?;
+    write_channel(dir.path(), "a.yaml", "first", "acme", "webhook", 1)?;
+    write_channel(dir.path(), "b.yaml", "second", "acme", "webhook", 1)?;
+    let run = Run {
+        notify: settings(dir.path(), &["a.yaml", "b.yaml"]),
+        send: ok_send,
+    };
+    let db = db_with(vec![alert(1, "page", "a")]);
+    db.borrow_mut().lease_lost = true;
+    assert_eq!(round(&db, &run).await, DispatchCounts::default());
+    assert_eq!(db.borrow().events, ["due", "due", "lease"]);
     Ok(())
 }
 
@@ -650,7 +811,7 @@ async fn a_hostile_title_reaches_the_receiver_escaped_and_the_ledger_follows_the
         body.contains("&lt;!channel&gt;") && !body.contains("<!channel>") && !body.contains("<https"),
         "{body}"
     );
-    assert_eq!(db.borrow().events, vec!["due", "lease", "notify"]);
+    assert_eq!(db.borrow().events, vec!["due", "lease", "start", "notify"]);
     Ok(())
 }
 
@@ -659,9 +820,7 @@ async fn a_hostile_title_reaches_the_receiver_escaped_and_the_ledger_follows_the
 fn the_causes_and_attempts_follow_the_transport_error() -> TestResult {
     LazyLock::force(&SUBSCRIBER);
     assert_eq!(cause_of(&TransportError::RateLimited), Cause::RateLimited);
-    assert_eq!(cause_of(&TransportError::Deadline), Cause::TimedOut);
-    assert_eq!(cause_of(&TransportError::Request(TransportKind::Timeout)), Cause::TimedOut);
-    assert_eq!(cause_of(&TransportError::Status), Cause::Other);
+    assert_eq!(cause_of(&TransportError::Status), Cause::Refused);
     let channel = Channel {
         name: "pager".to_owned(),
         tenant: "acme".to_owned(),
@@ -674,11 +833,15 @@ fn the_causes_and_attempts_follow_the_transport_error() -> TestResult {
         name: "disk".to_owned(),
         labels: BTreeMap::new(),
         annotations: BTreeMap::new(),
+        time: None,
+        text: None,
     };
     let outcome = |send: SendFn| attempt(send, &transport(None), &channel, &notice);
     assert_eq!(outcome(ok_send), Attempt::Sent);
     assert_eq!(outcome(limited_send), Attempt::RateLimited);
-    assert_eq!(outcome(timeout_send), Attempt::TimedOut);
+    let (absent, quiet) = capturing(|| outcome(timeout_send));
+    assert_eq!((absent, quiet.as_str()), (Attempt::Away(Absence::Unanswered), ""));
+    assert!(capturing(|| outcome(fail_send)).1.contains("notification failed"));
     assert!(matches!(outcome(fail_send), Attempt::Failed(_)));
     let foreign = AlertNotice {
         tenant: "beta".to_owned(),
@@ -699,12 +862,18 @@ fn a_due_row_needs_every_column_and_a_non_negative_count() -> TestResult {
         Cell::Text("h".to_owned()),
         Cell::Text(String::new()),
         Cell::Int(1),
+        Cell::Time(Some(DateTime::<Utc>::MIN_UTC)),
+        Cell::Text("2026-12-24T10:02:00Z".to_owned()),
+        Cell::Int(OPENED_MICROS),
     ];
     let due = due_of_row(&full)?;
     assert_eq!(
         (due.alert, due.failed, due.details.host.as_deref(), due.details.user),
         (1, 1, Some("h"), None)
     );
+    let event = DateTime::from_timestamp_micros(OPENED_MICROS).ok_or("no time")? - TimeDelta::minutes(SEVEN);
+    assert_eq!(due.time.event, EventTime::At(event));
+    assert_eq!(due.time.seen, DateTime::from_timestamp_micros(OPENED_MICROS));
     assert!(due_of_row(&full.iter().take(THREE_INDEX).cloned().collect()).is_err());
     (0..full.len()).for_each(|column| {
         let mut broken = full.clone();
@@ -715,10 +884,11 @@ fn a_due_row_needs_every_column_and_a_non_negative_count() -> TestResult {
             .for_each(|(_index, cell)| *cell = Cell::Unreadable);
         assert!(due_of_row(&broken).is_err(), "column {column}");
     });
-    let mut negative = full;
-    negative.truncate(THREE_INDEX + TWO);
-    negative.push(Cell::Int(NEGATIVE));
-    assert!(due_of_row(&negative).is_err());
+    for (column, cell) in [(FIVE, Cell::Int(NEGATIVE)), (SIX, Cell::Time(None))] {
+        let mut wrong = full.clone();
+        *wrong.get_mut(column).ok_or("no column")? = cell;
+        assert!(due_of_row(&wrong).is_err(), "column {column}");
+    }
     Ok(())
 }
 
@@ -741,7 +911,33 @@ fn the_due_statement_is_tenant_scoped_filters_severity_before_the_limit_and_uses
     let limit = DUE_SQL.find("LIMIT $2").ok_or("no limit")?;
     assert!(severity < limit);
     assert!(!DUE_SQL.contains("UPDATE") && !DUE_SQL.contains("DELETE"));
+    assert!(DUE_SQL.contains("AND (a.id = ANY(ARRAY(SELECT jsonb_array_elements_text($6::text::jsonb)::bigint))) = ($7::bigint = 1)"));
     assert!(DUE_SQL.contains("AND l.sent = 0 AND l.failed < $4::bigint"));
+    assert!(DUE_SQL.ends_with("AND a.id > $8::bigint AND a.id <= $9::bigint ORDER BY a.id LIMIT $2::bigint"));
+    let event =
+        " LEFT JOIN LATERAL (SELECT s.event_time, s.created FROM alerts s WHERE s.tenant = a.tenant AND s.id = d.source_alert LIMIT 1) s ON true";
+    assert_eq!(DUE_SQL.matches(event).count(), 1);
+    assert!(DUE_SQL.contains("a.opened_at, left(COALESCE(s.event_time, ''), 65), COALESCE(s.created, 0) FROM oncall_alerts a"));
+    let plain = DUE_SQL.replace(event, "");
+    let start = plain.find("FROM oncall_alerts a").ok_or("no table")?;
+    let end = plain.find(" AND (a.id = ANY").ok_or("no list of held alerts")?;
+    let shared = plain.get(start..end).ok_or("no shared text")?;
+    let state = "FROM alert_triage t WHERE t.tenant = a.tenant AND t.alert_id = d.source_alert AND l.sent = 0";
+    let open = format!(" AND COALESCE((SELECT t.status {state}), '') NOT IN ('closed', 'false_positive')");
+    let unsent = shared.strip_suffix(open.as_str()).ok_or("the closed alerts are not left out")?;
+    assert_eq!(
+        CLOSED_SQL,
+        format!(
+            "SELECT count(*) FROM (SELECT a.id {unsent} AND (SELECT t.updated_at {state} \
+             AND t.status IN ('closed', 'false_positive')) >= $6::bigint LIMIT $2::bigint) closed"
+        )
+    );
+    assert!(LATE_SQL.ends_with(&format!(
+        "(SELECT a.opened_at {shared} AND a.opened_at <= $6::timestamptz LIMIT $2::bigint) late"
+    )));
+    assert!(START_SQL.ends_with(&format!("(SELECT a.opened_at {shared} ORDER BY a.id LIMIT $2::bigint)")));
+    assert!(START_SQL.contains("WHERE s.tenant = $1 AND s.channel = $3::text AND s.outcome = 'sent' ORDER BY s.seq DESC LIMIT $2::bigint"));
+    assert_eq!(DUE_NEWEST_SQL, DUE_SQL.replace("ORDER BY a.id", "ORDER BY a.id DESC"));
     Ok(())
 }
 
@@ -903,12 +1099,14 @@ fn the_round_line_names_every_count_and_a_refused_file_is_counted_by_the_round()
         failed: TWO,
         gave_up: THREE,
         rate_limited: FOUR,
-        channel_refused: FIVE,
-        unreadable: SIX,
+        unreachable: FIVE,
+        unanswered: SIX,
+        channel_refused: SEVEN as usize,
+        unreadable: EIGHT,
     };
     assert_eq!(
         counts_line(&counts),
-        "notify: sent:1 failed:2 gave_up:3 rate_limited:4 channel_refused:5 unreadable:6"
+        "notify: sent:1 failed:2 gave_up:3 rate_limited:4 unreachable:5 unanswered:6 channel_refused:7 unreadable:8"
     );
     Ok(())
 }
@@ -960,9 +1158,11 @@ async fn round_n(db: &RefCell<Db>, run: &Run, rounds: &StdCell<usize>) -> Dispat
         source: &source,
         holder: HOLDER,
         send: run.send,
-        now: Utc::now,
+        now: &Utc::now,
         rounds,
+        memory: &RefCell::new(DispatchMemory::new()),
         still_enabled: &|| true,
+        explain: false,
         audit: &|_entry| Ok(()),
     };
     let mut exec = exec_for(db);

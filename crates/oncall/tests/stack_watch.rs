@@ -16,11 +16,13 @@ mod types;
 use capture::{Capture, ANCHOR};
 use localhost::test_pki;
 use oncall::channel::validate_channel;
-use oncall::error::{StackError, TransportError, TransportKind};
+use oncall::error::{FileFault, StackError, TransportError, TransportKind};
 use oncall::model::{Channel, ChannelKind, Message};
 use oncall::settings::TransportSettings;
+use oncall::stack_disks::{available_bytes, free_space};
 use oncall::stack_docker::{exit_failure, production_tools, run_capped};
-use oncall::stack_model::{ServiceRecord, StackSettings, StackState, Tools, WatchedFile};
+use oncall::stack_files::read_fault;
+use oncall::stack_model::{ServiceRecord, StackSettings, StackState, Tools, WatchedDisk, WatchedFile};
 use oncall::stack_run::{check_webhook, choose_settings, watch, watch_log, watch_transport};
 use oncall::stack_state::{load_state, new_state_path, read_state, store_state};
 use oncall::transport::send_discord;
@@ -120,7 +122,7 @@ const ID_WIDTH: usize = 64;
 const MAX_IDS: usize = 128;
 
 
-const MAX_RECORDS: usize = 267;
+const MAX_RECORDS: usize = 271;
 
 
 const MAX_OUTPUT: usize = 65_536;
@@ -176,6 +178,41 @@ const MAX_FILE_AGE: u64 = 2_678_400;
 
 
 const MAX_AHEAD: u64 = 300;
+
+
+const DOCKER_LIMIT: u64 = 10;
+
+
+const DOCKER_KILL: u64 = 2;
+
+
+const MAX_DISKS: usize = 4;
+
+
+const MIN_FREE: u64 = 1_073_741_824;
+
+
+const MAX_FREE: u64 = 17_592_186_044_416;
+
+
+/// Figures of a file system whose two sizes and two counts differ, and what they give.
+const BLOCK_SIZE: u64 = 1_048_576;
+
+
+const FRAGMENT_SIZE: u64 = 4_096;
+
+
+const FREE_BLOCKS: u64 = 11;
+
+
+const AVAILABLE_BLOCKS: u64 = 3;
+
+
+const AVAILABLE_BYTES: u64 = 12_288;
+
+
+/// Twenty-nine minutes above the limit: one less than what settles a disk.
+const ALMOST_SETTLED: u64 = 1_740;
 
 
 /// The wall clock of every run: far from the uptime, and fixed.
@@ -278,6 +315,7 @@ fn host() -> Result<Host, Box<dyn Error>> {
             docker: directory.path().join("docker"),
             limit_seconds: TEST_LIMIT,
             kill_after_seconds: SHORT_LIMIT,
+            free_space: given_free,
         },
         directory,
     };
@@ -290,6 +328,13 @@ fn host() -> Result<Host, Box<dyn Error>> {
     put(&made, "sent", "")?;
     containers(&made, &[])?;
     Ok(made)
+}
+
+
+/// The reader double: the free bytes of a path are the number written in the file of that path.
+fn given_free(path: &Path) -> Result<u64, FileFault> {
+    let text = fs::read_to_string(path).map_err(read_fault)?;
+    text.parse().map_err(|_error| FileFault::NotRegular)
 }
 
 
@@ -801,6 +846,7 @@ fn without_an_accepted_settings_file_the_defaults_are_used() -> TestResult {
         settled_after_seconds: SETTLED_AFTER,
         repeat_after_seconds: REPEAT_AFTER,
         ca_file: None,
+        disks: Vec::new(),
         files: Vec::new(),
     };
     assert_eq!(choose_settings(Err(StackError::NotUtf8), None), (defaults, None));
@@ -817,10 +863,12 @@ fn a_settings_change_applies_at_the_next_run() -> TestResult {
     assert!(log.contains("INFO") && log.contains("settings accepted, changed: ignored\n"));
     assert!(sent(&host)?.is_empty() && !state(&host)?.records.contains_key("web"));
     let every = "expected: [a]\nignored: []\nunhealthy_after_seconds: 61\nnot_serving_after_seconds: 62\nsettled_after_seconds: 63\n\
-                 repeat_after_seconds: 64\nca_file: /ca\nfiles: [{name: b, path: /b, max_age_seconds: 3600}]\n";
+                 repeat_after_seconds: 64\nca_file: /ca\n\
+                 disks: [{name: d, path: /, min_free_bytes: 1073741824}]\nfiles: [{name: b, path: /b, max_age_seconds: 3600}]\n";
     put(&host, "settings.yaml", every)?;
     let (_, all) = logged(Level::INFO, || tick(&host, BOOT + UNHEALTHY_AFTER))?;
-    let fields = "expected, ignored, unhealthy_after_seconds, not_serving_after_seconds, settled_after_seconds, repeat_after_seconds, ca_file, files";
+    let fields =
+        "expected, ignored, unhealthy_after_seconds, not_serving_after_seconds, settled_after_seconds, repeat_after_seconds, ca_file, disks, files";
     assert!(all.contains(&format!("changed: {fields}\n")));
     Ok(())
 }
@@ -895,7 +943,7 @@ fn largest_state(records: usize) -> StackState {
         records: (0..records)
             .map(|number| {
                 (
-                    if number < MAX_FILES {
+                    if number < MAX_FILES + MAX_DISKS {
                         format!("({})", long('f', number))
                     } else {
                         long('r', number)
@@ -915,6 +963,13 @@ fn largest_state(records: usize) -> StackState {
         accepted: Some(StackSettings {
             expected: (0..MAX_IDS).map(|number| long('e', number)).collect(),
             ignored: (0..MAX_IDS).map(|number| long('i', number)).collect(),
+            disks: (0..MAX_DISKS)
+                .map(|number| WatchedDisk {
+                    name: long('d', number),
+                    path: format!("/{}", "p".repeat(MAX_FILE_PATH - 1)),
+                    min_free_bytes: MAX_FREE,
+                })
+                .collect(),
             files: (0..MAX_FILES)
                 .map(|number| WatchedFile {
                     name: long('f', number),
@@ -951,7 +1006,7 @@ fn a_broken_state_file_starts_again() -> TestResult {
     };
     let refused: Vec<(Vec<u8>, &str)> = vec![
         (format!("{text}{}", " ".repeat(spaces + 1)).into_bytes(), "larger than 131072 bytes"),
-        (serde_json::to_vec(&largest_state(MAX_RECORDS + 1))?, "more than 267 records"),
+        (serde_json::to_vec(&largest_state(MAX_RECORDS + 1))?, "more than 271 records"),
         (b"not json".to_vec(), "not a state of this program"),
         (b"\xff".to_vec(), "not a state of this program"),
         (Vec::new(), "not a state of this program"),
@@ -1089,10 +1144,26 @@ fn the_two_commands_are_the_measured_ones() -> TestResult {
 }
 
 
+/// Between one byte and the size of the disk.
+fn is_a_real_figure(read: Result<u64, FileFault>, path: &Path) -> TestResult {
+    let free = read?;
+    let figures = rustix::fs::statvfs(path)?;
+    assert!(free > 0 && free <= figures.f_blocks * figures.f_frsize, "{free}");
+    Ok(())
+}
+
+
 #[test]
 fn the_production_tools_are_fixed() -> TestResult {
-    let expected = "Tools { timeout: \"/usr/bin/timeout\", docker: \"/usr/bin/docker\", limit_seconds: 10, kill_after_seconds: 2 }";
-    assert_eq!(format!("{:?}", production_tools()), expected);
+    let tools = production_tools();
+    assert_eq!((tools.timeout, tools.docker), ("/usr/bin/timeout".into(), "/usr/bin/docker".into()));
+    assert_eq!((tools.limit_seconds, tools.kill_after_seconds), (DOCKER_LIMIT, DOCKER_KILL));
+    let host = host()?;
+    is_a_real_figure((tools.free_space)(host.directory.path()), host.directory.path())?;
+    assert_eq!(
+        (tools.free_space)(&at(&host, "absent")),
+        Err(FileFault::Read { kind: ErrorKind::NotFound })
+    );
     Ok(())
 }
 
@@ -1189,6 +1260,7 @@ fn watch_with_full_log(root: &Path) -> TestResult {
         docker: root.join("docker"),
         limit_seconds: TEST_LIMIT,
         kill_after_seconds: SHORT_LIMIT,
+        free_space: given_free,
     };
     let code = watch(&given, &tools, &root.join("clock"), wall, double);
     Ok(fs::write(root.join("code"), code.to_string())?)
@@ -1611,10 +1683,16 @@ fn a_full_state_is_written_by_a_run_and_read_by_the_next_one() -> TestResult {
     let host = started(&[])?;
     let entries: Vec<String> = (0..MAX_FILES).map(|number| format!("f{number}")).collect();
     let files: Vec<(&str, &str, u64)> = entries.iter().map(|name| (name.as_str(), "/absent", MIN_FILE_AGE)).collect();
+    let disks = [
+        ("d0", "/absent", MIN_FREE),
+        ("d1", "/absent", MIN_FREE),
+        ("d2", "/absent", MIN_FREE),
+        ("d3", "/absent", MIN_FREE),
+    ];
     put(
         &host,
         "settings.yaml",
-        with_files(&files).replace("expected: []", &format!("expected: [{}]", names(MAX_IDS))),
+        format!("{}{}", with_files(&files), disk_list(&disks)).replace("expected: []", &format!("expected: [{}]", names(MAX_IDS))),
     )?;
     let lines: Vec<String> = (0..MAX_IDS)
         .map(|number| line(number, "running none", 0, &format!("c{number}")))
@@ -1627,6 +1705,7 @@ fn a_full_state_is_written_by_a_run_and_read_by_the_next_one() -> TestResult {
     assert!(!log.contains("the state file is refused"), "{log}");
     assert_eq!(state(&host)?.records.len(), MAX_RECORDS);
     assert_eq!(record(&host, "(f7)")?.not_serving_since, Some(BOOT));
+    assert_eq!(record(&host, "(d3)")?.not_serving_since, Some(BOOT));
     Ok(())
 }
 
@@ -1661,6 +1740,278 @@ fn the_files_of_a_stored_state_are_checked_again() -> TestResult {
     load_state(&path)?;
     let kept = text_of(&host, "run/state.json")?;
     let forged = kept.replace("\"name\":\"backup\"", "\"name\":\"@everyone\\nx\"");
+    assert_ne!(forged, kept);
+    put(&host, "run/state.json", forged)?;
+    assert!(load_state(&path).is_err());
+    Ok(())
+}
+
+
+/// The `disks` part of a settings file, one entry for each name, path and limit.
+fn disk_list(entries: &[(&str, &str, u64)]) -> String {
+    let list: String = entries
+        .iter()
+        .map(|(name, path, limit)| format!("  - name: \"{name}\"\n    path: \"{path}\"\n    min_free_bytes: {limit}\n"))
+        .collect();
+    format!("disks:\n{list}")
+}
+
+
+fn with_disks(entries: &[(&str, &str, u64)]) -> String {
+    format!("{SETTINGS}{}", disk_list(entries))
+}
+
+
+/// A started host that watches the disk `data`, whose free bytes are the number in the file `volume`.
+fn watching(free: u64) -> Result<Host, Box<dyn Error>> {
+    let made = started(&[])?;
+    put(&made, "settings.yaml", with_disks(&[("data", &path_of(&made, "volume"), MIN_FREE)]))?;
+    put(&made, "volume", free.to_string())?;
+    Ok(made)
+}
+
+
+#[test]
+fn a_low_disk_is_told_once_at_ten_minutes_and_its_figures_stay_in_the_journal() -> TestResult {
+    let host = watching(MIN_FREE - 1)?;
+    assert_eq!(tick(&host, BOOT)?, COMPLETE);
+    assert_eq!(tick(&host, BOOT + UNHEALTHY_AFTER - 1)?, COMPLETE);
+    assert!(sent(&host)?.is_empty());
+    let (code, log) = logged(Level::INFO, || tick(&host, BOOT + UNHEALTHY_AFTER))?;
+    assert_eq!(code, COMPLETE);
+    let text = "less free space than its limit for 10 min";
+    assert_eq!(bodies(&host)?, [format!("\\(data\\): {text}{LAST_LINE}")]);
+    let line = format!(
+        "(data): {text}, {}: 1073741823 bytes free, its limit is 1073741824\n",
+        path_of(&host, "volume")
+    );
+    assert!(log.lines().count() == 1 && log.contains(" WARN ") && log.ends_with(&line), "{log}");
+    let told = sent(&host)?.pop().ok_or("nothing was sent")?;
+    assert!(["subject", "body"]
+        .iter()
+        .all(|name| !field(&told, name).contains("volume") && !field(&told, name).contains("10737")));
+    tick(&host, BOOT + UNHEALTHY_AFTER)?;
+    tick(&host, BOOT + NOT_SERVING_AFTER)?;
+    assert_eq!(sent(&host)?.len(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_disk_with_exactly_its_limit_is_not_low() -> TestResult {
+    let host = watching(MIN_FREE)?;
+    tick(&host, BOOT)?;
+    tick(&host, BOOT + NOT_SERVING_AFTER)?;
+    assert!(sent(&host)?.is_empty());
+    assert_eq!(record(&host, "(data)")?.serving_since, Some(BOOT));
+    put(&host, "volume", (MIN_FREE - 1).to_string())?;
+    let low = BOOT + NOT_SERVING_AFTER + TICK;
+    tick(&host, low)?;
+    let bad = record(&host, "(data)")?;
+    assert_eq!((bad.unhealthy_since, bad.not_serving_since), (Some(low), Some(low)));
+    Ok(())
+}
+
+
+#[test]
+fn the_free_space_is_what_an_ordinary_process_can_write() -> TestResult {
+    let directory = tempdir()?;
+    is_a_real_figure(free_space(directory.path()), directory.path())?;
+    let read = rustix::fs::statvfs(directory.path())?;
+    let figures = rustix::fs::StatVfs {
+        f_bsize: BLOCK_SIZE,
+        f_frsize: FRAGMENT_SIZE,
+        f_bfree: FREE_BLOCKS,
+        f_bavail: AVAILABLE_BLOCKS,
+        ..read
+    };
+    assert_eq!(available_bytes(&figures), AVAILABLE_BYTES);
+    let huge = rustix::fs::StatVfs {
+        f_bavail: u64::MAX,
+        ..figures
+    };
+    assert_eq!(available_bytes(&huge), u64::MAX);
+    Ok(())
+}
+
+
+#[test]
+fn a_disk_that_cannot_be_read_is_told_at_35_minutes_and_not_as_low() -> TestResult {
+    let host = watching(0)?;
+    fs::remove_file(at(&host, "volume"))?;
+    tick(&host, BOOT)?;
+    tick(&host, BOOT + UNHEALTHY_AFTER)?;
+    tick(&host, BOOT + NOT_SERVING_AFTER - 1)?;
+    assert!(sent(&host)?.is_empty());
+    let (_, log) = logged(Level::INFO, || tick(&host, BOOT + NOT_SERVING_AFTER))?;
+    let text = "its free space cannot be read for 35 min";
+    assert_eq!(bodies(&host)?, [format!("\\(data\\): {text}{LAST_LINE}")]);
+    let line = format!("(data): {text}, {}: cannot be read (entity not found)\n", path_of(&host, "volume"));
+    assert!(log.ends_with(&line), "{log}");
+    Ok(())
+}
+
+
+#[test]
+fn a_disk_that_goes_from_unread_to_low_gets_its_own_ten_minutes() -> TestResult {
+    let host = watching(0)?;
+    fs::remove_file(at(&host, "volume"))?;
+    tick(&host, BOOT)?;
+    let low = BOOT + UNHEALTHY_AFTER;
+    put(&host, "volume", "0")?;
+    tick(&host, low)?;
+    tick(&host, low + UNHEALTHY_AFTER - 1)?;
+    assert!(sent(&host)?.is_empty());
+    tick(&host, low + UNHEALTHY_AFTER)?;
+    assert_eq!(
+        bodies(&host)?,
+        [format!("\\(data\\): less free space than its limit for 10 min{LAST_LINE}")]
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_low_disk_is_told_without_docker_and_with_a_refused_settings_file() -> TestResult {
+    let host = watching(MIN_FREE)?;
+    tick(&host, BOOT)?;
+    put(&host, "mode", "down")?;
+    put(&host, "settings.yaml", "disks: [\n")?;
+    put(&host, "volume", "0")?;
+    let low = BOOT + TICK;
+    tick(&host, low)?;
+    tick(&host, low + UNHEALTHY_AFTER)?;
+    let docker = "\\(docker\\): the state of the containers cannot be read for 10 min";
+    let disk = "\\(data\\): less free space than its limit for 10 min";
+    assert_eq!(bodies(&host)?, [format!("{docker}\n{disk}{LAST_LINE}")]);
+    Ok(())
+}
+
+
+#[test]
+fn a_disk_around_its_limit_is_told_once_until_it_has_room_for_30_minutes() -> TestResult {
+    let host = watching(0)?;
+    tick(&host, BOOT)?;
+    let told = BOOT + UNHEALTHY_AFTER;
+    tick(&host, told)?;
+    assert_eq!(sent(&host)?.len(), 1);
+    put(&host, "volume", MIN_FREE.to_string())?;
+    let room = told + TICK;
+    tick(&host, room)?;
+    tick(&host, room + ALMOST_SETTLED)?;
+    put(&host, "volume", "0")?;
+    let again = room + ALMOST_SETTLED + TICK;
+    tick(&host, again)?;
+    tick(&host, again + NOT_SERVING_AFTER)?;
+    assert_eq!(sent(&host)?.len(), 1);
+    put(&host, "volume", MIN_FREE.to_string())?;
+    let steady = again + NOT_SERVING_AFTER + TICK;
+    tick(&host, steady)?;
+    tick(&host, steady + SETTLED_AFTER - 1)?;
+    assert_eq!(sent(&host)?.len(), 1);
+    tick(&host, steady + SETTLED_AFTER)?;
+    assert_eq!(last_body(&host)?, "\\(data\\): healthy again");
+    tick(&host, steady + SETTLED_AFTER + TICK)?;
+    assert_eq!(sent(&host)?.len(), 1 + 1);
+    Ok(())
+}
+
+
+#[test]
+fn the_disks_of_the_settings_have_bounds_and_a_grammar() -> TestResult {
+    let host = host()?;
+    let one = |name: &str, path: &str, limit: u64| with_disks(&[(name, path, limit)]);
+    let many = |count: usize| -> String {
+        let named: Vec<String> = (0..count).map(|number| format!("d{number}")).collect();
+        with_disks(&named.iter().map(|name| (name.as_str(), "/a", MIN_FREE)).collect::<Vec<_>>())
+    };
+    let long = |bytes: usize| format!("/{}", "a".repeat(bytes - 1));
+    let good = [
+        many(MAX_DISKS),
+        one("data", "/", MIN_FREE),
+        one("data", &long(MAX_FILE_PATH), MAX_FREE),
+        one(&"n".repeat(ID_WIDTH), "/var/lib/docker", MIN_FREE),
+        format!("{SETTINGS}disks: []\n"),
+        format!("{}{}", with_files(&[("a", "/a", MIN_FILE_AGE)]), disk_list(&[("b", "/a", MIN_FREE)])),
+    ];
+    good.iter().try_for_each(|text| -> TestResult {
+        assert!(is_accepted(&host, text.as_bytes())?, "{text}");
+        Ok(())
+    })?;
+    let bad_names = ["docker", "lines", "settings", "", "a b", "**a**", "a\\nb", "(data)", "@everyone"];
+    let bad_paths = ["a", "/a/../b", "/..", "../", "/.", "//", "/a/", "/a b", "/a\\nb"];
+    let name_reason = "the setting `disks.name` is not valid";
+    let path_reason = "the setting `disks.path` is not valid";
+    let named = bad_names.iter().map(|name| (one(name, "/a", MIN_FREE), name_reason));
+    let pathed = bad_paths.iter().map(|path| (one("data", path, MIN_FREE), path_reason));
+    let shared = format!("{}{}", with_files(&[("a", "/a", MIN_FILE_AGE)]), disk_list(&[("a", "/b", MIN_FREE)]));
+    let others = [
+        (many(MAX_DISKS + 1), "disks: 5 is outside 0..=4"),
+        (with_disks(&[("a", "/a", MIN_FREE), ("a", "/b", MIN_FREE)]), name_reason),
+        (shared, name_reason),
+        (one("data", "", MIN_FREE), "disks.path: 0 is outside 1..=256"),
+        (one("data", &long(MAX_FILE_PATH + 1), MIN_FREE), "disks.path: 257 is outside 1..=256"),
+        (
+            one("data", "/a", MIN_FREE - 1),
+            "disks.min_free_bytes: 1073741823 is outside 1073741824..=17592186044416",
+        ),
+        (
+            one("data", "/a", MAX_FREE + 1),
+            "disks.min_free_bytes: 17592186044417 is outside 1073741824..=17592186044416",
+        ),
+        (format!("{}    other: 1\n", one("data", "/a", MIN_FREE)), "unknown field"),
+        (format!("{SETTINGS}disks: [{{name: a, path: /a}}]\n"), "min_free_bytes"),
+        (with_files(&[("a", "/", MIN_FILE_AGE)]), "the setting `files.path` is not valid"),
+    ];
+    named.chain(pathed).chain(others).try_for_each(|(text, reason)| -> TestResult {
+        let (_, log) = logged(Level::INFO, || Ok(u8::from(is_accepted(&host, text.as_bytes())?)))?;
+        assert!(log.contains("the settings file is refused") && log.contains(reason), "{text}\n{log}");
+        assert_eq!(state(&host)?.accepted, None);
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_disk_is_read_with_the_settings_of_its_run_and_leaves_with_them() -> TestResult {
+    let host = watching(0)?;
+    tick(&host, BOOT)?;
+    assert_eq!(record(&host, "(data)")?.unhealthy_since, Some(BOOT));
+    let text = text_of(&host, "run/state.json")?;
+    let entry = format!(
+        "\"ca_file\":null,\"disks\":[{{\"name\":\"data\",\"path\":\"{}\",\"min_free_bytes\":1073741824}}],\"files\":[]}}",
+        path_of(&host, "volume")
+    );
+    assert!(text.contains(&entry), "{text}");
+    put(&host, "mode", "down")?;
+    put(&host, "settings.yaml", SETTINGS)?;
+    tick(&host, BOOT + TICK)?;
+    assert_eq!(state(&host)?.records.keys().collect::<Vec<_>>(), ["(docker)", "(lines)", "(settings)"]);
+    Ok(())
+}
+
+
+#[test]
+fn without_disks_the_state_and_the_message_are_those_of_before() -> TestResult {
+    let host = host()?;
+    let older = r#"{"records":{"(docker)":{"container":null,"restarts":0,"not_serving_since":null,"unhealthy_since":null,"serving_since":4940,"reported_at":null,"settled":false},"(lines)":{"container":null,"restarts":0,"not_serving_since":null,"unhealthy_since":null,"serving_since":4940,"reported_at":null,"settled":false},"(settings)":{"container":null,"restarts":0,"not_serving_since":null,"unhealthy_since":null,"serving_since":4940,"reported_at":null,"settled":false}},"accepted":{"expected":[],"ignored":[],"unhealthy_after_seconds":600,"not_serving_after_seconds":2100,"settled_after_seconds":1800,"repeat_after_seconds":86400,"ca_file":null,"files":[]},"started_sent":true,"send_tries":0,"last_try":0}"#;
+    put(&host, "run/state.json", older)?;
+    let (code, log) = logged(Level::INFO, || tick(&host, BOOT))?;
+    assert_eq!((code, log.as_str()), (COMPLETE, ""));
+    assert!(sent(&host)?.is_empty());
+    assert_eq!(text_of(&host, "run/state.json")?, older);
+    Ok(())
+}
+
+
+#[test]
+fn the_disks_of_a_stored_state_are_checked_again() -> TestResult {
+    let host = watching(0)?;
+    tick(&host, BOOT)?;
+    let path = at(&host, "run/state.json");
+    load_state(&path)?;
+    let kept = text_of(&host, "run/state.json")?;
+    let forged = kept.replace("\"name\":\"data\"", "\"name\":\"@everyone\\nx\"");
     assert_ne!(forged, kept);
     put(&host, "run/state.json", forged)?;
     assert!(load_state(&path).is_err());

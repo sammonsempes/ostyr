@@ -10,7 +10,7 @@ use crate::limits::PURGE_CLIENT_DEADLINE_MILLIS;
 use crate::link::os_random;
 use crate::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use crate::transport::send_one;
-use crate::types::{AppendFn, InterruptWait, PurgedCounts, Row, StartRead};
+use crate::types::{AppendFn, DispatchMemory, InterruptWait, PurgedCounts, Row, StartRead};
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
 use alerts::types::RowFuture;
@@ -34,7 +34,7 @@ use core_pg::migrate::migrate;
 use core_pg::scope::{tenant_of, TenantScope};
 use core_pg::settings::{load_settings as load_pg_settings, PgSettings};
 use serde::Deserialize;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::fs::File;
 use std::future::Future;
@@ -48,6 +48,7 @@ use time::OffsetDateTime;
 use tokio::task::JoinHandle;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::Client;
+use tracing::level_filters::LevelFilter;
 use tracing::{error, info, warn};
 
 
@@ -108,6 +109,7 @@ pub struct Heartbeat {
     pub state: Cell<HeartbeatState>,
     pub verdict: Cell<VerdictState>,
     pub dispatched: Cell<usize>,
+    pub memory: RefCell<DispatchMemory>,
 }
 
 
@@ -491,9 +493,11 @@ pub async fn one_round(
                     source: &snapshot.source,
                     holder,
                     send: send_one,
-                    now: Utc::now,
+                    now: &Utc::now,
                     rounds: &heartbeat.dispatched,
+                    memory: &heartbeat.memory,
                     still_enabled: &still_enabled,
+                    explain: LevelFilter::current() >= LevelFilter::DEBUG,
                     audit: audits.notify,
                 };
                 dispatch_round(&mut dispatch_exec, &context).await;
@@ -627,6 +631,7 @@ pub async fn start_with(first_read: StartRead, settings_file: &Path, rounds: usi
         state: Cell::new(HeartbeatState::default()),
         verdict: Cell::new(VerdictState::default()),
         dispatched: Cell::new(0),
+        memory: RefCell::default(),
     };
     let engine = Arc::new(open_service_settings(settings_file, baseline, boxed_reload_audit(&log))?);
     let _watch = watch_files(Arc::clone(&engine), &[settings_file.to_path_buf()], DEBOUNCE)?;

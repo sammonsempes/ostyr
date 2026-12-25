@@ -1,6 +1,8 @@
 #![cfg(unix)]
 
 
+#[path = "common/capture.rs"]
+mod capture;
 #[path = "common/localhost.rs"]
 mod localhost;
 #[path = "common/private.rs"]
@@ -12,6 +14,7 @@ mod types;
 
 
 use alerts::id::alert_id;
+use capture::{Capture, ANCHOR};
 use core_audit::error::AuditError;
 use core_audit::log::open_file_log;
 use core_config::heartbeat::{round_start, unreached_only, HeartbeatState, RoundRecord, StoreName, Verdict, VerdictState};
@@ -37,7 +40,7 @@ use pg_fake::types::Handler;
 use private::write_private;
 use rcgen::SanType;
 use sink::spawn_sink;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::future::{pending, ready};
 use std::io::{self, BufRead, BufReader, Read};
@@ -45,9 +48,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use tempfile::tempdir;
+use tracing::instrument::WithSubscriber;
+use tracing::Dispatch;
 use types::TestResult;
 
 
@@ -72,6 +77,7 @@ fn no_heartbeat() -> Heartbeat {
         state: Cell::new(HeartbeatState::default()),
         verdict: Cell::new(VerdictState::default()),
         dispatched: Cell::new(0),
+        memory: RefCell::default(),
     }
 }
 
@@ -973,6 +979,7 @@ fn beating(path: &Path) -> Heartbeat {
         state: Cell::new(HeartbeatState::default()),
         verdict: Cell::new(VerdictState::default()),
         dispatched: Cell::new(0),
+        memory: RefCell::default(),
     }
 }
 
@@ -1120,6 +1127,7 @@ fn the_touch_state_is_carried_and_counted_and_an_absent_path_is_a_no_op() -> Tes
         state: Cell::new(heartbeat.state.get()),
         verdict: Cell::new(VerdictState::default()),
         dispatched: Cell::new(0),
+        memory: RefCell::default(),
     };
     touch_heartbeat(&recovering);
     assert_eq!(
@@ -1342,6 +1350,17 @@ const NOTIFY_STATUS: u16 = 204;
 const NOTIFY_TIMEOUT_MILLIS: u64 = 1_000;
 
 
+/// Binary `timestamptz` counts microseconds from 2000-01-01: this is 00:01 of that day.
+const OPENED_MICROS: i64 = 60_000_000;
+
+
+/// 2026-12-24 10:09 UTC.
+const CREATED_MICROS: i64 = 1_798_106_940_000_000;
+
+
+const SIX_WAITING: i64 = 6;
+
+
 fn text_cell(text: &str) -> Option<Vec<u8>> {
     Some(text.as_bytes().to_vec())
 }
@@ -1354,8 +1373,18 @@ fn notifying(lease: bool, seen: &Arc<Mutex<Vec<String>>>) -> Handler {
         if sql.starts_with("SELECT a.id, d.severity") {
             record.lock().unwrap_or_else(PoisonError::into_inner).push("due".to_owned());
             Reply::Typed {
-                parameters: vec![TEXT_OID, INT8_OID, TEXT_OID, INT8_OID, TEXT_OID],
-                columns: vec![INT8_OID, TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, INT8_OID],
+                parameters: vec![TEXT_OID, INT8_OID, TEXT_OID, INT8_OID, TEXT_OID, TEXT_OID, INT8_OID, INT8_OID, INT8_OID],
+                columns: vec![
+                    INT8_OID,
+                    TEXT_OID,
+                    TEXT_OID,
+                    TEXT_OID,
+                    TEXT_OID,
+                    INT8_OID,
+                    TIMESTAMPTZ_OID,
+                    TEXT_OID,
+                    INT8_OID,
+                ],
                 rows: vec![vec![
                     int8_cell(1),
                     text_cell(NOTIFY_PAGE),
@@ -1363,7 +1392,30 @@ fn notifying(lease: bool, seen: &Arc<Mutex<Vec<String>>>) -> Handler {
                     text_cell("host-1"),
                     text_cell(""),
                     int8_cell(0),
+                    int8_cell(OPENED_MICROS),
+                    text_cell("2026-12-24T10:02:00Z"),
+                    int8_cell(CREATED_MICROS),
                 ]],
+            }
+        } else if sql.starts_with("SELECT count(*) FROM (SELECT a.id") {
+            record.lock().unwrap_or_else(PoisonError::into_inner).push("closed".to_owned());
+            Reply::Typed {
+                parameters: vec![TEXT_OID, INT8_OID, TEXT_OID, INT8_OID, TEXT_OID, INT8_OID],
+                columns: vec![INT8_OID],
+                rows: vec![vec![int8_cell(0)]],
+            }
+        } else if sql.starts_with("SELECT (SELECT s.at") {
+            Reply::Typed {
+                parameters: vec![TEXT_OID, INT8_OID, TEXT_OID, INT8_OID, TEXT_OID],
+                columns: vec![TIMESTAMPTZ_OID, TIMESTAMPTZ_OID],
+                rows: vec![vec![int8_cell(0), int8_cell(OPENED_MICROS)]],
+            }
+        } else if sql.starts_with("SELECT count(*), min(late.opened_at)") {
+            record.lock().unwrap_or_else(PoisonError::into_inner).push("late".to_owned());
+            Reply::Typed {
+                parameters: vec![TEXT_OID, INT8_OID, TEXT_OID, INT8_OID, TEXT_OID, TIMESTAMPTZ_OID],
+                columns: vec![INT8_OID, TIMESTAMPTZ_OID],
+                rows: vec![vec![int8_cell(SIX_WAITING), int8_cell(OPENED_MICROS)]],
             }
         } else if sql.starts_with("INSERT INTO oncall_notifications") {
             record.lock().unwrap_or_else(PoisonError::into_inner).push("notify".to_owned());
@@ -1415,7 +1467,10 @@ async fn a_round_of_the_service_sends_the_due_alert_and_records_it() -> TestResu
     assert_eq!(start(&settings_file, ONE_ROUND, never()).await?, Finish::RoundCap);
     let requests = receiver.seen.join().map_err(|_panic| "the receiver panicked")??;
     let body = &requests.first().ok_or("the receiver saw nothing")?.body;
-    assert!(body.contains("&lt;!channel&gt; disk"), "{body}");
+    assert!(
+        body.contains("&lt;!channel&gt; disk\\nTime: 2026-12-24 10:02 UTC (seen at 10:09 UTC)\\n"),
+        "{body}"
+    );
     assert_eq!(
         *seen.lock().unwrap_or_else(PoisonError::into_inner),
         vec!["due".to_owned(), "notify".to_owned()]
@@ -1446,6 +1501,33 @@ async fn the_service_serves_a_different_channel_first_in_each_round() -> TestRes
     assert_eq!(start(&settings_file, TWO_ROUNDS, never()).await?, Finish::RoundCap);
     assert_eq!(first.seen.join().map_err(|_panic| "the first receiver panicked")??.len(), ONE_ROUND);
     assert_eq!(second.seen.join().map_err(|_panic| "the second receiver panicked")??.len(), ONE_ROUND);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_line_about_late_alerts_leaves_at_the_round_after_a_restart_that_ended_a_cut() -> TestResult {
+    let dir = tempdir()?;
+    let hook = test_pki()?;
+    let receiver = spawn_sink(hook.server_config.clone(), vec![(NOTIFY_STATUS, String::new()); TWO_ROUNDS])?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (fake, ca_pem) = fake_with(notifying(true, &seen)).await?;
+    let settings_file = write_notify_site(dir.path(), fake.port, &ca_pem, receiver.port, true)?;
+    fs::write(dir.path().join("hook-ca.pem"), &hook.ca_pem)?;
+    assert_eq!(start(&settings_file, TWO_ROUNDS, never()).await?, Finish::RoundCap);
+    let bodies: Vec<String> = receiver
+        .seen
+        .join()
+        .map_err(|_panic| "the receiver panicked")??
+        .into_iter()
+        .map(|request| request.body)
+        .collect();
+    assert!(bodies.first().is_some_and(|body| body.contains("disk")), "{bodies:?}");
+    let line = bodies.get(1).ok_or("no second message")?;
+    assert!(
+        line.contains("Messages were held from 2000-01-01 00:01 UTC to ") && line.contains(": 7 alerts are late"),
+        "{line}"
+    );
     Ok(())
 }
 
@@ -1497,7 +1579,7 @@ fn refused_with_load(file: &Path, marker: &str) -> TestResult {
 }
 
 
-const GAVE_UP_STATUS: u16 = 500;
+const GAVE_UP_STATUS: u16 = 404;
 
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1514,5 +1596,25 @@ async fn an_alert_the_receiver_keeps_refusing_is_given_up_into_the_service_audit
     receiver.seen.join().map_err(|_panic| "the receiver panicked")??;
     let audit = fs::read_to_string(dir.path().join("audit.log"))?;
     assert!(audit.contains("oncall.notify.gave_up") && audit.contains("hook.yaml"), "{audit}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_service_keeps_the_memory_of_a_channel_from_one_round_to_the_next() -> TestResult {
+    let dir = tempdir()?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (fake, ca_pem) = fake_with(notifying(true, &seen)).await?;
+    let settings_file = write_notify_site(dir.path(), fake.port, &ca_pem, CLOSED_PORT, true)?;
+    fs::write(dir.path().join("hook-ca.pem"), test_pki()?.ca_pem)?;
+    LazyLock::force(&ANCHOR);
+    let capture = Capture(Arc::default());
+    let sink = capture.clone();
+    let dispatch = Dispatch::new(tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish());
+    let finish = start(&settings_file, THREE, never()).with_subscriber(dispatch).await?;
+    assert_eq!(finish, Finish::RoundCap);
+    let text = String::from_utf8(capture.0.lock().unwrap_or_else(PoisonError::into_inner).clone())?;
+    assert_eq!(text.matches("unreachable:1").count(), THREE, "{text}");
+    assert_eq!(text.matches("channel file hook.yaml takes no message").count(), 1, "{text}");
     Ok(())
 }
