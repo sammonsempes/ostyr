@@ -1,5 +1,5 @@
 use super::host_flows::{api_router, doubles_of, full, plain_rules};
-use crate::harness::{fire_body, post_form};
+use crate::harness::{fire_body, post_form, session_value, Reply, API_TIMEOUT};
 use crate::stub::{start_stub, Mode};
 use crate::types::{TestError, TestResult};
 use arc_swap::ArcSwap;
@@ -78,7 +78,7 @@ fn settings(dir: &TempDir, listen: &str, base_url: &str, tls: Option<&Pki>, ca: 
     fs::write(
         &file,
         format!(
-            "listen: {listen}\n{tls_text}api:\n  base_url: {base_url}\n  timeout_seconds: 5\n{ca_text}audit_file: {}\n",
+            "listen: {listen}\n{tls_text}api:\n  base_url: {base_url}\n  timeout_seconds: {API_TIMEOUT}\n{ca_text}audit_file: {}\n",
             dir.path().join("audit.log").display()
         ),
     )?;
@@ -99,7 +99,7 @@ fn settings_with(dir: &TempDir, base_url: &str, extra: &str) -> Result<PathBuf, 
     fs::write(
         &file,
         format!(
-            "listen: 127.0.0.1:0\napi:\n  base_url: {base_url}\n  timeout_seconds: 5\naudit_file: {}\n{extra}",
+            "listen: 127.0.0.1:0\napi:\n  base_url: {base_url}\n  timeout_seconds: {API_TIMEOUT}\naudit_file: {}\n{extra}",
             dir.path().join("audit.log").display()
         ),
     )?;
@@ -442,15 +442,12 @@ async fn a_served_config_lists_its_workstations_from_the_start() -> TestResult {
         .body(LOGIN_FORM)
         .send()
         .await?;
-    let session = login
-        .headers()
-        .get_all("set-cookie")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find(|line| line.starts_with("__Host-ostyr_session="))
-        .and_then(|line| line.split(';').next())
-        .ok_or("no session cookie")?
-        .to_owned();
+    let answer = Reply {
+        status: login.status(),
+        headers: login.headers().clone(),
+        body: login.text().await?,
+    };
+    let session = format!("__Host-ostyr_session={}", session_value(&answer)?);
     let page = client
         .get(format!("http://127.0.0.1:{}/workstations", address.port()))
         .header("cookie", session)
