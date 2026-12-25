@@ -3,6 +3,7 @@ mod clickhouse_http;
 #[path = "../common/mod.rs"]
 mod common;
 mod connection;
+mod dates;
 mod dead;
 mod dedup;
 #[path = "../dedup_support/types.rs"]
