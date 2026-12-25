@@ -9,6 +9,7 @@ pub mod fetch_cli;
 pub mod fingerprint;
 pub mod fleet;
 pub mod forecast;
+pub mod hourly;
 pub mod model;
 pub mod query;
 pub mod recover;

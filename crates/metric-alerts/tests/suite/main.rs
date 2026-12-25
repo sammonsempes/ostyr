@@ -2,6 +2,7 @@ mod alerting;
 mod baseline;
 #[path = "../common/mod.rs"]
 mod common;
+mod failing;
 mod fetch;
 mod fetch_cli;
 mod fetch_trace;
@@ -14,6 +15,7 @@ mod forecast;
 mod heartbeat;
 #[path = "../common/hold.rs"]
 mod hold;
+mod hourly;
 mod non_finite;
 mod query;
 mod recover;

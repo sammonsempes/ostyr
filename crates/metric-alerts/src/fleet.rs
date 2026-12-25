@@ -4,7 +4,7 @@ use crate::error::RuleError;
 use crate::evaluate::ABSENCE_INTERVALS;
 use crate::model::Rule;
 use crate::query::{open_filters, time_column, MetricQuery, SetQuery};
-use crate::round::{count_fault, firing_of, keep_sets, record, watched, Accumulator, RoundContext, RoundFault};
+use crate::round::{count_fault, firing_of, keep_sets, record, series_key, watched, Accumulator, RoundContext, RoundFault};
 use crate::sets::{labels_of, not_watched_labels, quoted_time, set_columns, LastSets, SetCut, MAX_SETS_PER_RULE, SEEN_WITHIN_SECONDS};
 use crate::state::{active_since, next_state, AlertState};
 use crate::types::{Labels, Timestamp};
@@ -332,7 +332,7 @@ pub fn step_fleet(mut acc: Accumulator, rule: &Rule, names: &[String], interval:
             (labels.zip(verdicts).collect(), not_watched_labels(&cut))
         }
         Err(fault) => {
-            count_fault(&mut acc, &fault);
+            count_fault(&mut acc, rule, &fault);
             let last = context.states.sets.get(&rule.id).cloned().unwrap_or_else(LastSets::default);
             (
                 last.watched.into_iter().map(|labels| (labels, Verdict::Unchanged)).collect(),
@@ -341,7 +341,8 @@ pub fn step_fleet(mut acc: Accumulator, rule: &Rule, names: &[String], interval:
         }
     };
     let all = Labels::from([(HOSTS_LABEL.to_owned(), HOSTS_ALL.to_owned())]);
-    acc.firings.extend(firing_of(context, rule, &all, &fleet.state));
+    let firing = firing_of(context, rule, &all, &fleet.state);
+    acc.hourly.extend(firing.map(|found| (series_key(rule, &all), found)));
     acc.fleets.insert(rule.id.clone(), fleet);
     let last = LastSets {
         watched: judged.iter().map(|(labels, _)| labels.clone()).collect(),

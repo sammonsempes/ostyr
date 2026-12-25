@@ -310,12 +310,23 @@ pub fn cut_sets(listed: impl Iterator<Item = Vec<String>>) -> SetCut {
 /// The labels of the alert of each passed bound: one names each machine over its own, one names none for the rule.
 pub fn not_watched_labels(cut: &SetCut) -> Vec<Labels> {
     let some = Labels::from([(NOT_WATCHED_LABEL.to_owned(), NOT_WATCHED_SOME.to_owned())]);
-    let named = cut.crowded.iter().map(|host| {
-        let mut labels = some.clone();
-        labels.insert(HOST_LABEL.to_owned(), host.clone());
-        labels
-    });
-    named.chain(cut.full.then(|| some.clone())).collect()
+    let named = cut.crowded.iter().map(|host| crowded_labels(host));
+    named.chain(cut.full.then_some(some)).collect()
+}
+
+
+/// The labels of the alert of one machine that passed a bound of its own: its sets, or its alerts of the hour.
+pub fn crowded_labels(host: &str) -> Labels {
+    Labels::from([
+        (NOT_WATCHED_LABEL.to_owned(), NOT_WATCHED_SOME.to_owned()),
+        (HOST_LABEL.to_owned(), host.to_owned()),
+    ])
+}
+
+
+/// The start of the UTC day: the alert of a passed bound is dated there, so it is told once a day.
+pub fn start_of_day(now: Timestamp) -> Timestamp {
+    now - now % SECONDS_PER_DAY
 }
 
 

@@ -128,6 +128,14 @@ entries:
     fr:
       meaning: "Une mesure suivie par Ostyr a dépassé sa limite, ou n'arrive plus."
       action: "Ouvrez l'alerte : elle montre de quelle mesure il s'agit. La page « Hôtes » d'Ostyr montre ensuite l'état de chaque machine."
+  - rule: metric-alerts.rule_failing
+    keep_title: true
+    en:
+      meaning: "Ostyr could not check this measurement rule for several minutes. Until it can, this rule warns you of nothing."
+      action: "Run “sudo docker compose --profile passkey ps” in the folder deploy/compose. If no service is marked “unhealthy”, one machine may be sending far too many measurements."
+    fr:
+      meaning: "Ostyr n'a pas pu vérifier cette règle de mesure pendant plusieurs minutes. Tant que cela dure, elle ne vous prévient de rien."
+      action: "Lancez « sudo docker compose --profile passkey ps » dans deploy/compose. Si aucun service n'est « unhealthy », une machine envoie peut-être trop de mesures."
   - family: "synthetic."
     keep_title: true
     en:

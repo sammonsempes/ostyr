@@ -674,9 +674,21 @@ async fn a_failed_round_keeps_the_states_and_is_counted_once() -> TestResult {
         play_on(&bench, &live, &mut states, &points, (0, STOP + LONG_PAUSE)).await?;
         let before = states.clone();
         bench.failing.set(Some(fault));
-        play_on(&bench, &live, &mut states, &points, (STOP + LONG_PAUSE, STOP + HOUR)).await?;
+        let told = play_on(&bench, &live, &mut states, &points, (STOP + LONG_PAUSE, STOP + HOUR)).await?;
+        let since = START + STOP + LONG_PAUSE;
+        let failing = states
+            .get("a")
+            .and_then(|round| round.failing.get("down"))
+            .copied()
+            .ok_or("not failing")?;
+        assert_eq!((failing.since, failing.reason), (since, "unavailable"));
+        states.values_mut().for_each(|round| {
+            round.failing.clear();
+            round.told.retain(|_, entry| entry.place.is_some());
+        });
         assert_eq!(states, before);
-        assert_eq!(stored(&bench)?.len(), 1);
+        let title = "Metric alert metric-alerts.rule_failing reason=unavailable rule=down".to_owned();
+        assert_eq!(told, vec![(STOP + LONG_PAUSE + LONG_PAUSE, title)]);
     }
     Ok(())
 }
@@ -1052,5 +1064,89 @@ fn an_absence_for_each_machine_loads_alone_and_at_once_only() -> TestResult {
     assert_eq!(recoverable(&plain).len(), 1);
     let level = "    condition: {kind: threshold, direction: above, threshold: 1}\n    for: 60\n    for_each: [host.id, mountpoint]\n";
     assert_eq!(parsed(level)?.rules.len(), 1);
+    Ok(())
+}
+
+
+/// `srv` heard and silent in turn, `on` seconds each time then `off`, from `from`, beside a machine that never stops.
+fn turns(from: u64, (on, off): (u64, u64), count: u64) -> Vec<u64> {
+    let sent = (0..count).flat_map(|turn| {
+        let first = from + turn * (on + off);
+        every(first, first + on)
+    });
+    sent.collect()
+}
+
+
+const FOUR_MINUTES: u64 = 240;
+
+
+const TURNS_IN_THREE_HOURS: u64 = 22;
+
+
+#[tokio::test]
+async fn a_machine_that_stops_every_four_minutes_is_told_once_an_hour() -> TestResult {
+    let end = THREE as u64 * HOUR;
+    let points = table(&[
+        ("pc01", every(0, end)),
+        ("srv", turns(0, (FOUR_MINUTES, FOUR_MINUTES), TURNS_IN_THREE_HOURS)),
+    ]);
+    let told = play(&points, down(), end).await?;
+    assert_eq!(names(&told), vec!["srv"; THREE]);
+    let times: Vec<u64> = told.iter().map(|(at, _)| *at).collect();
+    assert!(
+        times.windows(TWO).all(|pair| matches!(pair, [one, next] if next - one >= HOUR)),
+        "{times:?}"
+    );
+    Ok(())
+}
+
+
+const TWO: usize = 2;
+
+
+#[tokio::test]
+async fn a_stop_held_by_the_hour_is_told_at_its_end_if_it_lasts() -> TestResult {
+    let back = STOP + LONG_PAUSE;
+    let again = back + LONG_PAUSE;
+    let lasting = table(&[("pc01", every(0, END)), ("srv", [every(0, STOP), every(back, again)].concat())]);
+    let bench = Bench::default();
+    let live = live_of(&["a"], vec![down()], PAUSE);
+    let told = play_on(&bench, &live, &mut TenantStates::new(), &lasting, (0, END)).await?;
+    let first = STOP + SILENCE;
+    assert_eq!(told, vec![(first, "srv".to_owned()), (first + HOUR, "srv".to_owned())]);
+    let wanted = vec![("srv".to_owned(), first), ("srv".to_owned(), again + SILENCE)];
+    assert_eq!(starts(&bench)?, wanted);
+    let returned = table(&[
+        ("pc01", every(0, END)),
+        ("srv", [every(0, STOP), every(back, again), every(again + LONG_PAUSE, END)].concat()),
+    ]);
+    assert_eq!(names(&play(&returned, down(), END).await?), vec!["srv"]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_whole_fleet_stopped_twice_in_an_hour_is_told_once_then_at_the_end_of_the_hour() -> TestResult {
+    let back = STOP + LONG_PAUSE;
+    let again = back + LONG_PAUSE;
+    let with = |shift: u64| [every(shift, STOP), every(back + shift, again)].concat();
+    let told = play(&table(&[("pc01", with(0)), ("pc02", with(TWENTY))]), down(), END).await?;
+    assert_eq!(names(&told), vec!["hosts: all"; TWO]);
+    let times: Vec<u64> = told.iter().map(|(at, _)| *at).collect();
+    assert!(matches!(times.as_slice(), [one, next] if next - one == HOUR), "{times:?}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_machine_down_for_hours_that_returns_and_stops_again_is_told_at_once() -> TestResult {
+    let back = STOP + FIVE as u64 * HOUR;
+    let again = back + LONG_PAUSE;
+    let end = again + HOUR;
+    let points = table(&[("pc01", every(0, end)), ("srv", [every(0, STOP), every(back, again)].concat())]);
+    let told = play(&points, down(), end).await?;
+    let srv = "srv".to_owned();
+    assert_eq!(told, vec![(STOP + SILENCE, srv.clone()), (again + SILENCE, srv)]);
     Ok(())
 }

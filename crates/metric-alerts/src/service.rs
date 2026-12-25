@@ -2,12 +2,12 @@
 
 use crate::error::RuleError;
 use crate::fetch::FetchError;
-use crate::model::RuleFile;
+use crate::model::{Condition, RuleFile};
 use crate::query::{parse_tenant_id, MetricQuery, SetQuery};
 use crate::recover::{recover_states, recovery_class};
 use crate::round::{evaluate_round, store_round, Fetches, RoundError, RoundStates};
 use crate::rules::load_rules;
-use crate::types::{InterruptWait, LiveFn, NowFn, PassFn, TenantStates, Timestamp, WaitFn};
+use crate::types::{InterruptWait, LiveFn, NowFn, PassFn, PauseFn, TenantStates, Timestamp, WaitFn};
 use alerts::error::StoreError;
 use alerts::types::{Executor, RowFuture};
 use core_audit::tenant::AUDIT_TENANT;
@@ -17,7 +17,7 @@ use core_config::heartbeat::{
     VerdictState, HEARTBEAT_PERIOD_SECONDS,
 };
 use core_config::load::load_file;
-use core_config::reload::{open_engine, ReloadContext, ReloadEngine};
+use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine};
 use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
 use core_pg::scope::{tenant_of, TenantScope};
 use serde::Deserialize;
@@ -36,6 +36,10 @@ pub const MIN_ROUND_SECONDS: u64 = 30;
 
 
 pub const MAX_ROUND_SECONDS: u64 = 3600;
+
+
+/// The longest pause with a rule that watches for silent machines.
+pub const MAX_FLEET_ROUND_SECONDS: u64 = 60;
 
 
 pub const MAX_TENANTS: usize = 100;
@@ -198,6 +202,32 @@ pub fn settings_state(settings: &ServiceSettings) -> ConfigState {
 }
 
 
+/// Why this pause does not go with these rules: with a longer one a machine that sends every few minutes can hide a dead one.
+pub fn pause_fault(rules: &RuleFile, round_seconds: u64) -> Option<String> {
+    let fleet = rules
+        .rules
+        .iter()
+        .find(|rule| rule.for_each.is_some() && matches!(rule.condition, Condition::Absence { .. }));
+    fleet.filter(|_| round_seconds > MAX_FLEET_ROUND_SECONDS).map(|rule| {
+        let id = &rule.id;
+        format!("round_seconds is {round_seconds}, at most {MAX_FLEET_ROUND_SECONDS} with the rule `{id}` (absence with for_each): with a longer pause, a machine that sends every few minutes can hide a dead one")
+    })
+}
+
+
+/// A pause over `MAX_FLEET_ROUND_SECONDS` is checked against the rules file as it is on disk.
+pub fn check_pause(settings: ServiceSettings) -> Result<ServiceSettings, ConfigError> {
+    let fault = if settings.round_seconds > MAX_FLEET_ROUND_SECONDS {
+        let file = &settings.rules_file;
+        let rules = load_rules(file).map_err(|error| rules_error(file, error))?;
+        pause_fault(&rules, settings.round_seconds)
+    } else {
+        None
+    };
+    fault.map_or(Ok(settings), |reason| Err(setting_error("round_seconds", &reason)))
+}
+
+
 pub fn settings_loader(file: PathBuf, baseline: ServiceSettings) -> Box<LoaderFn<ServiceSettings>> {
     Box::new(move || {
         let current = load_settings(&file)?;
@@ -207,7 +237,7 @@ pub fn settings_loader(file: PathBuf, baseline: ServiceSettings) -> Box<LoaderFn
                 "rules_file, pg_settings, audit_file and heartbeat_file are read at start only, restart the service to change them",
             ))
         } else {
-            Ok(current)
+            check_pause(current)
         }
     })
 }
@@ -251,8 +281,29 @@ pub fn rules_error(file: &Path, error: RuleError) -> ConfigError {
 }
 
 
-pub fn rules_loader(file: PathBuf) -> Box<LoaderFn<RuleFile>> {
-    Box::new(move || load_rules(&file).map_err(|error| rules_error(&file, error)))
+/// The pause a reload of the settings would give now, or the one in force when the file on disk is refused.
+pub fn coming_pause(settings: Arc<ReloadEngine<ServiceSettings>>) -> Box<PauseFn> {
+    Box::new(move || match (settings.loader)() {
+        Ok(read) => read.round_seconds,
+        Err(error) => {
+            warn!(%error, "settings file refused, the rules are checked against the pause in force");
+            current_config(&settings).round_seconds
+        }
+    })
+}
+
+
+/// The rules are read again at each reload and checked against the pause of the settings.
+pub fn rules_loader(file: PathBuf, pause: Box<PauseFn>) -> Box<LoaderFn<RuleFile>> {
+    Box::new(move || {
+        let rules = load_rules(&file).map_err(|error| rules_error(&file, error))?;
+        pause_fault(&rules, pause()).map_or(Ok(rules), |reason| {
+            Err(ConfigError::WatchedFile {
+                file: file.display().to_string(),
+                reason,
+            })
+        })
+    })
 }
 
 
@@ -266,9 +317,9 @@ pub fn rules_state(rules: &RuleFile) -> ConfigState {
 }
 
 
-pub fn open_rules(file: &Path, audit: Box<SharedAuditFn>) -> Result<ReloadEngine<RuleFile>, ConfigError> {
+pub fn open_rules(file: &Path, pause: Box<PauseFn>, audit: Box<SharedAuditFn>) -> Result<ReloadEngine<RuleFile>, ConfigError> {
     open_engine(
-        rules_loader(file.to_path_buf()),
+        rules_loader(file.to_path_buf(), pause),
         rules_state,
         Vec::new(),
         audit,
@@ -328,7 +379,7 @@ pub fn guarded_fetch<Asked, Reply>(
 }
 
 
-/// A store fault of the recovery is logged by class and retried next round; the evaluation still runs. A stop drops the evaluation unstored.
+/// A store fault of the recovery is logged by class and retried next round; the evaluation still runs. A stop drops the evaluation unstored. What was not stored was not told: the table of the hourly limits goes back.
 pub async fn attempt(
     exec: Executor<'_, '_>,
     fetch: Fetches<'_>,
@@ -352,12 +403,14 @@ pub async fn attempt(
         series: &series,
         sets: &sets,
     };
+    let told = states.told.clone();
     let outcome = evaluate_round(rules, scope, now, &MetricsRetention::default(), guarded, states)?;
-    let stored = if stop.load(Ordering::SeqCst) {
+    let result = if stop.load(Ordering::SeqCst) {
         Err(TenantFault::Stopped)
     } else {
-        Ok(store_round(exec, scope, &outcome, now).await?)
-    }?;
+        store_round(exec, scope, &outcome, now).await.map_err(TenantFault::from)
+    };
+    let stored = result.inspect_err(|_| states.told = told)?;
     Ok(TenantReport {
         recovered,
         evaluated: outcome.counts.evaluated,

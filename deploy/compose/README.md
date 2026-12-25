@@ -242,15 +242,18 @@ sudo rm -rf /run/ostyr-stack-watch
     runbook: deploy/compose/README.md
 ```
 
-A machine that stops is told by its name after 2 to 5 minutes. When every machine falls silent together (the gateway, the bus or `metrics` stopped, or the link is down), there is one alert, `hosts=all`, and nobody is named. `except` names the machines that may be off, such as a laptop; they still prove that the platform receives. `interval` must equal the `metrics.interval_seconds` of the agents, and `round_seconds` in `metric-alerts.yaml` must not be above it, or a dead machine can stay unseen. What it does not do well:
+A machine that stops is told by its name after 2 to 5 minutes. When every machine falls silent together (the gateway, the bus or `metrics` stopped, or the link is down), there is one alert, `hosts=all`, and nobody is named. `except` names the machines that may be off, such as a laptop; they still prove that the platform receives. `interval` must equal the `metrics.interval_seconds` of the agents, and `round_seconds` in `metric-alerts.yaml` is refused above 60 with such a rule, because a dead machine could then stay unseen. What it does not do well:
 
 - When the link drops several times in a few minutes, a machine that is alive can be named; its alert ends when it is heard again.
 - When only one other machine is still heard and it reports less than once every 4 minutes, the dead one is not named: you get `hosts=all`. If it reports every 90 seconds to 4 minutes, the name comes after 10 to 13 minutes.
 - When the last two machines stop within 10 minutes of each other, you get `hosts=all`, not their names.
 - When a switch or the Wi-Fi fails and one machine is still heard, there is one alert for each machine behind it.
 - When the Ostyr host itself is off, nobody is there to say it.
-- A machine that sends tens of millions of measures can make this rule fail at each round: nobody is told then, only the log of `metric-alerts` says it.
+- A machine that sends tens of millions of measures can make this rule fail at each round: after 10 minutes the alert `metric-alerts.rule_failing` names the rule, and no stopped machine is told until the rule works again.
+- A machine that stopped, came back and stops again within the hour of its alert is told at the end of that hour, if it is still down.
 - A machine removed for good gives one alert, which you close by hand; after 7 days of silence it is no longer watched.
+
+Any rule with `for_each` tells one alert an hour for each machine and disk, and 32 an hour for one machine: past that, one alert with `not_watched=some` names the machine. A rule of any kind that could not be judged for 10 minutes gives the alert `metric-alerts.rule_failing`, with the rule and one word for the reason (`timeout`, `unavailable`, `rejected`...).
 
 There is no disk forecast rule: a `Forecast` projects a growing series towards its capacity, and the agent reports free bytes, which shrink (a disk already full never reaches the limit as `free`), so a plain threshold is used.
 

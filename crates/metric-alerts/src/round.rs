@@ -7,35 +7,37 @@ use crate::evaluate::{evaluate_with_capacity, Inputs};
 use crate::fetch::{FetchError, SeriesData};
 use crate::fingerprint::fingerprint;
 use crate::fleet::{step_fleet, Fleet};
+use crate::hourly::{failing_firings, failing_with, told_in_hour};
 use crate::model::{Condition, Rule, RuleFile};
 use crate::query::{baseline_sql, capacity_sql, rule_sql};
 use crate::recover::{held_since, needs_recovery};
-use crate::sets::{read_sets, set_state, LastSets, MAX_NOT_WATCHED_PER_RULE, MAX_SETS_PER_RULE};
+use crate::rules::MAX_RULES;
+use crate::sets::{read_sets, set_state, start_of_day, LastSets};
 use crate::state::AlertState;
-use crate::types::{FetchFn, Labels, Point, SetFetchFn, Timestamp};
+use crate::types::{Failures, FetchFn, Labels, Point, SeriesFirings, SetFetchFn, Timestamp, ToldSeries};
 use alerts::error::StoreError;
 use alerts::types::Executor;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
 use siem_ingest::error::InsertClass;
-use siem_schema::metrics::{MetricsRetention, SECONDS_PER_DAY};
+use siem_schema::metrics::MetricsRetention;
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
-use tracing::warn;
+use tracing::{info, warn};
 
 
 pub const MAX_ROUND_STATES: usize = 1000;
 
 
-/// The most firings a round of a loaded file stores: one per state, and the alerts of the passed bounds of its rules with `for_each`.
-pub const MAX_ROUND_FIRINGS: usize = MAX_ROUND_STATES + MAX_ROUND_STATES / MAX_SETS_PER_RULE * MAX_NOT_WATCHED_PER_RULE;
+/// The most firings a round of a loaded file stores: one per state and one per rule that cannot be judged; a rule with `for_each` takes `MAX_SETS_PER_RULE` states and adds fewer than as many plain rules.
+pub const MAX_ROUND_FIRINGS: usize = MAX_ROUND_STATES + MAX_RULES;
 
 
 /// The value a non-finite row carries in an absence series, where only the timestamp is read.
 pub const NON_FINITE_PRESENCE: f64 = 0.0;
 
 
-/// Previous state per `fingerprint(rule id, labels of the firing)`, the last sets of each rule with `for_each` and the fleet of each one on absence, rebuilt every round, so a rule that left the file leaves all three; `pause` is the live time between two rounds, written by `run_pass`.
+/// Previous state per `fingerprint(rule id, labels of the firing)`, the last sets of each rule with `for_each` and the fleet of each one on absence, rebuilt every round, so a rule that left the file leaves all three; `told` is the table of the hourly limits, `failing` the rules that fail, `pause` is the live time between two rounds, written by `run_pass`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoundStates {
     pub tenant: Option<String>,
@@ -46,6 +48,8 @@ pub struct RoundStates {
     pub states: BTreeMap<String, AlertState>,
     pub sets: BTreeMap<String, LastSets>,
     pub fleets: BTreeMap<String, Fleet>,
+    pub told: ToldSeries,
+    pub failing: Failures,
     pub pause: u64,
 }
 
@@ -82,6 +86,8 @@ pub struct RoundCounts {
     pub non_finite_buckets: usize,
     pub non_finite_rules: usize,
     pub sets_not_watched: usize,
+    pub held: usize,
+    pub limited: usize,
 }
 
 
@@ -131,9 +137,12 @@ pub struct RoundContext<'a> {
 }
 
 
+/// `firings` go out as they are, `hourly` pass the limits of the hour first; `faults` holds the class of each rule that failed.
 pub struct Accumulator {
     pub next: BTreeMap<String, AlertState>,
     pub firings: Vec<Firing>,
+    pub hourly: SeriesFirings,
+    pub faults: BTreeMap<String, &'static str>,
     pub counts: RoundCounts,
     pub evaluated_keys: BTreeSet<String>,
     pub sets: BTreeMap<String, LastSets>,
@@ -277,7 +286,12 @@ pub fn watched(acc: &Accumulator, rule: &Rule, labels: Labels, context: &RoundCo
 
 /// Lists the firing of the new state and keeps the state, unless the round is full.
 pub fn record(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>, series: Watched, state: AlertState) -> Accumulator {
-    acc.firings.extend(firing_of(context, rule, &series.labels, &state));
+    let firing = firing_of(context, rule, &series.labels, &state);
+    if rule.for_each.is_some() {
+        acc.hourly.extend(firing.map(|found| (series.key.clone(), found)));
+    } else {
+        acc.firings.extend(firing);
+    }
     if series.capped {
         acc.counts.skipped_by_cap += 1;
     } else {
@@ -287,8 +301,11 @@ pub fn record(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>, ser
 }
 
 
-pub fn count_fault(acc: &mut Accumulator, fault: &RoundFault) {
-    *acc.counts.fetch_failures.entry(class_of(fault)).or_default() += 1;
+/// Counts one failed round of the rule by class.
+pub fn count_fault(acc: &mut Accumulator, rule: &Rule, fault: &RoundFault) {
+    let class = class_of(fault);
+    *acc.counts.fetch_failures.entry(class).or_default() += 1;
+    acc.faults.insert(rule.id.clone(), class);
 }
 
 
@@ -312,7 +329,7 @@ pub fn step_rule(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>) 
             evaluated.state
         }
         Err(fault) => {
-            count_fault(&mut acc, &fault);
+            count_fault(&mut acc, rule, &fault);
             series.previous
         }
     };
@@ -323,7 +340,7 @@ pub fn step_rule(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>) 
 /// Keeps the last sets of the rule and lists one firing for each passed bound, dated at the start of the day.
 pub fn keep_sets(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>, last: LastSets) -> Accumulator {
     let today = AlertState::Firing {
-        since: context.now - context.now % SECONDS_PER_DAY,
+        since: start_of_day(context.now),
     };
     acc.firings
         .extend(last.not_watched.iter().filter_map(|labels| firing_of(context, rule, labels, &today)));
@@ -345,7 +362,7 @@ pub fn step_sets(mut acc: Accumulator, rule: &Rule, names: &[String], context: &
             (series.collect(), found.not_watched)
         }
         Err(fault) => {
-            count_fault(&mut acc, &fault);
+            count_fault(&mut acc, rule, &fault);
             let last = context.states.sets.get(&rule.id).cloned().unwrap_or_else(LastSets::default);
             (last.watched.into_iter().map(|labels| (labels, None)).collect(), last.not_watched)
         }
@@ -382,6 +399,8 @@ pub fn evaluate_round(
     let start = Accumulator {
         next: BTreeMap::new(),
         firings: Vec::new(),
+        hourly: SeriesFirings::new(),
+        faults: BTreeMap::new(),
         counts: RoundCounts::default(),
         evaluated_keys: BTreeSet::new(),
         sets: BTreeMap::new(),
@@ -407,13 +426,26 @@ pub fn evaluate_round(
     if at_least > 0 {
         warn!(at_least, "label sets past the bounds are not watched");
     }
+    let failing = failing_with(&states.failing, &done.faults, now);
+    let hourly = [done.hourly, failing_firings(&rules.rules, &failing, tenant, now)].concat();
+    let hour = told_in_hour(&states.told, hourly, now);
+    let (held, limited) = (hour.held, hour.limited.len());
+    if held > 0 {
+        info!(held, limited, "alerts held by the hourly limits");
+    }
     states.candidates.retain(|key, _| !done.evaluated_keys.contains(key));
     states.states = done.next;
     states.sets = done.sets;
     states.fleets = done.fleets;
+    states.failing = failing;
+    states.told = hour.told;
     Ok(RoundOutcome {
-        firings: done.firings,
-        counts: done.counts,
+        firings: [done.firings, hour.firings].concat(),
+        counts: RoundCounts {
+            held,
+            limited,
+            ..done.counts
+        },
     })
 }
 
