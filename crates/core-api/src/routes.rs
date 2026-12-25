@@ -63,6 +63,10 @@ pub const AUDIT_FAILED_STATUS: &str = "audit";
 pub const TOKEN_TYPE: &str = "Bearer";
 
 
+/// The text of the log line of a full failure table, read by the platform's own log rules.
+pub const TABLE_FULL_LINE: &str = "failure tracking table is full, login refused";
+
+
 pub const BEARER_SCHEME: &str = "bearer";
 
 
@@ -373,7 +377,7 @@ pub fn check_table_room(app: &ApiState, auth: &mut AuthState, source: &str) -> R
 pub fn check_room(app: &ApiState, auth: &mut AuthState, source: &str, needed: fn(&AuthState, &str) -> usize) -> Result<(), ApiError> {
     prune_attempts(&mut auth.attempts, (app.clock)());
     if auth.attempts.len() + needed(auth, source) > app.limits.load().max_attempts {
-        tracing::warn!("failure tracking table is full, login refused");
+        tracing::warn!("{TABLE_FULL_LINE}");
         Err(ApiError::TooManyRequests)
     } else {
         Ok(())

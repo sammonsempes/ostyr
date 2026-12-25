@@ -2,7 +2,7 @@
 
 use crate::middleware::rate_key;
 use crate::model::{ApiError, ApiState, ConnectionGuard, LoginBody, LoginReply, OidcRuntime};
-use crate::oidc::{admit_with_room, count_callback_failure, deny, fetch, oidc_context, refusal, settle, store_pending, take_login};
+use crate::oidc::{admit_with_room, count_callback_failure, deny, fetch, note_lockout, oidc_context, refusal, settle, store_pending, take_login};
 use crate::routes::{check_room, REASON_LOCKED, TOKEN_TYPE};
 use crate::server::admit_connection;
 use crate::state::{auth_context, auth_inputs, lock_auth};
@@ -21,6 +21,7 @@ use secrecy::{ExposeSecret, SecretString};
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
+use time::OffsetDateTime;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::spawn_blocking;
 
@@ -298,20 +299,31 @@ pub fn account_locked(app: &ApiState, name: &str, source: &str) -> bool {
 }
 
 
-/// One failure under `key`, only while the table has room; a failure that starts a lockout is audited.
+/// One failure under `key`, only while the table has room; a failure that starts a lockout is audited, and logged without the name.
 pub fn count_account_failure(app: &ApiState, request_id: &str, source: &str, key: &str) {
+    if lock_account(app, request_id, source, key).is_some() {
+        note_lockout(SCOPE_ACCOUNT, source);
+    }
+}
+
+
+/// One failure under `key` under the auth lock; the lock expiry only when the key was free before it.
+pub fn lock_account(app: &ApiState, request_id: &str, source: &str, key: &str) -> Option<OffsetDateTime> {
     let now = (app.clock)();
     let mut auth = lock_auth(app);
     if check_room(app, &mut auth, source, needed_login_room).is_ok() {
         let inputs = auth_inputs(app);
         let context = auth_context(app, request_id, &app.verify, &inputs);
+        let was_free = locked_until(&auth.attempts, key, now).is_none();
         record_failure(&mut auth.attempts, key, ACCOUNT_MAX_FAILURES, now)
-            .into_iter()
-            .for_each(|until| {
-                log_lockout(&context, now, ANONYMOUS_ACTOR, (source, SCOPE_ACCOUNT), (until, false))
+            .inspect(|until| {
+                log_lockout(&context, now, ANONYMOUS_ACTOR, (source, SCOPE_ACCOUNT), (*until, false))
                     .inspect_err(|error| tracing::error!(%error, "lockout audit record failed"))
                     .ok();
-            });
+            })
+            .filter(|_| was_free)
+    } else {
+        None
     }
 }
 
