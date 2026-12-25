@@ -3,9 +3,9 @@ use crate::error::{unavailable, ApiFailure};
 use crate::model::{
     Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AssetSummaryView, AttackBodyScan,
     AttackListView, AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, DesktopListView, DesktopListWire,
-    DesktopRowView, DhcpQuery, EventsPageView, EventsQuery, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView, HostCell, HostOs,
-    HostRow, HostSeen, InterfacesCell, ListLook, LookDate, LookupView, NetworkDetail, NetworkHostRow, NetworkListing, NetworkRow, NetworkSeen,
-    NetworkView, NewObservable, NewStatusIncident, ObservableListView, OncallAction, OncallAlertView, OncallListView, PlaybookListView,
+    DesktopRowView, DhcpQuery, EventsPageView, EventsQuery, EventsSearch, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView,
+    HostCell, HostOs, HostRow, HostSeen, InterfacesCell, ListLook, LookDate, LookupView, NetworkDetail, NetworkHostRow, NetworkListing, NetworkRow,
+    NetworkSeen, NetworkView, NewObservable, NewStatusIncident, ObservableListView, OncallAction, OncallAlertView, OncallListView, PlaybookListView,
     PlaybookRunItem, PlaybookRunScan, PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView, RiskListView, SeriesPointView, SeriesReplyView,
     ShellListView, ShellQuery, ShellSessionView, SlaBodyScan, SlaListView, SlaReportView, StateAssetView, StateListView, StatusIncidentView,
     TraceStepView, TrafficCell, VulnAssetView, VulnCell, VulnListView, WorkstationRow,
@@ -19,6 +19,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::json;
 use serde_json::value::RawValue;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -3533,6 +3534,37 @@ pub fn valid_events_host(host: &str) -> bool {
 }
 
 
+/// The events API's `MAX_DATASET_BYTES`.
+pub const MAX_EVENTS_DATASET_BYTES: usize = 64;
+
+
+/// The events API's `MIN_TEXT_BYTES`.
+pub const MIN_EVENTS_TEXT_BYTES: usize = 3;
+
+
+/// The events API's `MAX_TEXT_BYTES`.
+pub const MAX_EVENTS_TEXT_BYTES: usize = 128;
+
+
+/// The events API's `dataset_of` (copy): 1 to 64 letters, digits, dots, underscores or hyphens, no hyphen first.
+pub fn valid_events_dataset(dataset: &str) -> bool {
+    (1..=MAX_EVENTS_DATASET_BYTES).contains(&dataset.len())
+        && !dataset.starts_with('-')
+        && dataset
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+
+/// Stricter than the events API's `text_of`: a character the page cannot show, or shows in place of one, would search for something else than what is seen.
+pub fn valid_events_text(text: &str) -> bool {
+    (MIN_EVENTS_TEXT_BYTES..=MAX_EVENTS_TEXT_BYTES).contains(&text.len())
+        && text
+            .chars()
+            .all(|character| !character.is_control() && !is_unsafe(character) && character != char::REPLACEMENT_CHARACTER)
+}
+
+
 /// The events API's `canonical` (copy): ASCII digits without a leading zero, at most `max_digits`.
 pub fn events_number(text: &str, max_digits: usize) -> Option<u64> {
     let plain =
@@ -3611,11 +3643,48 @@ pub fn check_events(page: &EventsPageView) -> Result<(), ApiFailure> {
 }
 
 
-pub async fn list_events(client: &ApiClient, source: IpAddr, token: &SecretString, query: &EventsQuery) -> Result<EventsPageView, ApiFailure> {
-    let bytes = call(client, source, Method::GET, &events_path(query), Some(token), None).await?;
-    scan_events(&bytes)?;
-    let page: EventsPageView = serde_json::from_slice(&bytes)?;
+pub fn read_events_page(bytes: &[u8]) -> Result<EventsPageView, ApiFailure> {
+    scan_events(bytes)?;
+    let page: EventsPageView = serde_json::from_slice(bytes)?;
     check_events(&page).map(|()| page)
+}
+
+
+pub async fn list_events(client: &ApiClient, source: IpAddr, token: &SecretString, query: &EventsQuery) -> Result<EventsPageView, ApiFailure> {
+    read_events_page(&call(client, source, Method::GET, &events_path(query), Some(token), None).await?)
+}
+
+
+/// The path of `POST /events/search`: never a query string, the API refuses one.
+pub const EVENTS_SEARCH_PATH: &str = "events/search";
+
+
+/// The body of a checked search; the next page sends the same one with the cursor in place of the window.
+pub fn events_search_body(search: &EventsSearch) -> String {
+    let query = &search.query;
+    let period = match query.cursor.as_deref() {
+        Some(cursor) => ("cursor", cursor),
+        None => ("window", query.window),
+    };
+    let filters = [
+        ("host", query.host.as_deref()),
+        ("dataset", search.dataset.as_deref()),
+        ("text", search.text.as_ref().map(ExposeSecret::expose_secret)),
+    ];
+    let parts = filters.into_iter().filter_map(|(name, value)| value.map(|given| (name, given)));
+    let fields: BTreeMap<&str, &str> = std::iter::once(period).chain(parts).collect();
+    json!(fields).to_string()
+}
+
+
+/// Longer than the API's own limits (the read at 10 s, the store at 15 s): its answer says why a search was stopped, a cut wait does not.
+pub const EVENTS_SEARCH_DEADLINE: Duration = Duration::from_secs(20);
+
+
+pub async fn search_events(client: &ApiClient, source: IpAddr, token: &SecretString, search: &EventsSearch) -> Result<EventsPageView, ApiFailure> {
+    let body = events_search_body(search);
+    let until = Instant::now() + client.deadline.max(EVENTS_SEARCH_DEADLINE);
+    read_events_page(&call_until(client, until, source, Method::POST, EVENTS_SEARCH_PATH, Some(token), Some(body)).await?)
 }
 
 

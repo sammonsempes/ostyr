@@ -1,10 +1,11 @@
 use crate::api::{
     events_window, observable_text, parse_dhcp_address, parse_dhcp_mac, parse_dhcp_time, parse_dhcp_window, shell_open_filter, status_text,
-    table_row, valid_events_host, valid_id, valid_posture_account, valid_report_framework, valid_shell_filter_requester, valid_shell_reference,
-    valid_state_id, verdict_filter, DEFAULT_EVENTS_WINDOW, DHCP_MAX_TIME_CHARS, EVENTS_WINDOWS, ID_LENGTH, MAX_COMMENT_CHARS, MAX_EVENTS_HOST_BYTES,
-    MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_POSTURE_ACCOUNT_BYTES, MAX_REPORT_FRAMEWORK_CHARS, MAX_SHELL_REFERENCE_BYTES, MAX_SHELL_SUBJECT_BYTES,
-    MAX_SOURCE_CHARS, MAX_STATE_ID_CHARS, MAX_STATUS_NOTE_CHARS, MAX_STATUS_SERVICE_CHARS, MAX_STATUS_TITLE_CHARS, OBSERVABLE_IOCS, OBSERVABLE_KINDS,
-    OBSERVABLE_PAPS, OBSERVABLE_TLPS, SHELL_OPEN_ONLY, VERDICT_DEFAULT,
+    table_row, valid_events_dataset, valid_events_host, valid_events_text, valid_id, valid_posture_account, valid_report_framework,
+    valid_shell_filter_requester, valid_shell_reference, valid_state_id, verdict_filter, DEFAULT_EVENTS_WINDOW, DHCP_MAX_TIME_CHARS, EVENTS_WINDOWS,
+    ID_LENGTH, MAX_COMMENT_CHARS, MAX_EVENTS_DATASET_BYTES, MAX_EVENTS_HOST_BYTES, MAX_EVENTS_TEXT_BYTES, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS,
+    MAX_POSTURE_ACCOUNT_BYTES, MAX_REPORT_FRAMEWORK_CHARS, MAX_SHELL_REFERENCE_BYTES, MAX_SHELL_SUBJECT_BYTES, MAX_SOURCE_CHARS, MAX_STATE_ID_CHARS,
+    MAX_STATUS_NOTE_CHARS, MAX_STATUS_SERVICE_CHARS, MAX_STATUS_TITLE_CHARS, OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS,
+    SHELL_OPEN_ONLY, VERDICT_DEFAULT,
 };
 use crate::model::Language;
 use crate::routes::{comment_shaped, field, triage_note, triage_version};
@@ -19,6 +20,8 @@ pub enum Control {
     Line {
         pattern: Option<&'static str>,
     },
+    /// A line whose text the browser must not remember.
+    Private,
     Area,
     Check,
     Choice {
@@ -412,6 +415,54 @@ pub static EVENTS_FORM: FormSpec = FormSpec {
 };
 
 
+/// The search of a text or of a source, which is posted: what is searched never goes in an address.
+pub static SEARCH_FORM: FormSpec = FormSpec {
+    title: "title_events",
+    method: POST,
+    submit: "events_search_submit",
+    fields: &[
+        FormField {
+            name: "window",
+            label: "events_window_label",
+            control: choice(&EVENTS_WINDOWS, DEFAULT_EVENTS_WINDOW, true),
+            required: false,
+            rule: "rule_choice",
+            valid: |form| events_window(form.get("window").map_or(DEFAULT_EVENTS_WINDOW, String::as_str)).is_some(),
+            ..FIELD
+        },
+        FormField {
+            name: "host",
+            label: "events_col_host",
+            max: MAX_EVENTS_HOST_BYTES,
+            required: false,
+            rule: "rule_name",
+            valid: |form| optional_valid(form, "host", valid_events_host),
+            ..FIELD
+        },
+        FormField {
+            name: "dataset",
+            label: "events_dataset_label",
+            max: MAX_EVENTS_DATASET_BYTES,
+            required: false,
+            rule: "rule_dataset",
+            valid: |form| optional_valid(form, "dataset", valid_events_dataset),
+            hint: Some(("hint", "events_dataset_hint")),
+            ..FIELD
+        },
+        FormField {
+            name: "text",
+            label: "events_text_label",
+            control: Control::Private,
+            max: MAX_EVENTS_TEXT_BYTES,
+            required: false,
+            rule: "rule_search",
+            valid: |form| optional_valid(form, "text", valid_events_text),
+            hint: Some(("hint", "events_text_hint")),
+        },
+    ],
+};
+
+
 pub static STATE_FORM: FormSpec = FormSpec {
     title: "title_compliance",
     method: GET,
@@ -589,7 +640,8 @@ pub fn kept_text(form_field: &FormField, value: &str) -> Option<String> {
 
 /// Whether a typed text cannot be drawn again: never the case of a box, a list or a hidden value.
 pub fn text_lost(form_field: &FormField, values: &Form) -> bool {
-    matches!(form_field.control, Control::Line { .. } | Control::Area) && kept_text(form_field, field(values, form_field.name)).is_none()
+    matches!(form_field.control, Control::Line { .. } | Control::Private | Control::Area)
+        && kept_text(form_field, field(values, form_field.name)).is_none()
 }
 
 
@@ -620,6 +672,9 @@ pub fn control_markup(language: Language, form_field: &FormField, values: &Form)
         Control::Line { pattern } => html! {
             input type="text" name=(form_field.name) required[form_field.required] maxlength=(form_field.max) pattern=[pattern] value=(kept);
         },
+        Control::Private => html! {
+            input type="text" name=(form_field.name) required[form_field.required] maxlength=(form_field.max) autocomplete="off" value=(kept);
+        },
         Control::Area => html! {
             textarea name=(form_field.name) required[form_field.required] maxlength=(form_field.max) { "\n" (kept) }
         },
@@ -639,10 +694,16 @@ pub fn field_markup(language: Language, form_field: &FormField, values: &Form) -
 }
 
 
+/// Whether a form holds a text the browser must not remember.
+pub fn private_form(spec: &FormSpec) -> bool {
+    spec.fields.iter().any(|form_field| matches!(form_field.control, Control::Private))
+}
+
+
 /// The one drawing of a form: blank, filled by its page, or again after a refusal; only a form that writes carries the token.
 pub fn form_markup(language: Language, csrf: &str, spec: &FormSpec, action: &str, values: &Form) -> Markup {
     html! {
-        form method=(spec.method) action=(action) {
+        form method=(spec.method) action=(action) autocomplete=[private_form(spec).then_some("off")] {
             @if spec.method == POST { input type="hidden" name="csrf" value=(csrf); }
             @for form_field in spec.fields { (field_markup(language, form_field, values)) }
             button type="submit" { (text(language, spec.submit)) }

@@ -3,7 +3,7 @@ use crate::types::TextTable;
 use patch_rollout::deploy::{INTERRUPTED, PROTECTED_PACKAGE_LOST, ROLLBACK_FAILED, TOO_MANY_FAILURES};
 
 
-pub const TEXT_COUNT: usize = 699;
+pub const TEXT_COUNT: usize = 714;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -683,6 +683,45 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("events_col_port", "Port"),
     ("events_col_process", "Process"),
     ("events_message", "Log text"),
+    ("events_search_heading", "Search the log text"),
+    ("events_search_submit", "Search the log"),
+    ("events_dataset_label", "Source (dataset)"),
+    (
+        "events_dataset_hint",
+        "The exact name shown in the Dataset column, for example journald.syslog for the log of a Linux machine.",
+    ),
+    ("events_text_label", "Text"),
+    (
+        "events_text_hint",
+        "Looked for in the log text only, exactly as typed, spaces included: a user or a program shown in another column is not found this way. \
+         The case of letters without an accent does not matter, but \u{e9}cole does not find \u{c9}cole. \
+         A text that looks like an attack, such as a file path or a piece of code, is kept for several days by the protection of the site, \
+         which may answer an empty page: search for another part of the line then.",
+    ),
+    (
+        "events_search_blank",
+        "Type a text or a source to search for. To see every event, use the first form of the event search.",
+    ),
+    (
+        "events_search_empty",
+        "Nothing matched in this window. The host and the source must be the exact names of the list, and the text is looked for in the log text \
+         only, exactly as typed. Try a shorter part of the line, or a longer window.",
+    ),
+    (
+        "events_older_empty",
+        "No older event matches: those found are on the pages before this one.",
+    ),
+    ("events_full", "At least 50 events: narrow the time or the text to see the others."),
+    (
+        "events_too_heavy",
+        "The search was stopped before its end, because there was too much to read: it is not known whether an event matches. \
+         Choose a shorter window first, then give the host or the source.",
+    ),
+    (
+        "events_busy",
+        "Nothing was searched: another search is running, try again in a few seconds. If this lasts, the event store does not answer.",
+    ),
+    ("events_again", "Try again"),
     ("error_read_limit", "The read passed its limit: narrow the window or the host."),
     ("nav_deployments", "Deployments"),
     ("title_deployments", "Software deployments"),
@@ -777,6 +816,12 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     (
         "rule_window",
         "a number of seconds since 1970, not before the start and at most 400 days after it.",
+    ),
+    ("rule_dataset", "at most {max} characters: letters, digits and . _ -, no - first."),
+    (
+        "rule_search",
+        "3 to {max} characters (one with an accent counts for 2 or more), none of them a control or invisible one, and no \u{fffd}: \
+         that mark stands for a character this page cannot show, so search for the text before or after it.",
     ),
 ];
 
@@ -1473,6 +1518,48 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("events_col_port", "Port"),
     ("events_col_process", "Processus"),
     ("events_message", "Texte du journal"),
+    ("events_search_heading", "Rechercher dans le texte du journal"),
+    ("events_search_submit", "Rechercher dans le journal"),
+    ("events_dataset_label", "Source (jeu de données)"),
+    (
+        "events_dataset_hint",
+        "Le nom exact de la colonne Jeu de données, par exemple journald.syslog pour le journal d'une machine Linux.",
+    ),
+    ("events_text_label", "Texte"),
+    (
+        "events_text_hint",
+        "Cherché dans le texte du journal seulement, exactement comme saisi, espaces compris : un utilisateur ou un programme affiché dans une \
+         autre colonne n'est pas trouvé ainsi. Les majuscules des lettres sans accent ne comptent pas, mais école ne trouve pas École. \
+         Un texte qui ressemble à une attaque, comme un chemin de fichier ou un morceau de code, est gardé plusieurs jours par la protection du site, \
+         qui peut répondre une page vide : cherchez alors une autre partie de la ligne.",
+    ),
+    (
+        "events_search_blank",
+        "Saisissez un texte ou une source à chercher. Pour voir tous les événements, utilisez le premier formulaire de la recherche d'événements.",
+    ),
+    (
+        "events_search_empty",
+        "Rien ne correspond dans cette fenêtre. L'hôte et la source doivent être les noms exacts de la liste, et le texte est cherché dans le \
+         texte du journal seulement, exactement comme saisi. Essayez une partie plus courte de la ligne, ou une fenêtre plus longue.",
+    ),
+    (
+        "events_older_empty",
+        "Aucun événement plus ancien ne correspond : ceux qui ont été trouvés sont sur les pages précédentes.",
+    ),
+    (
+        "events_full",
+        "Au moins 50 événements : réduisez la fenêtre ou précisez le texte pour voir les autres.",
+    ),
+    (
+        "events_too_heavy",
+        "La recherche a été arrêtée avant la fin, car il y avait trop à lire : on ne sait pas si un événement correspond. \
+         Choisissez d'abord une fenêtre plus courte, puis donnez l'hôte ou la source.",
+    ),
+    (
+        "events_busy",
+        "Rien n'a été cherché : une autre recherche est en cours, réessayez dans quelques secondes. Si cela dure, la base des événements ne répond pas.",
+    ),
+    ("events_again", "Réessayer"),
     ("error_read_limit", "La lecture a dépassé sa limite : réduisez la fenêtre ou l'hôte."),
     ("nav_deployments", "Déploiements"),
     ("title_deployments", "Déploiements de logiciels"),
@@ -1544,6 +1631,12 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("rule_time", "un nombre de secondes depuis 1970, en chiffres."),
     ("rule_mac", "une adresse matérielle comme 00:11:22:AA:BB:CC."),
     ("rule_window", "un nombre de secondes depuis 1970, pas avant le début et au plus 400 jours après."),
+    ("rule_dataset", "au plus {max} caractères : lettres, chiffres et . _ -, pas de - en premier."),
+    (
+        "rule_search",
+        "3 à {max} caractères (un caractère accentué compte pour 2 ou plus), aucun caractère de contrôle ou invisible, et pas de \u{fffd} : \
+         cette marque remplace un caractère que la page ne peut pas afficher, cherchez donc le texte d'avant ou d'après.",
+    ),
 ];
 
 

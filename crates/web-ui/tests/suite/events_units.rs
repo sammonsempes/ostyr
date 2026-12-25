@@ -1,11 +1,19 @@
 use crate::types::TestResult;
+use secrecy::SecretString;
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
+use tokio::time::Instant;
 use web_ui::api::{
-    check_events, events_number, events_path, events_window, scan_events, unreadable_failure, valid_events_cursor, valid_events_host,
-    DEFAULT_EVENTS_WINDOW, EVENTS_ITEMS, MAX_EVENTS_HOST_BYTES, MAX_EVENT_CATEGORIES,
+    check_events, events_number, events_path, events_search_body, events_window, scan_events, search_events, unreadable_failure, valid_events_cursor,
+    valid_events_dataset, valid_events_host, valid_events_text, DEFAULT_EVENTS_WINDOW, EVENTS_ITEMS, EVENTS_SEARCH_DEADLINE,
+    MAX_EVENTS_DATASET_BYTES, MAX_EVENTS_HOST_BYTES, MAX_EVENTS_TEXT_BYTES, MAX_EVENT_CATEGORIES,
 };
+use web_ui::client::build_client;
 use web_ui::error::ApiFailure;
-use web_ui::model::{EventsPageView, EventsQuery, Language};
+use web_ui::forms::{control_markup, Control, FormField, FIELD};
+use web_ui::model::{ApiSection, EventsPageView, EventsQuery, EventsSearch, Language};
 use web_ui::pages::events_time;
+use web_ui::types::Form;
 
 
 const TIME_DIGITS: usize = 13;
@@ -15,6 +23,9 @@ const CURSOR_BYTES: usize = 32;
 
 
 const PADDING: usize = 28;
+
+
+const ACCENT_BYTES: usize = 2;
 
 
 const UNPROCESSABLE: u16 = 422;
@@ -146,6 +157,78 @@ fn the_api_path_carries_a_window_or_a_cursor_and_the_host() -> TestResult {
 }
 
 
+/// The API's `MAX_SEARCH_BYTES`.
+const SEARCH_BYTES: usize = 1_024;
+
+
+#[test]
+fn the_grammar_of_a_source_is_the_api_grammar() -> TestResult {
+    for good in ["a", "linux.auth", "_x", ".x", "A-b"] {
+        assert!(valid_events_dataset(good), "{good}");
+    }
+    assert!(valid_events_dataset(&"a".repeat(MAX_EVENTS_DATASET_BYTES)));
+    for bad in ["", "-x", "a b", "a/b", "h\u{e9}", "a\n", "a*", "a'"] {
+        assert!(!valid_events_dataset(bad), "{bad}");
+    }
+    assert!(!valid_events_dataset(&"a".repeat(MAX_EVENTS_DATASET_BYTES + 1)));
+    Ok(())
+}
+
+
+#[test]
+fn a_searched_text_is_counted_in_bytes_and_is_what_the_page_shows() -> TestResult {
+    for good in ["abc", "\u{e9}a", "   ", "' OR 1=1 --", "{\"a\"}", "\u{4e2d}"] {
+        assert!(valid_events_text(good), "{good}");
+    }
+    assert!(valid_events_text(&"a".repeat(MAX_EVENTS_TEXT_BYTES)));
+    for bad in [
+        "",
+        "ab",
+        "\u{e9}",
+        "a\tb",
+        "abc\n",
+        "abc\u{0}",
+        "abc\u{7f}",
+        "ab\u{200b}c",
+        "ab\u{202e}c",
+        "ab\u{fffd}c",
+    ] {
+        assert!(!valid_events_text(bad), "{bad:?}");
+    }
+    assert!(!valid_events_text(&"a".repeat(MAX_EVENTS_TEXT_BYTES + 1)));
+    assert!(!valid_events_text(&"\u{e9}".repeat(MAX_EVENTS_TEXT_BYTES / ACCENT_BYTES + 1)));
+    Ok(())
+}
+
+
+#[test]
+fn a_search_is_one_object_that_fits_the_api_and_its_debug_hides_the_text() -> TestResult {
+    let first = EventsSearch {
+        query: EventsQuery {
+            window: "6h",
+            host: None,
+            cursor: None,
+        },
+        dataset: None,
+        text: Some(SecretString::from("MARK \"q\"")),
+    };
+    assert_eq!(events_search_body(&first), r#"{"text":"MARK \"q\"","window":"6h"}"#);
+    assert!(!format!("{first:?}").contains("MARK"));
+    let widest = EventsSearch {
+        query: EventsQuery {
+            window: "6h",
+            host: Some("h".repeat(MAX_EVENTS_HOST_BYTES)),
+            cursor: Some("1".repeat(CURSOR_BYTES)),
+        },
+        dataset: Some("d".repeat(MAX_EVENTS_DATASET_BYTES)),
+        text: Some(SecretString::from("\"".repeat(MAX_EVENTS_TEXT_BYTES))),
+    };
+    let body = events_search_body(&widest);
+    assert!(body.len() <= SEARCH_BYTES && !body.contains("window"), "{body}");
+    Ok(())
+}
+
+
 #[test]
 fn the_pre_scan_counts_items_and_categories_before_any_typed_value() -> TestResult {
     let page = |items: usize, categories: usize| {
@@ -206,5 +289,59 @@ fn a_time_is_utc_with_milliseconds_and_out_of_range_is_unknown() -> TestResult {
     assert_eq!(events_time(Language::English, -1), "1969-12-31T23:59:59.999Z");
     assert_eq!(events_time(Language::English, i64::MAX), "unknown");
     assert_eq!(events_time(Language::French, i64::MIN), events_time(Language::French, i64::MAX));
+    Ok(())
+}
+
+
+const SHORT_SECONDS: u64 = 1;
+
+
+const LONG_SECONDS: u64 = 60;
+
+
+/// The API says after its own limit why it stopped a search: the page waits longer than that, whatever its own setting.
+#[tokio::test(start_paused = true)]
+async fn a_search_waits_past_the_limits_of_the_api() -> TestResult {
+    for (setting, waited) in [(SHORT_SECONDS, EVENTS_SEARCH_DEADLINE), (LONG_SECONDS, Duration::from_secs(LONG_SECONDS))] {
+        let client = build_client(&ApiSection {
+            base_url: "http://127.0.0.1:1/".to_owned(),
+            ca: None,
+            timeout_seconds: setting,
+            max_connections: 1,
+        })?;
+        let search = EventsSearch {
+            query: EventsQuery {
+                window: "15m",
+                host: None,
+                cursor: None,
+            },
+            dataset: None,
+            text: Some(SecretString::from("sshd")),
+        };
+        let held = client.permits.clone().acquire_owned().await?;
+        let started = Instant::now();
+        let outcome = search_events(&client, IpAddr::V4(Ipv4Addr::LOCALHOST), &SecretString::from("token"), &search).await;
+        assert!(matches!(outcome, Err(ApiFailure::Throttled)));
+        assert_eq!(started.elapsed(), waited);
+        drop(held);
+    }
+    Ok(())
+}
+
+
+/// A private line that must be filled says so to the browser, as every other line does.
+#[test]
+fn a_private_line_can_be_required() -> TestResult {
+    let line = |required: bool| {
+        let private = FormField {
+            name: "text",
+            control: Control::Private,
+            required,
+            ..FIELD
+        };
+        control_markup(Language::English, &private, &Form::new()).into_string()
+    };
+    assert!(line(true).contains(" required "));
+    assert!(!line(false).contains("required"));
     Ok(())
 }

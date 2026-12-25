@@ -8,6 +8,8 @@ mod dhcp_flows;
 mod event_text_flows;
 #[path = "../support/events_flows.rs"]
 mod events_flows;
+#[path = "../support/events_search_flows.rs"]
+mod events_search_flows;
 #[path = "../support/forwarding_flows.rs"]
 mod forwarding_flows;
 #[path = "../support/group_flows.rs"]
