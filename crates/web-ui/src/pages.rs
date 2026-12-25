@@ -29,7 +29,7 @@ use crate::strings::{
     triage_key, MISSING_TEXT,
 };
 use crate::types::Form;
-use crate::way_out::{HOME_PATH, LOGIN_PATH};
+use crate::way_out::{ALERT_FIELD, HOME_PATH, LOGIN_PATH};
 use ecs_normalise::suricata::{is_unsafe, REPLACEMENT};
 use maud::{html, Markup, DOCTYPE};
 use serde_json::{Map, Value};
@@ -257,8 +257,16 @@ pub fn layout_with(language: Language, title_key: &str, menu: Option<Menu<'_>>, 
 }
 
 
-/// The password form; `note` is one of our own texts, the same for every refusal of the server.
-pub fn login_page(language: Language, csrf: &str, note: Option<&'static str>) -> Markup {
+/// For a person whose session cookie the browser held back on a link of another site: a touch on our own page sends it.
+pub fn open_alert(language: Language, alert: Option<&str>) -> Markup {
+    html! {
+        @if let Some(id) = alert { (go(&format!("/alerts/{id}"), text(language, "login_open_alert"))) }
+    }
+}
+
+
+/// The password form; `note` is one of our own texts, the same for every refusal of the server, and `alert` an id that passed its grammar.
+pub fn login_page(language: Language, csrf: &str, note: Option<&'static str>, alert: Option<&str>) -> Markup {
     layout_with(
         language,
         "title_login",
@@ -267,8 +275,10 @@ pub fn login_page(language: Language, csrf: &str, note: Option<&'static str>) ->
         html! {
             h1 { (text(language, "title_login")) }
             @if let Some(key) = note { div class="notice" { (text(language, key)) } }
+            (open_alert(language, alert))
             form method="post" action="/login" {
                 input type="hidden" name="csrf" value=(csrf);
+                @if let Some(id) = alert { input type="hidden" name=(ALERT_FIELD) value=(id); }
                 label { (text(language, "login_username")) input type="text" name="username" autocomplete="username" required maxlength="256"; }
                 label { (text(language, "login_password")) input type="password" name="password" autocomplete="current-password" required maxlength="1024"; }
                 label { (text(language, "login_totp")) input type="text" name="totp_code" autocomplete="one-time-code" maxlength="16"; }
@@ -295,7 +305,7 @@ pub const PASSKEY_OUTCOMES: [(&str, &str); 8] = [
 ];
 
 
-pub fn passkey_login_page(language: Language, csrf: &str, note: Option<&'static str>) -> Markup {
+pub fn passkey_login_page(language: Language, csrf: &str, note: Option<&'static str>, alert: Option<&str>) -> Markup {
     layout_with(
         language,
         "title_login",
@@ -308,7 +318,8 @@ pub fn passkey_login_page(language: Language, csrf: &str, note: Option<&'static 
                 div class="notice" data-causes=(causes) hidden { (text(language, key)) }
             }
             div class="notice" id="passkey-error" hidden { (text(language, "passkey_failed")) }
-            form id="passkey-form" method="post" action="/login" data-csrf=(csrf) {
+            (open_alert(language, alert))
+            form id="passkey-form" method="post" action="/login" data-csrf=(csrf) data-alert=[alert] {
                 label { (text(language, "login_username")) input type="text" name="username" autocomplete="username webauthn" required maxlength="256"; }
                 button type="submit" { (text(language, "login_passkey_submit")) }
             }

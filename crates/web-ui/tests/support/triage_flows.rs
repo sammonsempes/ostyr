@@ -330,7 +330,7 @@ async fn a_401_on_the_write_ends_the_session() -> TestResult {
     assert_eq!(location_of(&ended).as_deref(), Some("/login"));
     set_mode(&rig, Mode::Normal)?;
     let gone = fire(&rig, get_with(&alert_path(), &session)).await?;
-    assert_eq!(location_of(&gone).as_deref(), Some("/login"));
+    assert_eq!(location_of(&gone), Some(format!("/login?alert={}", id_of('a'))));
     Ok(())
 }
 
@@ -349,7 +349,7 @@ async fn a_401_on_the_reread_after_a_stored_triage_ends_the_session() -> TestRes
     assert_eq!(location_of(&ended).as_deref(), Some("/login?done=stored"));
     assert_eq!(writes_of(&rig)?.len(), 1);
     let gone = fire(&rig, get_with(&alert_path(), &session)).await?;
-    assert_eq!(location_of(&gone).as_deref(), Some("/login"));
+    assert_eq!(location_of(&gone), Some(format!("/login?alert={}", id_of('a'))));
     Ok(())
 }
 

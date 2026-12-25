@@ -39,11 +39,11 @@ use crate::step_up::{step_up_begin_submit, step_up_complete_submit};
 use crate::strings::{checked_action, checked_triage_status};
 use crate::types::{Form, Refused, SharedWeb};
 use crate::way_out::{
-    done_text, draw_refusals, object_address, redirect_done, show_parent, ObjectPage, Refusal, DONE_ADDED, DONE_COMMENTED, DONE_HELD, DONE_LINKED,
-    DONE_SAVED, DONE_SENT,
+    alert_asked, done_text, draw_refusals, keep_alert, known_alert, location_value, object_address, redirect_done, show_parent, ObjectPage, Refusal,
+    ALERT_FIELD, DONE_ADDED, DONE_COMMENTED, DONE_HELD, DONE_LINKED, DONE_SAVED, DONE_SENT,
 };
 use axum::body::{to_bytes, Body};
-use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, RawQuery, Request, State};
 use axum::http::header::{
     HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, REFERRER_POLICY, SET_COOKIE,
     STRICT_TRANSPORT_SECURITY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
@@ -215,7 +215,7 @@ pub fn html_response(status: StatusCode, markup: &Markup, cookies: &[String]) ->
 }
 
 
-/// A fixed target only: nothing from the request ever reaches `Location`.
+/// A fixed target: the only value of a request that reaches `Location` is an identifier that passed its grammar (`way_out.rs`, `signed_in`).
 pub fn redirect(location: &'static str, cookies: &[String]) -> Response {
     let mut response = (StatusCode::SEE_OTHER, [(LOCATION, HeaderValue::from_static(location))]).into_response();
     cookies.iter().for_each(|cookie| {
@@ -479,15 +479,15 @@ pub async fn switch_language(State(state): State<SharedWeb>, Path(code): Path<St
 
 
 /// The sign-in page of the current mode with a new token: the pages opened before it can no longer be sent.
-pub fn fresh_login(state: &WebState, language: Language, status: StatusCode, note: Option<&'static str>) -> Response {
+pub fn fresh_login(state: &WebState, language: Language, status: StatusCode, note: Option<&'static str>, alert: Option<&str>) -> Response {
     let passkey = state.passkey.load(Ordering::SeqCst);
     match new_secret(state.random) {
         Ok(csrf) => html_response(
             status,
             &if passkey {
-                passkey_login_page(language, &csrf, note)
+                passkey_login_page(language, &csrf, note, alert)
             } else {
-                login_page(language, &csrf, note)
+                login_page(language, &csrf, note, alert)
             },
             &[set_cookie(LOGIN_COOKIE, &csrf, LOGIN_COOKIE_SECONDS)],
         ),
@@ -496,8 +496,9 @@ pub fn fresh_login(state: &WebState, language: Language, status: StatusCode, not
 }
 
 
-pub async fn login_form(State(state): State<SharedWeb>, headers: HeaderMap, Query(query): Query<Form>) -> Response {
-    fresh_login(&state, language_of(&headers), StatusCode::OK, done_text(&query))
+pub async fn login_form(State(state): State<SharedWeb>, headers: HeaderMap, Query(query): Query<Form>, RawQuery(raw): RawQuery) -> Response {
+    let alert = raw.as_deref().and_then(alert_asked);
+    fresh_login(&state, language_of(&headers), StatusCode::OK, done_text(&query), alert.as_deref())
 }
 
 
@@ -583,8 +584,25 @@ pub async fn submit_login(state: &WebState, source: IpAddr, headers: &HeaderMap,
     if login_csrf_valid(headers, &form) {
         check_login(state, source, headers, &form).await
     } else {
-        Err(Box::new(fresh_login(state, language, StatusCode::FORBIDDEN, Some("login_expired"))))
+        let alert = known_alert(field(&form, ALERT_FIELD));
+        Err(Box::new(fresh_login(
+            state,
+            language,
+            StatusCode::FORBIDDEN,
+            Some("login_expired"),
+            alert,
+        )))
     }
+}
+
+
+/// The alert asked before the sign-in, else the list.
+pub fn signed_in(alert: Option<&str>, cookies: &[String]) -> Response {
+    let mut response = redirect("/alerts", cookies);
+    if let Some(id) = alert {
+        response.headers_mut().insert(LOCATION, location_value(&format!("/alerts/{id}")));
+    }
+    response
 }
 
 
@@ -592,6 +610,7 @@ pub async fn submit_login(state: &WebState, source: IpAddr, headers: &HeaderMap,
 pub async fn check_login(state: &WebState, source: IpAddr, headers: &HeaderMap, form: &Form) -> Result<Response, Refused> {
     let language = language_of(headers);
     let (username, password, totp) = (field(form, "username"), field(form, "password"), field(form, "totp_code"));
+    let alert = known_alert(field(form, ALERT_FIELD));
     let client = state.api.load_full();
     let outcome = if credentials_shaped(username, password, totp) {
         login(&client, source, username, password, Some(totp).filter(|code| !code.is_empty())).await
@@ -601,8 +620,8 @@ pub async fn check_login(state: &WebState, source: IpAddr, headers: &HeaderMap, 
     match outcome {
         Ok(token) => {
             let opened = open_session(state, &client, source, headers, username, token).await?;
-            Ok(redirect(
-                "/alerts",
+            Ok(signed_in(
+                alert,
                 &[
                     set_cookie(SESSION_COOKIE, &opened.id, state.limits.session_seconds),
                     clear_cookie(LOGIN_COOKIE),
@@ -611,7 +630,7 @@ pub async fn check_login(state: &WebState, source: IpAddr, headers: &HeaderMap, 
         }
         Err(ApiFailure::Unauthorized | ApiFailure::Forbidden | ApiFailure::BadRequest) => Ok(html_response(
             StatusCode::UNAUTHORIZED,
-            &login_page(language, field(form, "csrf"), Some("login_failed")),
+            &login_page(language, field(form, "csrf"), Some("login_failed"), alert),
             &[],
         )),
         Err(failure) => Err(Box::new(api_refusal(language, &failure))),
@@ -696,12 +715,12 @@ pub async fn show_alerts(
 
 pub async fn show_alert_page(state: &WebState, source: IpAddr, headers: &HeaderMap, id: &str, query: &Form) -> Result<Response, Refused> {
     let language = language_of(headers);
-    let principal = current_principal(state, headers)?;
+    let principal = current_principal(state, headers).map_err(|refused| keep_alert(refused, id, query))?;
     require(valid_id(id), language, StatusCode::NOT_FOUND, "error_not_found")?;
     let client = state.api.load_full();
     let alert = get_alert(&client, source, &principal.token, id)
         .await
-        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
+        .map_err(|failure| keep_alert(Box::new(api_failure(state, &principal, language, &failure)), id, query))?;
     let page = alert_page(language, menu_of(&principal), &alert, done_text(query));
     Ok(html_response(StatusCode::OK, &page, &[]))
 }

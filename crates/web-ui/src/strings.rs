@@ -3,7 +3,7 @@ use crate::types::TextTable;
 use patch_rollout::deploy::{INTERRUPTED, PROTECTED_PACKAGE_LOST, ROLLBACK_FAILED, TOO_MANY_FAILURES};
 
 
-pub const TEXT_COUNT: usize = 698;
+pub const TEXT_COUNT: usize = 699;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -19,6 +19,7 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("login_password", "Password"),
     ("login_totp", "Second factor code (if enrolled)"),
     ("login_submit", "Sign in"),
+    ("login_open_alert", "Already signed in? Open the alert"),
     ("login_failed", "Sign-in failed. Check the credentials and the second factor."),
     ("login_passkey_submit", "Sign in with a passkey"),
     ("title_step_up", "Confirm with your passkey"),
@@ -790,6 +791,7 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("login_password", "Mot de passe"),
     ("login_totp", "Code du second facteur (si activé)"),
     ("login_submit", "Se connecter"),
+    ("login_open_alert", "Déjà connecté ? Ouvrir l'alerte"),
     ("login_failed", "Connexion refusée. Vérifiez les identifiants et le second facteur."),
     ("login_passkey_submit", "Se connecter avec une clé d'accès"),
     ("title_step_up", "Confirmer avec votre clé d'accès"),

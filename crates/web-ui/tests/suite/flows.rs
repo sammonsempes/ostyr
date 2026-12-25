@@ -1,3 +1,5 @@
+#[path = "../support/alert_link_flows.rs"]
+mod alert_link_flows;
 #[path = "../support/desktop_flows.rs"]
 mod desktop_flows;
 #[path = "../support/dhcp_flows.rs"]

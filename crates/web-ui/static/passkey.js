@@ -78,11 +78,16 @@
     });
   }
 
+  function target() {
+    var digits = form.dataset.alert;
+    return /^[0-9a-f]{64}$/.test(digits) ? "/alerts/" + digits : "/alerts";
+  }
+
   form.addEventListener("submit", function (event) {
     event.preventDefault();
     hideAll();
     signIn(form.elements.username.value).then(function () {
-      window.location.assign("/alerts");
+      window.location.assign(target());
     }, function (error) {
       show(error.name);
     });
