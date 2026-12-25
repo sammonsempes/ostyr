@@ -1857,6 +1857,7 @@ readonly PLANTED_FILE="${STATIC_TEST_PLANTED_FILE:-/dev/null}"
 readonly DOCKER_HUP_RE='(docker|compose)[^|;&]*[[:space:]"]kill[[:space:]][^|;&]*(-s|--signal)[ =]*["'"'"']?(sig)?(hup|1)([^0-9a-z]|$)'
 readonly DOCKER_HUP_FILES="crates/detection/tests/heartbeat-live.sh deploy/compose/tests/fetch-feeds-static-mutants.sh deploy/compose/tests/mutation-test.sh deploy/compose/tests/reload-proof.sh deploy/compose/tests/reload-test.sh"
 readonly BACKUP_SCRIPT="${STATIC_TEST_BACKUP_SCRIPT:-$COMPOSE_DIR/backup.sh}"
+readonly RESTORE_SCRIPT="${STATIC_TEST_RESTORE_SCRIPT:-$COMPOSE_DIR/restore.sh}"
 readonly WATCH_SERVICE_FILE="${STATIC_TEST_WATCH_SERVICE_FILE:-$TESTS_DIR/expected/ostyr-stack-watch.service}"
 readonly WATCH_TIMER_FILE="${STATIC_TEST_WATCH_TIMER_FILE:-$TESTS_DIR/expected/ostyr-stack-watch.timer}"
 readonly ONE_SHOT_SERVICES="chschema crowdsecinit natsinit zitadeladmin zitadelinit zitadelschema zitadelsetup"
@@ -1900,6 +1901,17 @@ backup_script_is_pinned() {
         PRUNE_SECONDS=300 KEEP_LEAST=2 KEEP_MOST=60 REMOVED_AT_ONCE=2 REGISTER_LINES=1000 REGISTER_BYTES=200000; do
         grep -qxF "readonly $limit" "$BACKUP_SCRIPT" || return 1
     done
+}
+
+restore_script_is_pinned() {
+    local line
+    [[ -x "$COMPOSE_DIR/restore.sh" && "$(head -n 1 "$RESTORE_SCRIPT")" == '#!/bin/bash -p' ]] || return 1
+    for line in "readonly KEY_RE='^AGE-SECRET-KEY-1[02-9AC-HJ-NP-Z]{58}\$'" 'readonly PASTE_LINES=50' 'readonly PASTE_LINE_BYTES=4096' 'readonly PASTE_SILENCE_SECONDS=0.3' 'readonly MANIFEST_BYTES=65536' \
+        'readonly TAR_SPARE_BYTES=4096' 'readonly TAR_MEMORY_KIB=524288' 'readonly LISTED_LINE_BYTES=4096' 'readonly MEMBER_COMMAND='\''printf "%s %s " "$TAR_FILENAME" "$TAR_SIZE"; exec sha256sum'\''' 'ulimit -c 0' 'exec </dev/null'; do
+        grep -qxF -- "$line" "$RESTORE_SCRIPT" || return 1
+    done
+    [[ "$(grep -c -e '--to-command' "$RESTORE_SCRIPT")" -eq 1 && "$(grep -c -F -e '--to-command="$MEMBER_COMMAND"' "$RESTORE_SCRIPT")" -eq 1 && "$(grep -cE '(^| )read .*[^a-z]key( |$)' "$RESTORE_SCRIPT")" -eq 1 ]] \
+        && grep -qF 'read -r key <&"$terminal"' "$RESTORE_SCRIPT" && ! grep -qE '<<|export key|docker (run|exec|ps|compose)|mktemp|/tmp' "$RESTORE_SCRIPT"
 }
 
 # Every volume of compose.yaml is in exactly one of the two lists of backup.sh: a new one is saved, or left out with a reason, never forgotten.
@@ -4368,6 +4380,7 @@ expect "stack-watch.sh judges directories and files with the same text as instal
 expect "backup.sh is executable, starts with bash -p, and keeps its paths, its limits and its settings" backup_script_is_pinned
 expect "every volume of compose.yaml is saved by backup.sh or left out by name" backup_knows_every_volume
 expect "backup.sh judges directories, files and the clone with the same text as stack-watch.sh" backup_judges_files_like_the_watch
+expect "restore.sh is executable, starts with bash -p, keeps its limits, gives tar one constant command and takes the key at the terminal only" restore_script_is_pinned
 expect "build.sh builds the stack watch for the host and never into an image" build_makes_the_watch
 expect "the compose project is named ostyr, the name the stack watch asks Docker for" test "$(grep -n '^name:' "$COMPOSE_FILE")" = "1:name: ostyr"
 expect "no service gets the Docker socket" absent grep -niE 'docker\.sock|/run/docker|/var/run' "$COMPOSE_FILE"
@@ -4380,7 +4393,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/intel-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/stack-watch.sh" "$TESTS_DIR/stack-watch-test.sh" "$COMPOSE_DIR/reload.sh" "$TESTS_DIR/reload-test.sh" "$TESTS_DIR/reload-proof.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh" "$COMPOSE_DIR/backup.sh" "$TESTS_DIR/backup-test.sh" "$TESTS_DIR/backup-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/intel-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/stack-watch.sh" "$TESTS_DIR/stack-watch-test.sh" "$COMPOSE_DIR/reload.sh" "$TESTS_DIR/reload-test.sh" "$TESTS_DIR/reload-proof.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh" "$COMPOSE_DIR/backup.sh" "$TESTS_DIR/backup-test.sh" "$TESTS_DIR/backup-proof.sh" "$COMPOSE_DIR/restore.sh" "$TESTS_DIR/restore-test.sh" "$TESTS_DIR/at-terminal.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -4558,6 +4571,11 @@ else
         expect "backup.sh passes its behaviour checks (order, failures, pause, signals, space, refusals)" "$TESTS_DIR/backup-test.sh"
     else
         printf 'skipped backup.sh behaviour checks: tests/backup-test.sh runs as root in a lab VM with age only\n'
+    fi
+    if [[ "$(id -u)" -eq 0 ]] && command -v age >/dev/null && python3 -c 'import pexpect' 2>/dev/null && systemd-detect-virt --quiet --vm; then
+        expect "restore.sh --check passes its behaviour checks (key, paste, signals, damage, hostile archives, nothing written)" "$TESTS_DIR/restore-test.sh"
+    else
+        printf 'skipped restore.sh behaviour checks: tests/restore-test.sh runs as root in a lab VM with age and python3-pexpect only\n'
     fi
 fi
 expect "install-proof.sh reads the administrator back before and after the enrolment, in that order, and exits non-zero unless it is active with no method, then exactly one passkey" proof_reads_the_administrator_back
