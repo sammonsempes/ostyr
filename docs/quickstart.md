@@ -219,6 +219,18 @@ sudo rm -rf /root/ostyr-bundle
 
 `install.sh` lists each file it wrote (`/etc/ostyr/agent.yaml`, `/usr/local/bin/ostyr-agent-linux`, `ostyr-agent-linux.service`, ...).
 
+Its last lines name the decoy files it planted under `/root`:
+
+```
+These files are traps: opening one sends an alert. Leave them out of your backups, or each backup sends one:
+  /root/.aws/credentials
+  /root/.ssh/id_ed25519_backup
+  /root/passwords.kdbx
+How, for tar, rsync, restic and borg: deploy/agent-linux/README.md, "Decoy files".
+```
+
+If this endpoint has a backup of `/root`, add the options now, or the next backup sends up to three high alerts. The lines to copy are in the clone, `deploy/agent-linux/README.md`, section "Decoy files".
+
 ## 4. Raise an alert
 
 The detection rule `whoami-run-seen` (`deploy/compose/config/detection-rules.yaml` in the clone, level high) fires when a process named `whoami` runs on an enrolled endpoint. On the endpoint (any directory):
@@ -295,7 +307,7 @@ sudo systemctl start docker
    sudo test ! -L /root/passwords.kdbx && echo '28e934be151b2c646d55f389f3c794ed4f3b528a61485f3c8298ee216c726498  /root/passwords.kdbx' | sudo sha256sum --check --status && sudo rm /root/passwords.kdbx
    ```
 
-   The agent's own list of its decoys is `exec_probe.decoys` in `/etc/ostyr/linux.yaml` (readable until step 4); a path you added there yourself is your file. The installer creates `/root/.aws` and `/root/.ssh` (mode 0700) when they are absent and records neither, so both stay, `/root/.aws` empty when the decoy was all it held: remove it with `sudo rmdir /root/.aws` only if it is not yours.
+   The agent's own list of its decoys is `exec_probe.decoys` in `/etc/ostyr/linux.yaml` (readable until step 4); a path you added there yourself is your file. The installer creates `/root/.aws` and `/root/.ssh` (mode 0700) when they are absent and records neither, so both stay, `/root/.aws` empty when the decoy was all it held: remove it with `sudo rmdir /root/.aws` only if it is not yours. Then take the options that left these files out of your backups away again: a real file you put at one of these paths later would not be saved.
 
 4. Remove the files. `/var/lib/ostyr-agent` also holds the quarantined files: restore what you want back before. The last line removes what you copied for the install:
 

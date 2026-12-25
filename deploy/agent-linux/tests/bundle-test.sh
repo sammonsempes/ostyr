@@ -2048,6 +2048,127 @@ decoy_paths_are_consts() {
         grep -Fxq 'readonly APT_PROGRAM=/usr/bin/apt' "$FILE_INSTALL" && ! grep -Fq 'apt-get' "$FILE_INSTALL"
 }
 
+# R01AZ6: the last lines of a run name the traps that are in place, so that the owner leaves them out of his backups.
+readonly TRAP_WORDS='These files are traps'
+
+trap_text() {
+    echo "$TRAP_WORDS: opening one sends an alert. Leave them out of your backups, or each backup sends one:"
+    printf '  %s\n' "$@"
+    echo 'How, for tar, rsync, restic and borg: deploy/agent-linux/README.md, "Decoy files".'
+}
+
+ends_with_traps() {
+    [ "$(tail -n "$(($# + 2))" "$HARNESS/last.out")" = "$(trap_text "$@")" ] && [ "$(grep -c "$TRAP_WORDS" "$HARNESS/last.out")" -eq 1 ]
+}
+
+no_trap_text() { ! grep -Eq "$TRAP_WORDS|^  /root/|Decoy files" "$HARNESS/last.out"; }
+
+traps_named_when_planted() {
+    root_with_home
+    install_into_root && ends_with_traps "$DECOY_AWS" "$DECOY_SSH" "$DECOY_KDBX" && ! grep -rqF "$TRAP_WORDS" "$ROOT"
+}
+
+traps_named_again_by_a_rerun() {
+    traps_named_when_planted && install_into_root && ends_with_traps "$DECOY_AWS" "$DECOY_SSH" "$DECOY_KDBX"
+}
+
+traps_leave_out_a_real_file() {
+    local path
+    for path in "$DECOY_AWS" "$DECOY_SSH" "$DECOY_KDBX"; do
+        root_with_home
+        install -D -m 0600 /dev/null "$ROOT$path"
+        echo mine >"$ROOT$path"
+        chmod 0700 "$(dirname "$ROOT$path")"
+        install_into_root || return 1
+        case "$path" in
+        "$DECOY_AWS") ends_with_traps "$DECOY_SSH" "$DECOY_KDBX" || return 1 ;;
+        "$DECOY_SSH") ends_with_traps "$DECOY_AWS" "$DECOY_KDBX" || return 1 ;;
+        *) ends_with_traps "$DECOY_AWS" "$DECOY_SSH" || return 1 ;;
+        esac
+    done
+}
+
+traps_none_in_place() {
+    fresh_root
+    install_into_root && no_trap_text && root_with_home && chmod 0770 "$ROOT/root" && install_into_root && no_trap_text
+}
+
+traps_only_with_a_bundle() {
+    root_with_home
+    install_into_root && run_install >"$HARNESS/last.out" 2>&1 && no_trap_text && [ -f "$ROOT$DECOY_AWS" ]
+}
+
+traps_switched_off_by_the_owner() {
+    root_with_linux_yaml 'exec_probe:\n  enabled: true\n  decoys: []\njournal:\n  enabled: false\n'
+    install_into_root && no_trap_text && grep -Fxq '  decoys: []' "$ROOT/etc/ostyr/linux.yaml" && [ "$(grep -c 'decoys' "$ROOT/etc/ostyr/linux.yaml")" -eq 1 ] && [ -f "$ROOT$DECOY_AWS" ]
+}
+
+traps_follow_the_owners_list() {
+    root_with_linux_yaml 'exec_probe:\n  enabled: true\n  decoys:\n    - /opt/mine\n    - "/root/passwords.kdbx"\n    - /root/.aws/credentials\n'
+    mkdir -m 0700 "$ROOT/root/.aws"
+    echo mine >"$ROOT$DECOY_AWS"
+    install_into_root && ends_with_traps "$DECOY_KDBX" && [ -f "$ROOT$DECOY_SSH" ]
+}
+
+# A date of last reading older than the file is moved by any reading, on every mount but noatime: the cat at the end proves that this one tells.
+traps_are_not_opened() {
+    local path before
+    root_with_home
+    install_into_root || return 1
+    for path in "$DECOY_AWS" "$DECOY_SSH" "$DECOY_KDBX"; do touch -a -d 2001-01-01 "$ROOT$path"; done
+    before="$(stat -c '%n %X' "$ROOT$DECOY_AWS" "$ROOT$DECOY_SSH" "$ROOT$DECOY_KDBX")"
+    install_into_root && ends_with_traps "$DECOY_AWS" "$DECOY_SSH" "$DECOY_KDBX" &&
+        [ "$(stat -c '%n %X' "$ROOT$DECOY_AWS" "$ROOT$DECOY_SSH" "$ROOT$DECOY_KDBX")" = "$before" ] || return 1
+    for path in "$DECOY_AWS" "$DECOY_SSH" "$DECOY_KDBX"; do
+        cat "$ROOT$path" >/dev/null
+        [ "$(stat -c %X "$ROOT$path")" -gt 1000000000 ] || return 1
+    done
+}
+
+readonly README_FILE="${README_FILE:-$AGENT_DIR/README.md}"
+readonly QUICKSTART_FILE="${QUICKSTART_FILE:-$REPO_DIR/docs/quickstart.md}"
+
+decoy_section() { sed -n '/^## Decoy files/,/^## Docker/p' "$README_FILE"; }
+
+# Each backup line of the README, as "<program> <option>": every decoy, by its whole path as that program sees it, and never a name alone.
+expected_backup_options() {
+    local prefix path
+    for prefix in 'tar --exclude=/root/' 'tar --exclude=root/' 'tar --exclude=./' 'rsync --exclude=/root/' 'rsync --exclude=/' 'restic --exclude=/root/' 'borg --exclude=pf:/root/' 'borg --exclude=pf:'; do
+        for path in "$DECOY_AWS" "$DECOY_SSH" "$DECOY_KDBX"; do printf '%s%s\n' "$prefix" "${path#/root/}"; done
+    done
+}
+
+readme_backup_options_hold() {
+    local program line options='' lines=()
+    mapfile -t lines < <(decoy_section | sed -n 's/^    //p')
+    for line in "${lines[@]}"; do
+        program="$(grep -oE '\b(tar|rsync|restic|borg) ' <<<"$line" | head -n 1)"
+        options+="$(grep -oE -- '--exclude[= ][^ ]+' <<<"$line" | sed "s/^/$program/")"$'\n'
+        [ "$program" != 'tar ' ] || [[ $line == 'tar --anchored --exclude='* ]] || return 1
+    done
+    [ "${#lines[@]}" -eq 8 ] && diff <(printf '%s' "$options") <(expected_backup_options) >"$HARNESS/last.out"
+}
+
+# The three commands of the quickstart, run as written in the scratch root (sudo and /root replaced): ours goes, a file with one byte changed stays.
+quickstart_removal() {
+    grep -E '^ +sudo test ! -L /root/' "$QUICKSTART_FILE" | sed "s|sudo ||g; s|/root/|$ROOT/root/|g" >"$HARNESS/removal.sh"
+    [ "$(wc -l <"$HARNESS/removal.sh")" -eq 3 ] || return 1
+    bash "$HARNESS/removal.sh" >"$HARNESS/last.out" 2>&1 || true
+}
+
+quickstart_removes_what_was_planted() {
+    root_with_home
+    install_into_root && quickstart_removal && [ ! -e "$ROOT$DECOY_AWS" ] && [ ! -e "$ROOT$DECOY_SSH" ] && [ ! -e "$ROOT$DECOY_KDBX" ]
+}
+
+quickstart_keeps_a_changed_file() {
+    local path
+    root_with_home
+    install_into_root || return 1
+    for path in "$DECOY_AWS" "$DECOY_SSH" "$DECOY_KDBX"; do printf X | dd of="$ROOT$path" bs=1 seek=20 conv=notrunc status=none; done
+    quickstart_removal && [ -f "$ROOT$DECOY_AWS" ] && [ -f "$ROOT$DECOY_SSH" ] && [ -f "$ROOT$DECOY_KDBX" ]
+}
+
 readonly COMMAND_TOOL="${COMMAND_TOOL:-$REPO_DIR/target/debug/examples/command_tool}"
 readonly RELEASE_DIR="$HARNESS/release"
 readonly RELEASE_BUILD_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -2437,6 +2558,55 @@ mutant_is_caught() {
     fi
 }
 
+# R01AZ6: a mutant of a text the owner copies (README, quickstart) stands in for that file.
+text_mutant_is_caught() {
+    local name="$1" check="$2" variable="$3" source="$4" expression="$5"
+    local mutated="$HARNESS/text-$name.md" output="$HARNESS/text-$name.out"
+    [[ $name =~ ${MUTANTS:-.} ]] || return 0
+    sed -E "$expression" "$source" >"$mutated"
+    if cmp -s "$mutated" "$source"; then
+        printf 'FAIL mutant %s changes nothing\n' "$name"
+        failures=$((failures + 1))
+    elif env "$variable=$mutated" ONLY="$check" "${BASH_SOURCE[0]}" >"$output" 2>&1 || ! grep -Fq "FAIL $check" "$output"; then
+        printf 'FAIL mutant %s survives: %s\n' "$name" "$check"
+        failures=$((failures + 1))
+    else
+        printf 'ok   mutant %s is caught by: %s\n' "$name" "$check"
+    fi
+}
+
+run_trap_mutants() {
+    local planted='decoys: the run ends with the traps in place, on the terminal only' real='decoys: a real file at a decoy path is not named as a trap' none='decoys: no trap in place, no text'
+    local again='decoys: a rerun names the traps again' owner="decoys: with the owner's list, only our files that are on it are named" off="decoys: the owner's empty list stays, no trap is named"
+    local options='decoys: the README leaves out each decoy by its whole path, for each program' removed='decoys: the commands of the quickstart remove what was planted' unread='decoys: a rerun reads no decoy'
+    local kept='decoys: the commands of the quickstart keep a changed file' own='\[ "\$DECOY_STATE" = own \]' line='^    name_decoys$' path name
+    mutant_is_caught trap_not_named "$planted" "/$line/d"
+    mutant_is_caught trap_named_before_the_planting "$planted" "/$line/d; s/^    plant_decoys\$/    name_decoys\\n&/"
+    mutant_is_caught trap_named_before_the_settings "$planted" "/$line/d; s/^    plant_decoys\$/&\\n    name_decoys/"
+    mutant_is_caught trap_not_at_the_end "$planted" "/$line/d; s/^    stat -c .*CONFIG_DIR\" .*\$/    name_decoys\\n&/"
+    mutant_is_caught trap_only_when_planted "$again" "s/$line/    if [ \"\${#DECOY_TO_PLANT[@]}\" -gt 0 ]; then name_decoys; fi/"
+    mutant_is_caught trap_without_a_bundle 'decoys: the stage alone names no trap' "/$line/d; \$a name_decoys"
+    mutant_is_caught trap_state_always_true_owner "$owner" "s/$own && grep/true \\&\\& grep/"
+    mutant_is_caught trap_all_three_listed "$real" "s/if $own && .*; then in_place/if true; then in_place/"
+    mutant_is_caught trap_list_not_read "$off" "s/($own) && grep .* \"\\\$DEST\\\$CONFIG_DIR\/linux.yaml\"; then/\\1; then/"
+    mutant_is_caught trap_list_not_read_owner "$owner" "s/($own) && grep .* \"\\\$DEST\\\$CONFIG_DIR\/linux.yaml\"; then/\\1; then/"
+    mutant_is_caught trap_quoted_path_missed "$owner" 's/&& grep -Fq -- "\$path"/\&\& grep -Fxq -- "    - $path"/'
+    mutant_is_caught trap_text_without_a_list "$none" 's/^    if \[ "\$\{#in_place\[@\]\}" -gt 0 \]; then$/    if true; then/'
+    mutant_is_caught trap_first_only "$planted" "s/^(        printf '  %s.n' \"\\\$\{in_place)\[@\]/\\1[0]/"
+    mutant_is_caught trap_file_opened "$unread" "s/^        if $own && grep .*in_place.*\$/        sha256sum \"\$DEST\$path\" >\/dev\/null 2>\&1 || true\\n&/"
+    for path in '\/root\/\.aws\/credentials' '\/root\/\.ssh\/id_ed25519_backup' '\/root\/passwords\.kdbx'; do
+        name="${path##*\/}"
+        mutant_is_caught "trap_dropped_${name//\\/}" "$planted" "/^readonly DECOY_PATHS=/s/$path ?//"
+        text_mutant_is_caught "quickstart_digest_${name//\\/}" "$removed" QUICKSTART_FILE "$QUICKSTART_FILE" "s/^( +sudo test ! -L $path && echo ')./\\1_/"
+        text_mutant_is_caught "quickstart_not_compared_${name//\\/}" "$kept" QUICKSTART_FILE "$QUICKSTART_FILE" "s/^( +sudo test ! -L $path )&& echo .* --status /\\1/"
+    done
+    mutant_is_caught decoy_content_byte "$removed" 's/region = eu-west-1/region = eu-west-2/'
+    text_mutant_is_caught readme_name_alone "$options" README_FILE "$README_FILE" 's/^(    restic .*--exclude=)\/root\/\.aws\/credentials/\1credentials/'
+    text_mutant_is_caught readme_absolute_for_relative "$options" README_FILE "$README_FILE" 's/^(    tar .*--exclude=)(root\/passwords.*-C \/ )/\1\/\2/'
+    text_mutant_is_caught readme_not_anchored "$options" README_FILE "$README_FILE" 's/^(    tar) --anchored(.*-C \/root)/\1\2/'
+    text_mutant_is_caught readme_one_left "$options" README_FILE "$README_FILE" 's/^(    rsync .*) --exclude=\/passwords\.kdbx/\1/'
+}
+
 run_release_mutants() {
     local swapped='release: a file swapped after the check is refused by its digest' first='release: a first install places the file root 0600 with one link and prints its digest and ids'
     local other='release: a different installed file is refused with its digest, its ids and the fix, nothing changes' link='release: an installed file as link is refused by name, nothing changes'
@@ -2759,6 +2929,7 @@ plant_evil_tools
 if [ "${1:-}" = mutants ]; then
     run_mutants
     run_release_mutants
+    run_trap_mutants
     [ "$failures" -eq 0 ] || { echo "$failures mutant(s) not caught" >&2; exit 1; }
     echo "all mutants caught"
     exit 0
@@ -3041,6 +3212,17 @@ expect "decoys: a symlinked linux.yaml is refused by name before any write" deco
 expect "decoys: the classification never opens a decoy" decoy_installer_never_opens_a_decoy
 expect "decoys: planting links the new file and can never overwrite" decoy_plant_never_overwrites
 expect "decoys: the paths are consts and apt is probed, not apt-get" decoy_paths_are_consts
+expect "decoys: the run ends with the traps in place, on the terminal only" traps_named_when_planted
+expect "decoys: a rerun names the traps again" traps_named_again_by_a_rerun
+expect "decoys: a real file at a decoy path is not named as a trap" traps_leave_out_a_real_file
+expect "decoys: no trap in place, no text" traps_none_in_place
+expect "decoys: the stage alone names no trap" traps_only_with_a_bundle
+expect "decoys: the owner's empty list stays, no trap is named" traps_switched_off_by_the_owner
+expect "decoys: with the owner's list, only our files that are on it are named" traps_follow_the_owners_list
+expect "decoys: a rerun reads no decoy" traps_are_not_opened
+expect "decoys: the README leaves out each decoy by its whole path, for each program" readme_backup_options_hold
+expect "decoys: the commands of the quickstart remove what was planted" quickstart_removes_what_was_planted
+expect "decoys: the commands of the quickstart keep a changed file" quickstart_keeps_a_changed_file
 
 for form in bundle stage uninstall; do
     expect "lock: $form is refused while another run holds the lock, nothing changes, then passes" lock_held_refuses "$form"

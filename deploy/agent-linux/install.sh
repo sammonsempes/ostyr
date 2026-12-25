@@ -657,6 +657,20 @@ plant_decoys() {
     fi
 }
 
+name_decoys() {
+    local path
+    local in_place=()
+    for path in "${DECOY_PATHS[@]}"; do
+        classify_decoy "$path"
+        if [ "$DECOY_STATE" = own ] && grep -Fq -- "$path" "$DEST$CONFIG_DIR/linux.yaml"; then in_place+=("$path"); fi
+    done
+    if [ "${#in_place[@]}" -gt 0 ]; then
+        echo "These files are traps: opening one sends an alert. Leave them out of your backups, or each backup sends one:"
+        printf '  %s\n' "${in_place[@]}"
+        echo 'How, for tar, rsync, restic and borg: deploy/agent-linux/README.md, "Decoy files".'
+    fi
+}
+
 check_root_dir() {
     local path="$1" mode="$2"
     if [ -e "$path" ] || [ -L "$path" ]; then
@@ -1437,4 +1451,5 @@ if [ -n "$BUNDLE_ARG" ]; then
         fi
     fi
     if [ "$RD_ENABLED" -eq 1 ]; then install_remote_desktop; fi
+    name_decoys
 fi
