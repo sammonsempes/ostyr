@@ -7,10 +7,10 @@ mod shell_support;
 
 
 use agent_channel::agent_app::now_seconds;
-use agent_channel::client::connect_channel;
-use agent_channel::client::subscribe;
+use agent_channel::client::{connect_channel, push_events, subscribe};
 use agent_channel::error::ChannelError;
 use agent_channel::model::ClientTlsPaths;
+use agent_channel::proto::EventBatch;
 use agent_channel::server_app::ServerFile;
 use agent_channel::shell_client::attach_shell;
 use agent_channel::tls::client_config;
@@ -98,6 +98,20 @@ const SHELL_SECONDS: u32 = 600;
 
 
 const SHELL_IDLE: u32 = 60;
+
+
+const FROZEN_HANG_GUARD: Duration = Duration::from_secs(600);
+
+
+const PING_MS: u64 = 600_000;
+
+
+/// One line that is no object: it pays the bytes received and publishes nothing.
+const LINE_BYTES: usize = 1_000_000;
+
+
+/// 25 lines stay under 24 MiB, the 26th still finds room, the 27th does not.
+const ACCEPTED: u64 = 26;
 
 
 fn open_shell_order() -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
@@ -283,5 +297,55 @@ async fn run_gateway_mounts_the_shell_route_and_relays_sealed_frames_both_ways_a
     kill_connections(&stub);
     stop.send(()).map_err(|()| "already stopped")?;
     timeout(HANG_GUARD, serving).await???;
+    Ok(())
+}
+
+
+fn batch(sequence: u64) -> EventBatch {
+    EventBatch {
+        sequence,
+        ecs_json: vec![b'x'; LINE_BYTES],
+        ..EventBatch::default()
+    }
+}
+
+
+#[tokio::test]
+async fn the_shipped_budget_is_24_mib_a_minute_for_a_certificate() -> TestResult {
+    let stub = start_stub(None, |_| {})?;
+    let dir = tempdir()?;
+    let (server, gateway, paths) = files(dir.path())?;
+    let settings = format!("nats_url: \"nats://127.0.0.1:{}\"\nping_interval_ms: {PING_MS}\n", stub.port);
+    fs::write(&gateway.settings_file, settings)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (stop, stopped) = oneshot::channel::<()>();
+    let (ready, started) = oneshot::channel::<()>();
+    let shutdown = Box::pin(async move {
+        if let Err(error) = stopped.await {
+            tracing::warn!(%error, "stop sender dropped");
+        }
+    });
+    let serving = tokio::spawn(run_gateway(server, gateway, listener, None, shutdown, Some(ready)));
+    started.await?;
+    let agent = connect_channel(address, client_config(&paths)?, SERVER_NAME).await?;
+    let mut orders = subscribe(agent.clone()).await?;
+    assert!(orders.message().await?.is_none());
+    let (_release, released) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || released.recv_timeout(FROZEN_HANG_GUARD).is_ok());
+    tokio::time::pause();
+    for sequence in 1..=ACCEPTED {
+        assert_eq!(push_events(agent.clone(), vec![batch(sequence)]).await?.len(), 1);
+    }
+    let refused = push_events(agent, vec![batch(ACCEPTED + 1)]).await;
+    let answer = match refused {
+        Err(ChannelError::Status(status)) => Some(status),
+        _ => None,
+    };
+    let status = answer.ok_or("the batch over the budget was not refused")?;
+    assert_eq!((status.code(), status.message()), (Code::Unavailable, "event batch not stored"));
+    assert!(lock(&stub.hub).published.is_empty());
+    stop.send(()).map_err(|()| "already stopped")?;
+    serving.await??;
     Ok(())
 }

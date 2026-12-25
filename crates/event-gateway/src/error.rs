@@ -19,6 +19,8 @@ pub enum GatewayError {
     Settings(#[from] SettingsError),
     #[error("{max} batches are already being published")]
     Busy { max: usize },
+    #[error("the agent has spent its budget of {max} bytes for this minute")]
+    OverBudget { max: u64 },
     #[error("NATS is unreachable, retrying after a backoff")]
     BackingOff,
     #[error("the batch was not published before the deadline")]

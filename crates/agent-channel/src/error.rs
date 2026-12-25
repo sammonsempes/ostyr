@@ -292,6 +292,14 @@ pub enum SinkError {
 }
 
 
+/// A sink's refusal that the sink counts and tells itself: the channel answers as for any other and does not warn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum SinkRefusal {
+    #[error("the agent is over its budget")]
+    OverBudget,
+}
+
+
 #[derive(Debug, Error)]
 pub enum AppError {
     #[error(transparent)]

@@ -1,7 +1,9 @@
+use crate::budget::{check_room, line_cost, lock_costs, log_unnamed, pay, warn_over_budget};
 use crate::error::{encode_failed, not_an_object, GatewayError};
 use crate::model::{Gateway, GatewaySettings, Planned, RefusalCounts, Refusals, Slot, SummaryTask};
 use crate::session::{session_for, settings_of};
 use crate::shell_gate::clear_warned;
+use agent_channel::error::SinkRefusal;
 use agent_channel::model::Identity;
 use agent_channel::proto::EventBatch;
 use agent_channel::types::{BoxError, EventSink};
@@ -19,6 +21,7 @@ use siem_ingest::tenant::{is_tenant_char, tenant_from_subject, EVENTS_SUBJECT_PR
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 
@@ -101,8 +104,19 @@ pub fn plan_event(identity: &Identity, sequence: u64, max_payload: usize, (event
 }
 
 
-/// Adds one outcome to the plan: an event refused alone is counted by kind and only the first refusal is kept.
-pub fn add_to_plan(mut plan: Planned, outcome: Result<Outgoing, GatewayError>) -> Planned {
+/// The bytes a line became, id and header included; one too large for the server was written too, one that is no object never was.
+pub fn written_size(outcome: &Result<Outgoing, GatewayError>) -> usize {
+    match outcome {
+        Ok(event) => event.payload.len() + event.id.len() + HEADER_OVERHEAD,
+        Err(GatewayError::PayloadTooLarge { size, .. }) => *size,
+        Err(_) => 0,
+    }
+}
+
+
+/// Adds one line to the plan with its cost: an event refused alone is counted by kind, paid all the same, and only the first refusal is kept.
+pub fn add_to_plan(mut plan: Planned, (received, outcome): (usize, Result<Outgoing, GatewayError>)) -> Planned {
+    plan.cost = plan.cost.saturating_add(line_cost(received, written_size(&outcome)));
     match outcome {
         Ok(event) => plan.events.push(event),
         Err(error) => {
@@ -130,7 +144,7 @@ pub fn outgoing_events(identity: &Identity, batch: &EventBatch, settings: &Gatew
         Ok(events
             .into_iter()
             .zip(0..)
-            .map(|pair| plan_event(identity, batch.sequence, max_payload, pair))
+            .map(|pair| (pair.0.len(), plan_event(identity, batch.sequence, max_payload, pair)))
             .fold(Planned::default(), add_to_plan))
     }
 }
@@ -171,10 +185,12 @@ pub fn publish_failure(error: PublishError) -> GatewayError {
 }
 
 
-/// Connect, check, publish every event and wait for every confirmation.
+/// Connect, check, pay, publish every event and wait for every confirmation; a publish that fails keeps its cost.
 pub async fn deliver(gateway: &Gateway, settings: &Arc<GatewaySettings>, identity: &Identity, batch: &EventBatch) -> Result<(), GatewayError> {
     let (client, jetstream) = session_for(gateway, settings).await?;
     let plan = outgoing_events(identity, batch, settings, client.max_payload())?;
+    let budget = settings.max_agent_cost_per_minute;
+    pay(&mut lock_costs(&gateway.costs), identity, plan.cost, budget, Instant::now())?;
     count_event_refusals(&gateway.refusals, &plan);
     log_event_refusals(identity, batch.sequence, &plan);
     let planned = !plan.events.is_empty();
@@ -220,6 +236,7 @@ pub fn counter_for<'a>(refusals: &'a Refusals, error: &GatewayError) -> Option<&
         GatewayError::Identity => Some(&refusals.invalid_identity),
         GatewayError::Busy { .. } => Some(&refusals.busy),
         GatewayError::BackingOff => Some(&refusals.backing_off),
+        GatewayError::OverBudget { .. } => Some(&refusals.over_budget),
         _ => None,
     }
 }
@@ -240,6 +257,7 @@ pub fn refusal_counts(refusals: &Refusals) -> RefusalCounts {
         invalid_identity: refusals.invalid_identity.load(Ordering::SeqCst),
         busy: refusals.busy.load(Ordering::SeqCst),
         backing_off: refusals.backing_off.load(Ordering::SeqCst),
+        over_budget: refusals.over_budget.load(Ordering::SeqCst),
         events_not_an_object: refusals.events_not_an_object.load(Ordering::SeqCst),
         events_too_large: refusals.events_too_large.load(Ordering::SeqCst),
         orders_delivered: refusals.orders_delivered.load(Ordering::SeqCst),
@@ -308,6 +326,7 @@ pub fn log_published(refusals: &Refusals) {
 pub fn log_summary(refusals: &Refusals) -> RefusalCounts {
     let counts = refusal_counts(refusals);
     clear_warned(refusals);
+    log_unnamed(refusals);
     log_published(refusals);
     info!(?counts, "refused batches since the start");
     counts
@@ -330,8 +349,11 @@ pub fn spawn_summary(refusals: Arc<Refusals>, period: Duration) -> SummaryTask {
 }
 
 
+/// An agent over its budget is refused before a place is taken and before anything is parsed.
 pub async fn try_publish(gateway: &Gateway, identity: &Identity, batch: &EventBatch) -> Result<(), GatewayError> {
     let settings = settings_of(gateway);
+    let budget = settings.max_agent_cost_per_minute;
+    check_room(&mut lock_costs(&gateway.costs), identity, budget, Instant::now())?;
     let _slot = admit(&gateway.in_flight, settings.max_in_flight_batches)?;
     let deadline = millis(settings.connect_timeout_ms + settings.publish_timeout_ms);
     tokio::time::timeout(deadline, deliver(gateway, &settings, identity, batch))
@@ -346,6 +368,24 @@ pub fn log_refusal(identity: &Identity, error: &GatewayError) {
 }
 
 
+/// Tells a refused batch: each time, but once per summary interval for an agent over its budget.
+pub fn tell_refusal(refusals: &Refusals, identity: &Identity, error: &GatewayError) {
+    match error {
+        GatewayError::OverBudget { max } => warn_over_budget(refusals, identity, *max),
+        _ => log_refusal(identity, error),
+    }
+}
+
+
+/// The error the channel gets: over budget is the channel's own refusal, which it does not warn about.
+pub fn channel_error(error: GatewayError) -> BoxError {
+    match error {
+        GatewayError::OverBudget { .. } => BoxError::from(SinkRefusal::OverBudget),
+        other => BoxError::from(other),
+    }
+}
+
+
 /// The agent channel sink: `Ok` only after JetStream confirmed every event of the batch.
 pub fn gateway_sink(shared: Arc<Gateway>) -> EventSink {
     Box::new(move |identity, batch| {
@@ -353,11 +393,11 @@ pub fn gateway_sink(shared: Arc<Gateway>) -> EventSink {
         Box::pin(async move {
             let outcome = publish_batch(&gateway, &identity, &batch).await;
             if let Err(error) = &outcome {
-                log_refusal(&identity, error);
+                tell_refusal(&gateway.refusals, &identity, error);
             } else {
                 debug!(tenant = %identity.tenant, sequence = batch.sequence, "a batch was published");
             }
-            outcome.map_err(BoxError::from)
+            outcome.map_err(channel_error)
         })
     })
 }

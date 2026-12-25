@@ -1,14 +1,15 @@
+use crate::bounds::Capture;
 use crate::harness::long_tempdir;
 use crate::harness::{bounded, client_paths, make_platform, scoped_logging, server_paths, start_server_state, stop_server, Platform};
 use crate::pki::{agent_spec, AGENT_URI, SERVER_NAME};
 use crate::state::{envelope_source, failing_sink, make_state, new_stored, recording_sink};
 use crate::types::{Stored, TestResult};
 use agent_channel::client::{connect_channel, heartbeat, open_event_stream, push_events, run_commands, status_error};
-use agent_channel::error::ChannelError;
+use agent_channel::error::{ChannelError, SinkRefusal};
 use agent_channel::limits::{admit_request, check_claim, claim_matches, count_request, fresh_load, open_stream};
 use agent_channel::model::{ChannelSettings, CommandVerdict, Identity, DEFAULT_MAX_MESSAGE_BYTES, MAX_HANDSHAKE_TIMEOUT_SECONDS};
 use agent_channel::proto::{BeatRequest, CommandReport, EventBatch, SubscribeRequest};
-use agent_channel::services::{beat, open_push, report, subscribe};
+use agent_channel::services::{beat, open_push, report, sink_failure, subscribe};
 use agent_channel::tls::client_config;
 use agent_channel::types::{CommandSource, SharedClientConfig, SharedState};
 use agent_command::keys::open_keys_engine;
@@ -211,6 +212,26 @@ async fn a_failing_sink_acknowledges_nothing() -> TestResult {
     assert_eq!(status_code(outcome), Some(Code::Unavailable));
     assert_eq!(counter(&state.counters.events_acknowledged), 0);
     finish_session(session).await
+}
+
+
+#[test]
+fn a_refusal_the_sink_told_itself_is_not_warned_about_and_answers_like_any_other() -> TestResult {
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let writer = Capture(Arc::clone(&logs));
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+    let (told, untold) = tracing::subscriber::with_default(subscriber, || {
+        (sink_failure("disk full".into()), sink_failure(SinkRefusal::OverBudget.into()))
+    });
+    assert_eq!((told.code(), told.message()), (Code::Unavailable, "event batch not stored"));
+    assert_eq!((untold.code(), untold.message()), (told.code(), told.message()));
+    let text = String::from_utf8(logs.lock().unwrap_or_else(PoisonError::into_inner).clone())?;
+    assert_eq!(
+        (text.matches("event sink refused a batch").count(), text.matches("disk full").count()),
+        (1, 1),
+        "{text}"
+    );
+    Ok(())
 }
 
 

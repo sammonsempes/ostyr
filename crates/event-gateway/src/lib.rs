@@ -1,6 +1,7 @@
 //! Agent channel event sink publishing every event to NATS JetStream subject `events.<tenant>` (spec section 4).
 
 
+pub mod budget;
 pub mod desktop;
 pub mod error;
 pub mod heartbeat;

@@ -1,6 +1,6 @@
 use crate::desktop::MAX_DESKTOP_CLAIMS_IN_FLIGHT;
 use crate::error::GatewayError;
-use crate::model::{Gateway, GatewaySettings, Link, Refusals, Session, MODULE};
+use crate::model::{AgentCosts, Gateway, GatewaySettings, Link, Refusals, Session, MODULE};
 use crate::shell_claim::MAX_SHELL_CLAIMS_RELAYED_IN_FLIGHT;
 use crate::types::ConnectionFields;
 use agent_channel::agent_app::now_seconds;
@@ -170,6 +170,7 @@ pub fn new_gateway_with_cap(settings: Arc<ReloadEngine<GatewaySettings>>, packag
         settings,
         link: Mutex::new(Link::default()),
         in_flight: Arc::new(AtomicUsize::new(0)),
+        costs: std::sync::Mutex::new(AgentCosts::default()),
         orders_in_flight: Arc::new(AtomicUsize::new(0)),
         desktop_in_flight: Arc::new(AtomicUsize::new(0)),
         desktop_claim_cap: MAX_DESKTOP_CLAIMS_IN_FLIGHT,
