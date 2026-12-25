@@ -26,6 +26,7 @@ readonly WATCH_ORDER="the stack watch units order themselves after nothing and n
 readonly WATCH_RUNS="the stack watch runs every minute for at most 90 seconds and keeps its state between two runs"
 readonly WATCH_COPIES="stack-watch.sh judges directories and files with the same text as install.sh"
 readonly BACKUP_PINNED="backup.sh is executable, starts with bash -p, and keeps its paths, its limits and its settings"
+readonly RESTORE_PINNED="restore.sh is executable, starts with bash -p, keeps its limits, gives tar one constant command and takes the key at the terminal only"
 readonly BACKUP_VOLUMES="every volume of compose.yaml is saved by backup.sh or left out by name"
 readonly BACKUP_COPIES="backup.sh judges directories, files and the clone with the same text as stack-watch.sh"
 readonly WATCH_BUILT="build.sh builds the stack watch for the host and never into an image"
@@ -735,6 +736,21 @@ backup_runs() {
     done
 }
 
+restore_runs() {
+    local script="$COMPOSE_DIR/restore.sh" name
+    launch file_static_run restore_plain_bash STATIC_TEST_RESTORE_SCRIPT "$script" '1s/ -p$//' "$RESTORE_PINNED"
+    launch file_static_run restore_silence_long STATIC_TEST_RESTORE_SCRIPT "$script" 's/^readonly PASTE_SILENCE_SECONDS=0.3$/readonly PASTE_SILENCE_SECONDS=300/' "$RESTORE_PINNED"
+    launch file_static_run restore_command_built STATIC_TEST_RESTORE_SCRIPT "$script" 's/--to-command="$MEMBER_COMMAND"/--to-command="$MEMBER_COMMAND $key"/' "$RESTORE_PINNED"
+    launch file_static_run restore_key_from_a_here_string STATIC_TEST_RESTORE_SCRIPT "$script" '$a age -d -i - x <<<"$key"' "$RESTORE_PINNED"
+    launch file_static_run restore_manifest_here_string STATIC_TEST_RESTORE_SCRIPT "$script" 's/^    mapfile -t lines < .*/    mapfile -t lines <<<"$manifest"/' "$RESTORE_PINNED"
+    launch file_static_run restore_key_from_the_input STATIC_TEST_RESTORE_SCRIPT "$script" 's/read -r key <&"$terminal"/read -r key/' "$RESTORE_PINNED"
+    launch file_static_run restore_temporary_file STATIC_TEST_RESTORE_SCRIPT "$script" '$a work="$(mktemp -d)"' "$RESTORE_PINNED"
+    launch file_static_run restore_core_allowed STATIC_TEST_RESTORE_SCRIPT "$script" '/^ulimit -c 0$/d' "$RESTORE_PINNED"
+    for name in PASTE_LINES PASTE_LINE_BYTES MANIFEST_BYTES TAR_SPARE_BYTES TAR_MEMORY_KIB LISTED_LINE_BYTES; do
+        launch file_static_run "restore_long_$name" STATIC_TEST_RESTORE_SCRIPT "$script" "s/^readonly $name=[0-9]*\$/&000/" "$RESTORE_PINNED"
+    done
+}
+
 reload_runs() {
     local script="$COMPOSE_DIR/reload.sh" readme="$COMPOSE_DIR/README.md" compose="$COMPOSE_DIR/compose.yaml"
     launch file_static_run reload_docker_seconds_long STATIC_TEST_RELOAD_SCRIPT "$script" 's/^readonly DOCKER_SECONDS=15$/&000/' "$RELOAD_PINNED"
@@ -762,6 +778,7 @@ reload_runs() {
 file_static_runs() {
     stack_watch_runs
     backup_runs
+    restore_runs
     reload_runs
     local init="$COMPOSE_DIR/init.sh" compose="$COMPOSE_DIR/compose.yaml" config="$COMPOSE_DIR/config/clickhouse-config.xml" schema="$COMPOSE_DIR/config/clickhouse-schema.sql"
     launch file_static_run metrics_select_granted STATIC_TEST_INIT_FILE "$init" 's|GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples|GRANT INSERT, SELECT ON $CLICKHOUSE_DATABASE.metric_samples|' "$CH_USERS"
@@ -806,9 +823,12 @@ file_static_runs() {
     launch file_static_run forwarded_address_trusted STATIC_TEST_CH_CONFIG_FILE "$config" 's|^    <https_port>.*|&\n    <auth_use_forwarded_address>1</auth_use_forwarded_address>|' "$CH_GOLDEN"
     launch file_static_run masking_rule_removed STATIC_TEST_CH_CONFIG_FILE "$config" '/^    <query_masking_rules>$/,/^    <\/query_masking_rules>$/d' "$CH_MASKING"
     launch file_static_run masking_newline_missed STATIC_TEST_CH_CONFIG_FILE "$config" 's|<regexp>(?s)|<regexp>|' "$CH_MASKING"
-    launch file_static_run masking_escaped_quote_missed STATIC_TEST_CH_CONFIG_FILE "$config" '/<regexp>/s/|[^)]*)/)/' "$CH_MASKING"
+    launch file_static_run masking_stops_at_the_quote STATIC_TEST_CH_CONFIG_FILE "$config" '/<regexp>/s|(\.\*|([^'"'"']*'"'"'|' "$CH_MASKING"
+    launch file_static_run masking_one_column_only STATIC_TEST_CH_CONFIG_FILE "$config" '/<regexp>/s|(\.\*<|(message.*<|' "$CH_MASKING"
+    launch file_static_run masking_parse_rule_removed STATIC_TEST_CH_CONFIG_FILE "$config" '/<regexp>.*cannot be parsed/d' "$CH_MASKING"
+    launch file_static_run masking_parse_capital_missed STATIC_TEST_CH_CONFIG_FILE "$config" 's|\[Vv\]alue|value|' "$CH_MASKING"
+    launch file_static_run masking_parse_reason_kept STATIC_TEST_CH_CONFIG_FILE "$config" '/cannot be parsed/s|'"'"'text'"'"'\.\*<|'"'"'text'"'"'<|' "$CH_MASKING"
     launch file_static_run masking_text_kept STATIC_TEST_CH_CONFIG_FILE "$config" '/<replace>/s|>.*<|>\\0<|' "$CH_MASKING"
-    launch file_static_run masking_other_column STATIC_TEST_CH_CONFIG_FILE "$config" '/<regexp>/s|message|host|' "$CH_MASKING"
     launch file_static_run masking_in_a_comment STATIC_TEST_CH_CONFIG_FILE "$config" 's|^    <query_masking_rules>$|    <!-- <query_masking_rules>|;s|^    </query_masking_rules>$|    </query_masking_rules> -->|' "$CH_MASKING"
     launch file_static_run user_scripts_moved STATIC_TEST_CH_CONFIG_FILE "$config" 's|^    <user_files_path>.*|&\n    <user_scripts_path>/usr/bin/</user_scripts_path>|' "$CH_GOLDEN"
     launch file_static_run spaced_protocols_http STATIC_TEST_CH_CONFIG_FILE "$config" 's|^    <https_port>.*|&\n    <protocols ><web><type>http</type><port >8123</port ></web></protocols >|' "$CH_GOLDEN"
