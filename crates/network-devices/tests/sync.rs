@@ -13,7 +13,7 @@ use common::types::TestResult;
 use core_pg::error::PgError;
 use core_pg::migrate::COLUMNS_SQL;
 use core_pg::scope::TenantScope;
-use fake::{executor, init_logging, seed_retired_device, seed_server, Fake};
+use fake::{executor, handle, init_logging, lock, seed_retired_device, seed_server, Fake};
 use network_devices::error::SyncError;
 use network_devices::load::load_devices;
 use network_devices::model::{Device, DeviceKind, Volumes};
@@ -67,6 +67,27 @@ const SECOND_MIGRATION: usize = 2;
 
 
 const FUNCTIONS_MARKER: &str = "FROM pg_catalog.pg_proc";
+
+
+const OVER_LIST_CAP: usize = 101;
+
+
+const DOCUMENTATION_FIRST: u8 = 192;
+
+
+const DOCUMENTATION_THIRD: u8 = 2;
+
+
+const SECOND_HOST: u8 = 2;
+
+
+const BOTH_ASSETS: usize = 2;
+
+
+const LIST_CAP: usize = 100;
+
+
+const SOURCE_DECLARED: &str = "declared-network";
 
 
 const HANG_GUARD: Duration = Duration::from_secs(60);
@@ -631,5 +652,189 @@ fn the_shipped_binary_fails_without_arguments_and_names_its_usage() -> TestResul
     assert!(!output.status.success());
     assert!(text_of(output.stderr)?.contains("usage: ostyr-netdev-sync"));
     assert!(output.stdout.is_empty());
+    Ok(())
+}
+
+
+fn seed_asset(fake: &Fake, tenant: &str, name_key: &str, sources: &[&str]) {
+    let mut tenants = lock(&fake.tenants);
+    let entry = tenants.entry(tenant.to_owned()).or_default();
+    let id = format!("name:{name_key}");
+    entry.assets.insert(id.clone(), ("network_device".to_owned(), 1));
+    entry.keys.insert(("name".to_owned(), name_key.to_owned()), id.clone());
+    for (index, source) in sources.iter().enumerate() {
+        entry
+            .attributes
+            .insert((id.clone(), format!("seeded{index}")), ("v".to_owned(), (*source).to_owned()));
+    }
+}
+
+
+fn tenant_device(tenant: &str, name: &str, host: u8) -> Device {
+    Device {
+        tenant: tenant.to_owned(),
+        addresses: vec![IpAddr::V4(Ipv4Addr::new(DOCUMENTATION_FIRST, 0, DOCUMENTATION_THIRD, host))],
+        ..plain_device(name.to_owned())
+    }
+}
+
+
+async fn printed_by_sync(exec: cmdb::types::Executor<'_, '_>, devices: &[Device]) -> Result<String, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    sync_report(exec, devices, NOW, &mut out).await?;
+    Ok(text_of(out)?)
+}
+
+
+#[tokio::test]
+async fn a_device_taken_out_of_the_files_is_named_and_stays_in_the_store() -> TestResult {
+    init_logging()?;
+    let fake = Fake::default();
+    let statements = std::sync::Mutex::new(Vec::new());
+    let exec = |scope: TenantScope, sql: &'static str, params: Vec<String>| -> RowFuture<'_> {
+        lock(&statements).push(sql);
+        Box::pin(ready(Ok(handle(&fake, &scope, sql, &params))))
+    };
+    let both = [tenant_device("acme", "kept", 1), tenant_device("acme", "gone", SECOND_HOST)];
+    let first = printed_by_sync(&exec, &both).await?;
+    assert!(!first.contains("no longer in the files"), "{first}");
+    let second = printed_by_sync(&exec, &both[..1]).await?;
+    assert!(
+        second.contains("tenant acme: 1 device(s) known and no longer in the files:\n  gone\n"),
+        "{second}"
+    );
+    assert!(!second.contains("  kept"), "{second}");
+    assert!(!lock(&statements).iter().any(|statement| statement.contains("DELETE")));
+    assert_eq!(lock(&fake.tenants).get("acme").map(|tenant| tenant.assets.len()), Some(BOTH_ASSETS));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn only_assets_of_the_declared_network_source_are_listed() -> TestResult {
+    init_logging()?;
+    let fake = Fake::default();
+    seed_asset(&fake, "acme", "netdev:imported", &["discovery"]);
+    seed_asset(&fake, "acme", "netdev:merged", &["discovery", SOURCE_DECLARED]);
+    seed_asset(&fake, "acme", "laptop", &[SOURCE_DECLARED]);
+    let exec = executor(&fake);
+    let printed = printed_by_sync(&exec, &[tenant_device("acme", "kept", 1)]).await?;
+    assert!(
+        printed.contains("tenant acme: 1 device(s) known and no longer in the files:\n  merged\n"),
+        "{printed}"
+    );
+    assert!(!printed.contains("imported") && !printed.contains("laptop"), "{printed}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_missing_device_is_listed_under_its_own_tenant_only() -> TestResult {
+    init_logging()?;
+    let fake = Fake::default();
+    seed_asset(&fake, "acme", "netdev:gone", &[SOURCE_DECLARED]);
+    let exec = executor(&fake);
+    let devices = [tenant_device("acme", "kept", 1), tenant_device("globex", "gone", SECOND_HOST)];
+    let printed = printed_by_sync(&exec, &devices).await?;
+    assert!(
+        printed.contains("tenant acme: 1 device(s) known and no longer in the files:\n  gone\n"),
+        "{printed}"
+    );
+    assert!(!printed.contains("tenant globex: 1 device(s)"), "{printed}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_hundred_names_are_printed_and_the_others_counted() -> TestResult {
+    init_logging()?;
+    let fake = Fake::default();
+    for index in 0..OVER_LIST_CAP {
+        seed_asset(&fake, "acme", &format!("netdev:old{index:03}"), &[SOURCE_DECLARED]);
+    }
+    let exec = executor(&fake);
+    let printed = printed_by_sync(&exec, &[tenant_device("acme", "kept", 1)]).await?;
+    assert!(printed.contains("tenant acme: 101 device(s) known"), "{printed}");
+    assert_eq!(printed.lines().filter(|line| line.starts_with("  old")).count(), LIST_CAP);
+    assert!(printed.contains("  old099\n  and 1 more\n"), "{printed}");
+    assert!(!printed.contains("old100"), "{printed}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_stored_name_that_is_no_device_name_is_counted_and_not_printed() -> TestResult {
+    init_logging()?;
+    let fake = Fake::default();
+    seed_asset(&fake, "acme", "netdev:\u{1b}[31mred", &[SOURCE_DECLARED]);
+    seed_asset(&fake, "acme", "netdev:plain", &[SOURCE_DECLARED]);
+    let exec = executor(&fake);
+    let printed = printed_by_sync(&exec, &[tenant_device("acme", "kept", 1)]).await?;
+    assert!(
+        printed.contains("tenant acme: 2 device(s) known and no longer in the files:\n  plain\n  1 name(s) not printable\n"),
+        "{printed}"
+    );
+    assert!(!printed.contains('\u{1b}') && !printed.contains("red"), "{printed:?}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_failed_tenant_prints_no_list() -> TestResult {
+    init_logging()?;
+    let fake = Fake::default();
+    seed_asset(&fake, "acme", "netdev:gone", &[SOURCE_DECLARED]);
+    let exec = |scope: TenantScope, sql: &'static str, params: Vec<String>| -> RowFuture<'_> {
+        let rows = if sql == APPLY_SQL {
+            Err(PgError::NotRegular { file: "x".to_owned() })
+        } else {
+            Ok(handle(&fake, &scope, sql, &params))
+        };
+        Box::pin(ready(rows))
+    };
+    let printed = printed_by_sync(&exec, &[tenant_device("acme", "kept", 1)]).await?;
+    assert!(printed.contains("failed database"), "{printed}");
+    assert!(!printed.contains("no longer in the files"), "{printed}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_list_line_failing_to_write_is_an_output_error() -> TestResult {
+    init_logging()?;
+    let fake = Fake::default();
+    for index in 0..OVER_LIST_CAP {
+        seed_asset(&fake, "acme", &format!("netdev:old{index:03}"), &[SOURCE_DECLARED]);
+    }
+    seed_asset(&fake, "acme", "netdev:bad name", &[SOURCE_DECLARED]);
+    let exec = executor(&fake);
+    let devices = [tenant_device("acme", "kept", 1)];
+    for marker in ["no longer in the files", "old000", " more", "not printable"] {
+        let error = sync_report(&exec, &devices, NOW, &mut FailOn { marker }).await.err().ok_or("accepted")?;
+        assert!(matches!(error, SyncError::Output(_)), "{marker}: {error}");
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_directory_with_no_device_is_named_and_fails_before_any_connection() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("site.yml.bak"), "devices: []\n")?;
+    let path = dir.path().display().to_string();
+    for text in [None, Some("devices: []\n")] {
+        if let Some(content) = text {
+            std::fs::write(dir.path().join("site.yaml"), content)?;
+        }
+        let mut out = Vec::new();
+        let code = sync_command(&arguments(&path, "m.yaml"), &mut out, never_opens).await?;
+        assert!(same_exit(code, ExitCode::FAILURE));
+        assert_eq!(text_of(out)?, format!("no device in {path}: nothing written\n"));
+    }
+    let error = sync_command(&arguments(&path, "m.yaml"), &mut FailOn { marker: "no device" }, never_opens)
+        .await
+        .err()
+        .ok_or("accepted")?;
+    assert!(matches!(error, SyncError::Output(_)), "{error}");
     Ok(())
 }

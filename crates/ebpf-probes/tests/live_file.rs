@@ -4,7 +4,7 @@ use ebpf_probes::drain::{KernelDropped, RecursionMisses, MAX_DRAIN_PER_POLL};
 use ebpf_probes::loader::{attach_probes, drain_exec, drain_probes, prepare_exec_probe_from_bytes, Probe, ProbeDrained};
 use ebpf_probes::object::{read_object, EXEC_OBJECT_PATH};
 use ebpf_probes::record::FileRecord;
-use ebpf_probes::shape::{CGROUP_PROBE, EXEC_PROBE, FILE_PROBE};
+use ebpf_probes::shape::{CGROUP_PROBE, EXEC_PROBE, FILE_PROBE, PROBE_TABLE};
 use std::error::Error;
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -802,7 +802,7 @@ static ANCHOR: std::sync::LazyLock<tracing::Dispatch> =
     std::sync::LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
 
 
-const PROBES_LOADED: usize = 2;
+const PROBES_LOADED: usize = PROBE_TABLE.len();
 
 
 const LOSSLESS_POLLS: u32 = 240;

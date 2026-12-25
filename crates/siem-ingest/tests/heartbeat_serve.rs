@@ -21,7 +21,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{sleep, spawn, JoinHandle};
 use std::time::Duration;
@@ -56,6 +56,15 @@ const MODE_MASK: u32 = 0o777;
 
 
 const CAP: u64 = 3;
+
+
+const READ_BEFORE_THE_STOP: u64 = 100;
+
+
+const FIRST_AFTER_THE_STOP: u64 = 151;
+
+
+const REFUSED_PULL: &str = "409 Exceeded MaxRequestBatch";
 
 
 const TWO_ACKS: usize = 2;
@@ -282,6 +291,7 @@ fn a_service_whose_bus_is_down_never_touches_the_file_and_every_wait_sees_it_abs
 #[test]
 fn a_clickhouse_that_refuses_pauses_the_file_and_the_next_insert_that_answers_brings_it_back() -> Result<(), Box<dyn Error + Send + Sync>> {
     let lab = lab(&[EVENT], false, true)?;
+    lock(&lab.stub.hub).consumer_floor = Some(0);
     let service = serve(&lab)?;
     wait_until(&lab.stub, |state| !state.acks.is_empty())?;
     assert!(*lab.inserts.lock().map_err(|_| "poisoned")? >= 1);
@@ -292,6 +302,33 @@ fn a_clickhouse_that_refuses_pauses_the_file_and_the_next_insert_that_answers_br
     lock(&lab.stub.hub).queue.push_back(queued(EVENT));
     eventually(|| lab.beat.exists())?;
     finish(service)
+}
+
+
+#[test]
+fn a_loss_on_the_bus_keeps_the_file_away_while_the_service_reads_and_stores() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let lab = lab(&[EVENT], false, false)?;
+    let asked = AtomicUsize::new(0);
+    let hub = Arc::clone(&lab.stub.hub);
+    let stop = move || {
+        let first = asked.fetch_add(1, Ordering::SeqCst) == 0;
+        let mut state = lock(&hub);
+        state.pull_status = first.then(|| REFUSED_PULL.to_owned());
+        state.consumer_delivered = if first { READ_BEFORE_THE_STOP } else { FIRST_AFTER_THE_STOP - 1 };
+        state.consumer_floor = Some(state.consumer_delivered);
+        state.sequences = [FIRST_AFTER_THE_STOP.to_string()].into();
+        false
+    };
+    let ended = run_from_with(&lab.settings, load_settings(&lab.settings)?, &stop, CAP, Box::new(|_delay| {}))?;
+    let missing = FIRST_AFTER_THE_STOP - READ_BEFORE_THE_STOP - 1;
+    assert!(
+        matches!(ended, Ended::CycleCap(summary) if summary.lost == missing && summary.fetch_failures == 1),
+        "{ended:?}"
+    );
+    wait_until(&lab.stub, |state| state.acks == ["+ACK"])?;
+    assert_eq!(*lab.inserts.lock().map_err(|_| "poisoned")?, 1);
+    assert!(!lab.beat.exists());
+    Ok(())
 }
 
 

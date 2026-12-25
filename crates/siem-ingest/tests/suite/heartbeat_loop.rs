@@ -5,8 +5,10 @@ use core_audit::model::NewEntry;
 use core_config::heartbeat::{beat_if_reached, unreached_only, HeartbeatState, StoreName, Verdict, HEARTBEAT_PERIOD_SECONDS};
 use siem_ingest::batcher::new_batcher;
 use siem_ingest::error::{InsertClass, InsertError};
-use siem_ingest::heartbeat::{pulse_due, pulse_once, real_now, recording_fetch, recording_sink, BeatReport, Beating, Pulse, HEARTBEAT_PERIOD_MS};
-use siem_ingest::model::{Delivery, LoopReport, Wiring};
+use siem_ingest::heartbeat::{
+    pulse_due, pulse_once, real_now, recording_fetch, recording_sink, BeatReport, Beating, Pulse, HEARTBEAT_PERIOD_MS, LOSS_HOLD_MS,
+};
+use siem_ingest::model::{Delivery, LoopReport, PullCounts, Wiring};
 use siem_ingest::pipeline::{new_pipeline, run_loop_beating};
 use siem_ingest::settings::open_settings;
 use std::fs;
@@ -35,6 +37,12 @@ const MILLIS: u64 = 1000;
 
 
 const RETRY_CAP_SECONDS: u64 = 300;
+
+
+const HALF_HOUR_MS: u64 = 1_800_000;
+
+
+const HOLD_CYCLES: usize = 30;
 
 
 const HALF_PERIOD_MS: u64 = HEARTBEAT_PERIOD_MS / 2;
@@ -100,6 +108,7 @@ struct Scenario {
     step_ms: u64,
     backoff_ms: u64,
     dead_fails: bool,
+    losses: &'static [usize],
 }
 
 
@@ -110,6 +119,7 @@ fn scenario(plan: &'static [&'static str], sends: &'static [Mode]) -> Scenario {
         step_ms: 0,
         backoff_ms: LONG_BACKOFF_MS,
         dead_fails: false,
+        losses: &[],
     }
 }
 
@@ -156,20 +166,27 @@ fn drive(scene: &Scenario, heartbeat: &Path) -> Result<Run, Box<dyn std::error::
     let counter = Arc::clone(&calls);
     let plan = scene.plan;
     let dead_fails = scene.dead_fails;
+    let losses = scene.losses;
+    let pulls: Arc<PullCounts> = Arc::default();
+    let fetch_pulls = Arc::clone(&pulls);
     let wiring = Wiring {
         fetch: recording_fetch(
-            Box::new(move |_max| match plan.get(counter.fetch_add(1, Ordering::SeqCst)).copied() {
-                Some("down") => Err("the bus is down".into()),
-                Some("event") => Ok(vec![delivery(EVENT)]),
-                Some("bad") => Ok(vec![delivery(BAD_EVENT)]),
-                _ => Ok(Vec::new()),
+            Box::new(move |_max| {
+                let cycle = counter.fetch_add(1, Ordering::SeqCst);
+                fetch_pulls.lost.store(u64::from(losses.contains(&cycle)), Ordering::SeqCst);
+                match plan.get(cycle).copied() {
+                    Some("down") => Err("the bus is down".into()),
+                    Some("event") => Ok(vec![delivery(EVENT)]),
+                    Some("bad") => Ok(vec![delivery(BAD_EVENT)]),
+                    _ => Ok(Vec::new()),
+                }
             }),
             Arc::clone(&record),
         ),
         ack: Box::new(|_, _| Ok(())),
         dead_letter: Box::new(move |_, _, _| if dead_fails { Err("publish refused".into()) } else { Ok(()) }),
         progress: Arc::new(|| Ok(())),
-        pulls: Default::default(),
+        pulls,
     };
     let mut pipeline = new_pipeline(batcher, wiring);
     let beat_clock = Arc::clone(&clock);
@@ -323,6 +340,39 @@ fn the_file_is_touched_once_per_period_at_the_cycle_boundary() -> Result<(), Box
     };
     let run = drive(&scene, &file)?;
     assert_eq!(run.beats.touches, THREE);
+    Ok(())
+}
+
+
+/// The touches of a loop of `cycles` idle rounds, one a minute from the first minute on, with a loss found in the named rounds.
+fn touches_with(plan: &'static [&'static str], losses: &'static [usize]) -> Result<u64, Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let scene = Scenario {
+        step_ms: HEARTBEAT_PERIOD_MS,
+        losses,
+        ..scenario(plan, &[])
+    };
+    Ok(drive(&scene, &dir.path().join("beat"))?.beats.touches)
+}
+
+
+#[test]
+fn a_loss_holds_the_file_for_half_an_hour_and_then_the_touch_comes_back() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(LOSS_HOLD_MS, HALF_HOUR_MS);
+    assert_eq!(touches_with(&["empty"; FIVE_CYCLES], &[])?, FIVE_CYCLES as u64);
+    assert_eq!(touches_with(&["empty"; HOLD_CYCLES], &[0])?, 0);
+    assert_eq!(touches_with(&["empty"; HOLD_CYCLES + 1], &[0])?, 1);
+    assert_eq!(touches_with(&["empty"; HOLD_CYCLES + FIVE_CYCLES], &[0])?, FIVE_CYCLES as u64);
+    assert_eq!(touches_with(&["empty"; HOLD_CYCLES + 1], &[1])?, 1);
+    assert_eq!(touches_with(&["empty"; HOLD_CYCLES + 1 + 1], &[1])?, TWO);
+    Ok(())
+}
+
+
+#[test]
+fn a_second_loss_moves_the_end_of_the_hold() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(touches_with(&["empty"; HOLD_CYCLES + FIVE_CYCLES], &[0, FIVE_CYCLES])?, 0);
+    assert_eq!(touches_with(&["empty"; HOLD_CYCLES + FIVE_CYCLES + 1], &[0, FIVE_CYCLES])?, 1);
     Ok(())
 }
 

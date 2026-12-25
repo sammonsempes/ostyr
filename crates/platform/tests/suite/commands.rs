@@ -11,9 +11,9 @@ use crate::nats_stub::{lock as lock_stub, start_stub, Stub};
 use crate::types::{Cells, TestError, TestResult};
 use axum::body::Body;
 use axum::Router;
-use cmdb::store::CRITICALITY_SQL;
 use command_issue::limits::Limits;
 use command_issue::sequence::{ALLOCATE_SQL, COUNT_SQL, ROW_SQL, SESSION_LOCK_SQL};
+use core_api::model::ApiState;
 use core_api::routes::build_router;
 use core_api::server::new_listener;
 use core_api::state::build_state_from_files;
@@ -41,6 +41,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
+use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 
 
@@ -118,18 +119,13 @@ pub struct Script {
 }
 
 
-/// What the fake answers to the four statements of the approval gate, and the order they arrived in.
+/// What the fake answers to the three statements of the approval gate, and the order they arrived in.
 pub struct GateRows {
-    pub criticality: Vec<[String; PAIR]>,
     pub request: Cells,
     pub approvals: Cells,
     pub consumed: Cells,
     pub seen: Vec<&'static str>,
-}
-
-
-pub fn low_declared() -> Vec<[String; PAIR]> {
-    vec![["low".to_owned(), "declared".to_owned()]]
+    pub on_read: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 
@@ -180,17 +176,10 @@ const CONSUME_PARAMS: [i32; 9] = [TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, TEXT_O
 
 fn gate_reply(script: &Script, sql: &str) -> Option<Reply> {
     let mut rows = locked(&script.rows);
-    let found: Option<(&'static str, Vec<i32>, Vec<i32>, Cells)> = if sql.contains(CRITICALITY_SQL) {
-        Some((
-            "criticality",
-            vec![TEXT_OID; PAIR],
-            vec![TEXT_OID; PAIR],
-            rows.criticality
-                .iter()
-                .map(|[value, source]| vec![Some(value.clone().into_bytes()), Some(source.clone().into_bytes())])
-                .collect(),
-        ))
-    } else if sql.contains(READ_COMMAND_SQL) {
+    let found: Option<(&'static str, Vec<i32>, Vec<i32>, Cells)> = if sql.contains(READ_COMMAND_SQL) {
+        if let Some(hook) = rows.on_read.as_ref() {
+            hook();
+        }
         Some(("read", vec![TEXT_OID; PAIR], REQUEST_COLUMNS.to_vec(), rows.request.clone()))
     } else if sql.contains(LIST_SQL) {
         Some((
@@ -291,7 +280,30 @@ pub async fn site_with_runtime(
     more_lines: &dyn Fn(&Path) -> Result<String, TestError>,
     tweak: &dyn Fn(CommandsRuntime) -> CommandsRuntime,
 ) -> Result<Site, TestError> {
-    site_built(limits, pool, SiteInputs { append, more_lines, tweak }, SiteKind::Commands).await
+    site_built(
+        limits,
+        pool,
+        SiteInputs {
+            append,
+            more_lines,
+            tweak,
+            clock: OffsetDateTime::now_utc,
+        },
+        SiteKind::Commands,
+    )
+    .await
+}
+
+
+/// A site whose core-api clock is `clock`: request rows, proofs and sessions are judged by it.
+pub async fn site_with_clock(more_lines: &dyn Fn(&Path) -> Result<String, TestError>, clock: fn() -> OffsetDateTime) -> Result<Site, TestError> {
+    let inputs = SiteInputs {
+        append: append_record,
+        more_lines,
+        tweak: &|runtime| runtime,
+        clock,
+    };
+    site_built(Limits::default(), POOL, inputs, SiteKind::Commands).await
 }
 
 
@@ -304,6 +316,7 @@ pub async fn site_with_desktop(limits: Limits, pool: usize, more_lines: &dyn Fn(
             append: append_record,
             more_lines,
             tweak: &|runtime| runtime,
+            clock: OffsetDateTime::now_utc,
         },
         SiteKind::Desktop,
     )
@@ -325,6 +338,7 @@ pub async fn site_with_shell(
             append: append_record,
             more_lines,
             tweak,
+            clock: OffsetDateTime::now_utc,
         },
         SiteKind::Shell,
     )
@@ -344,13 +358,19 @@ struct SiteInputs<'a> {
     append: AppendFn,
     more_lines: &'a dyn Fn(&Path) -> Result<String, TestError>,
     tweak: &'a dyn Fn(CommandsRuntime) -> CommandsRuntime,
+    clock: fn() -> OffsetDateTime,
 }
 
 
 async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, kind: SiteKind) -> Result<Site, TestError> {
     let desktop = kind == SiteKind::Desktop;
     let shell = kind == SiteKind::Shell;
-    let SiteInputs { append, more_lines, tweak } = inputs;
+    let SiteInputs {
+        append,
+        more_lines,
+        tweak,
+        clock,
+    } = inputs;
     anchor();
     let (entered_tx, entered) = channel();
     let (gate, release_rx) = channel();
@@ -365,11 +385,11 @@ async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, kind: S
         counter: AtomicI64::new(0),
         failing: Mutex::new(None),
         rows: Mutex::new(GateRows {
-            criticality: low_declared(),
             request: Vec::new(),
             approvals: Vec::new(),
             consumed: Vec::new(),
             seen: Vec::new(),
+            on_read: None,
         }),
     });
     let handler_script = Arc::clone(&script);
@@ -455,7 +475,10 @@ async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, kind: S
             ..Runtimes::default()
         },
     )?;
-    let state: SharedState = Arc::new(build_state_from_files(&config, access, documents)?);
+    let state: SharedState = Arc::new(ApiState {
+        clock,
+        ..build_state_from_files(&config, access, documents)?
+    });
     let mut catalog = builtin_catalog();
     catalog.insert(PINGER.to_owned(), permission_set(&["command.ping"]));
     catalog.insert(COLLECTOR.to_owned(), permission_set(&["command.collect_status"]));

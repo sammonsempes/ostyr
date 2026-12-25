@@ -120,6 +120,7 @@ pub fn step_up_status(failure: &ApiFailure) -> StatusCode {
         | ApiFailure::OpenRefused(_, _)
         | ApiFailure::Unreadable
         | ApiFailure::ReadLimit
+        | ApiFailure::RowsOverBound
         | ApiFailure::Status(_)
         | ApiFailure::TooLarge
         | ApiFailure::Malformed(_)

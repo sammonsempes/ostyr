@@ -9,7 +9,7 @@ use crate::error::PlatformError;
 use crate::model::Module;
 use crate::policies::{policy_path, read_policy, valid_policy_name};
 use crate::traces::context_of;
-use crate::types::{AppendFn, EncodeFn, StoreCommandFn, TenantCounters};
+use crate::types::{AppendFn, EncodeFn, GateNote, StoreCommandFn, TenantCounters};
 use agent_command::action::{validate_action, validate_change_policy};
 use agent_command::keys::{keys_loader, open_keys_engine};
 use agent_command::model::{Action, TrustedKeys, MAX_POLICY_BYTES, RELEASE_SIGNATURE_BYTES};
@@ -130,7 +130,7 @@ pub const ACTION_ISSUE: &str = "command.issue";
 pub const INVALID_TARGET: &str = "<invalid>";
 
 
-pub const AUDIT_DECLARED_KEYS: [&str; 19] = [
+pub const AUDIT_DECLARED_KEYS: [&str; 20] = [
     "agent",
     "action",
     "sequence",
@@ -143,6 +143,7 @@ pub const AUDIT_DECLARED_KEYS: [&str; 19] = [
     "approval_request",
     "approved_by",
     "criticality",
+    "criticality_source",
     "shell_id",
     "asset",
     "requester",
@@ -819,7 +820,16 @@ pub fn audit_record(caller: &Caller, action: &str, outcome: Outcome, target: &st
 
 /// A refusal is audited `denied` with its fixed reason; a failed append is logged and the refusal still answers.
 pub fn denied_record(caller: &Caller, action: &IssueAction, target: &str, refusal: Refusal) -> Refusal {
-    let parameters = vec![("reason", refusal.code.to_owned()), ("action", action_text(action).to_owned())];
+    noted_denial(caller, action, target, Vec::new(), refusal)
+}
+
+
+/// The same with the notes of the caller added: what the gate found out before an order that then failed.
+pub fn noted_denial(caller: &Caller, action: &IssueAction, target: &str, note: GateNote, refusal: Refusal) -> Refusal {
+    let parameters = [("reason", refusal.code.to_owned()), ("action", action_text(action).to_owned())]
+        .into_iter()
+        .chain(note)
+        .collect();
     if let Err(error) = audit_record(caller, ACTION_ISSUE, Outcome::Denied, target, parameters) {
         tracing::error!(%error, "command denial audit failed");
     }
@@ -862,7 +872,7 @@ pub fn audited_failure(caller: &Caller, action: &IssueAction, body: &IssueBody, 
     match (error, published) {
         (IssueError::Publish { issued, .. }, _) => audit_after_hook(caller, issued, error),
         (_, Some(issued)) => audit_after_hook(caller, &issued, error),
-        (_, None) => audited_denial(caller, action, body, refusal_of(error)),
+        (_, None) => noted_denial(caller, action, &target_of(&body.agent_id), caller.note.clone(), refusal_of(error)),
     }
 }
 
@@ -1235,9 +1245,13 @@ pub async fn collect_status_endpoint(
     security(("bearer" = [])),
     responses(
         (status = 201, description = "The update order was signed and published; the platform does not know whether the package sha256 is in the package store", body = IssuedView),
-        (status = 400, description = "Malformed body, unknown field, bad agent id, bad payload or signature text, or a query string", body = ErrorBody),
+        (status = 400, description = "Malformed body, unknown field, bad agent id, bad request id, bad payload or signature text, or a query string", body = ErrorBody),
         (status = 401, description = "No valid session", body = ErrorBody),
-        (status = 403, description = "Permission denied", body = ErrorBody),
+        (
+            status = 403,
+            description = "Permission denied; `approval_required`: no valid `request_id`, or no approval where the class asks for one; `step_up_required`: no fresh passkey",
+            body = ErrorBody
+        ),
         (status = 409, description = "Sequence gap or agent limit", body = ErrorBody),
         (status = 413, description = "Body over 1 KiB", body = ErrorBody),
         (status = 429, description = "Agent queue full or pool full", body = ErrorBody),
@@ -1267,9 +1281,13 @@ pub async fn update_endpoint(
     security(("bearer" = [])),
     responses(
         (status = 201, description = "The policy order was signed and published; the policy text is read from the platform's policy tree", body = IssuedView),
-        (status = 400, description = "Malformed body, unknown field, bad agent id, bad policy name, or a query string", body = ErrorBody),
+        (status = 400, description = "Malformed body, unknown field, bad agent id, bad request id, bad policy name, or a query string", body = ErrorBody),
         (status = 401, description = "No valid session", body = ErrorBody),
-        (status = 403, description = "Permission denied", body = ErrorBody),
+        (
+            status = 403,
+            description = "Permission denied; `approval_required`: no valid `request_id`, or no approval where the class asks for one; `step_up_required`: no fresh passkey",
+            body = ErrorBody
+        ),
         (status = 404, description = "No such policy", body = ErrorBody),
         (status = 409, description = "Sequence gap or agent limit", body = ErrorBody),
         (status = 413, description = "Body over 1 KiB", body = ErrorBody),

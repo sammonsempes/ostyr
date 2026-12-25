@@ -52,10 +52,9 @@ fn authoritative_columns_are_claimed_in_every_ascii_case_with_or_without_the_exa
         counts,
         ClaimCounts {
             tenant: THREE,
-            own_tenant: 0,
             tenant_tier: THREE,
             agent_id: THREE,
-            case_variants: 0
+            ..ClaimCounts::default()
         }
     );
     Ok(())

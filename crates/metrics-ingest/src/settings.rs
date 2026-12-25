@@ -1,3 +1,4 @@
+use crate::host::MAX_MOUNTS;
 use crate::model::Limits;
 use crate::types::LimitRow;
 use core_config::error::ConfigError;
@@ -20,7 +21,7 @@ pub const MAX_TIMEOUT_MS: u64 = 300_000;
 pub const MAX_USER_BYTES: usize = 128;
 
 
-pub const LIMIT_COUNT: usize = 20;
+pub const LIMIT_COUNT: usize = 21;
 
 
 pub const MAX_CA_BYTES: u64 = 65_536;
@@ -66,6 +67,9 @@ pub const MAX_SERIES_PER_TENANT_CEILING: u64 = 1_000_000;
 
 
 pub const MAX_VALUES_PER_LABEL_CEILING: u64 = 100_000;
+
+
+pub const MAX_MOUNTS_PER_HOST_CEILING: u64 = 1_024;
 
 
 pub const MAX_LABEL_KEYS_PER_TENANT_CEILING: u64 = 10_000;
@@ -206,6 +210,12 @@ pub fn validate_limits(limits: &Limits) -> Result<(), SettingsError> {
             to_u64(limits.max_values_per_label),
             1,
             MAX_VALUES_PER_LABEL_CEILING,
+        ),
+        (
+            "max_mounts_per_host",
+            to_u64(limits.max_mounts_per_host),
+            to_u64(MAX_MOUNTS),
+            MAX_MOUNTS_PER_HOST_CEILING,
         ),
         (
             "max_label_keys_per_tenant",

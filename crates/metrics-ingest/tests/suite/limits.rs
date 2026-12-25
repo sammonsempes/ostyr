@@ -14,6 +14,9 @@ use std::time::Duration;
 use tempfile::tempdir;
 
 
+const FLOOR_MOUNTS: u64 = 64;
+
+
 fn base() -> MetricsSettings {
     MetricsSettings {
         url: "http://127.0.0.1:1".to_string(),
@@ -117,6 +120,12 @@ fn table() -> Vec<Row> {
             MAX_VALUES_PER_LABEL_CEILING,
         ),
         (
+            "max_mounts_per_host",
+            |limits, value| limits.max_mounts_per_host = size(value),
+            FLOOR_MOUNTS,
+            MAX_MOUNTS_PER_HOST_CEILING,
+        ),
+        (
             "max_label_keys_per_tenant",
             |limits, value| limits.max_label_keys_per_tenant = size(value),
             1,
@@ -168,8 +177,8 @@ fn every_limit_is_accepted_at_its_ceiling_and_refused_above_or_below() -> TestRe
         assert!(above.err().map(|error| error.to_string()).is_some_and(|text| text.contains(name)));
         if floor > 0 {
             assert!(
-                matches!(validate_settings(&with(setter, 0)), Err(SettingsError::Limit { field, .. }) if field == name),
-                "{name} zero"
+                matches!(validate_settings(&with(setter, floor - 1)), Err(SettingsError::Limit { field, .. }) if field == name),
+                "{name} below"
             );
         }
         Ok(())

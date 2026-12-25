@@ -2,9 +2,10 @@
 
 use crate::convert::Outcome;
 use crate::error::JournalFault;
+use crate::sshd::{sshd_login, SshLogin};
 use crate::suricata::{clean, clean_identity, cut_text, is_unsafe, non_empty, with_labels, REPLACEMENT};
 use crate::types::{ByteRule, Cursor, Label};
-use core_export::ecs::{blank_event, EcsEvent, EventFields, HostFields, ProcessFields, UserFields};
+use core_export::ecs::{blank_event, EcsEvent, EndpointFields, EventFields, HostFields, ProcessFields, UserFields};
 use regex::bytes::Regex;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
@@ -91,6 +92,21 @@ pub const PRIORITIES: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
 
 
 pub const CURSOR_PARTS: [(&str, usize, usize); 6] = [("s=", 32, 32), ("i=", 1, 16), ("b=", 32, 32), ("m=", 1, 16), ("t=", 1, 16), ("x=", 1, 16)];
+
+
+/// The only transport trusted for `sshd`: on its stderr a line feed in a peer's name starts a new entry.
+pub const SYSLOG_TRANSPORT: &str = "syslog";
+
+
+/// Where the distributions of the lab install the `sshd` program that writes the login lines.
+pub const SSHD_PROGRAMS: [&str; 3] = ["/usr/sbin/sshd", "/usr/lib/openssh/sshd-session", "/usr/libexec/openssh/sshd-session"];
+
+
+pub const SSHD_COMMANDS: [&str; 2] = ["sshd", "sshd-session"];
+
+
+/// What the kernel adds to the path of a program whose file was replaced or removed (an upgraded package).
+pub const DELETED_SUFFIX: &str = " (deleted)";
 
 
 /// The keys the mapping reads; every other key, at every depth, is skipped by serde without being built, and a repeated key is refused.
@@ -432,6 +448,25 @@ pub fn basename(path: &str) -> Option<&str> {
 }
 
 
+/// True when root's `sshd` wrote the entry through syslog: by its program path, by its command name only when journald found no path. No identifier is read.
+pub fn is_sshd(line: &JournalLine) -> bool {
+    let syslog = field_of(line.transport.as_deref()) == Field::Text(SYSLOG_TRANSPORT.to_string());
+    let root = field_of(line.uid.as_deref()) == Field::Text("0".to_string());
+    let program = match (field_of(line.exe.as_deref()), field_of(line.comm.as_deref())) {
+        (Field::Text(path), _) => SSHD_PROGRAMS.contains(&path.strip_suffix(DELETED_SUFFIX).unwrap_or(&path)),
+        (Field::Absent, Field::Text(command)) => SSHD_COMMANDS.contains(&command.as_str()),
+        _ => false,
+    };
+    syslog && root && program
+}
+
+
+/// The login attempt of an entry that root's `sshd` wrote.
+pub fn journal_login(line: &JournalLine, message: Option<&str>) -> Option<SshLogin> {
+    message.filter(|_| is_sshd(line)).and_then(sshd_login)
+}
+
+
 fn label(key: &str, value: Option<String>) -> Option<Label> {
     value.map(|found| (key.to_string(), found))
 }
@@ -457,11 +492,16 @@ pub fn journal_event(line: &JournalLine) -> Result<EcsEvent, JournalFault> {
     let (syslog_pid, bad_syslog_pid) = number_of("syslogpid", line.syslog_pid.as_deref(), u64::from(u32::MAX));
     let (facility, bad_facility) = number_of("facility", line.facility.as_deref(), u64::from(u32::MAX));
     let (source_time, bad_source_time) = source_realtime(line.source_realtime.as_deref());
+    let login = journal_login(line, message.as_deref());
+    let category = if login.is_some() { "authentication" } else { "host" };
+    let writer = uid.filter(|_| login.is_none());
     let event = EcsEvent {
         event: EventFields {
             kind: Some("event".to_string()),
-            category: vec!["host".to_string()],
+            category: vec![category.to_string()],
             types: vec!["info".to_string()],
+            action: login.as_ref().map(|found| found.action.to_string()),
+            outcome: login.as_ref().map(|found| found.outcome.to_string()),
             dataset: Some(format!("{DATASET_PREFIX}{word}")),
             module: Some(MODULE.to_string()),
             severity,
@@ -474,8 +514,14 @@ pub fn journal_event(line: &JournalLine) -> Result<EcsEvent, JournalFault> {
             id: machine_id,
             ..HostFields::default()
         }),
+        source: non_empty(EndpointFields {
+            ip: login.as_ref().and_then(|found| found.source).map(|address| address.to_string()),
+            port: login.as_ref().and_then(|found| found.port),
+            ..EndpointFields::default()
+        }),
         user: non_empty(UserFields {
-            id: uid.map(|value| value.to_string()),
+            name: login.and_then(|found| found.user),
+            id: writer.map(|value| value.to_string()),
             ..UserFields::default()
         }),
         process: non_empty(ProcessFields {

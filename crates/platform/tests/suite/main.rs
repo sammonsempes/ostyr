@@ -6,6 +6,8 @@ mod claim_wire;
 #[cfg(unix)]
 mod command_approval;
 #[cfg(unix)]
+mod command_confirm;
+#[cfg(unix)]
 mod command_outcomes;
 #[cfg(unix)]
 mod command_requests;
