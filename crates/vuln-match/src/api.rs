@@ -1,7 +1,7 @@
 use crate::api_model::{AssetView, FindingView, FindingsBackend, FindingsListView, ListQuery};
 use crate::error::StoreError;
 use crate::limits::{DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT};
-use crate::model::{FindingsPage, StoredFinding};
+use crate::model::{AssetFindings, StoredFinding, TenantFindings};
 use crate::store::{is_field, parse_cursor};
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query};
@@ -139,23 +139,40 @@ pub fn views_of(rows: &[StoredFinding]) -> (Vec<FindingView>, usize) {
 }
 
 
-pub fn list_view(page: &FindingsPage) -> FindingsListView {
+/// The text of a stored look date; one that cannot be written is logged and reads as no date.
+pub fn scan_date(micros: Option<u64>) -> Option<String> {
+    let text = micros.and_then(rfc3339);
+    if micros.is_some() && text.is_none() {
+        tracing::warn!("a stored look date cannot be written and is left out");
+    }
+    text
+}
+
+
+pub fn list_view(found: &TenantFindings) -> FindingsListView {
+    let page = &found.page;
     let (items, unwritable) = views_of(&page.findings);
     FindingsListView {
         items,
         skipped: page.skipped + unwritable,
         next_cursor: page.next.clone(),
+        scanned_assets: found.scans.assets,
+        oldest_scan_at: scan_date(found.scans.oldest_micros),
+        last_scan_at: scan_date(found.scans.last_micros),
     }
 }
 
 
-/// `None` when the asset has no open row and no skipped one: the fixed 404.
-pub fn asset_view(page: &FindingsPage) -> Option<AssetView> {
+/// `None` when the asset has no look date, no open row and no skipped one: never checked, the fixed 404.
+pub fn asset_view(found: &AssetFindings) -> Option<AssetView> {
+    let page = &found.page;
+    let scanned_at = scan_date(found.scanned_micros);
     let (items, unwritable) = views_of(&page.findings);
-    (!(page.findings.is_empty() && page.skipped == 0)).then(|| AssetView {
+    (scanned_at.is_some() || !page.findings.is_empty() || page.skipped > 0).then(|| AssetView {
         items,
         skipped: page.skipped + unwritable,
         truncated: page.next.is_some(),
+        scanned_at,
     })
 }
 
@@ -170,8 +187,8 @@ pub async fn list_flow(identity: &ApiIdentity, backend: &FindingsBackend, query:
         .map(parse_cursor)
         .transpose()
         .map_err(|error| store_failure(&error))?;
-    let page = (backend.list)(scope, cursor, limit).await.map_err(|error| store_failure(&error))?;
-    Ok(Json(list_view(&page)).into_response())
+    let found = (backend.list)(scope, cursor, limit).await.map_err(|error| store_failure(&error))?;
+    Ok(Json(list_view(&found)).into_response())
 }
 
 
@@ -182,8 +199,8 @@ pub async fn asset_flow(identity: &ApiIdentity, backend: &FindingsBackend, asset
     match checked {
         None => Ok(not_found()),
         Some(text) => {
-            let page = (backend.asset)(scope, text).await.map_err(|error| store_failure(&error))?;
-            Ok(asset_view(&page).map_or_else(not_found, |view| Json(view).into_response()))
+            let found = (backend.asset)(scope, text).await.map_err(|error| store_failure(&error))?;
+            Ok(asset_view(&found).map_or_else(not_found, |view| Json(view).into_response()))
         }
     }
 }
@@ -195,7 +212,7 @@ pub async fn asset_flow(identity: &ApiIdentity, backend: &FindingsBackend, asset
     params(ListQuery),
     security(("bearer" = [])),
     responses(
-        (status = 200, description = "One page of the tenant's open findings, highest priority first", body = FindingsListView),
+        (status = 200, description = "One page of the tenant's open findings, highest priority first, and how many assets were checked and when", body = FindingsListView),
         (status = 400, description = "Malformed cursor or limit", body = ErrorBody),
         (status = 401, description = "No valid session", body = ErrorBody),
         (status = 403, description = "Permission denied", body = ErrorBody),
@@ -217,10 +234,10 @@ pub async fn list_endpoint(
     params(("asset" = String, Path, description = "Asset name, percent-encoded")),
     security(("bearer" = [])),
     responses(
-        (status = 200, description = "The open findings of one asset", body = AssetView),
+        (status = 200, description = "The open findings of one asset and the date of its last complete check; an empty list with the date is a clean asset", body = AssetView),
         (status = 401, description = "No valid session", body = ErrorBody),
         (status = 403, description = "Permission denied", body = ErrorBody),
-        (status = 404, description = "No open finding for this asset in this tenant", body = ErrorBody),
+        (status = 404, description = "This asset was never checked in this tenant and has no open finding", body = ErrorBody),
         (status = 429, description = "Too many requests", body = ErrorBody)
     )
 )]

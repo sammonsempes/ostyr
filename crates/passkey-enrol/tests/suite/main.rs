@@ -16,6 +16,7 @@ mod finish;
 mod held_log;
 #[cfg(unix)]
 mod live;
+mod page;
 mod recorded;
 mod registry;
 mod selfcheck;

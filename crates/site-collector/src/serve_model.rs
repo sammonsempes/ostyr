@@ -23,12 +23,6 @@ pub const DEBOUNCE_MILLIS: u64 = 300;
 pub const MAX_EVENTS: u64 = u64::MAX;
 
 
-pub const SECONDS_PER_YEAR: u64 = 31_556_952;
-
-
-pub const FIRST_YEAR: i32 = 1970;
-
-
 /// The `ListenerStats` losses named in the per-pass warning: the one list `admission_drops` sums and the warning trigger reads.
 pub const ADMISSION_LOSSES: &[(&str, LossFn)] = &[
     ("dropped_rate", |stats| stats.dropped_rate),

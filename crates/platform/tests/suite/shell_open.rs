@@ -701,7 +701,7 @@ fn the_seven_keys_are_start_only_and_the_open_route_needs_its_migrations() -> Te
 }
 
 
-fn http(address: SocketAddr, method: &str, path: &str, token: Option<&str>, body: &str) -> Result<(u16, String), TestError> {
+pub fn http(address: SocketAddr, method: &str, path: &str, token: Option<&str>, body: &str) -> Result<(u16, String), TestError> {
     let mut stream = TcpStream::connect(address)?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(HTTP_SECONDS)))?;
     let bearer = token.map_or_else(String::new, |value| format!("authorization: Bearer {value}\r\n"));

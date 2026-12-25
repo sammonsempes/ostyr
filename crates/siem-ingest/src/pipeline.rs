@@ -1,7 +1,7 @@
 use crate::batcher::{backoff_delay, flush, flush_with, push, stage, tick};
 use crate::dead::{class_of_reason, log_dead_groups, log_summary, record_dead_letter, summary_due};
 use crate::error::{InsertClass, InsertError, PipelineError, PushError};
-use crate::heartbeat::{pause_steps, pulse_once, real_now, BeatReport, Beating, Pulse};
+use crate::heartbeat::{hold_after_loss, pause_steps, pulse_once, real_now, BeatReport, Beating, Pulse};
 use crate::identity::{add_counts, agent_from_ids, count_refusal, log_identity_counts, MAX_AGENT_ID_BYTES};
 use crate::model::{
     AckAction, Batcher, CycleReport, Delivery, FlushReport, Identity, LoopReport, Message, Pipeline, RangeVerdict, SplitBudget, Wiring,
@@ -357,13 +357,18 @@ pub fn run_cycle_parts(pipeline: &mut Pipeline) -> (CycleReport, Result<(), Pipe
 }
 
 
-/// Moves the adapter's pull counts into the cycle report and writes one summary line when either is not zero.
+/// Moves the adapter's pull counts into the cycle report: one summary line for the byte-cap counts, one warning for a hole on the bus.
 pub fn drain_pull_counts(pipeline: &Pipeline, report: &mut CycleReport) {
     report.pull_byte_cap = pipeline.wiring.pulls.byte_cap.swap(0, Ordering::SeqCst);
     report.head_pulled_alone = pipeline.wiring.pulls.head_alone.swap(0, Ordering::SeqCst);
     let (byte_cap, head_alone) = (report.pull_byte_cap, report.head_pulled_alone);
     if byte_cap > 0 || head_alone > 0 {
         info!(byte_cap, head_alone, "pulls ended at the byte cap, heads fetched alone");
+    }
+    report.lost = pipeline.wiring.pulls.lost.swap(0, Ordering::SeqCst);
+    if report.lost > 0 {
+        let (lost, sequence) = (report.lost, pipeline.wiring.pulls.lost_before.load(Ordering::SeqCst));
+        warn!(lost, sequence, "events lost on the bus before they were read");
     }
 }
 
@@ -375,6 +380,7 @@ pub fn add_cycle(summary: &mut LoopReport, cycle: &CycleReport) {
     summary.dead_letter_failed = summary.dead_letter_failed.saturating_add(cycle.dead_letter_failed as u64);
     summary.pull_byte_cap = summary.pull_byte_cap.saturating_add(cycle.pull_byte_cap);
     summary.head_pulled_alone = summary.head_pulled_alone.saturating_add(cycle.head_pulled_alone);
+    summary.lost = summary.lost.saturating_add(cycle.lost);
     add_counts(&mut summary.identity, &cycle.identity);
 }
 
@@ -410,7 +416,7 @@ pub fn run_loop_capped(pipeline: &mut Pipeline, stop: &StopFn, cap: u64) -> Loop
 }
 
 
-/// The loop with a heartbeat: each cycle's record gives a verdict, and a boundary touches the file only while it is `Reached`.
+/// The loop with a heartbeat: a boundary touches the file only while the cycle's verdict is `Reached` and no recent loss holds it.
 pub fn run_loop_beating(pipeline: &mut Pipeline, stop: &StopFn, cap: u64, beating: &Beating) -> (LoopReport, BeatReport) {
     let mut summary = LoopReport::default();
     let mut streak: u32 = 0;
@@ -424,6 +430,7 @@ pub fn run_loop_beating(pipeline: &mut Pipeline, stop: &StopFn, cap: u64, beatin
         add_cycle(&mut summary, &cycle);
         let round = *beating.record.lock().unwrap_or_else(PoisonError::into_inner);
         verdicts = next_verdict(verdicts, round_verdict(&round, verdicts.verdict));
+        pulse = hold_after_loss(pulse, beating, cycle.lost);
         pulse = pulse_once(pulse, beating, verdicts.verdict);
         match outcome {
             Err(error) => {

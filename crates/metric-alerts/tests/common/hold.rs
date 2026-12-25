@@ -1,4 +1,4 @@
-use crate::stub::{answer_check, read_request, serve_check};
+use crate::stub::{accept_guarded, answer_check, read_request, serve_check};
 use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
@@ -126,7 +126,7 @@ fn hold_half(listener: &TcpListener, release: &Receiver<()>) -> io::Result<()> {
 pub fn endless(listener: TcpListener) -> JoinHandle<io::Result<usize>> {
     spawn(move || {
         serve_check(&listener)?;
-        let (mut stream, _) = listener.accept()?;
+        let mut stream = accept_guarded(&listener)?;
         read_request(&mut stream)?;
         stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")?;
         let block = vec![FILLER; BLOCK];

@@ -1,5 +1,5 @@
-use crate::cardinality::{admit_series, new_series_cost, CardinalityState};
-use crate::model::{Bucket, DropReason, Limits, MetricKind, Outcome, Refusal, SampleRow};
+use crate::cardinality::{admit_series, mount_cap_hit, new_series_cost, CardinalityState};
+use crate::model::{Bucket, DropReason, HostMount, Limits, MetricKind, Outcome, Refusal, SampleRow};
 use crate::scan::scan_request;
 use crate::types::{LabelMap, Labels, ResourceLabels};
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -43,6 +43,7 @@ pub struct Point<'a> {
     pub timestamp_nanos: u64,
     pub value: f64,
     pub buckets: Vec<Bucket>,
+    pub mount: Option<HostMount<'a>>,
 }
 
 
@@ -195,6 +196,7 @@ pub fn number_point(series: &Series, point: &NumberDataPoint, limits: &Limits, s
                 timestamp_nanos: point.time_unix_nano,
                 value: number,
                 buckets: Vec::new(),
+                mount: None,
             };
             admit_point(series, built, limits, state, outcome);
         }
@@ -229,6 +231,7 @@ pub fn histogram_point(series: &Series, point: &HistogramDataPoint, limits: &Lim
             timestamp_nanos: point.time_unix_nano,
             value,
             buckets,
+            mount: None,
         })
     });
     match built {
@@ -338,17 +341,23 @@ pub fn admit_point(series: &Series, point: Point, limits: &Limits, state: &mut C
 
 
 pub fn admit_new_point(series: &Series, point: Point, limits: &Limits, state: &mut CardinalityState, outcome: &mut Outcome) {
-    let built =
-        point_labels(series.resource, point.attributes, limits).map(|labels| (row_bytes(&outcome.tenant, series, &labels, &point.buckets), labels));
+    let mount = point.mount;
+    let built = point_labels(series.resource, point.attributes, limits).and_then(|labels| {
+        if mount.is_some_and(|held| mount_cap_hit(state, &outcome.tenant, &held, limits)) {
+            Err(DropReason::HostValueCap)
+        } else {
+            Ok((row_bytes(&outcome.tenant, series, &labels, &point.buckets), labels))
+        }
+    });
     match built {
         Ok((cost, labels)) => {
-            let state_cost = new_series_cost(state, &outcome.tenant, series.name, &labels);
+            let state_cost = new_series_cost(state, &outcome.tenant, (series.name, &labels), mount.as_ref());
             let total = outcome.row_bytes.saturating_add(cost).saturating_add(state_cost);
             if total > limits.max_row_bytes_total {
                 outcome.rows = Vec::new();
                 outcome.refusal = Some(Refusal::TooManyRowBytes { bytes: total });
             } else {
-                match admit_series(state, &outcome.tenant, series.name, &labels, limits) {
+                match admit_series(state, &outcome.tenant, (series.name, &labels), mount.as_ref(), limits) {
                     Ok(()) => push_row(series, point, labels, total, outcome),
                     Err(reason) => count_drop(outcome, reason, 1),
                 }

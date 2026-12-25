@@ -263,9 +263,9 @@ fn with_limits(flow: FlowLimits) -> ListenerSettings {
 fn v5_v9_and_ipfix_give_one_frame_per_record() -> TestResult {
     let dir = TempDir::new()?;
     let mut runtime = runtime_in(dir.path(), flow_settings())?;
-    handle_datagram(&mut runtime, v4_source(1), V5, (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(1), V5, (NOW, None));
     assert_eq!((runtime.stats.flows_accepted, runtime.stats.flow_records), (1, V5_RECORDS));
-    handle_datagram(&mut runtime, v4_source(1), V9, (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(1), V9, (NOW, None));
     handle_flow_datagram(&mut runtime, v4_source(1), IPFIX, NOW);
     assert_eq!(runtime.stats.flows_accepted, THREE);
     assert_eq!(runtime.stats.flow_records, V5_RECORDS + TWO * SOFTFLOWD_RECORDS);
@@ -284,7 +284,7 @@ fn v5_v9_and_ipfix_give_one_frame_per_record() -> TestResult {
 fn the_frame_shape_is_versioned_and_complete() -> TestResult {
     let dir = TempDir::new()?;
     let mut runtime = runtime_in(dir.path(), flow_settings())?;
-    handle_datagram(&mut runtime, v4_source(1), V5, (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(1), V5, (NOW, None));
     let stored = frames(&runtime)?;
     let first = stored.first().ok_or("no frame")?;
     assert!(first.starts_with(GOLDEN_START), "{first}");
@@ -301,7 +301,7 @@ fn an_ipv4_mapped_exporter_is_recorded_as_ipv4() -> TestResult {
     let dir = TempDir::new()?;
     let mut runtime = runtime_in(dir.path(), flow_settings())?;
     let mapped = SocketAddr::new(IpAddr::V6(Ipv4Addr::new(FIRST_OCTET, 0, 0, 1).to_ipv6_mapped()), FLOW_PORT);
-    handle_datagram(&mut runtime, mapped, V5, (NOW, None), 0);
+    handle_datagram(&mut runtime, mapped, V5, (NOW, None));
     let stored = frames(&runtime)?;
     assert!(stored.iter().all(|frame| frame.starts_with(GOLDEN_START)));
     Ok(())
@@ -312,11 +312,11 @@ fn an_ipv4_mapped_exporter_is_recorded_as_ipv4() -> TestResult {
 fn unsupported_short_and_templateless_datagrams_are_counted() -> TestResult {
     let dir = TempDir::new()?;
     let mut runtime = runtime_in(dir.path(), flow_settings())?;
-    handle_datagram(&mut runtime, v4_source(1), &[0, HOST_FOUR, 0, 0], (NOW, None), 0);
-    handle_datagram(&mut runtime, v4_source(1), &[1], (NOW, None), 0);
-    handle_datagram(&mut runtime, v4_source(1), &[], (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(1), &[0, HOST_FOUR, 0, 0], (NOW, None));
+    handle_datagram(&mut runtime, v4_source(1), &[1], (NOW, None));
+    handle_datagram(&mut runtime, v4_source(1), &[], (NOW, None));
     assert_eq!(runtime.stats.dropped_parse, THREE);
-    handle_datagram(&mut runtime, v4_source(1), &v9(0, &[data_set(TEMPLATE_ID, 1)]), (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(1), &v9(0, &[data_set(TEMPLATE_ID, 1)]), (NOW, None));
     assert_eq!(runtime.stats.dropped_parse, HOST_FOUR as u64);
     assert_eq!((runtime.stats.flows_accepted, runtime.stats.flow_records), (0, 0));
     assert_eq!(flow_version(&[0, V9_VERSION as u8]), Some(V9_VERSION));
@@ -329,17 +329,16 @@ fn unsupported_short_and_templateless_datagrams_are_counted() -> TestResult {
 fn data_only_datagrams_decode_with_the_cached_template() -> TestResult {
     let dir = TempDir::new()?;
     let mut runtime = runtime_in(dir.path(), flow_settings())?;
-    handle_datagram(&mut runtime, v4_source(1), &v9(0, &[template_set(TEMPLATE_ID)]), (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(1), &v9(0, &[template_set(TEMPLATE_ID)]), (NOW, None));
     assert_eq!(runtime.stats.flow_records, 0);
     handle_datagram(
         &mut runtime,
         v4_source(1),
         &v9(0, &[data_set(TEMPLATE_ID, usize::from(HOST_THREE))]),
         (NOW, None),
-        0,
     );
     assert_eq!(runtime.stats.flow_records, HOST_THREE as u64);
-    handle_datagram(&mut runtime, v4_source(HOST_TWO), &v9(0, &[data_set(TEMPLATE_ID, 1)]), (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(HOST_TWO), &v9(0, &[data_set(TEMPLATE_ID, 1)]), (NOW, None));
     assert_eq!(runtime.stats.flow_records, HOST_THREE as u64);
     Ok(())
 }
@@ -354,10 +353,10 @@ fn a_refused_source_never_touches_the_cache() -> TestResult {
         ..flow_settings()
     };
     let mut runtime = runtime_in(dir.path(), settings)?;
-    handle_datagram(&mut runtime, v4_source(1), &v9(0, &[template_set(TEMPLATE_ID)]), (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(1), &v9(0, &[template_set(TEMPLATE_ID)]), (NOW, None));
     assert_eq!(runtime.stats.dropped_unknown, 1);
     assert!(runtime.templates.exporters.is_empty());
-    handle_datagram(&mut runtime, v4_source(HOST_TWO), &v9(0, &[template_set(TEMPLATE_ID)]), (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(HOST_TWO), &v9(0, &[template_set(TEMPLATE_ID)]), (NOW, None));
     assert_eq!(runtime.templates.exporters.len(), 1);
     Ok(())
 }
@@ -367,9 +366,9 @@ fn a_refused_source_never_touches_the_cache() -> TestResult {
 fn the_size_cap_is_the_template_datagram_cap() -> TestResult {
     let dir = TempDir::new()?;
     let mut runtime = runtime_in(dir.path(), flow_settings())?;
-    handle_datagram(&mut runtime, v4_source(1), &vec![0; MAX_TEMPLATE_DATAGRAM_BYTES + 1], (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(1), &vec![0; MAX_TEMPLATE_DATAGRAM_BYTES + 1], (NOW, None));
     assert_eq!((runtime.stats.dropped_too_long, runtime.stats.dropped_parse), (1, 0));
-    handle_datagram(&mut runtime, v4_source(1), &vec![0; MAX_TEMPLATE_DATAGRAM_BYTES], (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(1), &vec![0; MAX_TEMPLATE_DATAGRAM_BYTES], (NOW, None));
     assert_eq!((runtime.stats.dropped_too_long, runtime.stats.dropped_parse), (1, 1));
     assert_eq!(receive_buffer_len(ListenerKind::Netflow), MAX_TEMPLATE_DATAGRAM_BYTES + 1);
     assert_eq!(receive_buffer_len(ListenerKind::Syslog), MAX_MESSAGE_BYTES + 1);
@@ -386,16 +385,16 @@ fn exporters_per_source_key_are_capped_at_n_and_n_plus_one() -> TestResult {
     };
     let mut runtime = runtime_in(dir.path(), with_limits(flow))?;
     let define = v9(0, &[template_set(TEMPLATE_ID)]);
-    handle_datagram(&mut runtime, v4_source(1), &define, (NOW, None), 0);
-    (1..=KEY_CAP as u16).for_each(|last| handle_datagram(&mut runtime, v6_source(last), &define, (NOW, None), 0));
+    handle_datagram(&mut runtime, v4_source(1), &define, (NOW, None));
+    (1..=KEY_CAP as u16).for_each(|last| handle_datagram(&mut runtime, v6_source(last), &define, (NOW, None)));
     assert_eq!(runtime.templates.exporters.len(), KEY_CAP + 1);
     assert_eq!(runtime.templates.stats.refused_templates, 0);
-    handle_datagram(&mut runtime, v6_source(HOST_THREE.into()), &define, (NOW, None), 0);
+    handle_datagram(&mut runtime, v6_source(HOST_THREE.into()), &define, (NOW, None));
     assert_eq!(runtime.templates.exporters.len(), KEY_CAP + 1);
     assert_eq!(runtime.templates.stats.refused_templates, 1);
     assert_eq!(runtime.templates.stats.evicted_exporters, 0);
     assert_eq!(runtime.stats.dropped_parse, 1);
-    handle_datagram(&mut runtime, v6_source(1), &v9(0, &[data_set(TEMPLATE_ID, 1)]), (NOW, None), 0);
+    handle_datagram(&mut runtime, v6_source(1), &v9(0, &[data_set(TEMPLATE_ID, 1)]), (NOW, None));
     assert_eq!(runtime.stats.flow_records, 1);
     Ok(())
 }
@@ -414,16 +413,16 @@ fn an_undeclared_exporter_never_evicts_a_declared_one() -> TestResult {
     };
     let mut runtime = runtime_in(dir.path(), settings)?;
     let define = v9(0, &[template_set(TEMPLATE_ID)]);
-    handle_datagram(&mut runtime, v4_source(1), &define, (NOW, None), 0);
-    handle_datagram(&mut runtime, v4_source(HOST_THREE), &define, (NOW, None), 0);
-    handle_datagram(&mut runtime, v4_source(HOST_FOUR), &define, (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(1), &define, (NOW, None));
+    handle_datagram(&mut runtime, v4_source(HOST_THREE), &define, (NOW, None));
+    handle_datagram(&mut runtime, v4_source(HOST_FOUR), &define, (NOW, None));
     let held: Vec<IpAddr> = runtime.templates.exporters.keys().copied().collect();
     assert_eq!(held, vec![v4_source(1).ip(), v4_source(HOST_FOUR).ip()]);
     assert_eq!(runtime.templates.stats.evicted_exporters, 1);
-    handle_datagram(&mut runtime, v4_source(HOST_TWO), &define, (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(HOST_TWO), &define, (NOW, None));
     let after_declared: Vec<IpAddr> = runtime.templates.exporters.keys().copied().collect();
     assert_eq!(after_declared, vec![v4_source(1).ip(), v4_source(HOST_TWO).ip()]);
-    handle_datagram(&mut runtime, v4_source(HOST_THREE), &define, (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(HOST_THREE), &define, (NOW, None));
     let still: Vec<IpAddr> = runtime.templates.exporters.keys().copied().collect();
     assert_eq!(still, after_declared);
     assert_eq!(runtime.templates.stats.refused_templates, 1);
@@ -447,7 +446,7 @@ fn a_declared_exporter_evicts_the_least_recent_declared_one_when_no_undeclared_i
     let define = v9(0, &[template_set(TEMPLATE_ID)]);
     [1, HOST_TWO, HOST_THREE]
         .into_iter()
-        .for_each(|last| handle_datagram(&mut runtime, v4_source(last), &define, (NOW, None), 0));
+        .for_each(|last| handle_datagram(&mut runtime, v4_source(last), &define, (NOW, None)));
     let held: Vec<IpAddr> = runtime.templates.exporters.keys().copied().collect();
     assert_eq!(held, vec![v4_source(HOST_TWO).ip(), v4_source(HOST_THREE).ip()]);
     Ok(())
@@ -464,11 +463,11 @@ fn the_total_template_cap_holds_at_n_and_n_plus_one() -> TestResult {
     let mut runtime = runtime_in(dir.path(), with_limits(flow))?;
     let two = v9(0, &[template_set(TEMPLATE_ID), template_set(TEMPLATE_ID + 1)]);
     let one = v9(0, &[template_set(TEMPLATE_ID)]);
-    handle_datagram(&mut runtime, v4_source(1), &two, (NOW, None), 0);
-    handle_datagram(&mut runtime, v4_source(HOST_TWO), &one, (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(1), &two, (NOW, None));
+    handle_datagram(&mut runtime, v4_source(HOST_TWO), &one, (NOW, None));
     assert_eq!(runtime.templates.templates.len(), TOTAL_CAP);
     assert_eq!(runtime.templates.stats.evicted_exporters, 0);
-    handle_datagram(&mut runtime, v4_source(HOST_THREE), &one, (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(HOST_THREE), &one, (NOW, None));
     assert_eq!(runtime.templates.templates.len(), SMALL_TOTAL);
     assert_eq!(runtime.templates.stats.evicted_exporters, 1);
     assert!(!runtime.templates.exporters.contains_key(&v4_source(1).ip()));
@@ -492,7 +491,7 @@ fn a_lone_exporter_cannot_exceed_the_total_cap() -> TestResult {
             template_set(TEMPLATE_ID + FIELD_COUNT),
         ],
     );
-    handle_datagram(&mut runtime, v4_source(1), &three, (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(1), &three, (NOW, None));
     assert_eq!(runtime.templates.templates.len(), SMALL_TOTAL);
     assert_eq!(runtime.templates.stats.refused_templates, 1);
     assert_eq!(runtime.templates.stats.evicted_exporters, 0);
@@ -508,7 +507,7 @@ fn the_prune_tick_expires_templates_of_a_flow_listener_only() -> TestResult {
         ..FlowLimits::default()
     };
     let mut runtime = runtime_in(dir.path(), with_limits(flow.clone()))?;
-    handle_datagram(&mut runtime, v4_source(1), &v9(0, &[template_set(TEMPLATE_ID)]), (0, None), 0);
+    handle_datagram(&mut runtime, v4_source(1), &v9(0, &[template_set(TEMPLATE_ID)]), (0, None));
     prune_if_due(&mut runtime, PRUNE_INTERVAL_MS);
     assert!(runtime.templates.templates.is_empty());
     assert_eq!(runtime.templates.stats.expired_templates, 1);
@@ -761,8 +760,8 @@ fn the_plain_least_recent_eviction_removes_one_whole_exporter() -> TestResult {
     let dir = TempDir::new()?;
     let mut runtime = runtime_in(dir.path(), flow_settings())?;
     let define = v9(0, &[template_set(TEMPLATE_ID)]);
-    handle_datagram(&mut runtime, v4_source(1), &define, (NOW, None), 0);
-    handle_datagram(&mut runtime, v4_source(HOST_TWO), &define, (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(1), &define, (NOW, None));
+    handle_datagram(&mut runtime, v4_source(HOST_TWO), &define, (NOW, None));
     assert_eq!(evict_least_recent_exporter(&mut runtime.templates), 1);
     let held: Vec<IpAddr> = runtime.templates.exporters.keys().copied().collect();
     assert_eq!(held, vec![v4_source(HOST_TWO).ip()]);
@@ -820,15 +819,14 @@ fn key_refusal_cost(fleet: u8) -> Result<(u64, u64, u64), Box<dyn std::error::Er
     });
     let mut runtime = runtime_in(dir.path(), with_limits(flow))?;
     let define = v9(0, &[template_set(TEMPLATE_ID)]);
-    (1..=fleet).for_each(|last| handle_datagram(&mut runtime, v4_source(last), &define, (NOW, None), 0));
-    (1..=KEY_CAP as u16).for_each(|last| handle_datagram(&mut runtime, v6_source(last), &define, (NOW, None), 0));
+    (1..=fleet).for_each(|last| handle_datagram(&mut runtime, v4_source(last), &define, (NOW, None)));
+    (1..=KEY_CAP as u16).for_each(|last| handle_datagram(&mut runtime, v6_source(last), &define, (NOW, None)));
     let before = runtime.templates.stats;
     handle_datagram(
         &mut runtime,
         v6_source(HOST_THREE.into()),
         &v9(0, &[many_templates(HOSTILE_TEMPLATES)]),
         (NOW, None),
-        0,
     );
     assert!(indexes_agree(&runtime.templates));
     assert_eq!(runtime.templates.exporters.len(), usize::from(fleet) + KEY_CAP);
@@ -865,14 +863,13 @@ fn declared_refusal_cost(fleet: u8) -> Result<(u64, u64), Box<dyn std::error::Er
     };
     let mut runtime = runtime_in(dir.path(), settings)?;
     let define = v9(0, &[template_set(TEMPLATE_ID)]);
-    (1..=fleet).for_each(|last| handle_datagram(&mut runtime, v4_source(last), &define, (NOW, None), 0));
+    (1..=fleet).for_each(|last| handle_datagram(&mut runtime, v4_source(last), &define, (NOW, None)));
     let before = runtime.templates.stats;
     handle_datagram(
         &mut runtime,
         v4_source(NEWCOMER_HOST),
         &v9(0, &[many_templates(HOSTILE_TEMPLATES)]),
         (NOW, None),
-        0,
     );
     assert!(indexes_agree(&runtime.templates));
     assert_eq!(runtime.templates.exporters.len(), usize::from(fleet));
@@ -912,7 +909,7 @@ fn many_records() -> Vec<u8> {
 fn an_undeclared_source_records_are_bounded_by_its_buckets_and_stored_low() -> TestResult {
     let dir = TempDir::new()?;
     let mut runtime = runtime_in(dir.path(), budget_settings(Vec::new()))?;
-    handle_datagram(&mut runtime, v4_source(1), &many_records(), (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(1), &many_records(), (NOW, None));
     assert_eq!(runtime.stats.flow_records, TWO);
     assert_eq!(runtime.stats.flow_records_over_budget, (BUDGET_RECORDS as u64) - TWO);
     let stored = read_from(&runtime.spool, 0, REPLAY)?;
@@ -926,7 +923,7 @@ fn an_undeclared_source_records_are_bounded_by_its_buckets_and_stored_low() -> T
 fn a_declared_source_gets_its_own_bucket_and_high_priority() -> TestResult {
     let dir = TempDir::new()?;
     let mut runtime = runtime_in(dir.path(), budget_settings(vec![v4_source(1).ip()]))?;
-    handle_datagram(&mut runtime, v4_source(1), &many_records(), (NOW, None), 0);
+    handle_datagram(&mut runtime, v4_source(1), &many_records(), (NOW, None));
     assert_eq!(runtime.stats.flow_records, THREE);
     assert_eq!(runtime.stats.flow_records_over_budget, (BUDGET_RECORDS as u64) - THREE);
     let stored = read_from(&runtime.spool, 0, REPLAY)?;
@@ -954,7 +951,7 @@ fn a_change_of_declared_sources_moves_exporters_between_the_indexes() -> TestRes
     let define = v9(0, &[template_set(TEMPLATE_ID)]);
     [1, HOST_TWO]
         .into_iter()
-        .for_each(|last| handle_datagram(&mut runtime, v4_source(last), &define, (NOW, None), 0));
+        .for_each(|last| handle_datagram(&mut runtime, v4_source(last), &define, (NOW, None)));
     assert_eq!(
         (runtime.templates.undeclared_lru.len(), runtime.templates.declared_lru.len()),
         (TWO as usize, 0)
@@ -973,7 +970,7 @@ fn evicting_one_of_two_exporters_of_a_key_keeps_the_key_count() -> TestResult {
     let define = v9(0, &[template_set(TEMPLATE_ID)]);
     [1, HOST_TWO]
         .into_iter()
-        .for_each(|last| handle_datagram(&mut runtime, v6_source(last.into()), &define, (NOW, None), 0));
+        .for_each(|last| handle_datagram(&mut runtime, v6_source(last.into()), &define, (NOW, None)));
     assert_eq!(runtime.templates.per_key.values().copied().collect::<Vec<usize>>(), vec![TWO as usize]);
     assert_eq!(evict_least_recent_exporter(&mut runtime.templates), 1);
     assert_eq!(runtime.templates.per_key.values().copied().collect::<Vec<usize>>(), vec![1]);

@@ -1,7 +1,8 @@
 //! The `ostyr-metric-alerts` service: rounds over every listed tenant until the interrupt wait resolves; logs on stderr.
 
-use crate::fetch::{agent_for, fetch_points, load_fetch_settings, read_key, FetchError};
+use crate::fetch::{agent_for, fetch_points, fetch_sets, load_fetch_settings, read_key, FetchError};
 use crate::model::RuleFile;
+use crate::round::Fetches;
 use crate::service::{
     load_settings, note_call, note_connect_if_quiet, note_fetch, open_rules, open_service_settings_from, recording_executor, run_pass, serve,
     touch_heartbeat, Heartbeat, Live, PassReport, ServeEnd, ServiceSettings, MAX_ROUNDS,
@@ -170,9 +171,14 @@ pub async fn connected_pass(
     let client = connect(pg).await.inspect_err(|_| note_call::<(), ()>(record, StoreName::Pg, &Err(())))?;
     let exec = recording_executor(pg_executor(&client, Duration::from_secs(pg.statement_timeout_secs)), record);
     let timeout = Duration::from_millis(fetch_settings.timeout_ms);
-    let fetch = |query: &_| note_fetch(record, fetch_points(&agent, &fetch_settings, &password, query, timeout));
+    let series = |query: &_| note_fetch(record, fetch_points(&agent, &fetch_settings, &password, query, timeout));
+    let sets = |query: &_| note_fetch(record, fetch_sets(&agent, &fetch_settings, &password, query, timeout));
+    let fetch = Fetches {
+        series: &series,
+        sets: &sets,
+    };
     let mut tenant_states = states.lock().await;
-    let report = run_pass(&exec, &fetch, live, now, &mut tenant_states).await;
+    let report = run_pass(&exec, fetch, live, now, &mut tenant_states).await;
     note_connect_if_quiet(record);
     Ok(report)
 }

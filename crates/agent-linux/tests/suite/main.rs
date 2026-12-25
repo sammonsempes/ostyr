@@ -58,6 +58,7 @@ mod file_canary;
 mod file_decoy;
 mod file_events;
 mod fim;
+mod fim_losses;
 mod follow;
 mod hostmetrics;
 mod identity;

@@ -30,9 +30,6 @@ use std::sync::Arc;
 use tempfile::TempDir;
 
 
-const YEAR: i32 = 2003;
-
-
 const LINE: &str = "<34>1 2003-10-11T22:14:15.003Z mymachine.example.com su - ID47 - hello";
 
 
@@ -251,9 +248,9 @@ fn ipv6_sources_count_by_their_64() -> TestResult {
 fn admitted_records_reach_the_spool_by_severity() -> TestResult {
     let dir = TempDir::new()?;
     let mut runtime = runtime_in(dir.path(), settings())?;
-    handle_datagram(&mut runtime, source(1), LINE.as_bytes(), (0, None), YEAR);
-    handle_datagram(&mut runtime, source(1), LOW_LINE.as_bytes(), (0, None), YEAR);
-    handle_datagram(&mut runtime, source(1), b"garbage", (0, None), YEAR);
+    handle_datagram(&mut runtime, source(1), LINE.as_bytes(), (0, None));
+    handle_datagram(&mut runtime, source(1), LOW_LINE.as_bytes(), (0, None));
+    handle_datagram(&mut runtime, source(1), b"garbage", (0, None));
     let records = read_from(&runtime.spool, 0, FLOOD)?;
     assert_eq!(records.len() as u64, TWO);
     assert_eq!(records.first().map(|record| record.priority), Some(Priority::High));
@@ -275,7 +272,7 @@ fn admitted_records_reach_the_spool_by_severity() -> TestResult {
 fn a_datagram_never_chooses_the_tenant() -> TestResult {
     let dir = TempDir::new()?;
     let mut runtime = runtime_in(dir.path(), settings())?;
-    handle_datagram(&mut runtime, source(1), TENANT_LINE.as_bytes(), (0, None), YEAR);
+    handle_datagram(&mut runtime, source(1), TENANT_LINE.as_bytes(), (0, None));
     assert_eq!(runtime.stats.accepted, 1);
     assert_eq!(listener_tenant(&runtime), "acme");
     Ok(())
@@ -295,15 +292,15 @@ fn drops_are_counted_by_reason() -> TestResult {
         ..settings()
     };
     let mut runtime = runtime_in(dir.path(), limited)?;
-    (0..FLOOD).for_each(|_| handle_datagram(&mut runtime, source(1), LINE.as_bytes(), (0, None), YEAR));
+    (0..FLOOD).for_each(|_| handle_datagram(&mut runtime, source(1), LINE.as_bytes(), (0, None)));
     assert_eq!(runtime.stats.accepted, 1);
     assert_eq!(runtime.stats.dropped_rate, FLOOD as u64 - 1);
-    handle_datagram(&mut runtime, source(TWO_U8), LINE.as_bytes(), (0, None), YEAR);
-    handle_datagram(&mut runtime, source(THREE_U8), LINE.as_bytes(), (0, None), YEAR);
+    handle_datagram(&mut runtime, source(TWO_U8), LINE.as_bytes(), (0, None));
+    handle_datagram(&mut runtime, source(THREE_U8), LINE.as_bytes(), (0, None));
     assert_eq!(runtime.stats.dropped_table_full, 1);
     assert_eq!(untracked_dropped(&runtime.collector), 1);
     let oversized = vec![b'a'; MAX_MESSAGE_BYTES + 1];
-    handle_datagram(&mut runtime, source(1), &oversized, (0, None), YEAR);
+    handle_datagram(&mut runtime, source(1), &oversized, (0, None));
     assert_eq!(runtime.stats.dropped_too_long, 1);
     assert_eq!(
         source_counters(&runtime.collector, &source(1).ip()).map(|counters| counters.dropped_size),
@@ -314,7 +311,7 @@ fn drops_are_counted_by_reason() -> TestResult {
         ..settings()
     };
     let mut strict_runtime = runtime_in(TempDir::new()?.path(), strict)?;
-    handle_datagram(&mut strict_runtime, source(1), LINE.as_bytes(), (0, None), YEAR);
+    handle_datagram(&mut strict_runtime, source(1), LINE.as_bytes(), (0, None));
     assert_eq!(strict_runtime.stats.dropped_unknown, 1);
     let mut counted = site_collector::listen_model::ListenerStats::default();
     count_reason(&mut counted, DropReason::GlobalRate);
@@ -332,7 +329,7 @@ fn a_failing_spool_is_counted() -> TestResult {
     let mut runtime = runtime_in(dir.path(), settings())?;
     fs::remove_dir_all(dir.path().join("spool"))?;
     let message = format!("{LINE} {}", "x".repeat(MAX_MESSAGE_BYTES / TWO as usize));
-    (0..FLOOD).for_each(|_| handle_datagram(&mut runtime, source(1), message.as_bytes(), (0, None), YEAR));
+    (0..FLOOD).for_each(|_| handle_datagram(&mut runtime, source(1), message.as_bytes(), (0, None)));
     assert!(runtime.stats.spool_errors > 0);
     assert_eq!(runtime.stats.accepted + runtime.stats.spool_errors, FLOOD as u64);
     Ok(())
@@ -346,31 +343,30 @@ fn the_receive_cycle_handles_every_read_result() -> TestResult {
     let engine = idle_engine(settings())?;
     let mut buffer = vec![0u8; MAX_MESSAGE_BYTES + 1];
     let now = || 0;
-    let year = || YEAR;
     let mut datagram = |target: &mut [u8]| {
         target.fill(b'a');
         Ok((target.len(), source(1)))
     };
-    receive_cycle(&mut runtime, &engine, &mut buffer, &mut datagram, (&now, || None), &year);
+    receive_cycle(&mut runtime, &engine, &mut buffer, &mut datagram, (&now, || None));
     assert_eq!(runtime.stats.dropped_too_long, 1);
     let mut valid = |target: &mut [u8]| {
         target.fill(0);
         target.iter_mut().zip(LINE.bytes()).for_each(|(slot, byte)| *slot = byte);
         Ok((LINE.len(), source(1)))
     };
-    receive_cycle(&mut runtime, &engine, &mut buffer, &mut valid, (&now, || None), &year);
+    receive_cycle(&mut runtime, &engine, &mut buffer, &mut valid, (&now, || None));
     assert_eq!(runtime.stats.accepted, 1);
     let mut blocked = |_target: &mut [u8]| Err(io::Error::from(ErrorKind::WouldBlock));
-    receive_cycle(&mut runtime, &engine, &mut buffer, &mut blocked, (&now, || None), &year);
+    receive_cycle(&mut runtime, &engine, &mut buffer, &mut blocked, (&now, || None));
     let mut timed_out = |_target: &mut [u8]| Err(io::Error::from(ErrorKind::TimedOut));
-    receive_cycle(&mut runtime, &engine, &mut buffer, &mut timed_out, (&now, || None), &year);
+    receive_cycle(&mut runtime, &engine, &mut buffer, &mut timed_out, (&now, || None));
     assert_eq!(runtime.stats.receive_errors, 0);
     let mut interrupted = |_target: &mut [u8]| Err(io::Error::from(ErrorKind::Interrupted));
-    let ((), quiet) = logging::captured(|| receive_cycle(&mut runtime, &engine, &mut buffer, &mut interrupted, (&now, || None), &year));
+    let ((), quiet) = logging::captured(|| receive_cycle(&mut runtime, &engine, &mut buffer, &mut interrupted, (&now, || None)));
     assert!(quiet.is_empty(), "{quiet}");
     assert_eq!(runtime.stats.receive_errors, 0);
     let mut broken = |_target: &mut [u8]| Err(io::Error::from(ErrorKind::PermissionDenied));
-    receive_cycle(&mut runtime, &engine, &mut buffer, &mut broken, (&now, || None), &year);
+    receive_cycle(&mut runtime, &engine, &mut buffer, &mut broken, (&now, || None));
     assert_eq!(runtime.stats.receive_errors, 1);
     Ok(())
 }
@@ -380,7 +376,7 @@ fn the_receive_cycle_handles_every_read_result() -> TestResult {
 fn idle_sources_are_pruned_on_schedule() -> TestResult {
     let dir = TempDir::new()?;
     let mut runtime = runtime_in(dir.path(), settings())?;
-    handle_datagram(&mut runtime, source(1), LINE.as_bytes(), (0, None), YEAR);
+    handle_datagram(&mut runtime, source(1), LINE.as_bytes(), (0, None));
     assert_eq!(tracked_sources(&runtime.collector), 1);
     prune_if_due(&mut runtime, PRUNE_INTERVAL_MS - 1);
     assert_eq!(tracked_sources(&runtime.collector), 1);
@@ -600,7 +596,7 @@ fn shutdown_stops_the_loop_before_any_read() -> TestResult {
     let shutdown = AtomicBool::new(true);
     let reads = AtomicU64::new(0);
     let now = || reads.fetch_add(1, Ordering::Relaxed);
-    run(&mut runtime, &opened.engine, &opened.shared, &shutdown, (&now, || None), &|| YEAR);
+    run(&mut runtime, &opened.engine, &opened.shared, &shutdown, (&now, || None));
     assert_eq!(reads.load(Ordering::Relaxed), 0);
     Ok(())
 }
@@ -622,7 +618,7 @@ fn the_loop_reads_a_real_datagram_then_stops() -> TestResult {
         shutdown.store(seen >= TWO, Ordering::Relaxed);
         0
     };
-    run(&mut runtime, &opened.engine, &opened.shared, &shutdown, (&now, || None), &|| YEAR);
+    run(&mut runtime, &opened.engine, &opened.shared, &shutdown, (&now, || None));
     assert_eq!((runtime.stats.accepted, runtime.stats.dropped_too_long), (1, 1));
     assert_eq!(spool_stats(&runtime.spool).next_sequence, 1);
     Ok(())
@@ -650,13 +646,12 @@ fn the_receive_cycle_stamps_the_unix_clock_never_the_monotonic_one_and_none_give
     let engine = idle_engine(settings())?;
     let mut buffer = vec![0u8; MAX_MESSAGE_BYTES + 1];
     let now = || MONOTONIC_MS;
-    let year = || YEAR;
     let mut valid = |target: &mut [u8]| {
         target.iter_mut().zip(LINE.bytes()).for_each(|(slot, byte)| *slot = byte);
         Ok((LINE.len(), source(1)))
     };
-    receive_cycle(&mut runtime, &engine, &mut buffer, &mut valid, (&now, || Some(UNIX_RECEIPT_MS)), &year);
-    receive_cycle(&mut runtime, &engine, &mut buffer, &mut valid, (&now, || None), &year);
+    receive_cycle(&mut runtime, &engine, &mut buffer, &mut valid, (&now, || Some(UNIX_RECEIPT_MS)));
+    receive_cycle(&mut runtime, &engine, &mut buffer, &mut valid, (&now, || None));
     assert_eq!(stored_receipt(&runtime)?, vec![Some(UNIX_RECEIPT_MS), None]);
     Ok(())
 }

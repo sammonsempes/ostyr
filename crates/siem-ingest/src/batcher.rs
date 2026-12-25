@@ -46,12 +46,12 @@ pub fn buffered_messages(batch: &Batch) -> usize {
 }
 
 
-/// A batch is due on its message count, its payload bytes, or the age of its first message.
+/// A batch is due on its message count, its payload bytes, or the age of its first message; a clock set back as far as the limit counts as one.
 pub fn is_due(batch: &Batch, settings: &IngestSettings, now: OffsetDateTime) -> bool {
     let max_age = time::Duration::seconds(i64::from(settings.max_batch_age_seconds));
     buffered_messages(batch) >= settings.max_batch_messages
         || batch.bytes >= settings.max_batch_bytes
-        || batch.opened_at.is_some_and(|opened| now - opened >= max_age)
+        || batch.opened_at.is_some_and(|opened| (now - opened).abs() >= max_age)
 }
 
 

@@ -1,6 +1,7 @@
 #![cfg(unix)]
 use crate::fake_store;
 use crate::fleet::fleet_of;
+use crate::inventory_source::round_log;
 use crate::loaded::{built_from_of, first_feed, names_of, records_of};
 use crate::site;
 use crate::types;
@@ -810,6 +811,10 @@ async fn an_unfinished_round_is_named_in_the_report() -> TestResult {
             ..RoundReport::default()
         },
         RoundReport {
+            scan_dates_evicted: 1,
+            ..RoundReport::default()
+        },
+        RoundReport {
             no_room: 1,
             ..RoundReport::default()
         },
@@ -966,5 +971,80 @@ fn a_stop_during_the_feed_refresh_keeps_the_previous_osv_set() -> TestResult {
     assert!(kept.osv_failed);
     assert_eq!(records_of(&kept).as_ref().map(Vec::len), Some(1));
     drop(sender);
+    Ok(())
+}
+
+
+fn date_in(store: &FakeStore, asset: &str) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let dates = store.dates.lock().map_err(|_poisoned| "poisoned")?;
+    Ok(dates.get(&(TENANT.to_owned(), asset.to_owned())).cloned())
+}
+
+
+#[tokio::test]
+async fn a_round_dates_what_it_looked_at_and_a_skipped_asset_keeps_its_date() -> TestResult {
+    let dir = tempdir()?;
+    let (site, settings) = site_in(dir.path())?;
+    let write = |name: &str, content: &str| fs::write(site.inventory.join(name), content);
+    write("clean.json", UPGRADED)?;
+    write("dirty.json", VULNERABLE)?;
+    write("broken.json", UPGRADED)?;
+    write("gone.json", UPGRADED)?;
+    write("other.json", UPGRADED)?;
+    let store = FakeStore::default();
+    let loaded = loaded_of(&settings)?;
+    round(&store, &settings, &loaded, NOW).await?;
+    write("broken.json", "[1,2,3")?;
+    write("other.json", r#"[{"ecosystem":"Debian:12","name":"unknown","version":"1"}]"#)?;
+    fs::remove_file(site.inventory.join("gone.json"))?;
+    fs::write(&settings.feeds.first().ok_or("no feed")?.osv_archive, "swapped")?;
+    let report = round(&store, &settings, &loaded, NOW + 1).await?;
+    assert_eq!((report.scanned, report.refused_files, report.gaps.len()), (TWO_ASSETS, 1, 1));
+    for looked in ["clean", "dirty"] {
+        assert_eq!(date_in(&store, looked)?, Some((NOW + 1).to_string()), "{looked}");
+    }
+    for skipped in ["broken", "gone", "other"] {
+        assert_eq!(date_in(&store, skipped)?, Some(NOW.to_string()), "{skipped}");
+    }
+    assert_eq!(date_in(&store, "never")?, None);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_incomplete_or_failed_look_gives_no_date() -> TestResult {
+    let dir = tempdir()?;
+    let (_site, settings) = two_record_site(dir.path())?;
+    let loaded = loaded_of(&settings)?;
+    let full = FakeStore {
+        no_room_package: Some("bash"),
+        ..FakeStore::default()
+    };
+    round(&full, &settings, &loaded, NOW).await?;
+    assert_eq!(date_in(&full, "k-1")?, None);
+    let failing = FakeStore {
+        fail_asset: Some("k-1"),
+        ..FakeStore::default()
+    };
+    round(&failing, &settings, &loaded, NOW).await?;
+    assert_eq!(date_in(&failing, "k-1")?, None);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_dates_evicted_are_added_up_and_named_in_the_round_line() -> TestResult {
+    let dir = tempdir()?;
+    let (site, settings) = site_in(dir.path())?;
+    fs::write(site.inventory.join("a.json"), UPGRADED)?;
+    fs::write(site.inventory.join("b.json"), UPGRADED)?;
+    let store = FakeStore {
+        dates_evicted: 1,
+        ..FakeStore::default()
+    };
+    let report = round(&store, &settings, &loaded_of(&settings)?, NOW).await?;
+    assert_eq!(report.scan_dates_evicted, TWO_ASSETS as u64);
+    let line = round_log(&report)?;
+    assert!(line.contains("round incomplete") && line.contains(" scan_dates_evicted=2 "), "{line}");
     Ok(())
 }

@@ -4,6 +4,7 @@ use crate::harness::{
     start_single, stop_server,
 };
 use crate::pki::{agent_spec, make_authority, LeafSpec, AGENT_URI};
+use crate::spool_refused::captured_log;
 use crate::state::default_state;
 use crate::types::TestResult;
 use agent_channel::client::{connect_channel, heartbeat};
@@ -13,15 +14,20 @@ use agent_channel::proto::BeatRequest;
 use agent_channel::server::{log_outcome, serve};
 use agent_channel::services::{beat, channel_router};
 use agent_channel::tls::server_config;
-use futures_util::stream;
+use futures_util::{stream, StreamExt};
 use rustls::version::{TLS12, TLS13};
 use std::io;
 use std::net::SocketAddr;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use tonic::transport::Endpoint;
 use tonic::{Code, Request};
 
 
 const CLOSED_PORT_ADDRESS: &str = "127.0.0.1:1";
+
+
+const ACCEPT_CAUSE: &str = "descriptors exhausted by the test";
 
 
 const TWO_URIS: usize = 2;
@@ -249,21 +255,41 @@ async fn beat_answers_with_the_identity_in_the_request_extensions() -> TestResul
 #[tokio::test]
 async fn accept_errors_are_logged_and_serving_goes_on() -> TestResult {
     init_logging()?;
+    let (captured, _guard) = captured_log();
     let dir = long_tempdir()?;
     let platform = make_platform()?;
     let paths = server_paths(dir.path(), &platform)?;
     let config = server_config(&paths)?;
-    let incoming = stream::iter(vec![Err(io::Error::other("accept failed"))]);
+    let agent = client_paths(dir.path(), "agent", &platform, &platform.agent_ca, &agent_spec(&[AGENT_URI]))?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let after_the_error = stream::once(async move { listener.accept().await.map(|(accepted, _)| accepted) });
+    let incoming = stream::iter(vec![Err(io::Error::other(ACCEPT_CAUSE))])
+        .chain(after_the_error)
+        .chain(stream::pending());
     let revocation = empty_revocation(&paths)?;
-    bounded(serve(
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(serve(
         Box::pin(incoming),
         config,
         channel_router(default_state()),
         default_state(),
         revocation.watcher,
-        Box::pin(std::future::pending()),
-    ))
-    .await?;
+        Box::pin(async move {
+            if let Err(error) = stopped.await {
+                tracing::warn!(%error, "shutdown sender dropped");
+            }
+        }),
+    ));
+    let reply = bounded(attempt(address, &agent)).await??;
+    assert_eq!(reply.agent_id, "agent-1");
+    stop.send(()).map_err(|()| "server already stopped")?;
+    bounded(handle).await??;
+    let log = String::from_utf8(captured.lock().map_err(|_| "poisoned")?.clone())?;
+    assert!(
+        log.lines().any(|line| line.contains("accept failed") && line.contains(ACCEPT_CAUSE)),
+        "{log}"
+    );
     Ok(())
 }
 

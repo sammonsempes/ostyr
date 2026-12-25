@@ -62,6 +62,15 @@ const MINTED_SKIP: u32 = 7;
 const CHANGED: usize = 3;
 
 
+const OMITTED: u64 = 3_584;
+
+
+const LINE_MARKER: &str = "LINE-MARKER-c07d";
+
+
+const ROW_BEFORE_MS: i64 = 500;
+
+
 static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
 
 
@@ -112,6 +121,8 @@ fn event(time_ms: i64) -> EventView {
         destination_port: 0,
         process: "curl".to_owned(),
         process_omitted: 0,
+        message: format!("{LINE_MARKER} {time_ms}"),
+        message_omitted: OMITTED,
     }
 }
 
@@ -443,5 +454,66 @@ async fn an_ip_read_is_one_first_page_with_no_cursor_whatever_the_reply_holds() 
     let walked = get(&fx.router, "/events/search?ip=192.0.2.1&cursor=1.2.3", Some(&token)).await?;
     assert_eq!(walked.status(), StatusCode::BAD_REQUEST);
     assert_eq!(lock(&calls).len(), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_items_carry_the_text_of_the_line_and_the_bytes_left_out() -> TestResult {
+    let (fx, _calls, token) = served(Ok(vec![NOW_MS])).await?;
+    let json = body_json(get(&fx.router, EVENTS_PATH, Some(&token)).await?).await?;
+    let item = json.pointer("/items/0").ok_or("no item")?;
+    assert_eq!(item.get("message"), Some(&Value::from(format!("{LINE_MARKER} {NOW_MS}"))));
+    assert_eq!(item.get("message_omitted"), Some(&Value::from(OMITTED)));
+    Ok(())
+}
+
+
+fn line_of(omitted: &str) -> Vec<u8> {
+    let time = (NOW_MS - ROW_BEFORE_MS).to_string();
+    let row = serde_json::json!({
+        "out_time": time, "out_host": "web-01", "out_host_omitted": "0", "out_kind": "event", "out_kind_omitted": "0",
+        "out_category": ["process"], "out_category_omitted": "0", "out_category_cut": "0", "out_action": "start", "out_action_omitted": "0",
+        "out_outcome": "success", "out_outcome_omitted": "0", "out_dataset": "linux.journal", "out_dataset_omitted": "0",
+        "out_user": "root", "out_user_omitted": "0", "out_source_ip": "", "out_source_ip_omitted": "0",
+        "out_destination_ip": "", "out_destination_ip_omitted": "0", "out_destination_port": "0",
+        "out_process": "sudo", "out_process_omitted": "0", "out_ingested": "0", "out_message": LINE_MARKER, "out_message_omitted": omitted
+    });
+    format!("{row}\n").into_bytes()
+}
+
+
+#[tokio::test]
+async fn the_text_of_a_line_reaches_the_reader_and_no_log_at_trace_nor_the_audit() -> TestResult {
+    for (omitted, status, shown) in [("0", StatusCode::OK, true), ("x", StatusCode::BAD_GATEWAY, false)] {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        let handle = reply(listener, "200 OK", "", line_of(omitted));
+        let dir = tempfile::tempdir()?;
+        let fx = fixture(loopback(&dir, port)?, clock())?;
+        let token = login(&fx.router, READER).await?;
+        let sink = Sink::default();
+        let held = sink.clone();
+        let dispatch = Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(move || held.clone())
+                .finish(),
+        );
+        LazyLock::force(&ANCHOR);
+        let asked = async {
+            tracing::error!("log probe");
+            get(&fx.router, EVENTS_PATH, Some(&token)).await
+        };
+        let response = asked.with_subscriber(dispatch).await?;
+        handle.join().map_err(|_panic| "the stand-in panicked")??;
+        assert_eq!(response.status(), status);
+        let text = body_json(response).await?.to_string();
+        assert_eq!(text.contains(LINE_MARKER), shown);
+        let logged = String::from_utf8(lock(&sink.0).clone())?;
+        assert!(logged.contains("log probe") && !logged.contains(LINE_MARKER), "{logged}");
+        let audit = std::fs::read_to_string(fx._dir.path().join("audit.log"))?;
+        assert!(!audit.is_empty() && !audit.contains(LINE_MARKER));
+    }
     Ok(())
 }

@@ -3,6 +3,7 @@ use crate::types::TestResult;
 use axum::body::Body;
 use axum::http::StatusCode;
 use core_api::routes::route_key;
+use core_auth::rbac::{PERMISSION_COMMAND_CHANGE_POLICY, PERMISSION_COMMAND_UPDATE};
 use platform::merge::{merge_access, module_access, module_document};
 use platform::model::Module;
 use remote_shell::access_api::{
@@ -13,7 +14,11 @@ use remote_shell::open::{
     PERMISSION_COMMAND_APPROVE, PERMISSION_REMOTE_DESKTOP_APPROVE, PERMISSION_REMOTE_DESKTOP_OPEN, PERMISSION_REMOTE_SHELL_APPROVE,
     PERMISSION_REMOTE_SHELL_OPEN,
 };
-use remote_shell::step_up_api::{DESKTOP_STEP_UP_BEGIN_PATH, DESKTOP_STEP_UP_COMPLETE_PATH, SHELL_STEP_UP_BEGIN_PATH, SHELL_STEP_UP_COMPLETE_PATH};
+use remote_shell::step_up_api::{
+    COMMAND_CHANGE_POLICY_STEP_UP_BEGIN_PATH, COMMAND_CHANGE_POLICY_STEP_UP_COMPLETE_PATH, COMMAND_UPDATE_STEP_UP_BEGIN_PATH,
+    COMMAND_UPDATE_STEP_UP_COMPLETE_PATH, DESKTOP_STEP_UP_BEGIN_PATH, DESKTOP_STEP_UP_COMPLETE_PATH, SHELL_STEP_UP_BEGIN_PATH,
+    SHELL_STEP_UP_COMPLETE_PATH,
+};
 
 
 const SELECTED: &str = "remote_shell";
@@ -22,7 +27,7 @@ const SELECTED: &str = "remote_shell";
 const UNSELECTED: &str = "alerts,cases";
 
 
-const ROUTES: [(&str, &str, &str); 12] = [
+const ROUTES: [(&str, &str, &str); 16] = [
     ("POST", SHELL_PATH, PERMISSION_REMOTE_SHELL_OPEN),
     ("POST", SHELL_APPROVE_PATH, PERMISSION_REMOTE_SHELL_APPROVE),
     ("GET", SHELL_PENDING_PATH, PERMISSION_REMOTE_SHELL_APPROVE),
@@ -35,15 +40,25 @@ const ROUTES: [(&str, &str, &str); 12] = [
     ("POST", SHELL_STEP_UP_COMPLETE_PATH, PERMISSION_REMOTE_SHELL_OPEN),
     ("POST", DESKTOP_STEP_UP_BEGIN_PATH, PERMISSION_REMOTE_DESKTOP_OPEN),
     ("POST", DESKTOP_STEP_UP_COMPLETE_PATH, PERMISSION_REMOTE_DESKTOP_OPEN),
+    ("POST", COMMAND_UPDATE_STEP_UP_BEGIN_PATH, PERMISSION_COMMAND_UPDATE),
+    ("POST", COMMAND_UPDATE_STEP_UP_COMPLETE_PATH, PERMISSION_COMMAND_UPDATE),
+    ("POST", COMMAND_CHANGE_POLICY_STEP_UP_BEGIN_PATH, PERMISSION_COMMAND_CHANGE_POLICY),
+    ("POST", COMMAND_CHANGE_POLICY_STEP_UP_COMPLETE_PATH, PERMISSION_COMMAND_CHANGE_POLICY),
 ];
 
 
-const ALL_PERMISSIONS: [&str; 5] = [
+/// core-api admits 30 requests of one source a window.
+const ROUTES_PER_FIXTURE: usize = 8;
+
+
+const ALL_PERMISSIONS: [&str; 7] = [
     PERMISSION_REMOTE_SHELL_OPEN,
     PERMISSION_REMOTE_SHELL_APPROVE,
     PERMISSION_REMOTE_DESKTOP_OPEN,
     PERMISSION_REMOTE_DESKTOP_APPROVE,
     PERMISSION_COMMAND_APPROVE,
+    PERMISSION_COMMAND_UPDATE,
+    PERMISSION_COMMAND_CHANGE_POLICY,
 ];
 
 
@@ -84,11 +99,13 @@ fn the_access_routes_do_not_collide_with_the_commands_routes() -> TestResult {
 
 #[tokio::test]
 async fn no_token_is_401_and_an_analyst_is_403() -> TestResult {
-    let fx = fixture_with_approver(SELECTED, &ALL_PERMISSIONS, &semaphores_of(SELECTED)?)?;
-    let analyst = login(&fx.router, ANALYST).await?;
-    for (method, path, _permission) in ROUTES {
-        assert_eq!(status(&fx.router, method, path, None).await?, StatusCode::UNAUTHORIZED, "{path}");
-        assert_eq!(status(&fx.router, method, path, Some(&analyst)).await?, StatusCode::FORBIDDEN, "{path}");
+    for routes in ROUTES.chunks(ROUTES_PER_FIXTURE) {
+        let fx = fixture_with_approver(SELECTED, &ALL_PERMISSIONS, &semaphores_of(SELECTED)?)?;
+        let analyst = login(&fx.router, ANALYST).await?;
+        for (method, path, _permission) in routes {
+            assert_eq!(status(&fx.router, method, path, None).await?, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(status(&fx.router, method, path, Some(&analyst)).await?, StatusCode::FORBIDDEN, "{path}");
+        }
     }
     Ok(())
 }
@@ -131,11 +148,13 @@ async fn a_permission_of_another_kind_is_refused() -> TestResult {
 
 #[tokio::test]
 async fn an_unselected_module_leaves_every_access_path_denied() -> TestResult {
-    let fx = fixture_with_approver(UNSELECTED, &ALL_PERMISSIONS, &semaphores_of(UNSELECTED)?)?;
-    let holder = planted_session(&fx, APPROVER);
-    for (method, path, _permission) in ROUTES {
-        assert_eq!(status(&fx.router, method, path, None).await?, StatusCode::UNAUTHORIZED, "{path}");
-        assert_eq!(status(&fx.router, method, path, Some(&holder)).await?, StatusCode::FORBIDDEN, "{path}");
+    for routes in ROUTES.chunks(ROUTES_PER_FIXTURE) {
+        let fx = fixture_with_approver(UNSELECTED, &ALL_PERMISSIONS, &semaphores_of(UNSELECTED)?)?;
+        let holder = planted_session(&fx, APPROVER);
+        for (method, path, _permission) in routes {
+            assert_eq!(status(&fx.router, method, path, None).await?, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(status(&fx.router, method, path, Some(&holder)).await?, StatusCode::FORBIDDEN, "{path}");
+        }
     }
     Ok(())
 }

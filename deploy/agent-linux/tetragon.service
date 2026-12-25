@@ -1,0 +1,22 @@
+[Unit]
+Description=Ostyr file integrity sensor (Tetragon)
+After=local-fs.target
+Before=ostyr-agent-linux.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/lib/ostyr/tetragon/tetragon --bpf-lib /usr/local/lib/ostyr/tetragon/bpf --server-address unix:///run/ostyr-tetragon/tetragon.sock --health-server-address= --metrics-server= --gops-address= --pprof-address= --enable-process-ns --process-cache-size 1024 --tracing-policy-dir /etc/ostyr/tetragon-policies --export-filename /var/lib/ostyr-agent/tetragon-absent/tetragon.log --export-file-max-size-mb 50 --export-file-max-backups 2 --export-file-perm 600 --field-filters "{\"event_set\":[\"PROCESS_KPROBE\",\"PROCESS_EXEC\"],\"fields\":\"process.arguments,process.cwd,parent.arguments,parent.cwd\",\"action\":\"EXCLUDE\"}" --export-allowlist "{\"event_set\":[\"PROCESS_KPROBE\"]}\n{\"event_set\":[\"PROCESS_EXEC\"],\"binary_regex\":[\"^/usr/bin/systemctl$\"],\"arguments_regex\":[\"^show -p ActiveState,SubState,ExecMainPID tetragon.service$\"],\"cel_expression\":[\"process_exec.process.uid == 0u\"]}"
+Environment=GOMEMLIMIT=700MiB
+RuntimeDirectory=ostyr-tetragon
+RuntimeDirectoryMode=0700
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+MemoryMax=1280M
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target
