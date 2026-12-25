@@ -88,10 +88,8 @@ pub fn render(alert: &AlertNotice, channel: &Channel) -> Result<Message, OncallE
     check_no_line_break("address", &channel.target)?;
     let (subject_len, body_len) = bounds(channel.kind);
     let subject = truncate(&raw_subject, subject_len);
-    let body = truncate(
-        &format!("{}\n{}", section("label", &alert.labels), section("annotation", &alert.annotations)),
-        body_len,
-    );
+    let entries = format!("{}\n{}", section("label", &alert.labels), section("annotation", &alert.annotations));
+    let body = truncate(alert.text.as_ref().unwrap_or(&entries), body_len);
     Ok(match channel.kind {
         ChannelKind::Smtp | ChannelKind::Ntfy | ChannelKind::Sms => Message { subject, body },
         ChannelKind::Teams | ChannelKind::Discord => Message {

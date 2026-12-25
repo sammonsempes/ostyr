@@ -228,12 +228,14 @@ pub struct Channel {
 }
 
 
+/// `text` is the whole body of a notice that is not about one alert; without it the labels and annotations are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlertNotice {
     pub tenant: String,
     pub name: String,
     pub labels: BTreeMap<String, String>,
     pub annotations: BTreeMap<String, String>,
+    pub text: Option<String>,
 }
 
 

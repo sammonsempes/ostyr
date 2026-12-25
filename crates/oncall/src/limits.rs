@@ -337,6 +337,18 @@ pub const SWEEP_SECONDS: i64 = 900;
 pub const FULL_LINE_SECONDS: i64 = 3_600;
 
 
+/// A cut at least this long is told in one line when the channel takes messages again.
+pub const LATE_NOTICE_SECONDS: i64 = 300;
+
+
+/// An alert opened less than this long before the return is not late.
+pub const LATE_ALERT_SECONDS: i64 = 60;
+
+
+/// Late alerts are counted up to one more than this.
+pub const MAX_LATE_COUNT: usize = 1_000;
+
+
 /// Seconds between two lines about a certificate that stays refused.
 pub const CERTIFICATE_LINE_SECONDS: i64 = 3_600;
 

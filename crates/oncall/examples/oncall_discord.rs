@@ -24,6 +24,7 @@ fn run(settings_file: &str, tenant: &str, secret_file: &str, host: &str, port: u
         name: "lab proof [x](https://evil.test) @everyone".to_string(),
         labels: BTreeMap::from([("host".to_string(), "lab-1".to_string())]),
         annotations: BTreeMap::new(),
+        text: None,
     };
     Ok(send_discord(&settings, &channel, &render(&alert, &channel)?, host, Some(port))?)
 }

@@ -167,14 +167,14 @@ pub fn pass(bench: &Bench, seconds: i64) {
 
 
 /// One round, then the interval.
-async fn step(bench: &Bench, seconds: i64) -> DispatchCounts {
+pub async fn step(bench: &Bench, seconds: i64) -> DispatchCounts {
     let counts = round_of(bench).await;
     pass(bench, seconds);
     counts
 }
 
 
-async fn steps(bench: &Bench, count: usize, seconds: i64) -> DispatchCounts {
+pub async fn steps(bench: &Bench, count: usize, seconds: i64) -> DispatchCounts {
     let mut total = DispatchCounts::default();
     for _round in 0..count {
         let counts = step(bench, seconds).await;

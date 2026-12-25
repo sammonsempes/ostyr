@@ -1350,6 +1350,13 @@ const NOTIFY_STATUS: u16 = 204;
 const NOTIFY_TIMEOUT_MILLIS: u64 = 1_000;
 
 
+/// Binary `timestamptz` counts microseconds from 2000-01-01: this is 00:01 of that day.
+const OPENED_MICROS: i64 = 60_000_000;
+
+
+const SIX_WAITING: i64 = 6;
+
+
 fn text_cell(text: &str) -> Option<Vec<u8>> {
     Some(text.as_bytes().to_vec())
 }
@@ -1363,7 +1370,7 @@ fn notifying(lease: bool, seen: &Arc<Mutex<Vec<String>>>) -> Handler {
             record.lock().unwrap_or_else(PoisonError::into_inner).push("due".to_owned());
             Reply::Typed {
                 parameters: vec![TEXT_OID, INT8_OID, TEXT_OID, INT8_OID, TEXT_OID, TEXT_OID, INT8_OID, INT8_OID, INT8_OID],
-                columns: vec![INT8_OID, TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, INT8_OID],
+                columns: vec![INT8_OID, TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, INT8_OID, TIMESTAMPTZ_OID],
                 rows: vec![vec![
                     int8_cell(1),
                     text_cell(NOTIFY_PAGE),
@@ -1371,7 +1378,21 @@ fn notifying(lease: bool, seen: &Arc<Mutex<Vec<String>>>) -> Handler {
                     text_cell("host-1"),
                     text_cell(""),
                     int8_cell(0),
+                    int8_cell(OPENED_MICROS),
                 ]],
+            }
+        } else if sql.starts_with("SELECT (SELECT s.at") {
+            Reply::Typed {
+                parameters: vec![TEXT_OID, INT8_OID, TEXT_OID, INT8_OID, TEXT_OID],
+                columns: vec![TIMESTAMPTZ_OID, TIMESTAMPTZ_OID],
+                rows: vec![vec![int8_cell(0), int8_cell(OPENED_MICROS)]],
+            }
+        } else if sql.starts_with("SELECT count(*), min(late.opened_at)") {
+            record.lock().unwrap_or_else(PoisonError::into_inner).push("late".to_owned());
+            Reply::Typed {
+                parameters: vec![TEXT_OID, INT8_OID, TEXT_OID, INT8_OID, TEXT_OID, TIMESTAMPTZ_OID],
+                columns: vec![INT8_OID, TIMESTAMPTZ_OID],
+                rows: vec![vec![int8_cell(SIX_WAITING), int8_cell(OPENED_MICROS)]],
             }
         } else if sql.starts_with("INSERT INTO oncall_notifications") {
             record.lock().unwrap_or_else(PoisonError::into_inner).push("notify".to_owned());
@@ -1454,6 +1475,33 @@ async fn the_service_serves_a_different_channel_first_in_each_round() -> TestRes
     assert_eq!(start(&settings_file, TWO_ROUNDS, never()).await?, Finish::RoundCap);
     assert_eq!(first.seen.join().map_err(|_panic| "the first receiver panicked")??.len(), ONE_ROUND);
     assert_eq!(second.seen.join().map_err(|_panic| "the second receiver panicked")??.len(), ONE_ROUND);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_line_about_late_alerts_leaves_at_the_round_after_a_restart_that_ended_a_cut() -> TestResult {
+    let dir = tempdir()?;
+    let hook = test_pki()?;
+    let receiver = spawn_sink(hook.server_config.clone(), vec![(NOTIFY_STATUS, String::new()); TWO_ROUNDS])?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (fake, ca_pem) = fake_with(notifying(true, &seen)).await?;
+    let settings_file = write_notify_site(dir.path(), fake.port, &ca_pem, receiver.port, true)?;
+    fs::write(dir.path().join("hook-ca.pem"), &hook.ca_pem)?;
+    assert_eq!(start(&settings_file, TWO_ROUNDS, never()).await?, Finish::RoundCap);
+    let bodies: Vec<String> = receiver
+        .seen
+        .join()
+        .map_err(|_panic| "the receiver panicked")??
+        .into_iter()
+        .map(|request| request.body)
+        .collect();
+    assert!(bodies.first().is_some_and(|body| body.contains("disk")), "{bodies:?}");
+    let line = bodies.get(1).ok_or("no second message")?;
+    assert!(
+        line.contains("Messages were held from 2000-01-01 00:01 UTC to ") && line.contains(": 7 alerts are late"),
+        "{line}"
+    );
     Ok(())
 }
 

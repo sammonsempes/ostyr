@@ -4,7 +4,8 @@ use crate::alert::{FailureReason, Outcome, Param, Statement};
 use crate::alert_source::{alert_notice, non_empty, take_lease, SourceDetails, SourceSettings};
 use crate::channel::parse_channel;
 use crate::error::{OncallError, StoreError, TransportError, TransportKind};
-use crate::limits::{MAX_ATTEMPTS_CAP, MAX_NOTIFY_CHANNELS, MAX_PER_ROUND_CAP, MAX_SEND_NAMES};
+use crate::late::{late_bound, late_notice, late_text, line_ready, note_line, note_sent, open_cut, widen_cut, Owed};
+use crate::limits::{MAX_ATTEMPTS_CAP, MAX_LATE_COUNT, MAX_NOTIFY_CHANNELS, MAX_PER_ROUND_CAP, MAX_SEND_NAMES};
 use crate::load::read_limited;
 use crate::model::{AlertNotice, Channel, Message};
 use crate::notify::notify_one;
@@ -12,7 +13,7 @@ use crate::outage::{
     back_line, end_sweep, forget_alert, forget_gone, full_line, hold_alert, memory_of, newcomer_picks, note_away, note_try, ripe_pick, Absence, Pick,
     PickKind,
 };
-use crate::rows::{cell_int, cell_text};
+use crate::rows::{cell_int, cell_text, cell_time};
 use crate::secret::open_last_component;
 use crate::serve::{MILLIS_PER_SECOND, MODULE};
 use crate::settings::{validate_settings, TransportSettings};
@@ -21,6 +22,7 @@ use crate::types::{AppendFn, DispatchMemory, RoundClock, Row, SendFn, Sender};
 use crate::validate::check_between;
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
+use chrono::{DateTime, Utc};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome as AuditOutcome};
 use core_audit::types::ParameterMap;
 use core_config::error::ConfigError;
@@ -59,6 +61,9 @@ pub const DUE_USER: usize = 4;
 pub const DUE_FAILED: usize = 5;
 
 
+pub const DUE_OPENED: usize = 6;
+
+
 /// A mail server asks to try again later with these codes.
 pub const MAIL_TRANSIENT_CODES: RangeInclusive<u16> = 400..=499;
 
@@ -84,11 +89,11 @@ macro_rules! due_alerts_text {
 }
 
 
-/// `$2` limit; the last column is the failed count. `$6` is a JSON array of alert ids, left out when `$7` is 0 and the only ones read when it is 1; the ids are above `$8` and at most `$9`.
+/// `$2` limit; the last columns are the failed count and the opening time. `$6` is a JSON array of alert ids, left out when `$7` is 0 and the only ones read when it is 1; the ids are above `$8` and at most `$9`.
 macro_rules! due_page_text {
     () => {
         concat!(
-            "SELECT a.id, d.severity, d.title, COALESCE(d.host, ''), COALESCE(d.username, ''), l.failed ",
+            "SELECT a.id, d.severity, d.title, COALESCE(d.host, ''), COALESCE(d.username, ''), l.failed, a.opened_at ",
             due_alerts_text!(),
             " AND (a.id = ANY(ARRAY(SELECT jsonb_array_elements_text($6::text::jsonb)::bigint))) = ($7::bigint = 1)",
             " AND a.id > $8::bigint AND a.id <= $9::bigint"
@@ -101,6 +106,23 @@ pub const DUE_SQL: &str = concat!(due_page_text!(), " ORDER BY a.id LIMIT $2::bi
 
 
 pub const DUE_NEWEST_SQL: &str = concat!(due_page_text!(), " ORDER BY a.id DESC LIMIT $2::bigint");
+
+
+/// Params: `$2` limit, `$6` the latest opening time of a late alert. The late alerts still due, held ones included, and when the oldest was opened.
+pub const LATE_SQL: &str = concat!(
+    "SELECT count(*), min(late.opened_at) FROM (SELECT a.opened_at ",
+    due_alerts_text!(),
+    " AND a.opened_at <= $6::timestamptz LIMIT $2::bigint) late"
+);
+
+
+/// Params: `$2` is 1. When the channel last took a message, and when its oldest due alert was opened.
+pub const START_SQL: &str = concat!(
+    "SELECT (SELECT s.at FROM oncall_notifications s WHERE s.tenant = $1 AND s.channel = $3::text AND s.outcome = 'sent' \
+    ORDER BY s.seq DESC LIMIT $2::bigint), (SELECT a.opened_at ",
+    due_alerts_text!(),
+    " ORDER BY a.id LIMIT $2::bigint)"
+);
 
 
 /// `channels` are file names inside `channels_dir`; `send_names` are the mapped severity names that are sent; the transport settings are the ones of the send.
@@ -152,6 +174,7 @@ pub struct LoadedChannels {
 pub struct Due {
     pub alert: i64,
     pub failed: usize,
+    pub opened: DateTime<Utc>,
     pub details: SourceDetails,
 }
 
@@ -340,6 +363,7 @@ pub fn due_of_row(row: &Row) -> Result<Due, StoreError> {
     Ok(Due {
         alert: cell_int(row, DUE_ID, "id")?,
         failed,
+        opened: cell_time(row, DUE_OPENED, "opened_at")?.ok_or(StoreError::BadRow { column: "opened_at" })?,
         details: SourceDetails {
             severity: cell_text(row, DUE_SEVERITY, "severity")?.to_owned(),
             title: cell_text(row, DUE_TITLE, "title")?.to_owned(),
@@ -347,6 +371,17 @@ pub fn due_of_row(row: &Row) -> Result<Due, StoreError> {
             user: non_empty(cell_text(row, DUE_USER, "username")?),
         },
     })
+}
+
+
+/// The parameters `$2` to `$5` of every read of the due alerts.
+pub fn due_params(settings: &NotifySettings, channel: &str, limit: usize) -> Vec<Param> {
+    vec![
+        Param::Int(i64::try_from(limit).unwrap_or(i64::MAX)),
+        Param::Text(channel.to_owned()),
+        Param::Int(i64::try_from(settings.max_attempts).unwrap_or(i64::MAX)),
+        Param::Text(serde_json::Value::from(settings.send_names.clone()).to_string()),
+    ]
 }
 
 
@@ -363,17 +398,13 @@ where
     Executor: FnMut(&TenantScope, Statement) -> Pending,
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
-    let names = serde_json::Value::from(settings.send_names.clone()).to_string();
-    let params = vec![
-        Param::Int(i64::try_from(limit).unwrap_or(i64::MAX)),
-        Param::Text(channel.to_owned()),
-        Param::Int(i64::try_from(settings.max_attempts).unwrap_or(i64::MAX)),
-        Param::Text(names),
+    let mut params = due_params(settings, channel, limit);
+    params.extend([
         Param::Text(serde_json::Value::from(picked.alerts.clone()).to_string()),
         Param::Int(i64::from(picked.kind == PickKind::Held)),
         Param::Int(picked.after),
         Param::Int(picked.up_to),
-    ];
+    ]);
     let sql = if picked.kind == PickKind::Newest { DUE_NEWEST_SQL } else { DUE_SQL };
     let rows = exec(scope, Statement { sql, params }).await?;
     let (shown, refused): (Vec<_>, Vec<_>) = rows.iter().map(due_of_row).partition(Result::is_ok);
@@ -547,6 +578,7 @@ pub fn remember(context: &DispatchContext<'_>, item: &NamedChannel, due: &Due, a
             }
         }
         Attempt::Away(absence) => {
+            open_cut(kept, now);
             if let Some(line) = note_away(kept, absence, now) {
                 warn!("channel file {} {line}", item.file);
             }
@@ -575,6 +607,58 @@ pub fn forget(context: &DispatchContext<'_>, item: &NamedChannel, alert: i64) {
 }
 
 
+/// The start of a cut that this process did not see from its start, by the ledger: `None` when the channel never took a message.
+pub async fn read_start<Executor, Pending>(
+    exec: &mut Executor,
+    context: &DispatchContext<'_>,
+    item: &NamedChannel,
+) -> Result<Option<DateTime<Utc>>, StoreError>
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    let params = due_params(context.notify, &item.channel.name, 1);
+    let rows = exec(&item.scope, Statement { sql: START_SQL, params }).await?;
+    let row = rows.first().ok_or(StoreError::NotFound)?;
+    let last = cell_time(row, 0, "last sent")?;
+    let oldest = cell_time(row, 1, "oldest due")?;
+    Ok(last.zip(oldest).map(|(sent, opened)| sent.max(opened)))
+}
+
+
+/// Before the row of the first message that this process sent on the channel: the ledger still says when the one before left.
+pub async fn look_back<Executor, Pending>(exec: &mut Executor, context: &DispatchContext<'_>, item: &NamedChannel)
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    let looked = memory_of(&mut context.memory.borrow_mut(), item).looked;
+    if !looked {
+        match read_start(exec, context, item).await {
+            Ok(start) => {
+                let mut memory = context.memory.borrow_mut();
+                let kept = memory_of(&mut memory, item);
+                kept.looked = true;
+                start.into_iter().for_each(|since| widen_cut(kept, since));
+            }
+            Err(failure) => warn!("the start of a cut cannot be read: {failure}"),
+        }
+    }
+}
+
+
+/// The count of the round that an attempt adds to.
+pub fn count_of(counts: &mut DispatchCounts, attempted: Attempt) -> &mut usize {
+    match attempted {
+        Attempt::Sent => &mut counts.sent,
+        Attempt::Failed(_) => &mut counts.failed,
+        Attempt::RateLimited => &mut counts.rate_limited,
+        Attempt::Away(Absence::Unreachable | Absence::Untrusted) => &mut counts.unreachable,
+        Attempt::Away(Absence::Unanswered) => &mut counts.unanswered,
+    }
+}
+
+
 /// The outcome of one attempt becomes its ledger row when the receiver took or refused the message; without its row the alert waits.
 pub async fn settle<Executor, Pending>(
     exec: &mut Executor,
@@ -591,16 +675,18 @@ pub async fn settle<Executor, Pending>(
     let outcome = match attempted {
         Attempt::Sent => Ok(Outcome::Sent),
         Attempt::Failed(reason) => Ok(Outcome::Failed { reason }),
-        Attempt::RateLimited => Err(&mut state.counts.rate_limited),
-        Attempt::Away(Absence::Unreachable | Absence::Untrusted) => Err(&mut state.counts.unreachable),
-        Attempt::Away(Absence::Unanswered) => Err(&mut state.counts.unanswered),
+        Attempt::RateLimited | Attempt::Away(_) => Err(count_of(&mut state.counts, attempted)),
     };
+    if attempted == Attempt::Sent {
+        look_back(exec, context, item).await;
+    }
     match outcome {
         Err(count) => *count += 1,
         Ok(written) => match record_notification(exec, &item.scope, due.alert, &item.channel.name, &written, (context.now)()).await {
             Ok(_seq) if written == Outcome::Sent => {
                 state.counts.sent += 1;
                 forget(context, item, due.alert);
+                note_sent(memory_of(&mut context.memory.borrow_mut(), item), due.opened, (context.now)());
             }
             Ok(_seq) => {
                 state.counts.failed += 1;
@@ -640,12 +726,76 @@ where
 }
 
 
-/// One listed channel with the due alerts read for it at the start of the round: those that are not held go first.
+/// The late alerts still due, at most `MAX_LATE_COUNT` (one more at least left before the line), and when the oldest was opened.
+pub async fn count_late<Executor, Pending>(
+    exec: &mut Executor,
+    context: &DispatchContext<'_>,
+    item: &NamedChannel,
+    owed: &Owed,
+) -> Result<(usize, Option<DateTime<Utc>>), StoreError>
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    let mut params = due_params(context.notify, &item.channel.name, MAX_LATE_COUNT);
+    params.push(Param::Time(Some(late_bound(owed.since, owed.until))));
+    let rows = exec(&item.scope, Statement { sql: LATE_SQL, params }).await?;
+    let row = rows.first().ok_or(StoreError::NotFound)?;
+    let count = usize::try_from(cell_int(row, 0, "late")?).map_err(|_negative| StoreError::BadRow { column: "late" })?;
+    Ok((count, cell_time(row, 1, "oldest late")?))
+}
+
+
+/// The text of the line with the number read now, or `None` when it cannot be read: the line is then still owed.
+pub async fn read_line<Executor, Pending>(exec: &mut Executor, context: &DispatchContext<'_>, item: &NamedChannel) -> Option<String>
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    let owed = memory_of(&mut context.memory.borrow_mut(), item).owed?;
+    match count_late(exec, context, item, &owed).await {
+        Ok((waiting, oldest)) => Some(late_text(&owed, waiting, oldest)),
+        Err(failure) => {
+            warn!("the late alerts cannot be counted: {failure}");
+            None
+        }
+    }
+}
+
+
+/// The line about the late alerts leaves like any other send, without a row: it is not an alert. What becomes of it never changes what is left to the lane.
+pub async fn send_line<Executor, Pending>(exec: &mut Executor, context: &DispatchContext<'_>, item: &NamedChannel, state: &mut RoundState)
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    if may_send(context, state) && renew_lease(exec, context, state).await {
+        if let Some(text) = read_line(exec, context, item).await {
+            state.budget = state.budget.saturating_sub(1);
+            let attempted = run_attempt(context, &item.channel, late_notice(&item.channel.tenant, &text)).await;
+            *count_of(&mut state.counts, attempted) += 1;
+            let now = (context.now)();
+            let dropped = note_line(
+                memory_of(&mut context.memory.borrow_mut(), item),
+                attempted,
+                context.notify.max_attempts,
+                now,
+            );
+            if dropped {
+                warn!("channel file {} did not take the line about late alerts, dropped: {text}", item.file);
+            }
+        }
+    }
+}
+
+
+/// One listed channel with the due alerts read for it at the start of the round: those that are not held go first. `line_open` until the line about late alerts was tried in the round.
 #[derive(Clone)]
 pub struct Lane {
     pub item: NamedChannel,
     pub newcomers: VecDeque<Due>,
     pub held: VecDeque<Due>,
+    pub line_open: bool,
 }
 
 
@@ -728,18 +878,43 @@ where
         }
     }
     let held = read_held(exec, context, &item, state).await;
-    Lane { item, newcomers, held }
+    Lane {
+        item,
+        newcomers,
+        held,
+        line_open: true,
+    }
 }
 
 
-/// One pass: at most one due alert per lane that still has one, a held one only after the others.
+/// Tries the line about late alerts, once a round; true when it took the turn of the lane.
+pub async fn serve_line<Executor, Pending>(exec: &mut Executor, context: &DispatchContext<'_>, lane: &mut Lane, state: &mut RoundState) -> bool
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    let before = state.budget;
+    let ready = line_ready(memory_of(&mut context.memory.borrow_mut(), &lane.item), (context.now)());
+    if lane.line_open && ready {
+        lane.line_open = false;
+        send_line(exec, context, &lane.item, state).await;
+    }
+    state.budget < before
+}
+
+
+/// One pass: at most one message per lane, the line about late alerts first, then the alerts, a held one only after the others.
 pub async fn serve_pass<Executor, Pending>(exec: &mut Executor, context: &DispatchContext<'_>, lanes: &mut [Lane], state: &mut RoundState)
 where
     Executor: FnMut(&TenantScope, Statement) -> Pending,
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
     for lane in lanes {
-        if let Some(due) = lane.newcomers.pop_front().or_else(|| lane.held.pop_front()) {
+        let turn_taken = serve_line(exec, context, lane, state).await;
+        let next = (!turn_taken)
+            .then(|| lane.newcomers.pop_front().or_else(|| lane.held.pop_front()))
+            .flatten();
+        if let Some(due) = next {
             state.rest = LaneRest::All;
             send_due(exec, context, &lane.item, &due, state).await;
             if state.rest != LaneRest::All {

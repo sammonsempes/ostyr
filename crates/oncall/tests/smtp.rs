@@ -164,6 +164,7 @@ fn alert() -> AlertNotice {
         name: "disk".to_string(),
         labels: BTreeMap::new(),
         annotations: BTreeMap::new(),
+        text: None,
     }
 }
 

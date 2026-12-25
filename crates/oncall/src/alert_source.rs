@@ -611,5 +611,6 @@ pub fn alert_notice(tenant: &str, details: &SourceDetails) -> AlertNotice {
         name: details.title.clone(),
         labels,
         annotations: BTreeMap::new(),
+        text: None,
     }
 }

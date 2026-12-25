@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use core_pg::connect::connect;
 use core_pg::migrate::migrate;
 use core_pg::scope::{tenant_scope, TenantScope};
@@ -47,10 +47,16 @@ const INTERVAL_SECONDS: u64 = 10;
 const TIMEOUT_MILLIS: u64 = 1_000;
 
 
-const OPEN_SQL: &str = "INSERT INTO oncall_alerts (tenant, fingerprint, state, opened_at) VALUES ($1, $2, 'open', now()) RETURNING id";
+const OPEN_SQL: &str = "INSERT INTO oncall_alerts (tenant, fingerprint, state, opened_at) VALUES ($1, $2, 'open', $3) RETURNING id";
 
 
 const DETAILS_SQL: &str = "INSERT INTO oncall_alert_details (tenant, alert, severity, title, source_alert) VALUES ($1, $2, 'page', 'disk', $3)";
+
+
+const HOURS_AGO: i64 = 2;
+
+
+const LATE_WORDS: &str = "Messages were held";
 
 
 const COUNT_SQL: &str = "SELECT count(*) FROM oncall_notifications WHERE tenant = $1 AND alert = $2 AND outcome = $3";
@@ -73,6 +79,16 @@ fn away_send(_transport: &TransportSettings, _channel: &Channel, _message: &Mess
 
 fn mute_send(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
     Err(TransportError::ServerFault)
+}
+
+
+/// Refuses a line whose number is not the one of the scenario.
+fn line_send(_transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
+    if message.body.contains(LATE_WORDS) && !message.body.contains(": 2 alerts are late") {
+        Err(TransportError::Status)
+    } else {
+        Ok(())
+    }
 }
 
 
@@ -112,8 +128,13 @@ async fn run(lab: &Lab, sql: &'static str, params: Vec<Param>) -> Result<Vec<Vec
 
 
 async fn seed_alert(lab: &Lab, index: usize) -> Result<i64, Box<dyn Error>> {
+    open_alert(lab, index, Utc::now()).await
+}
+
+
+async fn open_alert(lab: &Lab, index: usize, opened: DateTime<Utc>) -> Result<i64, Box<dyn Error>> {
     let fingerprint = format!("alert:{}{index}", lab.tenant);
-    let rows = run(lab, OPEN_SQL, vec![Param::Text(fingerprint.clone())]).await?;
+    let rows = run(lab, OPEN_SQL, vec![Param::Text(fingerprint.clone()), Param::Time(Some(opened))]).await?;
     let id = cell_int(rows.first().ok_or("no id")?, 0, "id")?;
     run(lab, DETAILS_SQL, vec![Param::Int(id), Param::Text(fingerprint)]).await?;
     Ok(id)
@@ -227,7 +248,7 @@ async fn outage(path: &Path) -> Result<(), Box<dyn Error>> {
 
 
 /// A list of held alerts at its limit whose first id is `from`, last tried at `last_try`.
-fn fill(lab: &Lab, from: i64, last_try: chrono::DateTime<Utc>) {
+fn fill(lab: &Lab, from: i64, last_try: DateTime<Utc>) {
     lab.memory.borrow_mut().values_mut().for_each(|kept| {
         kept.held = (0..MAX_HELD_ALERTS as i64)
             .map(|index| Held {
@@ -269,12 +290,42 @@ async fn full(path: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 
+async fn late(path: &Path) -> Result<(), Box<dyn Error>> {
+    let lab = open_lab(path, "late").await?;
+    let before = Utc::now() - chrono::Duration::hours(HOURS_AGO);
+    let since = Utc::now() - chrono::Duration::hours(1);
+    let told = open_alert(&lab, 0, before).await?;
+    let client = &lab.client;
+    let mut exec = |scope: &TenantScope, statement: Statement| execute(client, DEADLINE, scope.clone(), statement);
+    record_notification(&mut exec, &lab.scope, told, "pager", &Outcome::Sent, before).await?;
+    open_alert(&lab, 1, since).await?;
+    open_alert(&lab, ATTEMPTS, since).await?;
+    seed_alert(&lab, PAGE).await?;
+    let counts = round(&lab, line_send).await;
+    check(
+        (counts.sent, counts.failed) == (ATTEMPTS + ATTEMPTS, 0),
+        "after a restart the line counts the two late alerts and leaves with the three alerts",
+    )?;
+    lab.memory.borrow_mut().clear();
+    seed_alert(&lab, PAGE + 1).await?;
+    check(round(&lab, line_send).await.sent == 1, "one more restart gives no second line")?;
+    let fresh = open_lab(path, "fresh").await?;
+    open_alert(&fresh, 0, since).await?;
+    open_alert(&fresh, 1, since).await?;
+    check(
+        round(&fresh, line_send).await.sent == ATTEMPTS,
+        "a channel that never sent gives no line for its backlog",
+    )
+}
+
+
 async fn scenario(path: &Path) -> Result<(), Box<dyn Error>> {
     sent_once(path).await?;
     capped(path).await?;
     below_cap(path).await?;
     outage(path).await?;
-    full(path).await
+    full(path).await?;
+    late(path).await
 }
 
 

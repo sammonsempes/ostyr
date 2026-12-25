@@ -1,6 +1,7 @@
 //! What the dispatch remembers between two rounds, in the memory of the process only: the alerts whose delivery is not known, and since when a channel is away.
 
 use crate::dispatch::NamedChannel;
+use crate::late::{Cut, Owed};
 use crate::limits::{
     AWAY_LINE_SECONDS, CERTIFICATE_LINE_SECONDS, FIRST_WAIT_SECONDS, FULL_LINE_SECONDS, MAX_HELD_ALERTS, MAX_WAIT_SECONDS, NEWCOMER_PAUSE_SECONDS,
     SWEEP_SECONDS, WAIT_FACTOR,
@@ -48,7 +49,7 @@ pub struct Newcomers {
 }
 
 
-/// The channel as it was read: `held` and `newcomers` belong to that content.
+/// The channel as it was read: `held` and `newcomers` belong to that content. `looked` is true once the ledger was read for a cut older than the process.
 #[derive(Clone)]
 pub struct ChannelMemory {
     pub channel: Channel,
@@ -57,6 +58,9 @@ pub struct ChannelMemory {
     pub away: Option<Away>,
     pub last_told: Option<DateTime<Utc>>,
     pub last_full: Option<DateTime<Utc>>,
+    pub cut: Option<Cut>,
+    pub owed: Option<Owed>,
+    pub looked: bool,
 }
 
 
@@ -88,6 +92,9 @@ pub fn new_memory(channel: &Channel) -> ChannelMemory {
         away: None,
         last_told: None,
         last_full: None,
+        cut: None,
+        owed: None,
+        looked: false,
     }
 }
 

@@ -173,6 +173,7 @@ fn notice(name: &str, value: &str) -> AlertNotice {
         name: name.to_string(),
         labels: (0..LABEL_COUNT).map(|index| (format!("l{index:02}"), value.to_string())).collect(),
         annotations: BTreeMap::new(),
+        text: None,
     }
 }
 

@@ -55,6 +55,7 @@ fn alert(name: &str) -> AlertNotice {
         name: name.to_string(),
         labels: BTreeMap::from([("host".to_string(), "web-1".to_string())]),
         annotations: BTreeMap::from([("summary".to_string(), "disk *full*".to_string())]),
+        text: None,
     }
 }
 
@@ -209,6 +210,7 @@ fn text_is_escaped_for_the_target_format() -> TestResult {
         name: "a \"quote\" [link](x)".to_string(),
         labels: BTreeMap::from([("k".to_string(), "line1\r\nlabel x: y \"q\" \\".to_string())]),
         annotations: BTreeMap::new(),
+        text: None,
     };
     let hook = render(&hostile, &channel("w", ChannelKind::Webhook, "https://example.com"))?;
     let parsed: serde_json::Value = serde_json::from_str(&hook.body)?;
@@ -226,6 +228,7 @@ fn text_is_escaped_for_the_target_format() -> TestResult {
         name: "<!channel> <https://evil.example|click> a&b".to_string(),
         labels: BTreeMap::new(),
         annotations: BTreeMap::new(),
+        text: None,
     };
     let slack_injected = render(&injected, &channel("s", ChannelKind::Slack, "https://example.com"))?;
     assert_eq!(

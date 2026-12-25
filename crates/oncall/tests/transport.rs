@@ -541,6 +541,7 @@ fn the_secret_never_reaches_failures_debug_or_logs() -> TestResult {
         name: "disk".to_string(),
         labels: BTreeMap::new(),
         annotations: BTreeMap::new(),
+        text: None,
     };
     let channels = [channel_for(ChannelKind::Webhook, &url_of(sink.port), Some("token"))];
     let mut sender = https_sender(&engine);
