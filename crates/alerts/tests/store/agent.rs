@@ -2,7 +2,7 @@ use crate::memory::{lock, Db, Forced};
 use crate::types::TestResult;
 use crate::{alert, damaged, executor, good_row, sent, stored};
 use alerts::error::StoreError;
-use alerts::model::{Alert, AttributedAlert, DedupeInput, Page};
+use alerts::model::{Alert, AttributedAlert, DedupeInput, Page, RowExtra};
 use alerts::store::{
     dedupe_doc, get_alert, get_detail, insert_alerts, insert_alerts_deduped, insert_attributed, insert_attributed_with, is_agent_id, list_alerts,
     FIRST_SQL, FOLD_COUNT_COLUMN, FOLD_SEEN_COLUMN, GET_AGENT_COLUMN, GET_SQL, INSERT_SQL, LIST_AGENT_COLUMN, MAX_AGENT_ID_BYTES,
@@ -60,10 +60,11 @@ const PLAN_INDEX: usize = 7;
 const DEDUPE_INDEX: usize = 8;
 
 
-const PUBLISHED: [(usize, &str); 3] = [
+const PUBLISHED: [(usize, &str); 4] = [
     (CAP_INDEX, "f326d49e3a5943e637278a4f4becdf808a3f487d1071f94a8480163919261326"),
     (PLAN_INDEX, "ebbcce3df3416895323b8c93b97a7ecdb2e88f53f86734b7686a4e25b6312de0"),
     (DEDUPE_INDEX, "3d7e7027d92e0221e6aecfe367774186e5b0626c3e33d921f431b512e977600b"),
+    (MIGRATION_INDEX, "df3aed8c6bcd97684f6892127f8edaba1a1c9eff173eb6c4adf1422b474bcaec"),
 ];
 
 
@@ -79,8 +80,21 @@ fn attributed(one: Alert, agent_id: Option<&str>) -> AttributedAlert {
 }
 
 
-fn agent_row(row: Row, column: usize, agent_id: &str) -> Row {
-    row.into_iter().take(column).chain([agent_id.to_owned()]).collect()
+fn extra_of(agent_id: &str) -> RowExtra {
+    RowExtra {
+        agent_id: Some(agent_id.to_owned()),
+        triage_status: None,
+    }
+}
+
+
+fn agent_row(row: &Row, column: usize, agent_id: &str) -> Row {
+    row.iter()
+        .take(column)
+        .cloned()
+        .chain([agent_id.to_owned()])
+        .chain(row.iter().skip(column + 1).cloned())
+        .collect()
 }
 
 
@@ -128,10 +142,10 @@ async fn an_attributed_alert_comes_back_with_its_agent_from_both_pages_and_the_s
     assert_eq!((report.inserted, report.agent_refused), (1 + 1, 0));
     let first = list_alerts(&exec, &scope, &Page { after: None, size: 1 }).await?;
     assert_eq!(first.alerts, std::slice::from_ref(&new));
-    assert_eq!(first.agents.into_iter().collect::<Vec<_>>(), [(new.id.clone(), "pc02".to_owned())]);
+    assert_eq!(first.agents.into_iter().collect::<Vec<_>>(), [(new.id.clone(), extra_of("pc02"))]);
     let next = list_alerts(&exec, &scope, &Page { after: first.next, size: 1 }).await?;
     assert_eq!(next.alerts, std::slice::from_ref(&old));
-    assert_eq!(next.agents.into_iter().collect::<Vec<_>>(), [(old.id.clone(), "pc01".to_owned())]);
+    assert_eq!(next.agents.into_iter().collect::<Vec<_>>(), [(old.id.clone(), extra_of("pc01"))]);
     let detail = get_detail(&exec, &scope, &old.id).await?.ok_or("none")?;
     assert_eq!((detail.alert, detail.agent_id.as_deref()), (old.clone(), Some("pc01")));
     assert_eq!(get_alert(&exec, &scope, &old.id).await?, Some(old.clone()));
@@ -283,13 +297,13 @@ async fn the_agent_and_the_fold_are_read_from_their_own_columns() -> TestResult 
     let folded: Row = good_row()
         .into_iter()
         .take(FOLD_COUNT_COLUMN)
-        .chain([HITS.to_owned(), SEEN.to_owned(), "pc01".to_owned()])
+        .chain([HITS.to_owned(), SEEN.to_owned(), "pc01".to_owned(), String::new()])
         .collect();
     lock(&db.forced).push_back(Forced::Rows(vec![folded]));
     let both = list_alerts(&exec, &scope, &page).await?;
-    assert_eq!(both.agents.get(&id).map(String::as_str), Some("pc01"));
+    assert_eq!(both.agents.get(&id), Some(&extra_of("pc01")));
     assert_eq!(both.folds.get(&id).map(|fold| fold.hit_count.to_string()).as_deref(), Some(HITS));
-    lock(&db.forced).push_back(Forced::Rows(vec![agent_row(good_row(), LIST_AGENT_COLUMN, "pc01")]));
+    lock(&db.forced).push_back(Forced::Rows(vec![agent_row(&good_row(), LIST_AGENT_COLUMN, "pc01")]));
     let agent_only = list_alerts(&exec, &scope, &page).await?;
     assert_eq!((agent_only.agents.len(), agent_only.folds.len()), (1, 0));
     lock(&db.forced).push_back(Forced::Rows(vec![good_row().into_iter().take(LIST_AGENT_COLUMN).collect()]));
@@ -313,21 +327,23 @@ async fn the_agent_of_the_extra_row_fetched_for_the_cursor_is_dropped() -> TestR
     let db = Db::default();
     let exec = executor(&db);
     let scope = tenant_scope("acme")?;
-    let mut extra = agent_row(good_row(), LIST_AGENT_COLUMN, "pc02");
+    let mut extra = agent_row(&good_row(), LIST_AGENT_COLUMN, "pc02");
     extra.splice(0..1, ["f".repeat(HEX_LENGTH)]);
-    lock(&db.forced).push_back(Forced::Rows(vec![agent_row(good_row(), LIST_AGENT_COLUMN, "pc01"), extra]));
+    lock(&db.forced).push_back(Forced::Rows(vec![agent_row(&good_row(), LIST_AGENT_COLUMN, "pc01"), extra]));
     let page = list_alerts(&exec, &scope, &Page { after: None, size: 1 }).await?;
     assert!(page.next.is_some());
-    assert_eq!(page.agents.into_values().collect::<Vec<_>>(), ["pc01"]);
+    assert_eq!(page.agents.into_values().collect::<Vec<_>>(), [extra_of("pc01")]);
     Ok(())
 }
 
 
 #[test]
-fn every_read_statement_takes_the_agent_last_and_the_feed_does_not_read_it() -> TestResult {
+fn every_read_statement_takes_the_agent_after_the_fold_and_the_feed_does_not_read_it() -> TestResult {
     assert_eq!(LIST_AGENT_COLUMN, FOLD_SEEN_COLUMN + 1);
     [FIRST_SQL, NEXT_SQL].iter().for_each(|sql| {
-        assert!(sql.contains("COALESCE(f.last_seen_micros::text, ''), COALESCE(a.agent_id, '') FROM (SELECT * FROM alerts WHERE tenant = $1"))
+        assert!(sql.contains(
+            "COALESCE(f.last_seen_micros::text, ''), COALESCE(a.agent_id, ''), COALESCE(t.status, '') FROM (SELECT * FROM alerts WHERE tenant = $1"
+        ))
     });
     assert!(GET_SQL.contains("summary_original_bytes::text, COALESCE(agent_id, '') FROM alerts WHERE tenant = $1 AND id = $2::text"));
     assert!(!PLAYBOOK_FEED_SQL.contains("agent_id"));

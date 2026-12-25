@@ -1,10 +1,13 @@
 use crate::error::{DetectionError, SinkError};
+use crate::events_lost::note_tenant;
 use crate::id::event_identity;
 use crate::model::{
-    AlertRecord, AlertStore, CommitPolicy, Detector, ACK_WAIT_DIVISOR, DEDUPE_REFUSED_KIND, EXCEPTIONS_REPORT_SECONDS, HOST_FIELD, USER_FIELD,
+    AlertRecord, AlertStore, CommitPolicy, Detector, LossReport, LossTiming, Losses, LostEvents, ACK_WAIT_DIVISOR, DEDUPE_REFUSED_KIND,
+    EXCEPTIONS_REPORT_SECONDS, HOST_FIELD, LOSS_REPORT_SECONDS, NANOS_PER_MILLI, USER_FIELD,
 };
 use crate::pg::{dedupe_input, entity_refused, screen_records};
-use crate::types::{AlertSinkFn, EngineMap, KindCounts, SuppressedCounts};
+use crate::retro_step::MILLIS_PER_SECOND;
+use crate::types::{AlertSinkFn, EngineMap, KindCounts, LossMap, SuppressedCounts};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use core_config::heartbeat::StoreName;
@@ -13,9 +16,9 @@ use core_config::types::BoxError;
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
 use serde_json::Value;
-use siem_ingest::batcher::backoff_delay;
+use siem_ingest::batcher::{backoff_delay, system_clock};
 use siem_ingest::heartbeat::note;
-use siem_ingest::model::Document;
+use siem_ingest::model::{Document, PullCounts};
 use siem_ingest::types::SinkFn;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -25,10 +28,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use stream_correlation::checkpoint::{load_checkpoint, save_checkpoint};
 use stream_correlation::cli::EVENT_ID_FIELD;
-use stream_correlation::engine::{new_engine, snapshot, step, Engine};
+use stream_correlation::engine::{new_engine, snapshot, step_received, Engine};
 use stream_correlation::field::{lookup, scalar_text};
 use stream_correlation::ruleset::RuleSet;
-use stream_correlation::window::{Alert, State};
+use stream_correlation::trim::{trim_state, WindowBudget, WINDOW_BUDGET};
+use stream_correlation::window::{lower_future_hits, Alert, Counters, State};
+use time::OffsetDateTime;
 use tracing::{debug, info, warn};
 
 
@@ -42,10 +47,13 @@ pub fn new_detector(
     limits: (usize, usize),
     checkpoint_dir: PathBuf,
     retry: CommitPolicy,
+    (pulls, loss_timing): (Arc<PullCounts>, LossTiming),
 ) -> Detector {
     Detector {
         retry,
         late: AtomicU64::new(0),
+        ahead: AtomicU64::new(0),
+        unstamped: AtomicU64::new(0),
         rules,
         engines: Mutex::new(EngineMap::new()),
         store,
@@ -59,6 +67,13 @@ pub fn new_detector(
         dirty: AtomicBool::new(false),
         suppressed_logged: AtomicU64::new(0),
         exceptions_reported: Mutex::new(None),
+        budget: WINDOW_BUDGET,
+        now: Box::new(Instant::now),
+        losses_told: Mutex::new(LossMap::new()),
+        pulls,
+        loss_timing,
+        wall: system_clock,
+        lost_events: Mutex::new(LostEvents::default()),
     }
 }
 
@@ -74,7 +89,13 @@ pub fn checkpoint_path(directory: &Path, tenant: &str) -> PathBuf {
 }
 
 
-/// The tenant's engine, created on first use from its checkpoint; windows are per tenant, so one tenant's events never join another's.
+/// Milliseconds since the epoch of a clock reading.
+pub fn clock_ms(now: OffsetDateTime) -> i64 {
+    now.unix_timestamp() * MILLIS_PER_SECOND + i64::from(now.millisecond())
+}
+
+
+/// The tenant's engine, created on first use from its checkpoint, whose dates after now are lowered and whose windows are trimmed once; windows are per tenant, so one tenant's events never join another's.
 pub fn engine_for(detector: &Detector, tenant: &str) -> Result<Arc<Engine>, DetectionError> {
     let mut engines = detector.engines.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(engine) = engines.get(tenant) {
@@ -87,7 +108,12 @@ pub fn engine_for(detector: &Detector, tenant: &str) -> Result<Arc<Engine>, Dete
         let restored = load_checkpoint(&checkpoint_path(&detector.checkpoint_dir, tenant))?;
         let had_checkpoint = restored.is_some();
         debug!(had_checkpoint, "tenant engine started, no checkpoint means a first start");
-        let engine = Arc::new(new_engine(Arc::clone(&detector.rules), restored.unwrap_or_else(State::default)));
+        let mut state = restored.unwrap_or_else(State::default);
+        lower_future_hits(&mut state, clock_ms(system_clock()));
+        let saved = state.counters.clone();
+        trim_state(&mut state, detector.budget);
+        warn_lost(tenant, &losses_between(&saved, &state.counters));
+        let engine = Arc::new(new_engine(Arc::clone(&detector.rules), state));
         engines.insert(tenant.to_owned(), Arc::clone(&engine));
         Ok(engine)
     }
@@ -106,10 +132,18 @@ pub fn identity_of(event: &Value, payload: &[u8]) -> String {
 }
 
 
+/// When the stream stored the event, the same at every redelivery; `None` without a usable one, never the local clock.
+pub fn received_ms(document: &Document) -> Option<i64> {
+    document
+        .identity
+        .and_then(|identity| i64::try_from(i128::from(identity.stored_nanos) / NANOS_PER_MILLI).ok())
+}
+
+
 /// One event through the engine's windows under the batch's rules snapshot (`process_event` would read the live rules again for every event).
-pub fn process_with(engine: &Engine, rules: &RuleSet, event_id: &str, event: &Value) -> Vec<Alert> {
+pub fn process_with(engine: &Engine, rules: &RuleSet, event_id: &str, received: Option<i64>, event: &Value) -> Vec<Alert> {
     let mut state = engine.state.lock().unwrap_or_else(PoisonError::into_inner);
-    step(&mut state, rules, event_id, event)
+    step_received(&mut state, rules, event_id, received, event)
 }
 
 
@@ -119,7 +153,7 @@ pub fn collect_alerts(engine: &Engine, documents: &[Document], invalid: &AtomicU
     documents
         .iter()
         .flat_map(|document| match serde_json::from_slice::<Value>(&document.payload) {
-            Ok(event) => process_with(engine, &rules, &identity_of(&event, &document.payload), &event),
+            Ok(event) => process_with(engine, &rules, &identity_of(&event, &document.payload), received_ms(document), &event),
             Err(error) => {
                 warn!(%error, "document ignored: not JSON");
                 invalid.fetch_add(1, Ordering::SeqCst);
@@ -146,8 +180,8 @@ pub fn record_of(tenant: &str, alert: Alert) -> AlertRecord {
 }
 
 
-pub fn late_events(engine: &Engine) -> u64 {
-    engine.state.lock().unwrap_or_else(PoisonError::into_inner).counters.late
+pub fn counters_of(engine: &Engine) -> Counters {
+    engine.state.lock().unwrap_or_else(PoisonError::into_inner).counters.clone()
 }
 
 
@@ -348,6 +382,7 @@ pub fn retry_in_place(detector: &Detector, tenant: &str, records: &[AlertRecord]
 /// One batch of one tenant: the engine runs, the alerts (at most `max_alerts`, the excess counted and logged) are committed, and a commit failure restores the windows.
 pub fn detect_batch(detector: &Detector, tenant: &str, documents: &[Document]) -> Result<(), BoxError> {
     if valid_tenant(tenant) {
+        note_tenant(detector, tenant);
         detect_valid_batch(detector, tenant, documents)
     } else {
         refuse_tenant(detector, documents.len());
@@ -375,10 +410,112 @@ pub fn detect_valid_batch(detector: &Detector, tenant: &str, documents: &[Docume
 }
 
 
+/// What the windows counted between two readings of a tenant's counters.
+pub fn losses_between(before: &Counters, after: &Counters) -> Losses {
+    Losses {
+        dropped_groups: after.dropped_groups.saturating_sub(before.dropped_groups),
+        dropped_events: after.dropped_events.saturating_sub(before.dropped_events),
+        trimmed_groups: after.trimmed_groups.saturating_sub(before.trimmed_groups),
+        trimmed_hits: after.trimmed_hits.saturating_sub(before.trimmed_hits),
+        late: after.late.saturating_sub(before.late),
+        ahead: after.ahead.saturating_sub(before.ahead),
+        unstamped: 0,
+    }
+}
+
+
+pub fn sum_losses(held: &Losses, lost: &Losses) -> Losses {
+    Losses {
+        dropped_groups: held.dropped_groups.saturating_add(lost.dropped_groups),
+        dropped_events: held.dropped_events.saturating_add(lost.dropped_events),
+        trimmed_groups: held.trimmed_groups.saturating_add(lost.trimmed_groups),
+        trimmed_hits: held.trimmed_hits.saturating_add(lost.trimmed_hits),
+        late: held.late.saturating_add(lost.late),
+        ahead: held.ahead.saturating_add(lost.ahead),
+        unstamped: held.unstamped.saturating_add(lost.unstamped),
+    }
+}
+
+
+/// One line for each kind of loss that happened, counts only.
+pub fn warn_lost(tenant: &str, losses: &Losses) {
+    let Losses {
+        dropped_groups,
+        dropped_events,
+        trimmed_groups,
+        trimmed_hits,
+        late,
+        ahead,
+        unstamped,
+    } = *losses;
+    if dropped_groups > 0 || dropped_events > 0 {
+        warn!(tenant, dropped_groups, dropped_events, "windows full, oldest groups or hits dropped");
+    }
+    if trimmed_groups > 0 || trimmed_hits > 0 {
+        warn!(tenant, trimmed_groups, trimmed_hits, "windows over budget, heaviest groups cut");
+    }
+    if late > 0 {
+        warn!(tenant, late, "late events not judged by a rule over several events");
+    }
+    if ahead > 0 {
+        warn!(tenant, ahead, "events dated after their receipt");
+    }
+    if unstamped > 0 {
+        warn!(tenant, unstamped, "events without a stored time, windows use their own time");
+    }
+}
+
+
+/// Tells what a tenant holds back when `LOSS_REPORT_SECONDS` have passed since its last lines, or at once when `stopping`.
+fn tell_held(tenant: &str, report: &mut LossReport, now: Instant, stopping: bool) {
+    let due = stopping || report_due(report.at, now, Duration::from_secs(LOSS_REPORT_SECONDS));
+    if due && report.held != Losses::default() {
+        warn_lost(tenant, &report.held);
+        *report = LossReport {
+            at: Some(now),
+            held: Losses::default(),
+        };
+    }
+}
+
+
+/// Adds what a committed batch lost to what its tenant holds back, told at most once per `LOSS_REPORT_SECONDS` with the sum.
+pub fn tell_losses(detector: &Detector, tenant: &str, lost: &Losses) {
+    let now = (detector.now)();
+    let mut told = detector.losses_told.lock().unwrap_or_else(PoisonError::into_inner);
+    let report = told.entry(tenant.to_owned()).or_default();
+    report.held = sum_losses(&report.held, lost);
+    tell_held(tenant, report, now, false);
+}
+
+
+/// The same for every tenant without a batch: the loop asks at each cycle, and once with `stopping` when it ends.
+pub fn tell_held_losses(detector: &Detector, stopping: bool) {
+    let now = (detector.now)();
+    let mut told = detector.losses_told.lock().unwrap_or_else(PoisonError::into_inner);
+    told.iter_mut().for_each(|(tenant, report)| tell_held(tenant, report, now, stopping));
+}
+
+
+/// Brings the windows under the memory budget, before the commit, so a failed one puts back what was cut.
+pub fn trim_windows(engine: &Engine, budget: WindowBudget) {
+    trim_state(&mut engine.state.lock().unwrap_or_else(PoisonError::into_inner), budget);
+}
+
+
+/// One line per batch when the bus delivered again events a window already held.
+pub fn tell_repeated(tenant: &str, before: &Counters, after: &Counters) {
+    let repeated = after.repeated.saturating_sub(before.repeated);
+    if repeated > 0 {
+        info!(tenant, repeated, "events already in a window, not counted again");
+    }
+}
+
+
 pub fn detect_with_engine(detector: &Detector, engine: &Engine, tenant: &str, documents: &[Document]) -> Result<(), BoxError> {
     let saved = snapshot(engine);
-    let late_before = saved.counters.late;
     let alerts = collect_alerts(engine, documents, &detector.invalid);
+    trim_windows(engine, detector.budget);
     let total = alerts.len();
     let records: Vec<AlertRecord> = alerts
         .into_iter()
@@ -389,14 +526,24 @@ pub fn detect_with_engine(detector: &Detector, engine: &Engine, tenant: &str, do
     match commit_in_place(detector, tenant, &records) {
         Ok(stored) => {
             let cap = detector.max_alerts;
-            let late = late_events(engine).saturating_sub(late_before);
+            let counters = counters_of(engine);
+            let cut_texts = counters.cut_texts.saturating_sub(saved.counters.cut_texts);
+            let unstamped = documents.iter().filter(|document| received_ms(document).is_none()).count() as u64;
+            let lost = Losses {
+                unstamped,
+                ..losses_between(&saved.counters, &counters)
+            };
             if refused > 0 {
                 warn!(tenant, refused, cap, "alerts over the per-batch cap were refused");
             }
-            if late > 0 {
-                warn!(tenant, late, "late events not judged by a rule over several events");
+            if cut_texts > 0 {
+                warn!(tenant, cut_texts, "events with a text cut in the windows");
             }
-            detector.late.fetch_add(late, Ordering::SeqCst);
+            tell_losses(detector, tenant, &lost);
+            tell_repeated(tenant, &saved.counters, &counters);
+            detector.late.fetch_add(lost.late, Ordering::SeqCst);
+            detector.ahead.fetch_add(lost.ahead, Ordering::SeqCst);
+            detector.unstamped.fetch_add(unstamped, Ordering::SeqCst);
             detector.refused.fetch_add(refused as u64, Ordering::SeqCst);
             detector.dirty.store(true, Ordering::SeqCst);
             report_suppressed(detector);
@@ -421,7 +568,8 @@ pub fn suppressed_counts(detector: &Detector) -> SuppressedCounts {
         .map(Arc::clone)
         .collect();
     engines.iter().fold(BTreeMap::new(), |mut sums, engine| {
-        snapshot(engine).suppressed.into_iter().for_each(|(digest, count)| {
+        let suppressed = engine.state.lock().unwrap_or_else(PoisonError::into_inner).suppressed.clone();
+        suppressed.into_iter().for_each(|(digest, count)| {
             let sum: &mut u64 = sums.entry(digest).or_insert(0);
             *sum = sum.saturating_add(count);
         });

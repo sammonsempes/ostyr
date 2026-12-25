@@ -1,8 +1,8 @@
 use crate::error::StoreError;
 use crate::id::{alert_id, is_alert_id};
 use crate::model::{
-    Alert, AlertDetail, AlertPage, AttributedAlert, Cursor, DedupeInput, DedupeReport, FeedItem, FeedRow, Fold, Page, RuleBudget, Severity, Summary,
-    Triage, TriageChange, TriageStatus, Triaged, SEVERITY_COLUMN,
+    Alert, AlertDetail, AlertPage, AttributedAlert, Cursor, DedupeInput, DedupeReport, FeedItem, FeedRow, Fold, Page, RowExtra, RuleBudget, Severity,
+    Summary, Triage, TriageChange, TriageStatus, Triaged, SEVERITY_COLUMN,
 };
 use crate::types::{Executor, ItemParts, Row};
 use core_pg::migrate::Migration;
@@ -17,7 +17,7 @@ use unicode_general_category::{get_general_category, GeneralCategory};
 pub const MIGRATION_NAMESPACE: &str = "alerts";
 
 
-pub const MIGRATIONS: [Migration; 10] = [
+pub const MIGRATIONS: [Migration; 11] = [
     Migration {
         version: "001_alerts",
         sql: include_str!("../migrations/001_alerts.sql"),
@@ -58,10 +58,14 @@ pub const MIGRATIONS: [Migration; 10] = [
         version: "010_alert_agent_id",
         sql: include_str!("../migrations/010_alert_agent_id.sql"),
     },
+    Migration {
+        version: "011_alert_agent_share",
+        sql: include_str!("../migrations/011_alert_agent_share.sql"),
+    },
 ];
 
 
-/// New alerts one (tenant, rule) may store per window; the same literal is in `007_alert_rule_cap.sql` and a test pins it.
+/// New alerts without an agent one (tenant, rule) may store per window; the same literal is in `007_alert_rule_cap.sql` and a test pins it.
 pub const MAX_NEW_ALERTS_PER_RULE_WINDOW: u64 = 1_000;
 
 
@@ -71,6 +75,18 @@ pub const ALERT_CAP_WINDOW_SECONDS: u64 = 3_600;
 
 /// The rule id of the "cap reached" alert; a producer may not use it.
 pub const CAP_RULE_ID: &str = "alerts.cap_reached";
+
+
+/// New alerts one (tenant, agent, rule) may store per window; the same literal is in `011_alert_agent_share.sql` and a test pins it.
+pub const MAX_STORED_PER_AGENT_WINDOW: u64 = 1_000;
+
+
+/// How many of them are queued in `alert_outbox`, so can send a message; the next ones are on the page only.
+pub const MAX_SENT_PER_AGENT_WINDOW: u64 = 200;
+
+
+/// The rule id of the alert that says a machine met one of its two limits; a producer may not use it.
+pub const SHARE_RULE_ID: &str = "alerts.share_reached";
 
 
 /// `$1` tenant, `$2` rule id: the budget row of the window, as (window start, admitted, refused).
@@ -93,19 +109,21 @@ pub const INSERT_SQL: &str = include_str!("../migrations/insert.sql");
 
 pub const FIRST_SQL: &str = "SELECT a.id, a.rule_id, a.rule_title, a.severity, a.event_time, a.created::text, COALESCE(a.host_name, ''), \
                              COALESCE(a.user_name, ''), a.event_ids::text, a.summary, a.summary_truncated::text, a.summary_original_bytes::text, \
-                             COALESCE(f.hit_count::text, ''), COALESCE(f.last_seen_micros::text, ''), COALESCE(a.agent_id, '') \
+                             COALESCE(f.hit_count::text, ''), COALESCE(f.last_seen_micros::text, ''), COALESCE(a.agent_id, ''), COALESCE(t.status, '') \
                              FROM (SELECT * FROM alerts WHERE tenant = $1 ORDER BY alerts.created DESC, alerts.id DESC LIMIT $2::text::bigint) a \
                              LEFT JOIN LATERAL (SELECT hit_count, last_seen_micros FROM alert_fold WHERE tenant = a.tenant AND alert_id = a.id) f ON true \
+                             LEFT JOIN LATERAL (SELECT status FROM alert_triage WHERE tenant = a.tenant AND alert_id = a.id LIMIT 1) t ON true \
                              ORDER BY a.created DESC, a.id DESC";
 
 
 /// As `FIRST_SQL` after the keyset: `$2` created, `$3` id, `$4` fetch size.
 pub const NEXT_SQL: &str = "SELECT a.id, a.rule_id, a.rule_title, a.severity, a.event_time, a.created::text, COALESCE(a.host_name, ''), \
                             COALESCE(a.user_name, ''), a.event_ids::text, a.summary, a.summary_truncated::text, a.summary_original_bytes::text, \
-                            COALESCE(f.hit_count::text, ''), COALESCE(f.last_seen_micros::text, ''), COALESCE(a.agent_id, '') \
+                            COALESCE(f.hit_count::text, ''), COALESCE(f.last_seen_micros::text, ''), COALESCE(a.agent_id, ''), COALESCE(t.status, '') \
                             FROM (SELECT * FROM alerts WHERE tenant = $1 AND (created, id) < ($2::text::bigint, $3::text) \
                             ORDER BY alerts.created DESC, alerts.id DESC LIMIT $4::text::bigint) a \
                             LEFT JOIN LATERAL (SELECT hit_count, last_seen_micros FROM alert_fold WHERE tenant = a.tenant AND alert_id = a.id) f ON true \
+                            LEFT JOIN LATERAL (SELECT status FROM alert_triage WHERE tenant = a.tenant AND alert_id = a.id LIMIT 1) t ON true \
                             ORDER BY a.created DESC, a.id DESC";
 
 
@@ -120,8 +138,12 @@ pub const FOLD_COUNT_COLUMN: usize = 12;
 pub const FOLD_SEEN_COLUMN: usize = 13;
 
 
-/// Where `FIRST_SQL` and `NEXT_SQL` append the agent id: last, after the fold, empty text when the alert has none.
+/// Where `FIRST_SQL` and `NEXT_SQL` append the agent id: after the fold, empty text when the alert has none.
 pub const LIST_AGENT_COLUMN: usize = 14;
+
+
+/// Where `FIRST_SQL` and `NEXT_SQL` append the triage state: last, empty text when nobody judged the alert.
+pub const LIST_TRIAGE_COLUMN: usize = 15;
 
 
 pub const GET_SQL: &str = "SELECT id, rule_id, rule_title, severity, event_time, created::text, COALESCE(host_name, ''), COALESCE(user_name, ''), \
@@ -228,7 +250,7 @@ pub const MICROS_PER_MILLI: i64 = 1_000;
 pub const MAX_AGENT_ID_BYTES: usize = 64;
 
 
-/// One call of the plpgsql fold of `009_alert_dedupe.sql`, replaced by `010_alert_agent_id.sql`: answers (inserted, folded, uncapped).
+/// One call of the plpgsql fold of `009_alert_dedupe.sql`, last replaced by `011_alert_agent_share.sql`: answers (inserted, folded, uncapped).
 pub const DEDUPE_SQL: &str =
     "SELECT inserted::text, folded::text, uncapped::text FROM alerts_insert_deduped($1::text, $2::text::jsonb, $3::text::bigint)";
 
@@ -413,7 +435,7 @@ pub fn check_summary(summary: &Summary) -> Result<(), StoreError> {
 pub fn check_alert(scope: &TenantScope, alert: &Alert) -> Result<(), StoreError> {
     if alert.tenant != tenant_of(scope) {
         Err(StoreError::TenantMismatch)
-    } else if alert.rule_id == CAP_RULE_ID {
+    } else if alert.rule_id == CAP_RULE_ID || alert.rule_id == SHARE_RULE_ID {
         Err(StoreError::ReservedRule)
     } else {
         check_text("rule_id", &alert.rule_id, MAX_RULE_ID_CHARS)?;
@@ -723,6 +745,16 @@ pub fn cap_alert_id(tenant: &str, rule_id: &str, window_start_micros: u64) -> St
 }
 
 
+/// The id of the alert that says an agent met a limit: over the rule id and `<agent>:<window start in microseconds>:<limit>`, so two names that cross give two ids.
+pub fn share_alert_id(tenant: &str, rule_id: &str, agent_id: &str, window_start_micros: u64, limit: u64) -> String {
+    alert_id(
+        tenant,
+        SHARE_RULE_ID,
+        &[rule_id.to_owned(), format!("{agent_id}:{window_start_micros}:{limit}")],
+    )
+}
+
+
 /// The budget of one rule under the scope's tenant, `None` when the rule never stored an alert.
 pub async fn rule_budget(exec: Executor<'_, '_>, scope: &TenantScope, rule_id: &str) -> Result<Option<RuleBudget>, StoreError> {
     check_text("rule_id", rule_id, MAX_RULE_ID_CHARS)?;
@@ -736,6 +768,17 @@ pub async fn rule_budget(exec: Executor<'_, '_>, scope: &TenantScope, rule_id: &
             })
         })
         .transpose()
+}
+
+
+/// The agent id and the triage state of a list row; a word that is no state names its column.
+pub fn extra_from_row(row: &Row) -> Result<RowExtra, StoreError> {
+    let agent_id = entity(row, LIST_AGENT_COLUMN)?;
+    let triage_status = entity(row, LIST_TRIAGE_COLUMN)?
+        .map(|text| text.parse::<TriageStatus>())
+        .transpose()
+        .map_err(|_unknown| StoreError::BadRow { column: LIST_TRIAGE_COLUMN })?;
+    Ok(RowExtra { agent_id, triage_status })
 }
 
 
@@ -757,14 +800,15 @@ pub async fn list_alerts(exec: Executor<'_, '_>, scope: &TenantScope, page: &Pag
         if let Some(fold) = fold_from_row(row, FOLD_COUNT_COLUMN, FOLD_SEEN_COLUMN)? {
             folds.insert(alert.id.clone(), fold);
         }
-        if let Some(agent_id) = entity(row, LIST_AGENT_COLUMN)? {
-            agents.insert(alert.id.clone(), agent_id);
+        let extra = extra_from_row(row)?;
+        if extra != RowExtra::default() {
+            agents.insert(alert.id.clone(), extra);
         }
     }
     let more = alerts.len() > page.size;
     alerts.truncate(page.size);
     folds.retain(|id, _fold| alerts.iter().any(|alert| alert.id == *id));
-    agents.retain(|id, _agent_id| alerts.iter().any(|alert| alert.id == *id));
+    agents.retain(|id, _extra| alerts.iter().any(|alert| alert.id == *id));
     let next = alerts.last().filter(|_last| more).map(|last| Cursor {
         created_micros: last.created_micros,
         id: last.id.clone(),

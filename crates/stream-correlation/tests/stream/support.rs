@@ -10,13 +10,14 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use stream_correlation::cli::start_engine;
-use stream_correlation::engine::{process_event, Engine};
+use stream_correlation::engine::{process_event, step_received, Engine};
 use stream_correlation::error::CorrelationError;
 use stream_correlation::reload::load_rules;
 use stream_correlation::ruleset::{parse_ruleset, RuleSet};
 use stream_correlation::types::RuleTexts;
-use stream_correlation::window::Alert;
+use stream_correlation::window::{Alert, State};
 use tempfile::TempDir;
+use time::OffsetDateTime;
 use tracing::Level;
 
 
@@ -186,6 +187,63 @@ pub fn ruleset(documents: &[&str]) -> Result<RuleSet, CorrelationError> {
 
 pub fn stamp(second: i64) -> String {
     format!("2026-11-04T10:{:02}:{:02}.000Z", second / SECONDS_PER_MINUTE, second % SECONDS_PER_MINUTE)
+}
+
+
+/// 2026-11-04T10:00:00Z.
+pub const NOW_MS: i64 = 1_793_786_400_000;
+
+
+pub const SECOND_MS: i64 = 1_000;
+
+
+pub const MINUTE_MS: i64 = 60_000;
+
+
+pub const HOUR_MS: i64 = 3_600_000;
+
+
+/// 9999-12-31T00:00:00Z.
+pub const FAR_MS: i64 = 253_402_214_400_000;
+
+
+const NANOS_PER_MS: i128 = 1_000_000;
+
+
+pub fn login_at_ms(at_ms: i64, host: &str) -> Result<Value, Box<dyn Error>> {
+    let at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(at_ms) * NANOS_PER_MS)?;
+    let (hour, minute, second, milli) = at.time().as_hms_milli();
+    let day = at.date();
+    let mut event = failed_login(0, "x", host);
+    event.as_object_mut().ok_or("not an object")?.insert(
+        "@timestamp".to_string(),
+        format!("{day}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z").into(),
+    );
+    Ok(event)
+}
+
+
+/// One failed login of `host` dated `at_ms`, received at `received_ms`.
+pub fn send(state: &mut State, rules: &RuleSet, id: &str, at_ms: i64, received_ms: i64, host: &str) -> Result<Vec<Alert>, Box<dyn Error>> {
+    Ok(step_received(state, rules, id, Some(received_ms), &login_at_ms(at_ms, host)?))
+}
+
+
+pub fn ids(alerts: &[Alert]) -> Vec<String> {
+    alerts.iter().map(|alert| alert.event_ids.join(" ")).collect()
+}
+
+
+pub fn count_rule(id: &str, count: usize, timespan: &str, group_by: &str) -> String {
+    format!("title: {id}\nid: {id}\ncorrelation:\n  type: event_count\n  rules: [failed-login]\n{group_by}  timespan: {timespan}\n  condition:\n    gte: {count}\n")
+}
+
+
+pub const BY_HOST: &str = "  group-by: [host.name]\n";
+
+
+pub fn sizes(state: &State) -> Vec<(usize, usize)> {
+    state.rules.values().map(|windows| (windows.groups.len(), windows.late.len())).collect()
 }
 
 

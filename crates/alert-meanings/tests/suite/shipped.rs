@@ -61,7 +61,7 @@ const PRODUCERS: [&str; 17] = [
 
 
 /// The rule ids written in the code, by crate; one that ends with `.` or `:` is the start of ids that the code completes.
-const CODE_RULES: [(&str, &str); 28] = [
+const CODE_RULES: [(&str, &str); 30] = [
     ("ai-gateway", "ai.budget_80"),
     ("ai-gateway", "ai.budget_spent"),
     ("ai-gateway", "ai.budget_instructions_over_cap"),
@@ -74,6 +74,7 @@ const CODE_RULES: [(&str, &str); 28] = [
     ("cmdb", "cmdb.retired_asset_reappeared.flood"),
     ("compliance", "compliance."),
     ("compliance", "compliance.state_full"),
+    ("detection", "detection.events-lost"),
     ("detection", "retro:"),
     ("detection", "retro.loss:"),
     ("dhcp-kea", "dhcp.unknown_device"),
@@ -85,6 +86,7 @@ const CODE_RULES: [(&str, &str); 28] = [
     ("intel-feeds", "intel.retro_match.ip"),
     ("intel-feeds", "intel.retro_match.truncated"),
     ("metric-alerts", "metric."),
+    ("metric-alerts", "metric-alerts.rule_failing"),
     ("passkey-enrol", "enrol.credential_drift"),
     ("phishing-report", "phishing.reported"),
     ("phishing-report", "phishing.reported_unverified"),

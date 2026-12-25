@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_GROUPS_PER_RULE: usize = 10_000;
 
 
+pub const MAX_LATE_GROUPS_PER_RULE: usize = 1_000;
+
+
 pub const MAX_EVENTS_PER_GROUP: usize = 1_000;
 
 
@@ -18,10 +21,19 @@ pub const ENTITY_FIELDS: usize = 2;
 pub const LATENESS_MS: i64 = 60_000;
 
 
-/// One event kept in a window; `rules` are the positions in the correlation rule's list that the event matched.
+/// A group that received nothing for this long (or for the rule's timespan when longer) leaves at the next sweep.
+pub const GROUP_IDLE_MS: i64 = 86_400_000;
+
+
+pub const SWEEP_EVERY_MS: i64 = 60_000;
+
+
+/// One event kept in a window: `timestamp_ms` is the time used, never after `received_ms`; `rules` are the positions in the correlation rule's list that the event matched.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hit {
     pub timestamp_ms: i64,
+    #[serde(default)]
+    pub received_ms: Option<i64>,
     pub event_id: String,
     pub rules: Vec<usize>,
     pub value: Option<String>,
@@ -36,6 +48,8 @@ pub struct Hit {
 pub struct RuleState {
     pub fingerprint: String,
     pub groups: GroupMap,
+    #[serde(default)]
+    pub late: GroupMap,
 }
 
 
@@ -47,16 +61,29 @@ pub struct Counters {
     pub dropped_events: u64,
     pub dropped_groups: u64,
     pub alerts: u64,
+    #[serde(default)]
+    pub ahead: u64,
+    #[serde(default)]
+    pub idle_groups: u64,
+    #[serde(default)]
+    pub repeated: u64,
+    #[serde(default)]
+    pub cut_texts: u64,
+    #[serde(default)]
+    pub trimmed_groups: u64,
+    #[serde(default)]
+    pub trimmed_hits: u64,
 }
 
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
-    pub watermark_ms: Option<i64>,
     pub counters: Counters,
     pub rules: BTreeMap<String, RuleState>,
     #[serde(default)]
     pub suppressed: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub swept_ms: Option<i64>,
 }
 
 
@@ -78,6 +105,23 @@ pub struct Alert {
     pub event_ids: Vec<String>,
     #[serde(default)]
     pub dedupe: Option<DedupeSpec>,
+}
+
+
+/// What one hit did to a rule: it fired it, stays in a window, was in the window already, or was too old for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Fired(Alert),
+    Kept,
+    Repeated,
+    Missed,
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Inserted {
+    pub kept: bool,
+    pub capped: usize,
 }
 
 
@@ -117,31 +161,80 @@ pub fn holds(rule: &CorrelationRule, hits: &[Hit]) -> bool {
 }
 
 
-/// Inserts in time order (after equal timestamps), drops hits older than the window ending at the newest hit, then enforces the cap; returns the capped-off count.
-pub fn insert_hit(hits: &mut Vec<Hit>, hit: Hit, timespan_ms: i64) -> usize {
+/// Inserts in time order (after equal timestamps), drops hits older than the window ending at the newest hit, then enforces the cap.
+pub fn insert_hit(hits: &mut Vec<Hit>, hit: Hit, timespan_ms: i64) -> Inserted {
     let position = hits.partition_point(|existing| existing.timestamp_ms <= hit.timestamp_ms);
     hits.insert(position, hit);
     let newest = hits.last().map_or(0, |last| last.timestamp_ms);
     let oldest_allowed = newest.saturating_sub(timespan_ms);
-    hits.retain(|existing| existing.timestamp_ms >= oldest_allowed);
-    let excess = hits.len().saturating_sub(MAX_EVENTS_PER_GROUP);
-    hits.drain(..excess);
-    excess
+    let expired = hits.partition_point(|existing| existing.timestamp_ms < oldest_allowed);
+    let capped = (hits.len() - expired).saturating_sub(MAX_EVENTS_PER_GROUP);
+    let removed = expired + capped;
+    hits.drain(..removed);
+    Inserted {
+        kept: position >= removed,
+        capped,
+    }
 }
 
 
-fn evict_oldest(state: &mut RuleState, counters: &mut Counters) {
-    let oldest: Vec<String> = state
-        .groups
+fn evict_oldest(groups: &mut GroupMap, counters: &mut Counters) {
+    let oldest: Vec<String> = groups
         .iter()
         .min_by_key(|(_, hits)| hits.last().map_or(i64::MIN, |hit| hit.timestamp_ms))
         .map(|(key, _)| key.clone())
         .into_iter()
         .collect();
     oldest.iter().for_each(|key| {
-        state.groups.remove(key);
+        groups.remove(key);
         counters.dropped_groups = counters.dropped_groups.saturating_add(1);
     });
+}
+
+
+/// When the hit reached the bus; its own time for a hit saved or fed without a receipt.
+pub fn arrival_ms(hit: &Hit) -> i64 {
+    hit.received_ms.unwrap_or(hit.timestamp_ms)
+}
+
+
+/// Removes the groups that received nothing for `GROUP_IDLE_MS` or the rule's timespan, at most once per `SWEEP_EVERY_MS` of receipt time.
+pub fn sweep_idle(state: &mut State, correlations: &[CorrelationRule], received_ms: i64) {
+    if state.swept_ms.is_none_or(|last| received_ms.saturating_sub(last) >= SWEEP_EVERY_MS) {
+        state.swept_ms = Some(received_ms);
+        let State {
+            rules: rule_states,
+            counters,
+            ..
+        } = state;
+        correlations.iter().for_each(|rule| {
+            let oldest_allowed = received_ms.saturating_sub(rule.timespan_ms.max(GROUP_IDLE_MS));
+            rule_states
+                .get_mut(&rule.id)
+                .into_iter()
+                .flat_map(|windows| [&mut windows.groups, &mut windows.late])
+                .for_each(|groups| {
+                    let before = groups.len();
+                    groups.retain(|_, hits| hits.iter().any(|hit| arrival_ms(hit) >= oldest_allowed));
+                    counters.idle_groups = counters.idle_groups.saturating_add((before - groups.len()) as u64);
+                });
+        });
+    }
+}
+
+
+/// Lowers every saved time after `now_ms` to it, so a window saved with a future date no longer refuses the hits of today; order is kept.
+pub fn lower_future_hits(state: &mut State, now_ms: i64) {
+    state.swept_ms = state.swept_ms.map(|swept| swept.min(now_ms));
+    state
+        .rules
+        .values_mut()
+        .flat_map(|windows| windows.groups.values_mut().chain(windows.late.values_mut()))
+        .flatten()
+        .for_each(|hit| {
+            hit.timestamp_ms = hit.timestamp_ms.min(now_ms);
+            hit.received_ms = hit.received_ms.map(|received| received.min(now_ms));
+        });
 }
 
 
@@ -179,27 +272,52 @@ pub fn build_alert(rule: &CorrelationRule, key: &str, hits: &[Hit], dedupe: Opti
 }
 
 
-/// Adds an event to its group window and returns the alert when the rule fires; a firing resets that group's window.
-pub fn observe(
+/// The bus delivers an event again under the same identity and receipt; without a receipt (corpus, command line) the id proves nothing.
+pub fn is_repeated(hits: &[Hit], hit: &Hit) -> bool {
+    hit.received_ms.is_some() && hits.iter().any(|kept| kept.event_id == hit.event_id)
+}
+
+
+fn insert_new(
     rule: &CorrelationRule,
-    state: &mut RuleState,
+    groups: &mut GroupMap,
+    max_groups: usize,
     counters: &mut Counters,
     key: &str,
     hit: Hit,
     dedupe: Option<DedupeSpec>,
-) -> Option<Alert> {
-    if !state.groups.contains_key(key) && state.groups.len() >= MAX_GROUPS_PER_RULE {
-        evict_oldest(state, counters);
+) -> Verdict {
+    if !groups.contains_key(key) && groups.len() >= max_groups {
+        evict_oldest(groups, counters);
     }
-    let hits = state.groups.entry(key.to_string()).or_default();
-    let dropped = insert_hit(hits, hit, rule.timespan_ms);
-    counters.dropped_events = counters.dropped_events.saturating_add(dropped as u64);
+    let hits = groups.entry(key.to_string()).or_default();
+    let inserted = insert_hit(hits, hit, rule.timespan_ms);
+    counters.dropped_events = counters.dropped_events.saturating_add(inserted.capped as u64);
     if holds(rule, hits) {
         let alert = build_alert(rule, key, hits, dedupe);
-        state.groups.remove(key);
-        counters.alerts = counters.alerts.saturating_add(1);
-        Some(alert)
+        groups.remove(key);
+        Verdict::Fired(alert)
+    } else if inserted.kept {
+        Verdict::Kept
     } else {
-        None
+        Verdict::Missed
+    }
+}
+
+
+/// Adds a hit to its group in one map of at most `max_groups`; a firing resets that group, a hit already there changes nothing.
+pub fn observe(
+    rule: &CorrelationRule,
+    groups: &mut GroupMap,
+    max_groups: usize,
+    counters: &mut Counters,
+    key: &str,
+    hit: Hit,
+    dedupe: Option<DedupeSpec>,
+) -> Verdict {
+    if groups.get(key).is_some_and(|hits| is_repeated(hits, &hit)) {
+        Verdict::Repeated
+    } else {
+        insert_new(rule, groups, max_groups, counters, key, hit, dedupe)
     }
 }

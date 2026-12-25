@@ -180,6 +180,7 @@ struct Bench {
     rows: RefCell<Vec<Row>>,
     asked: RefCell<Vec<SetQuery>>,
     failing: Cell<Option<MetricsTable>>,
+    refusing: Cell<bool>,
     stored: Mutex<BTreeMap<String, Value>>,
 }
 
@@ -323,8 +324,15 @@ fn insert(alerts: &Mutex<BTreeMap<String, Value>>, params: &[String]) -> Result<
 
 
 async fn pass(bench: &Bench, live: &Live, now: u64, states: &mut TenantStates) {
-    let alerts = &bench.stored;
-    let exec = |_scope: TenantScope, _sql: &'static str, params: Vec<String>| -> RowFuture<'_> { Box::pin(ready(insert(alerts, &params))) };
+    let (alerts, refusing) = (&bench.stored, bench.refusing.get());
+    let exec = |_scope: TenantScope, _sql: &'static str, params: Vec<String>| -> RowFuture<'_> {
+        let answer = if refusing {
+            Err(PgError::StatementTimeout { seconds: 1 })
+        } else {
+            insert(alerts, &params)
+        };
+        Box::pin(ready(answer))
+    };
     let fetch = Fetches {
         series: &no_series,
         sets: &|query| ask(bench, query),
@@ -695,8 +703,9 @@ fn a_round_at_every_bound_has_the_most_firings() -> TestResult {
         })
         .collect();
     let outcome = round_of(&bench, rules, NOW, &mut RoundStates::default())?;
-    assert_eq!((outcome.firings.len(), MAX_ROUND_FIRINGS), (MOST_FIRINGS, MOST_FIRINGS));
+    assert_eq!(outcome.firings.len(), MOST_FIRINGS);
     assert_eq!(outcome.counts.skipped_by_cap, 0);
+    const { assert!(MOST_FIRINGS + FIVE <= MAX_ROUND_FIRINGS) };
     Ok(())
 }
 
@@ -1306,18 +1315,14 @@ fn each_wrong_for_each_is_refused_by_name() -> TestResult {
         (format!("    {YAML_ABOVE}\n    for_each: [host.id, \"Bad Name\"]\n"), "a bad label name"),
         (format!("    {YAML_ABOVE}\n    for_each: [host.id, {long}]\n"), "a bad label name"),
         (
-            "    condition: {kind: absence, interval: 60}\n    for_each: [host.id]\n".to_owned(),
-            "only with a threshold or rate condition",
-        ),
-        (
             "    condition: {kind: forecast, window: 600, capacity: {source: fixed, value: 1}, horizon: 600, min_confidence: 0.5, min_points: 2}\n    for_each: [host.id]\n"
                 .to_owned(),
-            "only with a threshold or rate condition",
+            "only with a threshold, rate or absence condition",
         ),
         (
             "    condition: {kind: baseline, season: day, direction: above, history: 172800, deviations: 3, min_samples: 2, min_scale: 0.5}\n    for_each: [host.id]\n"
                 .to_owned(),
-            "only with a threshold or rate condition",
+            "only with a threshold, rate or absence condition",
         ),
         (
             format!("    {YAML_ABOVE}\n    for: {OVER_HOLD}\n    for_each: [host.id]\n"),
@@ -1449,5 +1454,165 @@ fn the_firings_of_a_set_keep_the_tenant_of_the_round() -> TestResult {
     let outcome = round_of(&bench, vec![by_host(0)], NOW, &mut RoundStates::default())?;
     let firing = outcome.firings.first().ok_or("no firing")?;
     assert_eq!((tenant_of(&firing.tenant), firing.since), ("a", NOW_MINUTE));
+    Ok(())
+}
+
+
+const HOUR_OF_MINUTES: u64 = 60;
+
+
+const TEN: u64 = 10;
+
+
+/// The start of each alert of one machine, in minutes after `NOW_MINUTE`, with the alert of its limit apart.
+fn told_of(bench: &Bench, host: &str) -> Result<(Vec<u64>, usize), Box<dyn Error>> {
+    let docs = stored(bench)?;
+    let of_host: Vec<&Value> = docs.iter().filter(|doc| text_of(doc, "host_name") == host).collect();
+    let (limits, levels): (Vec<&Value>, Vec<&Value>) = of_host
+        .into_iter()
+        .partition(|doc| text_of(doc, "rule_title").contains("not_watched=some"));
+    let mut starts = levels
+        .iter()
+        .map(|doc| {
+            let micros = text_of(doc, "event_time");
+            let second: u64 = micros.strip_suffix("000000").ok_or("no micros")?.parse()?;
+            Ok((second - NOW_MINUTE) / MINUTE)
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    starts.sort_unstable();
+    Ok((starts, limits.len()))
+}
+
+
+/// `mounts` disks of `a-flap` full at each even minute and empty at each odd one, and one disk of `srv` full from minute 20.
+fn flapping(mounts: usize) -> impl Fn(u64) -> Vec<Row> {
+    move |now| {
+        let minute = (now - NOW) / MINUTE;
+        let value = if minute.is_multiple_of(TWO as u64) { HOT } else { COLD };
+        let disks = (0..mounts).map(|mount| sample("a-flap", &format!("m{mount:02}"), now, value));
+        let level = if minute >= TWENTY { HOT } else { COLD };
+        disks.chain([sample("srv", "data", now, level)]).collect()
+    }
+}
+
+
+#[tokio::test]
+async fn a_machine_whose_32_disks_flap_is_told_as_limited_and_the_next_one_in_time() -> TestResult {
+    let bench = Bench::default();
+    let live = live_of(&["a"], vec![by_mount(0)]);
+    let mut states = TenantStates::new();
+    let feed = flapping(MAX_SETS_PER_HOST);
+    minutes(&bench, &live, &mut states, (0, 1), &feed).await;
+    assert_eq!(told_of(&bench, "a-flap")?, (vec![0; MAX_SETS_PER_HOST], 0));
+    minutes(&bench, &live, &mut states, (TWO as u64, TWENTY - 1), &feed).await;
+    assert_eq!(told_of(&bench, "a-flap")?, (vec![0; MAX_SETS_PER_HOST], 1));
+    assert_eq!(told_of(&bench, "srv")?, (Vec::new(), 0));
+    minutes(&bench, &live, &mut states, (TWENTY, TWENTY), &feed).await;
+    assert_eq!(told_of(&bench, "srv")?, (vec![TWENTY], 0));
+    minutes(&bench, &live, &mut states, (TWENTY + 1, HOUR_OF_MINUTES - 1), &feed).await;
+    assert_eq!(told_of(&bench, "a-flap")?, (vec![0; MAX_SETS_PER_HOST], 1));
+    minutes(&bench, &live, &mut states, (HOUR_OF_MINUTES, HOUR_OF_MINUTES + TEN), &feed).await;
+    let both = [vec![0; MAX_SETS_PER_HOST], vec![HOUR_OF_MINUTES; MAX_SETS_PER_HOST]].concat();
+    assert_eq!(told_of(&bench, "a-flap")?, (both, 1));
+    assert_eq!(told_of(&bench, "srv")?, (vec![TWENTY], 0));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn one_disk_that_flaps_is_told_once_an_hour_and_not_as_limited() -> TestResult {
+    let bench = Bench::default();
+    let live = live_of(&["a"], vec![by_mount(0)]);
+    minutes(&bench, &live, &mut TenantStates::new(), (0, HOUR_OF_MINUTES + 1), &flapping(1)).await;
+    assert_eq!(told_of(&bench, "a-flap")?, (vec![0, HOUR_OF_MINUTES], 0));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn new_names_in_the_same_hour_use_the_32_alerts_of_their_machine_only() -> TestResult {
+    let bench = Bench::default();
+    let live = live_of(&["a"], vec![by_mount(0)]);
+    let mut states = TenantStates::new();
+    let lot = |letter: &'static str| {
+        move |now: u64| {
+            let names = (0..MAX_SETS_PER_HOST).map(|mount| sample("a-new", &format!("{letter}{mount:02}"), now, HOT));
+            names.chain([sample("srv", letter, now, HOT)]).collect::<Vec<Row>>()
+        }
+    };
+    minutes(&bench, &live, &mut states, (0, TEN - 1), &lot("n")).await;
+    assert_eq!(told_of(&bench, "a-new")?, (vec![0; MAX_SETS_PER_HOST], 0));
+    minutes(&bench, &live, &mut states, (TEN, HOUR_OF_MINUTES - 1), &lot("b")).await;
+    assert_eq!(told_of(&bench, "a-new")?, (vec![0; MAX_SETS_PER_HOST], 1));
+    assert_eq!(told_of(&bench, "srv")?, (vec![0, TEN], 0));
+    minutes(&bench, &live, &mut states, (HOUR_OF_MINUTES, HOUR_OF_MINUTES), &lot("b")).await;
+    let both = [vec![0; MAX_SETS_PER_HOST], vec![TEN; MAX_SETS_PER_HOST]].concat();
+    assert_eq!(told_of(&bench, "a-new")?, (both, 1));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_alert_that_was_not_stored_is_tried_again_and_does_not_count_as_told() -> TestResult {
+    for returns in [false, true] {
+        let bench = Bench::default();
+        let live = live_of(&["a"], vec![by_host(0)]);
+        let mut states = TenantStates::new();
+        let feed = |now: u64| {
+            let value = if returns && now == NOW + MINUTE { COLD } else { HOT };
+            vec![sample("srv", "", now, value)]
+        };
+        bench.refusing.set(true);
+        minutes(&bench, &live, &mut states, (0, 0), &feed).await;
+        bench.refusing.set(false);
+        minutes(&bench, &live, &mut states, (1, TWO as u64), &feed).await;
+        let start = if returns { TWO as u64 } else { 0 };
+        assert_eq!(told_of(&bench, "srv")?, (vec![start], 0));
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_failed_query_does_not_open_the_limits_again() -> TestResult {
+    let bench = Bench::default();
+    let live = live_of(&["a"], vec![by_host(0)]);
+    let mut states = TenantStates::new();
+    let feed = |now: u64| vec![sample("srv", "", now, if now == NOW + MINUTE { COLD } else { HOT })];
+    minutes(&bench, &live, &mut states, (0, TWO as u64), &feed).await;
+    bench.failing.set(Some(MetricsTable::Raw));
+    minutes(&bench, &live, &mut states, (THREE as u64, FIVE as u64), &feed).await;
+    bench.failing.set(None);
+    minutes(&bench, &live, &mut states, (SIX as u64, TEN), &feed).await;
+    assert_eq!(told_of(&bench, "srv")?, (vec![0], 0));
+    minutes(&bench, &live, &mut states, (HOUR_OF_MINUTES, HOUR_OF_MINUTES), &feed).await;
+    assert_eq!(told_of(&bench, "srv")?, (vec![0, TWO as u64], 0));
+    Ok(())
+}
+
+
+#[test]
+fn the_round_counts_and_logs_the_alerts_it_holds_and_the_machines_at_their_limit() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let dispatch = Dispatch::new(tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish());
+    let bench = Bench::default();
+    let mut states = RoundStates::default();
+    let mut counts = Vec::new();
+    tracing::dispatcher::with_default(&dispatch, || -> TestResult {
+        for minute in 0..=TWO as u64 {
+            let now = NOW + minute * MINUTE;
+            bench.rows.borrow_mut().extend(flapping(MAX_SETS_PER_HOST)(now));
+            let round = round_of(&bench, vec![by_mount(0)], now, &mut states)?.counts;
+            counts.push((round.held, round.limited));
+        }
+        Ok(())
+    })?;
+    assert_eq!(counts, vec![(0, 0), (0, 0), (MAX_SETS_PER_HOST, 1)]);
+    let logged = String::from_utf8(capture.0.lock().map_err(|_| "poisoned")?.clone())?;
+    let lines: Vec<&str> = logged.lines().filter(|line| line.contains("hourly limits")).collect();
+    assert_eq!(lines.len(), 1, "{logged}");
+    assert!(lines.iter().all(|line| line.ends_with("held=32 limited=1")), "{logged}");
     Ok(())
 }

@@ -1,5 +1,5 @@
 use crate::pack_support::{brute_events, good_pack, other_event, put, GOOD_MANIFEST};
-use crate::support::{context, failed_login, init_logging, ruleset, BRUTE_FORCE, LOGIN, SEC_400};
+use crate::support::{context, failed_login, init_logging, login_at_ms, ruleset, BRUTE_FORCE, LOGIN, SEC_400};
 use crate::types::{Recorded, TestResult};
 use core_audit::log::{append, genesis_log};
 use core_audit::model::{NewEntry, Outcome};
@@ -28,6 +28,9 @@ const POLL: Duration = Duration::from_millis(50);
 
 
 const MAX_POLLS: usize = 200;
+
+
+const FOUR: u64 = 4;
 
 
 const THREE: i64 = 3;
@@ -183,16 +186,15 @@ fn a_pack_refusal_travels_as_fixed_text_and_a_config_error_passes_through() -> T
 
 
 #[test]
-fn the_production_step_counts_late_events() -> TestResult {
+fn the_production_step_counts_the_events_no_window_keeps() -> TestResult {
     let rules = ruleset(&[LOGIN, BRUTE_FORCE])?;
     let mut state = State::default();
     step(&mut state, &rules, "a", &failed_login(SEC_400, "a", "h1"));
-    step(&mut state, &rules, "b", &failed_login(0, "b", "h1"));
+    step(&mut state, &rules, "kept", &failed_login(1, "kept", "h1"));
+    assert_eq!(state.counters.late, 0);
+    step(&mut state, &rules, "b", &login_at_ms(0, "h1")?);
     step(&mut state, &rules, "c", &json!({"event": {"id": "c"}}));
-    assert_eq!(
-        (state.counters.late, state.counters.invalid, state.counters.processed),
-        (1, 1, THREE as u64)
-    );
+    assert_eq!((state.counters.late, state.counters.invalid, state.counters.processed), (1, 1, FOUR));
     Ok(())
 }
 

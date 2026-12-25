@@ -75,6 +75,9 @@ const LONG_RULE: usize = 65;
 const LONG_VALUE: usize = 257;
 
 
+const NAME_OVER_THE_WINDOW_BOUND: usize = 1_025;
+
+
 const MANY_ENTRIES: usize = 257;
 
 
@@ -708,5 +711,21 @@ fn a_match_written_as_null_is_a_named_refusal() -> TestResult {
             "{written}: {error}"
         );
     }
+    Ok(())
+}
+
+
+#[test]
+fn an_exception_reads_the_whole_name_the_window_would_cut() -> TestResult {
+    let long = login_on(&"h".repeat(NAME_OVER_THE_WINDOW_BOUND));
+    let by_program = with(&file(&[entry("failed-login", &[("process.executable", "/usr/sbin/sshd")])]))?;
+    let mut state = State::default();
+    assert!(run(&by_program, &mut state, &long).is_empty());
+    assert_eq!((total_suppressed(&state), state.counters.cut_texts), (1, 0));
+    assert!(state.rules.values().all(|windows| windows.groups.is_empty()));
+    let by_start = with(&file(&[entry("failed-login", &[("host.name", &"h".repeat(LONG_VALUE - 1))])]))?;
+    let mut kept = State::default();
+    assert!(run(&by_start, &mut kept, &long).is_empty());
+    assert_eq!((total_suppressed(&kept), kept.counters.cut_texts), (0, 1));
     Ok(())
 }

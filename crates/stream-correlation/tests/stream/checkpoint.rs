@@ -136,7 +136,7 @@ fn a_failed_sync_or_write_leaves_the_old_checkpoint() -> TestResult {
     ));
     assert!(matches!(
         save_checkpoint_with(Path::new("/dev/full"), &bench.checkpoint, &state, File::sync_all),
-        Err(CorrelationError::Serialize(_))
+        Err(CorrelationError::Output(_))
     ));
     assert_eq!(fs::read_to_string(&bench.checkpoint)?, before);
     Ok(())

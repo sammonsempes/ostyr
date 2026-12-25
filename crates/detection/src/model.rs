@@ -1,10 +1,12 @@
 use crate::retro::RetroSettings;
 use crate::types::{
-    AlertSinkFn, AlertSyncFn, AlertWriter, EngineMap, KindCounts, MicrosFn, RetroCommitFn, RetroWindowFn, RotateFn, SharedStopFn, SleepFn, StateDir,
+    AlertSinkFn, AlertSyncFn, AlertWriter, ClockFn, EngineMap, InstantFn, KindCounts, LossMap, MicrosFn, RetroCommitFn, RetroWindowFn, RotateFn,
+    SharedStopFn, SleepFn, StateDir,
 };
 use core_config::reload::ReloadEngine;
 use core_pg::settings::PgSettings;
 use serde::{Deserialize, Serialize};
+use siem_ingest::model::PullCounts;
 use siem_ingest::settings::IngestSettings;
 use siem_ingest::types::{ProgressFn, SharedRecord};
 use sigma_sql::mapping::FieldMapping;
@@ -16,6 +18,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 use stream_correlation::level::Level;
 use stream_correlation::ruleset::RuleSet;
+use stream_correlation::trim::WindowBudget;
 use stream_correlation::window::DedupeSpec;
 use tokio::runtime::Runtime;
 use tokio_postgres::Client;
@@ -37,6 +40,10 @@ pub const RETRO_REQUEST_ID: &str = "detection-retro-reload";
 
 
 pub const DEDUPE_REFUSED_KIND: &str = "dedupe_refused";
+
+
+/// What one tenant's windows lost or could not use is told at most once in this time, with its sum.
+pub const LOSS_REPORT_SECONDS: u64 = 60;
 
 
 pub const EXCEPTIONS_REPORT_SECONDS: u64 = 60;
@@ -250,6 +257,57 @@ pub enum AlertStore {
 }
 
 
+/// What a tenant's committed batches lost or could not use as sent: to the count caps, to the memory budget, then by the times of the events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Losses {
+    pub dropped_groups: u64,
+    pub dropped_events: u64,
+    pub trimmed_groups: u64,
+    pub trimmed_hits: u64,
+    pub late: u64,
+    pub ahead: u64,
+    pub unstamped: u64,
+}
+
+
+/// When a tenant's losses were last told, and those held back since.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LossReport {
+    pub at: Option<Instant>,
+    pub held: Losses,
+}
+
+
+/// How long a first loss of events is added up before it is told, and the time between two of its alerts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LossTiming {
+    pub hold_seconds: u64,
+    pub interval_seconds: u64,
+}
+
+
+/// The alert of lost events that waits for the store: its number, its id and its times no longer change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingLoss {
+    pub total: u64,
+    pub count: u64,
+    pub record: AlertRecord,
+}
+
+
+/// What was told of the events the bus dropped, in memory only; `since` is when the loss not told yet was first seen, on both clocks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LostEvents {
+    pub told_total: u64,
+    pub told_count: u64,
+    pub told_at: Option<Instant>,
+    pub tried_at: Option<Instant>,
+    pub since: Option<(Instant, i64)>,
+    pub pending: Option<PendingLoss>,
+    pub last_tenant: Option<String>,
+}
+
+
 /// One engine per tenant over the shared rule set, so windows never mix tenants; `commit` stores the alerts of a batch.
 pub struct Detector {
     pub rules: Arc<ReloadEngine<RuleSet>>,
@@ -264,9 +322,18 @@ pub struct Detector {
     pub invalid: AtomicU64,
     pub permanent: Mutex<KindCounts>,
     pub late: AtomicU64,
+    pub ahead: AtomicU64,
+    pub unstamped: AtomicU64,
     pub dirty: AtomicBool,
     pub suppressed_logged: AtomicU64,
     pub exceptions_reported: Mutex<Option<Instant>>,
+    pub budget: WindowBudget,
+    pub now: Box<InstantFn>,
+    pub losses_told: Mutex<LossMap>,
+    pub pulls: Arc<PullCounts>,
+    pub loss_timing: LossTiming,
+    pub wall: ClockFn,
+    pub lost_events: Mutex<LostEvents>,
 }
 
 
