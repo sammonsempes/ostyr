@@ -12,6 +12,8 @@ mod peer_types;
 mod sink;
 #[path = "outage/state.rs"]
 mod state;
+#[path = "outage/turns.rs"]
+mod turns;
 #[path = "common/types.rs"]
 mod types;
 

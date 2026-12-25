@@ -10,8 +10,8 @@ use crate::load::read_limited;
 use crate::model::{AlertNotice, Channel, Message};
 use crate::notify::notify_one;
 use crate::outage::{
-    back_line, end_sweep, forget_alert, forget_gone, full_line, hold_alert, memory_of, newcomer_picks, note_away, note_try, ripe_pick, Absence, Pick,
-    PickKind,
+    back_line, end_sweep, forget_alert, forget_gone, full_line, hold_alert, is_held, memory_of, newcomer_picks, note_away, note_try, ripe_pick,
+    Absence, Pick, PickKind,
 };
 use crate::rows::{cell_int, cell_text, cell_time};
 use crate::secret::open_last_component;
@@ -197,11 +197,12 @@ pub enum Cause {
 }
 
 
-/// What the last send leaves to its lane for this round: every alert, the held ones only, or nothing.
+/// What the last send leaves to its lane for this round: every alert, the held ones only, those that are not held only, or nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneRest {
     All,
     HeldOnly,
+    NewOnly,
     Nothing,
 }
 
@@ -582,10 +583,14 @@ pub fn remember(context: &DispatchContext<'_>, item: &NamedChannel, due: &Due, a
             if let Some(line) = note_away(kept, absence, now) {
                 warn!("channel file {} {line}", item.file);
             }
-            if absence != Absence::Unanswered || hold_alert(kept, due.alert, now) {
-                LaneRest::Nothing
+            if absence == Absence::Unanswered {
+                match (is_held(kept, due.alert), hold_alert(kept, due.alert, now)) {
+                    (true, _placed) => LaneRest::NewOnly,
+                    (false, true) => LaneRest::Nothing,
+                    (false, false) => LaneRest::HeldOnly,
+                }
             } else {
-                LaneRest::HeldOnly
+                LaneRest::Nothing
             }
         }
     }
@@ -789,7 +794,7 @@ where
 }
 
 
-/// One listed channel with the due alerts read for it at the start of the round: those that are not held go first. `line_open` until the line about late alerts was tried in the round.
+/// One listed channel with the due alerts read for it at the start of the round: those that are not held and the held ones take turns. `line_open` until the line about late alerts was tried in the round.
 #[derive(Clone)]
 pub struct Lane {
     pub item: NamedChannel,
@@ -903,26 +908,41 @@ where
 }
 
 
-/// One pass: at most one message per lane, the line about late alerts first, then the alerts, a held one only after the others.
+/// One alert of the lane, held or not by the turn that the channel remembers: only a send turns it, so a lane that finds no budget keeps its turn.
+pub async fn serve_alert<Executor, Pending>(exec: &mut Executor, context: &DispatchContext<'_>, lane: &mut Lane, state: &mut RoundState)
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    let held_turn = memory_of(&mut context.memory.borrow_mut(), &lane.item).held_turn;
+    let from_held = lane.newcomers.is_empty() || (held_turn && !lane.held.is_empty());
+    let queue = if from_held { &mut lane.held } else { &mut lane.newcomers };
+    if let Some(due) = queue.pop_front() {
+        let before = state.budget;
+        state.rest = LaneRest::All;
+        send_due(exec, context, &lane.item, &due, state).await;
+        if matches!(state.rest, LaneRest::HeldOnly | LaneRest::Nothing) {
+            lane.newcomers.clear();
+        }
+        if matches!(state.rest, LaneRest::NewOnly | LaneRest::Nothing) {
+            lane.held.clear();
+        }
+        if state.budget < before {
+            memory_of(&mut context.memory.borrow_mut(), &lane.item).held_turn = !from_held && !lane.held.is_empty();
+        }
+    }
+}
+
+
+/// One pass: at most one message per lane, the line about late alerts first, then an alert.
 pub async fn serve_pass<Executor, Pending>(exec: &mut Executor, context: &DispatchContext<'_>, lanes: &mut [Lane], state: &mut RoundState)
 where
     Executor: FnMut(&TenantScope, Statement) -> Pending,
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
     for lane in lanes {
-        let turn_taken = serve_line(exec, context, lane, state).await;
-        let next = (!turn_taken)
-            .then(|| lane.newcomers.pop_front().or_else(|| lane.held.pop_front()))
-            .flatten();
-        if let Some(due) = next {
-            state.rest = LaneRest::All;
-            send_due(exec, context, &lane.item, &due, state).await;
-            if state.rest != LaneRest::All {
-                lane.newcomers.clear();
-            }
-            if state.rest == LaneRest::Nothing {
-                lane.held.clear();
-            }
+        if !serve_line(exec, context, lane, state).await {
+            serve_alert(exec, context, lane, state).await;
         }
     }
 }

@@ -49,7 +49,7 @@ pub struct Newcomers {
 }
 
 
-/// The channel as it was read: `held` and `newcomers` belong to that content. `looked` is true once the ledger was read for a cut older than the process.
+/// The channel as it was read: `held` and `newcomers` belong to that content. `looked` is true once the ledger was read for a cut older than the process, `held_turn` when a due held alert goes next.
 #[derive(Clone)]
 pub struct ChannelMemory {
     pub channel: Channel,
@@ -61,6 +61,7 @@ pub struct ChannelMemory {
     pub cut: Option<Cut>,
     pub owed: Option<Owed>,
     pub looked: bool,
+    pub held_turn: bool,
 }
 
 
@@ -95,6 +96,7 @@ pub fn new_memory(channel: &Channel) -> ChannelMemory {
         cut: None,
         owed: None,
         looked: false,
+        held_turn: false,
     }
 }
 

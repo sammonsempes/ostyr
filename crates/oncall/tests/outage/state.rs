@@ -108,13 +108,15 @@ const AWAY_START: &str = "channel file discord.yaml takes no message";
 const AWAY_END: &str = "channel file discord.yaml takes messages again after";
 
 
-/// The state that a service keeps from one round to the next, with a clock that the test moves.
+/// The state that a service keeps from one round to the next, with a clock that the test moves. The live switch reads as on `enabled_reads` times; a test moves `rounds` itself.
 pub struct Bench {
     pub db: RefCell<Db>,
     pub run: Run,
     pub clock: Cell<DateTime<Utc>>,
     pub memory: RefCell<DispatchMemory>,
     pub audited: RefCell<Vec<NewEntry>>,
+    pub rounds: Cell<usize>,
+    pub enabled_reads: Cell<usize>,
     pub dir: TempDir,
 }
 
@@ -129,6 +131,8 @@ pub fn bench(send: SendFn, alerts: Vec<StoredAlert>) -> Result<Bench, Box<dyn st
         clock: Cell::new(DateTime::from_timestamp(HOUR * DAY, 0).ok_or("no time")?),
         memory: RefCell::default(),
         audited: RefCell::default(),
+        rounds: Cell::new(0),
+        enabled_reads: Cell::new(usize::MAX),
         dir,
     })
 }
@@ -151,9 +155,9 @@ pub async fn round_of(bench: &Bench) -> DispatchCounts {
         holder: HOLDER,
         send: bench.run.send,
         now: &|| bench.clock.get(),
-        rounds: &Cell::new(0),
+        rounds: &Cell::new(bench.rounds.get()),
         memory: &bench.memory,
-        still_enabled: &|| true,
+        still_enabled: &|| bench.enabled_reads.replace(bench.enabled_reads.get().saturating_sub(1)) > 0,
         audit: &audit,
     };
     let mut exec = exec_for(&bench.db);
@@ -211,13 +215,13 @@ pub fn sent_ids(bench: &Bench) -> Vec<i64> {
 }
 
 
-fn ok(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
+pub fn ok(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
     Ok(())
 }
 
 
 /// Appends the subject of the message to the file that the settings name, then answers.
-fn noted(transport: &TransportSettings, message: &Message, answer: Result<(), TransportError>) -> Result<(), TransportError> {
+pub fn noted(transport: &TransportSettings, message: &Message, answer: Result<(), TransportError>) -> Result<(), TransportError> {
     let path = transport.ca_file.as_ref().ok_or(TransportError::Target)?;
     let mut file = OpenOptions::new().append(true).create(true).open(path).map_err(TransportError::Io)?;
     writeln!(file, "{}", message.subject).map_err(TransportError::Io)?;
@@ -225,17 +229,17 @@ fn noted(transport: &TransportSettings, message: &Message, answer: Result<(), Tr
 }
 
 
-fn noted_ok(transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
+pub fn noted_ok(transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
     noted(transport, message, Ok(()))
 }
 
 
-fn noted_fault(transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
+pub fn noted_fault(transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
     noted(transport, message, Err(TransportError::ServerFault))
 }
 
 
-fn noting(send: SendFn, count: i64) -> Result<Bench, Box<dyn std::error::Error>> {
+pub fn noting(send: SendFn, count: i64) -> Result<Bench, Box<dyn std::error::Error>> {
     let mut noting = bench(send, (1..=count).map(|id| alert(id, "page", &format!("disk-{id}"))).collect())?;
     noting.run.notify.transport.ca_file = Some(noting.dir.path().join("copies").display().to_string());
     Ok(noting)
@@ -243,12 +247,12 @@ fn noting(send: SendFn, count: i64) -> Result<Bench, Box<dyn std::error::Error>>
 
 
 /// The subjects sent so far, in order.
-fn copies(bench: &Bench) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+pub fn copies(bench: &Bench) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     Ok(read_to_string(bench.dir.path().join("copies"))?.lines().map(str::to_owned).collect())
 }
 
 
-fn held_tries(bench: &Bench) -> Vec<(i64, u32)> {
+pub fn held_tries(bench: &Bench) -> Vec<(i64, u32)> {
     let memory = bench.memory.borrow();
     let mut held: Vec<(i64, u32)> = memory
         .values()
@@ -266,17 +270,17 @@ fn refused(_transport: &TransportSettings, _channel: &Channel, _message: &Messag
 }
 
 
-fn untrusted(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
+pub fn untrusted(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
     Err(TransportError::Request(TransportKind::Certificate))
 }
 
 
-fn mute(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
+pub fn mute(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
     Err(TransportError::Request(TransportKind::Timeout))
 }
 
 
-fn limited(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
+pub fn limited(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
     Err(TransportError::RateLimited)
 }
 
@@ -286,7 +290,7 @@ fn rejected(_transport: &TransportSettings, _channel: &Channel, _message: &Messa
 }
 
 
-fn poisoned(_transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
+pub fn poisoned(_transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
     if message.body.contains("poison") {
         Err(TransportError::ServerFault)
     } else {
@@ -431,7 +435,7 @@ async fn a_day_without_an_answer_tries_every_alert_and_bounds_the_copies() -> Te
 
 
 /// No held alert is due in the next round.
-fn held_just_tried(bench: &Bench) {
+pub fn held_just_tried(bench: &Bench) {
     let now = bench.clock.get();
     bench
         .memory
@@ -517,7 +521,7 @@ async fn a_clock_that_goes_back_never_makes_a_pause_longer() -> TestResult {
 
 
 #[tokio::test]
-async fn with_a_full_list_the_round_goes_on_while_tries_succeed_and_a_failure_leaves_the_held_ones() -> TestResult {
+async fn with_a_full_list_the_new_and_the_held_ones_take_turns_and_a_failed_new_one_leaves_the_held_ones() -> TestResult {
     let mut bench = bench(mute, pages(MANY_ALERTS))?;
     steps(&bench, LIST_LIMIT, 1).await;
     pass(&bench, HOUR);
@@ -527,7 +531,7 @@ async fn with_a_full_list_the_round_goes_on_while_tries_succeed_and_a_failure_le
     bench.run.send = ok;
     assert_eq!(round_of(&bench).await.sent, FIVE);
     let first_free = LIST_LIMIT as i64 + 1;
-    assert_eq!(sent_ids(&bench), (first_free..first_free + FIVE as i64).collect::<Vec<_>>());
+    assert_eq!(sent_ids(&bench), [first_free, SECOND, first_free + 1, THREE as i64, first_free + SECOND]);
     steps(&bench, ROUNDS * TWO, INTERVAL).await;
     let mut ids = sent_ids(&bench);
     ids.sort_unstable();

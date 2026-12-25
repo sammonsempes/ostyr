@@ -1,4 +1,4 @@
-use super::state::{bench, captured, pass, round_of, sent_ids, step, steps, Bench};
+use super::state::{bench, captured, pass, round_of, sent_ids, step, steps, untrusted, Bench};
 use super::{alert, write_channel, StoredAlert, TestResult, FIVE, FOUR, SECOND, SEVEN, THREE, TWO};
 use chrono::{DateTime, TimeDelta, Utc};
 use oncall::alert::FailureReason;
@@ -211,6 +211,35 @@ async fn a_cut_of_five_minutes_is_told_and_a_shorter_one_is_not() -> TestResult 
         lines_after(SHORTEST_CUT).await?,
         ["Messages were held from 1979-11-10 00:00 UTC to 00:05 UTC: 2 alerts are late"]
     );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_cut_by_a_refused_certificate_is_told_too() -> TestResult {
+    let mut bench = line_bench(untrusted, SECOND)?;
+    step(&bench, SHORTEST_CUT).await;
+    bench.run.send = fine;
+    steps(&bench, TWO, INTERVAL).await;
+    assert_eq!(
+        lines(&bench)?,
+        ["Messages were held from 1979-11-10 00:00 UTC to 00:05 UTC: 2 alerts are late"]
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_switch_turned_off_after_the_first_alert_stops_the_line_until_it_is_on_again() -> TestResult {
+    let mut bench = line_bench(down, SECOND)?;
+    step(&bench, SHORTEST_CUT).await;
+    bench.run.send = fine;
+    bench.enabled_reads.set(1);
+    step(&bench, INTERVAL).await;
+    assert_eq!(messages(&bench)?, titles(1..=1));
+    bench.enabled_reads.set(usize::MAX);
+    step(&bench, INTERVAL).await;
+    assert_eq!((lines(&bench)?.len(), sent_ids(&bench).len()), (1, TWO));
     Ok(())
 }
 
