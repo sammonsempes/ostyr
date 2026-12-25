@@ -351,3 +351,27 @@ async fn a_refusal_without_its_row_waits_like_a_message_of_unknown_delivery() ->
     assert_eq!(copies(&bench)?.len(), COPIES_IN_AN_HOUR);
     Ok(())
 }
+
+
+#[tokio::test]
+async fn a_turn_kept_for_a_held_alert_that_was_resolved_never_stops_the_new_ones() -> TestResult {
+    for budget in [1, FIVE] {
+        let mut bench = bench(mute, pages(FOUR as i64))?;
+        steps(&bench, FOUR, 1).await;
+        pass(&bench, HOUR);
+        bench.run.send = ok;
+        bench.run.notify.max_per_round = budget;
+        push(&bench, NEWEST..NEWEST + LIST_LIMIT, "new");
+        assert_eq!(step(&bench, INTERVAL).await.sent, budget);
+        bench
+            .db
+            .borrow_mut()
+            .alerts
+            .iter_mut()
+            .filter(|kept| kept.id < NEWEST)
+            .for_each(|kept| kept.resolved = true);
+        assert!(steps(&bench, WARM_ROUNDS, INTERVAL).await.sent > 0, "budget {budget}");
+        assert!((NEWEST..NEWEST + LIST_LIMIT).all(|id| sent_ids(&bench).contains(&id)), "budget {budget}");
+    }
+    Ok(())
+}
