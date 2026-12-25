@@ -20,7 +20,7 @@ Ostyr is an IT platform that you host yourself. From one installation and one in
 - **It uses its own modules.** Its web interface and API sit behind its own WAF, and its users log in through its own identity provider, Zitadel, with no local accounts.
 - **One licence.** Every component, the endpoint agent included, is AGPL-3.0-only.
 
-**Scope.** This specification describes version 1, which is the first complete release; later versions follow, but no v1 function is deferred to them. The macOS agent and iOS and iPadOS device management need accounts held by the project owner and are listed separately (section 19).
+**Scope.** This specification describes the whole product. The work follows smaller versions (0.1 to 1.0), and a function described here may wait. The macOS agent and the management of iPhones, iPads and Android devices are not planned (section 19).
 
 **Tenants.** One installation can serve several tenants, each isolated from the others (section 12).
 
@@ -46,9 +46,9 @@ Ostyr is an IT platform that you host yourself. From one installation and one in
 
 ## 3. Non-functional requirements
 
-The values below are initial targets for v1, to be confirmed by benchmarks before going into production.
+The values below are initial targets, to be confirmed by benchmarks before going into production.
 
-| Requirement | v1 target | Measurement |
+| Requirement | Target | Measurement |
 | --- | --- | --- |
 | CPU of the agent and its sensors (excluding antivirus scans) | < 3 % on average, < 10 % peak over 1 min | Agent internal telemetry |
 | Agent memory (excluding Defender) | < 300 MB | Agent internal telemetry |
@@ -151,16 +151,16 @@ A device used remotely or on the move, without VPN, stays protected and managed 
 
 ### Supported systems
 
-| System | v1 versions | Note |
+| System | Versions | Note |
 | --- | --- | --- |
 | Windows workstation | Windows 10 22H2, Windows 11 | Defender required in active mode for full blocking |
 | Windows Server | 2016, 2019, 2022, 2025 | 2012 R2 not supported (end of support) |
-| Linux | Kernel 5.4 or later: RHEL/Rocky/Alma 8 and 9, Debian 11 and 12, Ubuntu 20.04 to 24.04, SUSE 15 | Full Tetragon mode (eBPF) |
+| Linux | Kernel 5.4 or later: Debian 11 to 13, Ubuntu 22.04 to 26.04; RHEL/Rocky/Alma 8 and 9 and SUSE 15 are not in the current versions | Full Tetragon mode (eBPF) |
 | Older Linux | Kernel 4.18 to 5.3 | Reduced mode: Tetragon with only the eBPF probes available on that kernel, reactive blocking only |
 
 Today the Linux agent ships its own eBPF probes and does not install Tetragon, which is still planned. The agent was also proved on Debian 13 in a lab.
 
-The exact compatibility list is published and tested in continuous integration on every release. The macOS agent, iOS and iPadOS are not part of v1 (section 19); Android devices are managed through Ostyr's own device policy controller (section 21).
+The exact compatibility list is published and tested in continuous integration on every release. The macOS agent and the management of iPhones, iPads and Android devices are not planned (section 19); the Android design, through Ostyr's own device policy controller, is in section 21.
 
 ### Non-persistent virtual desktops
 
@@ -1058,12 +1058,12 @@ Licences to be checked at every release; state known at the time of writing:
 - **Visual or no-code editor** for playbooks, rules or connectors, by choice: everything remains versioned code (section 11).
 - **Mandatory central service**: no module may depend on another to start (section 4).
 
-### Moved to version 2
+### Not planned
 
-Version 1 is the first complete release and later versions follow, but no v1 function is deferred. Only functions that need an external validation or an account that only the owner holds are planned for version 2. They are not part of this specification's v1 scope.
+These functions need an account or a validation that only the owner holds, or are out of the current roadmap.
 
 - **macOS agent**: needs an Apple Developer ID to sign and notarise the package. It would use osquery, `eslogger` and the unified log, with no custom Endpoint Security client.
-- **Mobile device management for iOS and iPadOS**: needs an APNs MDM certificate. Android is in version 1 (section 21).
+- **Mobile device management for iOS and iPadOS**: needs an APNs MDM certificate. Android management exists in the code and is frozen.
 
 ### Decisions on the open questions
 

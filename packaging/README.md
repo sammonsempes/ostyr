@@ -12,6 +12,8 @@ The package creates the `ostyr-module` system user, a `0700` state directory `/v
 
 Installed tools: `ostyr-auth-tool` (accounts, run as the service user) and `xdrctl` (CLI client).
 
+This example module still uses local accounts; the platform does not (every person signs in through Zitadel with a passkey).
+
 First administrator (run as the service user so the store keeps its owner):
 
 Choose a long passphrase without spaces. The first command waits for you to type it and shows nothing, so it stays out of the shell history and the process list:
@@ -23,8 +25,6 @@ printf 'bootstrap admin %s\n' "$PASSPHRASE" | sudo -u ostyr-module ostyr-auth-to
     /etc/ostyr/example-module/store.key /etc/ostyr/example-module/compromised.txt
 unset PASSPHRASE
 ```
-
-Local accounts exist in this example only. The platform signs people in through Zitadel.
 
 The tool keeps its own audit log (`audit-cli.log`): the running service holds the chain head of `audit.log`, so a second writer would break that chain. The output carries the TOTP secret to enrol in an authenticator. Then `xdrctl --server https://localhost:8443 --ca-file /etc/ostyr/example-module/ca.crt login --username admin --totp-code <code>` and `xdrctl ... whoami`.
 

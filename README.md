@@ -61,7 +61,7 @@ Garage S3 (artefacts, backups) is specified but not yet in the compose install.
 
 ## Modules and status
 
-"Works" means a binary exists and a service in [`deploy/compose/compose.yaml`](deploy/compose/compose.yaml) runs it in the install described in the [quickstart](docs/quickstart.md); the endpoint agent installed by the quickstart also counts, since it runs on devices, not in compose, and so does a service that an install script under `deploy/` sets up on a host. "Partial" means code exists but is not wired into that install, or covers part of the specification. "Planned" means specified, not built as a running service.
+"Works" means a binary exists and a service in [`deploy/compose/compose.yaml`](deploy/compose/compose.yaml) runs it in the install described in the [quickstart](docs/quickstart.md); the endpoint agent installed by the quickstart also counts, since it runs on devices, not in compose, and so does a service that an install script under `deploy/` sets up on a host. "Partial" means code exists but is not wired into that install, or covers part of the specification. "Not planned" means outside the current roadmap.
 
 | Module | What it does | Status |
 | --- | --- | --- |
@@ -92,7 +92,7 @@ Garage S3 (artefacts, backups) is specified but not yet in the compose install.
 | AI gateway and policy validator | AI triage under a deterministic validator | partial |
 | Threat intelligence service | Feed service ([guide](docs/ostyr-intel.md)) | partial |
 | NDR | Suricata on a Linux endpoint (`deploy/agent-linux/suricata.sh`), its alerts in the SIEM; the YARA-X scan of extracted files is a library only | partial |
-| macOS agent, iOS and iPadOS management | Need external accounts held by the owner | planned (version 2) |
+| macOS agent, iOS and iPadOS management | Need external accounts | not planned |
 
 ## Try it
 
@@ -108,16 +108,7 @@ You build the platform from source (`packaging/` only holds an example module). 
 
 ## Roadmap
 
-Version 1 is the first complete release, and later versions follow, but no v1 function is deferred; the full scope is in [docs/spec.md](docs/spec.md). In short:
-
-- Windows and Linux agents with local deterministic blocking and device-initiated channels.
-- Detection and SIEM: ECS normalisation, Sigma rules compiled to ClickHouse SQL, stream correlation, hunting.
-- Incident response: cases, playbooks, circuit breakers, forensics, AI triage under human approval.
-- RMM: scripts, patches, software deployment, remote shell and remote desktop, CMDB.
-- Monitoring: metrics, logs, traces, synthetic checks, on-call and a status page.
-- Network side: WAF, DNS, DHCP, NDR and a site collector.
-- Identity through Zitadel, GRC reporting and Android device management.
-- Deferred to version 2: the macOS agent and iOS and iPadOS management.
+The work follows small versions: 0.1 security and supervision, 0.2 family workstations, 0.3 network, 0.4 access from the Internet, 0.8 minor defects, 1.0 a whole homelab on Ostyr. Work on the other modules waits; their code stays in the repository. The full specification is in [docs/spec.md](docs/spec.md).
 
 ## Contributing
 
