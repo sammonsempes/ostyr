@@ -17,7 +17,7 @@ use unicode_general_category::{get_general_category, GeneralCategory};
 pub const MIGRATION_NAMESPACE: &str = "alerts";
 
 
-pub const MIGRATIONS: [Migration; 10] = [
+pub const MIGRATIONS: [Migration; 11] = [
     Migration {
         version: "001_alerts",
         sql: include_str!("../migrations/001_alerts.sql"),
@@ -58,10 +58,14 @@ pub const MIGRATIONS: [Migration; 10] = [
         version: "010_alert_agent_id",
         sql: include_str!("../migrations/010_alert_agent_id.sql"),
     },
+    Migration {
+        version: "011_alert_agent_share",
+        sql: include_str!("../migrations/011_alert_agent_share.sql"),
+    },
 ];
 
 
-/// New alerts one (tenant, rule) may store per window; the same literal is in `007_alert_rule_cap.sql` and a test pins it.
+/// New alerts without an agent one (tenant, rule) may store per window; the same literal is in `007_alert_rule_cap.sql` and a test pins it.
 pub const MAX_NEW_ALERTS_PER_RULE_WINDOW: u64 = 1_000;
 
 
@@ -71,6 +75,18 @@ pub const ALERT_CAP_WINDOW_SECONDS: u64 = 3_600;
 
 /// The rule id of the "cap reached" alert; a producer may not use it.
 pub const CAP_RULE_ID: &str = "alerts.cap_reached";
+
+
+/// New alerts one (tenant, agent, rule) may store per window; the same literal is in `011_alert_agent_share.sql` and a test pins it.
+pub const MAX_STORED_PER_AGENT_WINDOW: u64 = 1_000;
+
+
+/// How many of them are queued in `alert_outbox`, so can send a message; the next ones are on the page only.
+pub const MAX_SENT_PER_AGENT_WINDOW: u64 = 200;
+
+
+/// The rule id of the alert that says a machine met one of its two limits; a producer may not use it.
+pub const SHARE_RULE_ID: &str = "alerts.share_reached";
 
 
 /// `$1` tenant, `$2` rule id: the budget row of the window, as (window start, admitted, refused).
@@ -228,7 +244,7 @@ pub const MICROS_PER_MILLI: i64 = 1_000;
 pub const MAX_AGENT_ID_BYTES: usize = 64;
 
 
-/// One call of the plpgsql fold of `009_alert_dedupe.sql`, replaced by `010_alert_agent_id.sql`: answers (inserted, folded, uncapped).
+/// One call of the plpgsql fold of `009_alert_dedupe.sql`, last replaced by `011_alert_agent_share.sql`: answers (inserted, folded, uncapped).
 pub const DEDUPE_SQL: &str =
     "SELECT inserted::text, folded::text, uncapped::text FROM alerts_insert_deduped($1::text, $2::text::jsonb, $3::text::bigint)";
 
@@ -413,7 +429,7 @@ pub fn check_summary(summary: &Summary) -> Result<(), StoreError> {
 pub fn check_alert(scope: &TenantScope, alert: &Alert) -> Result<(), StoreError> {
     if alert.tenant != tenant_of(scope) {
         Err(StoreError::TenantMismatch)
-    } else if alert.rule_id == CAP_RULE_ID {
+    } else if alert.rule_id == CAP_RULE_ID || alert.rule_id == SHARE_RULE_ID {
         Err(StoreError::ReservedRule)
     } else {
         check_text("rule_id", &alert.rule_id, MAX_RULE_ID_CHARS)?;
@@ -720,6 +736,16 @@ pub const DEDUPE_UNCAPPED_COLUMN: usize = 2;
 /// The id of the "cap reached" alert of one (tenant, rule, window): `alert_id` over the rule id and the window start in microseconds.
 pub fn cap_alert_id(tenant: &str, rule_id: &str, window_start_micros: u64) -> String {
     alert_id(tenant, CAP_RULE_ID, &[rule_id.to_owned(), window_start_micros.to_string()])
+}
+
+
+/// The id of the alert that says an agent met a limit: over the rule id and `<agent>:<window start in microseconds>:<limit>`, so two names that cross give two ids.
+pub fn share_alert_id(tenant: &str, rule_id: &str, agent_id: &str, window_start_micros: u64, limit: u64) -> String {
+    alert_id(
+        tenant,
+        SHARE_RULE_ID,
+        &[rule_id.to_owned(), format!("{agent_id}:{window_start_micros}:{limit}")],
+    )
 }
 
 

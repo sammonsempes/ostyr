@@ -60,10 +60,11 @@ const PLAN_INDEX: usize = 7;
 const DEDUPE_INDEX: usize = 8;
 
 
-const PUBLISHED: [(usize, &str); 3] = [
+const PUBLISHED: [(usize, &str); 4] = [
     (CAP_INDEX, "f326d49e3a5943e637278a4f4becdf808a3f487d1071f94a8480163919261326"),
     (PLAN_INDEX, "ebbcce3df3416895323b8c93b97a7ecdb2e88f53f86734b7686a4e25b6312de0"),
     (DEDUPE_INDEX, "3d7e7027d92e0221e6aecfe367774186e5b0626c3e33d921f431b512e977600b"),
+    (MIGRATION_INDEX, "df3aed8c6bcd97684f6892127f8edaba1a1c9eff173eb6c4adf1422b474bcaec"),
 ];
 
 
