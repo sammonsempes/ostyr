@@ -1,6 +1,6 @@
 # Linux agent: install on a plain host
 
-Two commands: build the stage once, then install it with an enrolment bundle on each endpoint. Tetragon is not needed: the agent's own eBPF exec probe produces the process events.
+Two commands: build the stage once, then install it with an enrolment bundle on each endpoint. Tetragon is optional: the agent's own eBPF exec probe produces the process events, and Tetragon adds file integrity (see "File integrity" below).
 
 ## 1. Build the stage (on the build host)
 
@@ -80,7 +80,7 @@ In every case, run the same command again: it repairs both.
 
 ## Notes
 
-- With no Tetragon, `export_path` points at a file that is never created inside the root-only state directory. The agent starts with one `agent.sensor` `state: stopped` event and one `credentials_off` line; no rule reads them. `max_restarts_per_hour: 0` keeps it from restarting a Tetragon that is not there.
+- `export_path` points at `/var/lib/ostyr-agent/tetragon-absent/tetragon.log`, inside the root-only state directory. Without `file-integrity.sh` that file is never created. The agent starts with one `agent.sensor` `state: stopped` event and one `credentials_off` line; no rule reads them. `max_restarts_per_hour: 0` keeps it from restarting a Tetragon that is not there.
 - `/etc/ostyr/shell.yaml` is never written: absent means the remote shell is off.
 - The unit runs as root with `Delegate=yes` and none of the sandboxing options (`ProtectSystem`, `PrivateTmp`, `NoNewPrivileges`, ...) because each breaks the eBPF probe, the kill handler, osquery or the IR shell. Residual: the agent is unconfined root by design.
 - The unit sets `LimitNOFILE=8192` (systemd's default soft limit of 1 024 is too low for `docker_logs.max_files` near its ceiling of 512, at two or three descriptors per container). A running agent gets the new limit only when it is replaced: `install.sh --restart-running`, a signed stop or a reboot.
@@ -126,6 +126,38 @@ The package's rule `/etc/logrotate.d/suricata` copies and truncates `eve.json`: 
 Privacy: once on, the `message` of every container's log is collected as an event. Every run says so. To switch it off set `docker_logs.enabled: false` in `/etc/ostyr/linux.yaml` (applied on SIGHUP or live reload). A later `install.sh` with a bundle carries the `docker_logs` section over byte for byte. Tests (by hand, as root): `tests/docker-logs-test.sh` and `tests/docker-logs-test.sh mutants`.
 
 A bundle install plants three decoys, each root:root 0600 with fixed fake content: `/root/.aws/credentials`, `/root/.ssh/id_ed25519_backup` and `/root/passwords.kdbx` (their directories are created 0700 when absent). A decoy is created only when its path is absent; a symlink, a symlinked directory, an existing file that is not an earlier decoy, or a missing or unsafe `/root` is named ("decoy skipped (reason): path") and left untouched, and is not listed. The installer never opens a decoy (it only `stat`s it, then links a new file into place), so a rerun raises no alert and changes nothing. `linux.yaml` lists the decoys it holds under `exec_probe.decoys`; the rule `decoy-file-opened` in the platform's `detection-rules.yaml` raises a high alert on the probe's decoy flag. `install.sh` carries over an operator's `exec_probe.decoys` block and the whole `suricata` section of an existing `linux.yaml`. Tests: `tests/bundle-test.sh` (`ONLY="decoys:"` runs the decoy checks alone).
+
+## File integrity (R01FM2, R01FM3, optional)
+
+On the build host, make the stage: the pinned release of Tetragon (`tetragon.pin`: version, URL, SHA-256, size), about 90 MB, the list of watched files (role `homelab` of `crates/linux-fim/roles/linux.yaml`) and the 16 policies made from it. The second argument is a tarball you already have.
+
+    deploy/agent-linux/file-integrity-stage.sh /srv/ostyr-fim-stage [<tarball>]
+
+Copy the stage and the three files `file-integrity.sh`, `tetragon.pin` and `tetragon.service` to the endpoint, into root-owned directories that nobody else can write (never `/tmp`). Then, as root, after `install.sh` with a bundle:
+
+    sudo /bin/bash -p file-integrity.sh /srv/ostyr-fim-stage
+    sudo /bin/bash -p file-integrity.sh --uninstall
+
+- **What it installs**: `tetragon`, `tetra` and the 95 kernel objects under `/usr/local/lib/ostyr/tetragon`, the unit `tetragon.service`, the policies in `/etc/ostyr/tetragon-policies`, the root-only directory of the export file, the list `/etc/ostyr/fim-roles.yaml`, the empty list of planted decoys `/etc/ostyr/fim-planted.tsv`, and the section `fim` in `/etc/ostyr/linux.yaml`. The agent is never stopped or restarted: it applies the section by itself. A `fim` section that you wrote is kept and named. A later `install.sh` keeps the section.
+- **What is watched**: `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/sudoers`, `/etc/sudoers.d/`, `/etc/ssh/sshd_config`, `/etc/ssh/sshd_config.d/`, `/root/.ssh/authorized_keys`, `/etc/ld.so.preload`, `/etc/crontab` and `/etc/systemd/system/`. The script succeeds only when Tetragon shows every policy as enabled, which takes 30 to 70 s (it waits 180 s at most).
+- **To watch another path**: change the role `homelab` in `crates/linux-fim/roles/linux.yaml`, render the policies again (`ostyr-fim render <list> homelab <empty directory>`, into `deploy/agent-linux/file-integrity/policies/`), commit both, make a new stage and run the script again. A role holds at most 8 files, and 5 kernel selectors for each hook: the list is at both limits, which is why `/etc/cron.d/` is not in it, so a new file takes the place of another one. The path must belong to root, in a directory of root: changes made by another owner are not reported, and a test refuses such a path.
+- **When a new policy does not load**, the previous policies are put back and run again, the missing ones are named, and the script ends with status 1. This takes about 4 minutes, and changes are not seen meanwhile. Status 3 means that file monitoring is OFF on this server: Tetragon was stopped, or it runs without any policy because there was no previous one to put back (a first install, or an earlier run killed at the wrong moment).
+- **Network**: Tetragon opens no port. It answers on `/run/ostyr-tetragon/tetragon.sock`, which only root can reach. The installer fails when it finds a listening socket.
+- **A rerun changes nothing** when the files are the same. Another version or a changed policy replaces the files and restarts Tetragon; so does a damaged file or a run that was interrupted. It does not run at the same time as `install.sh`. Right after an interrupted run the script may answer `another file-integrity.sh is running` for a few seconds: run it again. File changes are not seen for about 40 s, up to 65 s on a server with 16 processors.
+- **Refused by name, nothing changed**: a processor other than x86_64, a kernel older than 6.8 or without BTF, kernel lockdown `[confidentiality]`, less than 1 GiB free under `/usr/local` or `/var/lib`, no agent, any other Tetragon (its files, its unit, or a running one under any name) or a drop-in for its unit.
+- **When Tetragon does not answer, or listens on the network**, the script stops and disables it, prints its last log lines, and exits with an error: this server then has no file monitoring.
+- **Debian 12 (kernel 6.1) is refused.** Proxmox and Debian 13 are accepted but were not measured. Rocky Linux and arm64 were not checked. Lockdown `[integrity]` (Secure Boot) is accepted and printed; no probe was tried under it.
+- **A refused server is silent on the platform**: the script exits with an error, but no page says that this server has no file monitoring.
+- **Disk**: at most three export files of 50 MB.
+- **Memory**: 110 to 190 MB in use, 280 MB at a start, 1280 MB at most (`MemoryMax`). When the limit is reached the kernel kills Tetragon, systemd starts it again, and about 45 s are blind. Until R01FM5B the platform is not told.
+- **What a local user can do**: many processes with very long arguments fill Tetragon's memory. With 2 000 of them it kept running, also through a restart, and a file change came 30 s late and without its program. With 3 000 (900 MB of arguments) a restart failed until they ended.
+- **Floods**: a normal user cannot fill the export, neither with commands nor with refused calls on a watched path: a call that the kernel refuses to a normal user is not reported (measured: 60 of 60 changes seen during each flood). Root inside a container, and any program allowed to write a watched file, can flood it.
+- **Changes without a program**: Tetragon remembers 1 024 processes. After a burst of new processes (measured: 3 000 in 5 s) it forgets older ones, systemd included, until its next restart. Their changes are still reported, without the program, user and container.
+- **Not seen**: a change in the first 51 s after a boot, a write by a container that mounts the host's `/etc` under another path, a write through a hard link made earlier (the link itself is reported), a write by root inside a user namespace of its own (`unshare -Ur`, a unit with `PrivateUsers=yes`), and a rename, removal, mode or owner change by a program that is not root but holds the capability `CAP_DAC_OVERRIDE`. All of them need root on the host or control of Docker first.
+- **Docker in Docker**: a container that runs its own Docker raises high alerts for the files of its inner containers. Lower that rule with an exception in Git.
+- **`--uninstall`** removes everything above, the `fim` section first, then the policies, the list and the export file. It refuses a unit it did not install, and a `fim` section that it did not write (nothing is removed then), and stops while another Tetragon runs. It also removes what an interrupted install left. When `/run/tetragon/cgroup2` cannot be unmounted it stops and says so.
+
+Tests (by hand, as root): `tests/file-integrity-test.sh` and `tests/file-integrity-test.sh mutants`.
 
 ## Remote desktop endpoint (RD3B-S4D, optional)
 

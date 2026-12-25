@@ -35,7 +35,10 @@ const PAGE: usize = 10;
 const CURSOR_HUGE: usize = 10_000;
 
 
-const BOUND_STATEMENTS: usize = 2;
+const BOUND_STATEMENTS: usize = 4;
+
+
+const SCANNED: u64 = 7;
 
 
 const STATEMENT_TIMEOUT_SECS: u64 = 5;
@@ -59,6 +62,10 @@ pub fn finding_handler() -> Handler {
     Arc::new(|sql| {
         if sql.contains("vuln_open_") {
             Reply::Rows(vec![finding_row()])
+        } else if sql.contains("vuln_asset_scanned(") {
+            Reply::Rows(vec![vec![SCANNED.to_string()]])
+        } else if sql.contains("vuln_scan_summary(") {
+            Reply::Rows(vec![["2", "5", "7"].map(str::to_owned).to_vec()])
         } else {
             Reply::Done
         }
@@ -112,11 +119,11 @@ pub async fn served(handler: Handler) -> Result<Served, Box<dyn Error>> {
 pub async fn list_and_asset(backend: &FindingsBackend) -> (Result<usize, StoreError>, Result<bool, StoreError>) {
     let scope = tenant_scope("acme").ok();
     let listed = match scope.clone() {
-        Some(held) => (backend.list)(held, None, PAGE).await.map(|page| page.findings.len()),
+        Some(held) => (backend.list)(held, None, PAGE).await.map(|found| found.page.findings.len()),
         None => Err(StoreError::BadAsset),
     };
     let found = match scope {
-        Some(held) => (backend.asset)(held, ASSET.to_owned()).await.map(|page| !page.findings.is_empty()),
+        Some(held) => (backend.asset)(held, ASSET.to_owned()).await.map(|found| !found.page.findings.is_empty()),
         None => Err(StoreError::BadAsset),
     };
     (listed, found)
@@ -129,17 +136,18 @@ async fn the_backend_lists_and_reads_an_asset_scoped_to_the_tenant_and_returns_t
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let backend = pg_backend(Arc::clone(&served.engine), Arc::clone(&permits));
     let scope = tenant_scope("acme")?;
-    let page = (backend.list)(scope.clone(), None, PAGE).await?;
-    assert_eq!((page.findings.len(), page.skipped), (1, 0));
+    let listed = (backend.list)(scope.clone(), None, PAGE).await?;
+    assert_eq!((listed.page.findings.len(), listed.page.skipped), (1, 0));
+    assert_eq!(listed.scans.last_micros, Some(SCANNED));
     let found = (backend.asset)(scope, ASSET.to_owned()).await?;
-    assert_eq!(found.findings.len(), 1);
+    assert_eq!((found.page.findings.len(), found.scanned_micros), (1, Some(SCANNED)));
     assert_eq!(permits.available_permits(), MAX_CONNECTIONS);
     let bound: Vec<String> = drain(&mut served.fake.statements)
         .into_iter()
         .filter(|entry| entry.starts_with("PARAMS"))
         .collect();
     assert_eq!(bound.len(), BOUND_STATEMENTS, "{bound:?}");
-    assert!(bound.iter().all(|entry| entry.starts_with("PARAMS acme|")), "{bound:?}");
+    assert!(bound.iter().all(|entry| entry.starts_with("PARAMS acme")), "{bound:?}");
     assert!(bound.iter().any(|entry| entry == &format!("PARAMS acme|{}", PAGE + 1)), "{bound:?}");
     assert!(
         bound

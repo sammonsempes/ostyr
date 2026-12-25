@@ -1,4 +1,4 @@
-use crate::settings::SHIPPED;
+use crate::settings::{with_sign_in, SHIPPED};
 use crate::support::{pg_file, write_secret, ENROL_PAT, ENROL_USER};
 use core_api::middleware::{PAGE_CSP, SECURITY_HEADERS};
 use core_api::model::Requirement;
@@ -7,9 +7,10 @@ use core_api::types::SharedListener;
 use core_config::load::load_module;
 use passkey_enrol::error::ServeError;
 use passkey_enrol::serve::{
-    enrol_access, finish_code, interrupt_wait, real_http, serve_enrol, serve_with, stop_on, wait_for_signals, FINISH_PATH, PAGE_HTML, PAGE_PATH,
-    PAGE_SCRIPT, SCRIPT_PATH, START_PATH,
+    enrol_access, finish_code, interrupt_wait, page_html, real_http, serve_enrol, serve_with, stop_on, wait_for_signals, FINISH_PATH, PAGE_HTML,
+    PAGE_PATH, PAGE_SCRIPT, SCRIPT_PATH, START_PATH,
 };
+use passkey_enrol::settings::parse_enrol_settings;
 use passkey_enrol::start::NOT_USABLE_BODY;
 use passkey_enrol::types::{HttpBuilder, InterruptWait};
 use pg_fake::certs::{loopback, make_pki};
@@ -589,5 +590,86 @@ async fn an_edit_made_between_the_engines_opening_and_the_audit_log_opening_is_a
         pg_records.iter().any(|line| line.contains(APPLIED) && line.contains("early")),
         "{pg_records:?}"
     );
+    stop(running).await
+}
+
+
+const FIRST_SIGN_IN: &str = "https://ostyr.example.test:9443/login";
+
+
+const SECOND_SIGN_IN: &str = "https://ostyr.example.test:10443/login";
+
+
+fn page_with(url: &str) -> String {
+    PAGE_HTML.replace("<main>", &format!("<main data-sign-in=\"{url}\">"))
+}
+
+
+#[test]
+fn the_page_holds_the_sign_in_address_in_one_attribute_and_nothing_else_changes() -> Result<(), Box<dyn Error>> {
+    assert_eq!(PAGE_HTML.matches("<main>").count(), 1);
+    assert!(!PAGE_HTML.contains("data-sign-in"));
+    let without = parse_enrol_settings(SHIPPED, "enrol.yaml")?;
+    assert_eq!(page_html(&without), PAGE_HTML);
+    let settings = parse_enrol_settings(&with_sign_in(FIRST_SIGN_IN), "enrol.yaml")?;
+    let page = page_html(&settings);
+    assert_eq!(page, page_with(FIRST_SIGN_IN));
+    assert_eq!(page.matches("data-sign-in").count(), 1);
+    assert_eq!(page.replace(&format!(" data-sign-in=\"{FIRST_SIGN_IN}\""), ""), PAGE_HTML);
+    Ok(())
+}
+
+
+/// Two edits, as `reload_enrol` of the finish tests: the record of the second proves that the swap of the first is complete.
+async fn edit_sign_in(dir: &Path, url: &str) -> Result<(), Box<dyn Error>> {
+    let enrol = dir.join("enrol.yaml");
+    let next = dir.join("enrol.next");
+    let audit = dir.join("audit.log");
+    for name in ["Marked", "Settled"] {
+        let text = fs::read_to_string(&enrol)?;
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.starts_with("sign_in_url:") && !line.starts_with("rp_name:"))
+            .collect();
+        let before = reload_lines(&audit, "enrol.yaml").len();
+        fs::write(&next, format!("rp_name: {name}\nsign_in_url: {url}\n{}\n", kept.join("\n")))?;
+        fs::rename(&next, &enrol)?;
+        let records = applied_records(&audit, "enrol.yaml", before + 1).await?;
+        assert!(records.len() > before && records.iter().all(|line| line.contains(APPLIED)), "{records:?}");
+    }
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_changes_the_sign_in_address_of_the_served_page_and_no_header() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let environment = env(dir.path()).await?;
+    let running = start(environment.arguments.clone()).await?;
+    let before = send(running.address, "GET", PAGE_PATH, "").await?;
+    assert_eq!(before.body, PAGE_HTML);
+    for url in [FIRST_SIGN_IN, SECOND_SIGN_IN] {
+        edit_sign_in(dir.path(), url).await?;
+        let page = send(running.address, "GET", PAGE_PATH, "").await?;
+        assert_eq!(page.status, STATUS_OK);
+        assert_eq!(page.body, page_with(url));
+        assert_eq!(header(&page, "content-type"), vec!["text/html; charset=utf-8"]);
+        assert_r8(&page, true);
+        assert_eq!(page.headers.keys().collect::<Vec<_>>(), before.headers.keys().collect::<Vec<_>>());
+    }
+    stop(running).await
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_a_request_carries_reaches_the_page() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let environment = env(dir.path()).await?;
+    let running = start(environment.arguments.clone()).await?;
+    let extra = "Accept-Language: fr<marker>\r\nX-Forwarded-Host: marker.test\r\nReferer: https://marker.test/\r\nCookie: lang=marker\r\n";
+    let page = send_with(running.address, ("GET", "/enrol?lang=marker&next=https://marker.test"), extra, "").await?;
+    assert_eq!(page.status, STATUS_OK);
+    assert_eq!(page.body, PAGE_HTML);
+    assert!(!format!("{:?}", page.headers).contains("marker"), "{:?}", page.headers);
     stop(running).await
 }

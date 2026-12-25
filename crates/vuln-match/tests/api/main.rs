@@ -18,13 +18,14 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use types::TestResult;
 use vuln_match::api::{
-    asset_flow, asset_view, failure_category, finding_view, list_flow, list_view, parse_limit, rfc3339, scope_of, store_failure, views_of,
+    asset_flow, asset_view, failure_category, finding_view, list_flow, list_view, parse_limit, rfc3339, scan_date, scope_of, store_failure, views_of,
     vulnerabilities_access, vulnerabilities_document,
 };
 use vuln_match::api_model::{FindingsBackend, ListQuery};
 use vuln_match::error::StoreError;
 use vuln_match::limits::{DEFAULT_PAGE_LIMIT, MAX_ASSET_FINDINGS, MAX_FIELD_BYTES, MAX_PAGE_LIMIT};
-use vuln_match::model::{FindingsPage, StoredFinding};
+use vuln_match::model::{AssetFindings, FindingsPage, ScanSummary, StoredFinding, TenantFindings};
+use vuln_match::store::{ASSET_SCAN_SQL, ASSET_SQL, FIRST_SQL, SCAN_SUMMARY_SQL};
 
 
 const MARKER: &str = "SECRET-MARKER-7f3a";
@@ -55,6 +56,15 @@ const HIGH: u32 = 9_000;
 
 
 const MID: u32 = 5_000;
+
+
+const READS_PER_REQUEST: usize = 2;
+
+
+const EARLY_MICROS: u64 = 1_700_000_000_000_000;
+
+
+const LATE_MICROS: u64 = 1_700_086_400_000_000;
 
 
 const LOW: u32 = 100;
@@ -342,7 +352,7 @@ async fn an_asset_lists_its_findings_and_unknown_malformed_and_foreign_ones_answ
     }
     assert!(bodies.windows(SECOND).all(|pair| pair.first() == pair.get(1)));
     assert!(!String::from_utf8(bodies.first().ok_or("none")?.to_vec())?.contains("unknown"));
-    assert_eq!(read_count(&fx.fake) - before, SECOND);
+    assert_eq!(read_count(&fx.fake) - before, SECOND * READS_PER_REQUEST);
     Ok(())
 }
 
@@ -425,7 +435,7 @@ async fn the_permission_is_cmdb_read_and_other_methods_are_refused() -> TestResu
         let deleted = call(&fx.router, "DELETE", path, Some(&token), axum::body::Body::empty()).await?;
         assert!(!deleted.status().is_success(), "{}", deleted.status());
     }
-    assert_eq!(read_count(&fx.fake) - before, SECOND);
+    assert_eq!(read_count(&fx.fake) - before, SECOND * READS_PER_REQUEST);
     assert_eq!(vulnerabilities_access().len(), SECOND);
     assert!(vulnerabilities_document().paths.paths.contains_key("/vulnerabilities/findings"));
     assert!(vulnerabilities_document().paths.paths.contains_key("/vulnerabilities/assets/{asset}"));
@@ -525,18 +535,35 @@ fn times_outside_rfc_3339_are_refused_and_counted() -> TestResult {
         skipped: 1,
         next: Some("c".to_owned()),
     };
-    let view = list_view(&page);
+    let view = list_view(&TenantFindings {
+        scans: ScanSummary::default(),
+        page: page.clone(),
+    });
     assert_eq!((view.items.len(), view.skipped, view.next_cursor.as_deref()), (SECOND, THIRD, Some("c")));
-    let asset = asset_view(&page).ok_or("no view")?;
+    let undated = |findings: FindingsPage| AssetFindings {
+        scanned_micros: None,
+        page: findings,
+    };
+    let asset = asset_view(&undated(page)).ok_or("no view")?;
     assert_eq!((asset.items.len(), asset.skipped, asset.truncated), (SECOND, THIRD, true));
+    assert!(asset.scanned_at.is_none() && view.last_scan_at.is_none() && view.oldest_scan_at.is_none());
     let empty = FindingsPage {
         findings: Vec::new(),
         skipped: 0,
         next: None,
     };
-    assert!(asset_view(&empty).is_none());
-    let only_skipped = FindingsPage { skipped: 1, ..empty };
-    assert!(asset_view(&only_skipped).is_some());
+    assert!(asset_view(&undated(empty.clone())).is_none());
+    let dated = |micros: u64| AssetFindings {
+        scanned_micros: Some(micros),
+        page: empty.clone(),
+    };
+    assert_eq!(
+        asset_view(&dated(0)).and_then(|clean| clean.scanned_at).as_deref(),
+        Some("1970-01-01T00:00:00Z")
+    );
+    assert!(asset_view(&dated(FAR_MICROS)).is_none());
+    let only_skipped = FindingsPage { skipped: 1, ..empty.clone() };
+    assert!(asset_view(&undated(only_skipped)).is_some());
     Ok(())
 }
 
@@ -583,5 +610,77 @@ async fn an_identity_with_a_malformed_tenant_reaches_no_store() -> TestResult {
         Err(ApiError::Internal)
     ));
     assert_eq!(read_count(&fx.fake), 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn never_checked_is_a_404_and_a_clean_asset_a_200_with_its_date() -> TestResult {
+    let fx = fixture()?;
+    seed(&fx);
+    finding_fake::put_scan(&fx.fake, TENANT, "clean", EARLY_MICROS);
+    finding_fake::put_scan(&fx.fake, TENANT, "host-a", LATE_MICROS);
+    finding_fake::put_scan(&fx.fake, OTHER_TENANT, "host-b", LATE_MICROS);
+    finding_fake::put_scan(&fx.fake, OTHER_TENANT, "theirs", LATE_MICROS);
+    let token = login(&fx.router, ANALYST).await?;
+    for never in ["unseen", "theirs"] {
+        let response = get(&fx.router, &format!("/vulnerabilities/assets/{never}"), Some(&token)).await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{never}");
+    }
+    let clean = body_json(get(&fx.router, "/vulnerabilities/assets/clean", Some(&token)).await?).await?;
+    assert_eq!(
+        clean,
+        json!({"items": [], "skipped": 0, "truncated": false, "scanned_at": "2023-11-14T22:13:20Z"})
+    );
+    let found = body_json(get(&fx.router, "/vulnerabilities/assets/host-a", Some(&token)).await?).await?;
+    assert_eq!(field_of(&found, "package")?, ["curl", "openssl"]);
+    assert_eq!(found.get("scanned_at"), Some(&json!("2023-11-15T22:13:20Z")));
+    let undated = body_json(get(&fx.router, "/vulnerabilities/assets/host-b", Some(&token)).await?).await?;
+    assert_eq!(field_of(&undated, "package")?, ["zlib"]);
+    assert!(undated.get("scanned_at").is_none(), "{undated}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_listing_counts_the_checked_assets_of_the_tenant_with_the_oldest_and_newest_dates() -> TestResult {
+    let fx = fixture()?;
+    let token = login(&fx.router, ANALYST).await?;
+    finding_fake::put_scan(&fx.fake, OTHER_TENANT, "theirs", 1);
+    let none = body_json(get(&fx.router, "/vulnerabilities/findings", Some(&token)).await?).await?;
+    assert_eq!(none, json!({"items": [], "skipped": 0, "next_cursor": null, "scanned_assets": 0}));
+    finding_fake::put_scan(&fx.fake, TENANT, "one", LATE_MICROS);
+    finding_fake::put_scan(&fx.fake, TENANT, "two", EARLY_MICROS);
+    let two = body_json(get(&fx.router, "/vulnerabilities/findings", Some(&token)).await?).await?;
+    assert_eq!(two.get("scanned_assets"), Some(&json!(SECOND)));
+    assert_eq!(two.get("oldest_scan_at"), Some(&json!("2023-11-14T22:13:20Z")));
+    assert_eq!(two.get("last_scan_at"), Some(&json!("2023-11-15T22:13:20Z")));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn both_routes_read_the_dates_before_the_findings() -> TestResult {
+    let fx = fixture()?;
+    let token = login(&fx.router, ANALYST).await?;
+    get(&fx.router, "/vulnerabilities/findings", Some(&token)).await?;
+    get(&fx.router, "/vulnerabilities/assets/host-a", Some(&token)).await?;
+    let order: Vec<&str> = finding_fake::recorded(&fx.fake).into_iter().map(|(_tenant, sql)| sql).collect();
+    assert_eq!(order, [SCAN_SUMMARY_SQL, FIRST_SQL, ASSET_SCAN_SQL, ASSET_SQL]);
+    Ok(())
+}
+
+
+#[test]
+fn a_date_that_cannot_be_written_is_logged_and_reads_as_none() -> TestResult {
+    let capture = Capture::default();
+    let dispatch = capture_dispatch(&capture);
+    tracing::dispatcher::with_default(&dispatch, || {
+        assert!(scan_date(None).is_none());
+        assert_eq!(scan_date(Some(1)).as_deref(), Some("1970-01-01T00:00:00.000001Z"));
+        assert!(captured(&capture).is_empty());
+        assert!(scan_date(Some(FAR_MICROS)).is_none());
+    });
+    assert_eq!(captured(&capture).matches("a stored look date cannot be written").count(), 1);
     Ok(())
 }

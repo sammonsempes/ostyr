@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use crate::heartbeat::captured_run;
 use crate::store_types;
 use crate::types;
 use alerts::types::RowFuture;
@@ -13,13 +15,14 @@ use types::TestResult;
 use vuln_match::error::StoreError;
 use vuln_match::limits::{
     LAST_SEEN_GRANULARITY_MICROS, MAX_CURSOR_BYTES, MAX_FIELD_BYTES, MAX_FINDINGS_PER_SCAN, MAX_OPEN_FINDINGS_PER_TENANT, MAX_PAGE_LIMIT,
-    MAX_RESOLVED_FINDINGS_PER_ASSET, MAX_RESOLVED_FINDINGS_PER_TENANT,
+    MAX_RESOLVED_FINDINGS_PER_ASSET, MAX_RESOLVED_FINDINGS_PER_TENANT, MAX_SCANNED_ASSETS,
 };
-use vuln_match::model::{AssetFinding, Criticality, Finding, ScanCaps, ScoredFinding, StoredFinding};
+use vuln_match::model::{AssetFinding, Criticality, Finding, ScanCaps, ScanSummary, ScoredFinding, StoredFinding};
 use vuln_match::priority::priority_of;
 use vuln_match::store::{
-    cursor_of, finding_doc, is_field, open_findings, open_findings_of_asset, parse_cursor, parse_cursor_with, rebuild_counters, record_scan,
-    record_scan_capped, stored_of, ASSET_SQL, FIRST_SQL, MIGRATIONS, MIGRATION_DEADLINE, MIGRATION_NAMESPACE, NEXT_SQL, REBUILD_SQL, SCAN_SQL,
+    asset_findings, asset_scan, cursor_of, finding_doc, is_field, open_findings, open_findings_of_asset, parse_cursor, parse_cursor_with,
+    rebuild_counters, record_scan, record_scan_capped, scan_summary, stored_of, tenant_findings, ASSET_SCAN_SQL, ASSET_SQL, FIRST_SQL, MIGRATIONS,
+    MIGRATION_DEADLINE, MIGRATION_NAMESPACE, NEXT_SQL, REBUILD_SQL, SCAN_SQL, SCAN_SUMMARY_SQL,
 };
 
 
@@ -47,13 +50,16 @@ const SEVEN: u64 = 7;
 const SEVENTH_INDEX: usize = 6;
 
 
+const EIGHTH_INDEX: usize = 7;
+
+
 const EIGHT: u64 = 8;
 
 
 const KEY_FIELDS: usize = 4;
 
 
-const ANSWER_COLUMNS: usize = 7;
+const ANSWER_COLUMNS: usize = 8;
 
 
 const MIGRATION_SECONDS: u64 = 120;
@@ -84,6 +90,18 @@ const PARAM_GRANULARITY: usize = 5;
 
 
 const PARAM_ASSET_CAP: usize = 6;
+
+
+const PARAM_REFUSED: usize = 7;
+
+
+const PARAM_SCANNED_CAP: usize = 8;
+
+
+const SMALL_SCANNED_CAP: u64 = 9;
+
+
+const DATED_ASSETS: u64 = 10_000;
 
 
 const SMALL_ASSET_CAP: u64 = 4;
@@ -149,6 +167,7 @@ pub struct Double {
     pub scan_reply: Vec<Vec<String>>,
     pub rebuild_reply: Vec<Vec<String>>,
     pub pages: Vec<Vec<String>>,
+    pub dates: Vec<Vec<String>>,
     pub fail: bool,
 }
 
@@ -204,6 +223,8 @@ pub fn executor<'a>(double: &'a Double) -> impl Fn(TenantScope, &'static str, Ve
                 double.scan_reply.clone()
             } else if sql == REBUILD_SQL {
                 double.rebuild_reply.clone()
+            } else if sql == ASSET_SCAN_SQL || sql == SCAN_SUMMARY_SQL {
+                double.dates.clone()
             } else {
                 model_pages(double, sql, &params)
             };
@@ -331,7 +352,10 @@ fn every_read_statement_binds_the_tenant() -> TestResult {
     assert!(NEXT_SQL.contains("vuln_open_next($1, "));
     assert!(ASSET_SQL.contains("vuln_open_of_asset($1, "));
     assert!(SCAN_SQL.contains("vuln_scan_store($1, $2"));
-    assert!(SCAN_SQL.contains("$8::text::bigint)"));
+    assert!(SCAN_SQL.contains("$8::text::bigint, $9::text::bigint, $10::text::bigint)"));
+    assert!(SCAN_SQL.contains("n_counters_missing::text, n_scans_evicted::text FROM"));
+    assert!(ASSET_SCAN_SQL.contains("vuln_asset_scanned($1, $2)"));
+    assert!(SCAN_SUMMARY_SQL.contains("vuln_scan_summary($1)"));
     assert!(SCAN_SQL.contains("n_evicted::text, n_duplicates::text"));
     Ok(())
 }
@@ -405,7 +429,7 @@ fn doc_refuses_each_bad_input_alone() -> TestResult {
 #[tokio::test]
 async fn scan_sends_tenant_asset_docs_cap_and_time() -> TestResult {
     let double = Double {
-        scan_reply: outcome_reply(["1", "2", "3", "0", "0", "4", "0"]),
+        scan_reply: outcome_reply(["1", "2", "3", "0", "0", "4", "0", "0"]),
         ..Double::default()
     };
     let exec = executor(&double);
@@ -434,6 +458,9 @@ async fn scan_sends_tenant_asset_docs_cap_and_time() -> TestResult {
     assert_eq!(params.get(PARAM_RESOLVED_CAP), Some(&MAX_RESOLVED_FINDINGS_PER_TENANT.to_string()));
     assert_eq!(params.get(PARAM_GRANULARITY), Some(&LAST_SEEN_GRANULARITY_MICROS.to_string()));
     assert_eq!(params.get(PARAM_ASSET_CAP), Some(&MAX_RESOLVED_FINDINGS_PER_ASSET.to_string()));
+    assert_eq!(params.get(PARAM_REFUSED).map(String::as_str), Some("1"));
+    assert_eq!(params.get(PARAM_SCANNED_CAP), Some(&DATED_ASSETS.to_string()));
+    assert_eq!(params.len(), PARAM_SCANNED_CAP + 1);
     Ok(())
 }
 
@@ -441,7 +468,7 @@ async fn scan_sends_tenant_asset_docs_cap_and_time() -> TestResult {
 #[tokio::test]
 async fn empty_scan_is_sent_to_resolve_everything() -> TestResult {
     let double = Double {
-        scan_reply: outcome_reply(["0", "0", "4", "0", "0", "0", "0"]),
+        scan_reply: outcome_reply(["0", "0", "4", "0", "0", "0", "0", "0"]),
         ..Double::default()
     };
     let exec = executor(&double);
@@ -456,7 +483,7 @@ async fn empty_scan_is_sent_to_resolve_everything() -> TestResult {
 #[tokio::test]
 async fn no_room_is_reported_with_an_injected_cap() -> TestResult {
     let double = Double {
-        scan_reply: outcome_reply(["0", "1", "0", "7", "8", "0", "0"]),
+        scan_reply: outcome_reply(["0", "1", "0", "7", "8", "0", "0", "3"]),
         ..Double::default()
     };
     let exec = executor(&double);
@@ -470,10 +497,14 @@ async fn no_room_is_reported_with_an_injected_cap() -> TestResult {
             max_open: SMALL_CAP,
             max_resolved: SMALL_RESOLVED_CAP,
             max_asset_resolved: SMALL_ASSET_CAP,
+            max_scanned: SMALL_SCANNED_CAP,
         },
     )
     .await?;
-    assert_eq!((outcome.refused_no_room, outcome.evicted_resolved), (SEVEN, EIGHT));
+    assert_eq!(
+        (outcome.refused_no_room, outcome.evicted_resolved, outcome.scans_evicted),
+        (SEVEN, EIGHT, RESOLVED)
+    );
     let calls = calls_of(&double)?;
     assert_eq!(calls.first().and_then(|call| call.2.get(PARAM_CAP)), Some(&SMALL_CAP.to_string()));
     assert_eq!(
@@ -483,6 +514,10 @@ async fn no_room_is_reported_with_an_injected_cap() -> TestResult {
     assert_eq!(
         calls.first().and_then(|call| call.2.get(PARAM_ASSET_CAP)),
         Some(&SMALL_ASSET_CAP.to_string())
+    );
+    assert_eq!(
+        calls.first().and_then(|call| call.2.get(PARAM_SCANNED_CAP)),
+        Some(&SMALL_SCANNED_CAP.to_string())
     );
     Ok(())
 }
@@ -504,18 +539,21 @@ async fn bounds_are_refused_before_any_io() -> TestResult {
         Err(StoreError::BadAsset)
     ));
     let bad_caps = [
-        [0, 1, 1],
-        [MAX_OPEN_FINDINGS_PER_TENANT + 1, 1, 1],
-        [1, 0, 1],
-        [1, MAX_RESOLVED_FINDINGS_PER_TENANT + 1, 1],
-        [1, 1, 0],
-        [1, 1, MAX_RESOLVED_FINDINGS_PER_ASSET + 1],
+        [0, 1, 1, 1],
+        [MAX_OPEN_FINDINGS_PER_TENANT + 1, 1, 1, 1],
+        [1, 0, 1, 1],
+        [1, MAX_RESOLVED_FINDINGS_PER_TENANT + 1, 1, 1],
+        [1, 1, 0, 1],
+        [1, 1, MAX_RESOLVED_FINDINGS_PER_ASSET + 1, 1],
+        [1, 1, 1, 0],
+        [1, 1, 1, MAX_SCANNED_ASSETS + 1],
     ];
-    for [max_open, max_resolved, max_asset_resolved] in bad_caps {
+    for [max_open, max_resolved, max_asset_resolved, max_scanned] in bad_caps {
         let caps = ScanCaps {
             max_open,
             max_resolved,
             max_asset_resolved,
+            max_scanned,
         };
         assert!(matches!(
             record_scan_capped(&exec, &scope, "h1", std::slice::from_ref(&one), NOW, &caps).await,
@@ -543,7 +581,11 @@ async fn database_and_answer_errors_keep_no_text() -> TestResult {
     let exec = executor(&failing);
     let scope = tenant_scope("acme")?;
     assert!(matches!(record_scan(&exec, &scope, "h1", &[], NOW).await, Err(StoreError::Pg(_))));
-    for reply in [Vec::new(), outcome_reply(["x", "0", "0", "0", "0", "0", "0"]), vec![vec!["1".to_owned()]]] {
+    for reply in [
+        Vec::new(),
+        outcome_reply(["x", "0", "0", "0", "0", "0", "0", "0"]),
+        vec![vec!["1".to_owned()]],
+    ] {
         let double = Double {
             scan_reply: reply,
             ..Double::default()
@@ -725,7 +767,7 @@ async fn read_errors() -> TestResult {
 async fn a_scan_of_a_tenant_without_counters_is_refused_and_the_rebuild_is_its_own_statement() -> TestResult {
     let scope = tenant_scope("acme")?;
     let missing = Double {
-        scan_reply: outcome_reply(["0", "0", "0", "0", "0", "0", "1"]),
+        scan_reply: outcome_reply(["0", "0", "0", "0", "0", "0", "1", "0"]),
         ..Double::default()
     };
     let error = record_scan(&executor(&missing), &scope, "h1", &[], NOW).await.err().ok_or("accepted")?;
@@ -1027,5 +1069,160 @@ fn seventh_migration_stores_the_omitted_alias_count_on_every_path() -> TestResul
     assert!(flat.contains("aliases_omitted = EXCLUDED.aliases_omitted"));
     assert!(flat.contains("SET search_path = pg_catalog, public, pg_temp AS $$ #variable_conflict use_column"));
     assert!(!flat.contains("last_seen_micros, aliases_omitted"));
+    Ok(())
+}
+
+
+#[test]
+fn eighth_migration_dates_a_complete_look_inside_the_scan() -> TestResult {
+    check_embedded(&MIGRATIONS)?;
+    let sql = MIGRATIONS.get(EIGHTH_INDEX).ok_or("no eighth migration")?.sql;
+    let flat = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.starts_with("CREATE TABLE vuln_asset_scans ( tenant text NOT NULL, asset text NOT NULL CHECK"));
+    assert!(flat.contains("PRIMARY KEY (tenant, asset) ); DROP FUNCTION vuln_scan_store(text, text, jsonb, bigint, bigint, bigint, bigint, bigint);"));
+    assert_eq!(flat.matches("INSERT INTO vuln_asset_scans").count(), 1);
+    assert!(flat.contains(
+        "IF n_refused_before = 0 AND n_refused_no_room = 0 THEN UPDATE vuln_asset_scans SET scanned_micros = now_micros \
+         WHERE tenant = tenant_name AND asset = asset_name; IF NOT FOUND THEN INSERT INTO vuln_asset_scans"
+    ));
+    assert!(flat.contains("SELECT count(*) - max_scanned INTO scans_over FROM vuln_asset_scans WHERE tenant = tenant_name;"));
+    assert!(flat.contains("SELECT ctid FROM vuln_asset_scans WHERE tenant = tenant_name ORDER BY scanned_micros, asset LIMIT scans_over"));
+    assert!(flat.contains("FROM vuln_asset_scans s WHERE s.tenant = tenant_name AND s.asset = asset_name"));
+    assert!(flat.contains("SELECT count(*), min(s.scanned_micros), max(s.scanned_micros) FROM vuln_asset_scans s WHERE s.tenant = tenant_name"));
+    let pins = "SET search_path = pg_catalog, public, pg_temp SET enable_seqscan = off SET enable_bitmapscan = off SET jit = off AS $$";
+    assert_eq!(flat.matches(pins).count(), THREE);
+    Ok(())
+}
+
+
+#[test]
+fn eighth_migration_keeps_the_rest_of_the_scan_as_it_was() -> TestResult {
+    let body_of = |index: usize| -> Option<Vec<String>> {
+        let sql = MIGRATIONS.get(index)?.sql;
+        let body = sql.split("CREATE FUNCTION vuln_scan_store(").nth(1)?.split("\n$$;").next()?;
+        Some(body.lines().map(str::to_owned).collect())
+    };
+    let before = body_of(SEVENTH_INDEX).ok_or("no seventh body")?;
+    let after = body_of(EIGHTH_INDEX).ok_or("no eighth body")?;
+    let missing: Vec<&String> = before.iter().filter(|line| !after.contains(line)).collect();
+    assert_eq!(missing, ["    max_asset_resolved bigint,", "    OUT n_counters_missing bigint"]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_date_of_an_asset_is_read_for_the_tenant_and_empty_is_none() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let dated = Double {
+        dates: vec![vec!["7".to_owned()]],
+        ..Double::default()
+    };
+    assert_eq!(asset_scan(&executor(&dated), &scope, "h1").await?, Some(SEVEN));
+    assert!(matches!(asset_scan(&executor(&dated), &scope, "-x").await, Err(StoreError::BadAsset)));
+    let expected: Vec<Call> = vec![("acme".to_owned(), ASSET_SCAN_SQL, vec!["h1".to_owned()])];
+    assert_eq!(calls_of(&dated)?, expected);
+    let undated = Double {
+        dates: vec![vec![String::new()]],
+        ..Double::default()
+    };
+    assert_eq!(asset_scan(&executor(&undated), &scope, "h1").await?, None);
+    for reply in [Vec::new(), vec![Vec::new()], vec![vec!["soon".to_owned()]], vec![vec!["-1".to_owned()]]] {
+        let odd = Double {
+            dates: reply,
+            ..Double::default()
+        };
+        assert!(matches!(asset_scan(&executor(&odd), &scope, "h1").await, Err(StoreError::BadAnswer)));
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_summary_is_a_count_and_two_dates() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let cells = |values: &[&str]| vec![values.iter().map(|text| (*text).to_owned()).collect::<Vec<_>>()];
+    let read = |reply: Vec<Vec<String>>| Double {
+        dates: reply,
+        ..Double::default()
+    };
+    let some = read(cells(&["3", "7", "8"]));
+    let summary = scan_summary(&executor(&some), &scope).await?;
+    assert_eq!(
+        summary,
+        ScanSummary {
+            assets: RESOLVED,
+            oldest_micros: Some(SEVEN),
+            last_micros: Some(EIGHT),
+        }
+    );
+    let expected: Vec<Call> = vec![("acme".to_owned(), SCAN_SUMMARY_SQL, Vec::new())];
+    assert_eq!(calls_of(&some)?, expected);
+    assert_eq!(
+        scan_summary(&executor(&read(cells(&["0", "", ""]))), &scope).await?,
+        ScanSummary::default()
+    );
+    for reply in [
+        Vec::new(),
+        cells(&["1", "2"]),
+        cells(&["x", "1", "1"]),
+        cells(&["1", "x", "1"]),
+        cells(&["1", "1", "x"]),
+    ] {
+        assert!(matches!(scan_summary(&executor(&read(reply)), &scope).await, Err(StoreError::BadAnswer)));
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_failed_read_of_the_dates_fails_the_whole_read() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let failing = Double {
+        fail: true,
+        ..Double::default()
+    };
+    assert!(matches!(
+        tenant_findings(&executor(&failing), &scope, None, 1).await,
+        Err(StoreError::Pg(_))
+    ));
+    assert!(matches!(
+        asset_findings(&executor(&failing), &scope, "h1", 1).await,
+        Err(StoreError::Pg(_))
+    ));
+    let dated = Double {
+        dates: vec![vec!["7".to_owned()]],
+        ..Double::default()
+    };
+    assert!(matches!(
+        asset_findings(&executor(&dated), &scope, "h1", 0).await,
+        Err(StoreError::BadLimit { .. })
+    ));
+    let counted = Double {
+        dates: vec![["1", "7", "7"].map(str::to_owned).to_vec()],
+        ..Double::default()
+    };
+    assert!(matches!(
+        tenant_findings(&executor(&counted), &scope, None, 0).await,
+        Err(StoreError::BadLimit { .. })
+    ));
+    Ok(())
+}
+
+
+#[cfg(unix)]
+#[test]
+fn an_evicted_look_date_is_a_warning_and_none_is_silent() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    for (evicted, warnings) in [("0", 0), ("1", 1)] {
+        let double = Double {
+            scan_reply: outcome_reply(["0", "0", "0", "0", "0", "0", "0", evicted]),
+            ..Double::default()
+        };
+        let scope = tenant_scope("acme")?;
+        let mut stored = None;
+        let text = captured_run(|| stored = Some(runtime.block_on(record_scan(&executor(&double), &scope, "h1", &[], NOW))))?;
+        assert_eq!(stored.ok_or("no look")??.scans_evicted.to_string(), evicted);
+        assert_eq!(text.matches("the oldest look dates were deleted").count(), warnings, "{text}");
+    }
     Ok(())
 }

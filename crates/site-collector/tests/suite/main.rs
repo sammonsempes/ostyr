@@ -1,6 +1,8 @@
 mod admission;
 #[cfg(unix)]
 mod agent_dir;
+#[cfg(unix)]
+mod batch;
 #[path = "../support/ber.rs"]
 mod ber;
 #[cfg(unix)]
@@ -51,3 +53,5 @@ mod template;
 mod trap_listen;
 #[path = "../support/types.rs"]
 mod types;
+#[cfg(unix)]
+mod year;

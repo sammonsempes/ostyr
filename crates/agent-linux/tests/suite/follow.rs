@@ -494,7 +494,7 @@ fn a_state_is_logged_on_entry_and_exit_with_its_poll_count() -> TestResult {
         Notes {
             full_polls: TWO,
             unusable_polls: TWO,
-            dedup_full_polls: 0
+            ..Notes::default()
         }
     );
     log_states(&mut notes, false, false, 0, 1);
@@ -520,13 +520,21 @@ fn a_spool_that_filled_since_the_read_is_not_written_and_the_cursor_stays() -> T
         skipping: false,
         report: Report {
             spooled: 1,
+            too_long: 1,
+            unreadable: 1,
+            fim_cut: 1,
+            truncated: true,
             ..Report::default()
         },
         dedup: DedupTable::default(),
     };
     let mut cursor = Cursor::default();
     let refused = settle_pass(&mut cursor, &setup.paths, &settings, pass(vec!["line".to_owned()]))?;
-    assert_eq!((refused.stop, refused.spooled), (Stop::Full, 0));
+    let only_full = Report {
+        stop: Stop::Full,
+        ..Report::default()
+    };
+    assert_eq!(refused, only_full);
     assert_eq!(cursor, Cursor::default());
     assert_eq!(file_len(&setup.paths.spool)?, FILLED_BYTES as u64);
     let moved = settle_pass(&mut cursor, &setup.paths, &settings, pass(Vec::new()))?;

@@ -27,6 +27,18 @@ pub const MAX_RP_NAME_CHARS: usize = 64;
 pub const MAX_PATH_CHARS: usize = 255;
 
 
+pub const MAX_SIGN_IN_URL_CHARS: usize = 300;
+
+
+pub const SIGN_IN_SCHEME: &str = "https://";
+
+
+pub const SIGN_IN_PATH: &str = "/login";
+
+
+pub const MAX_PORT_DIGITS: usize = 5;
+
+
 pub const FORBIDDEN_TOKEN_ROOTS: [&str; 3] = ["/proc", "/sys", "/dev"];
 
 
@@ -72,6 +84,8 @@ pub struct EnrolSettings {
     pub rp_id: String,
     pub rp_origin: String,
     pub rp_name: String,
+    #[serde(default)]
+    pub sign_in_url: Option<String>,
     pub tenants: Vec<TenantOrganisation>,
 }
 
@@ -125,6 +139,38 @@ pub fn check_relying_party(settings: &EnrolSettings, file: &str) -> Result<(), C
 }
 
 
+/// `:` and a port of 1 to 65535 in plain digits with no leading zero, or nothing.
+pub fn is_port_suffix(text: &str) -> bool {
+    text.is_empty()
+        || text
+            .strip_prefix(':')
+            .is_some_and(|port| is_digits(port, MAX_PORT_DIGITS) && !port.starts_with('0') && port.parse::<u16>().is_ok())
+}
+
+
+/// `https://`, `rp_id`, an optional port and `/login`, compared as text: nothing else fits, so the value needs no escaping in the page.
+pub fn is_sign_in_url(url: &str, rp_id: &str) -> bool {
+    url.len() <= MAX_SIGN_IN_URL_CHARS
+        && url
+            .strip_prefix(SIGN_IN_SCHEME)
+            .and_then(|rest| rest.strip_prefix(rp_id))
+            .and_then(|rest| rest.strip_suffix(SIGN_IN_PATH))
+            .is_some_and(is_port_suffix)
+}
+
+
+pub fn check_sign_in_url(settings: &EnrolSettings, file: &str) -> Result<(), ConfigError> {
+    if settings.sign_in_url.iter().all(|url| is_sign_in_url(url, &settings.rp_id)) {
+        Ok(())
+    } else {
+        Err(refused(
+            file,
+            "sign_in_url must be https, the rp_id host, an optional port and the path /login, at most 300 characters",
+        ))
+    }
+}
+
+
 pub fn check_tenants(settings: &EnrolSettings, file: &str) -> Result<(), ConfigError> {
     let tenants: BTreeSet<&str> = settings.tenants.iter().map(|entry| entry.tenant.as_str()).collect();
     let organisations: BTreeSet<&str> = settings.tenants.iter().map(|entry| entry.organisation_id.as_str()).collect();
@@ -149,6 +195,7 @@ pub fn validate_settings(settings: &EnrolSettings, file: &str) -> Result<(), Con
     check_paths(settings, file)?;
     bare_https_origin(&settings.zitadel_base_url).ok_or_else(|| refused(file, "zitadel_base_url must be a bare https origin"))?;
     check_relying_party(settings, file)?;
+    check_sign_in_url(settings, file)?;
     check_tenants(settings, file)
 }
 
@@ -201,6 +248,7 @@ pub fn enrol_state(settings: &EnrolSettings) -> ConfigState {
         ("rp_id", settings.rp_id.clone()),
         ("rp_origin", settings.rp_origin.clone()),
         ("rp_name", settings.rp_name.clone()),
+        ("sign_in_url", settings.sign_in_url.as_deref().map_or_else(String::new, str::to_owned)),
         ("tenants", tenants.join(",")),
     ]
     .into_iter()

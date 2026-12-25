@@ -1,5 +1,7 @@
 use crate::clamd::CLAMD_MAX_SCAN_BYTES;
-use crate::types::{ExistsFn, JournalRunFn, ListFn, PackageRunFn, ReadFn, ReleaseFn, SharedSource, SpoolLock, StampFn, StatFn, UpdateRunFn};
+use crate::types::{
+    ExistsFn, JournalRunFn, ListFn, MonotonicFn, PackageRunFn, ReadFn, ReleaseFn, SharedSource, SpoolLock, StampFn, StatFn, UpdateRunFn,
+};
 use agent_channel::model::CommandKind;
 use agent_channel::types::SpawnFn;
 use agent_command::model::KeyClass;
@@ -352,6 +354,43 @@ pub struct FimPlan {
 }
 
 
+/// The part of an export line that says who acted (`process_kprobe.process`); a reader for the fields linux-fim does not keep.
+#[derive(Debug, Deserialize)]
+pub struct FimOriginLine {
+    #[serde(default)]
+    pub process_kprobe: FimOriginKprobe,
+}
+
+
+#[derive(Debug, Default, Deserialize)]
+pub struct FimOriginKprobe {
+    #[serde(default)]
+    pub process: FimOrigin,
+}
+
+
+/// Who acted, as Tetragon wrote it: a field the line does not give, or that cannot be read, is absent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct FimOrigin {
+    pub uid: Option<u32>,
+    pub docker: Option<String>,
+    pub ns: Option<FimNamespaces>,
+}
+
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct FimNamespaces {
+    pub mnt: Option<FimNamespace>,
+}
+
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct FimNamespace {
+    pub inum: Option<u32>,
+    pub is_host: Option<bool>,
+}
+
+
 impl Default for SourceSettings {
     fn default() -> Self {
         Self {
@@ -494,6 +533,7 @@ pub struct JournalCounts {
     pub oversized: u64,
     pub no_cursor: u64,
     pub unusable: u64,
+    pub over_cap: u64,
     pub spool_full: u64,
     pub deadline: u64,
     pub seek_failed: u64,
@@ -599,6 +639,7 @@ pub struct SuricataCounts {
     pub unparsed: u64,
     pub malformed: u64,
     pub oversized: u64,
+    pub over_cap: u64,
     pub spool_full: u64,
     pub open_refused: u64,
     pub missing: u64,
@@ -1197,6 +1238,38 @@ pub struct Notes {
     pub full_polls: u64,
     pub unusable_polls: u64,
     pub dedup_full_polls: u64,
+    pub losses: [LossState; LOSS_COUNT],
+}
+
+
+/// The number of causes that may hide a change of a watched file (`fim::LOSSES`).
+pub const LOSS_COUNT: usize = 5;
+
+
+/// One cause of a possible loss: whether its record is still to be written, and the monotonic second of the last one written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LossState {
+    pub owed: bool,
+    pub told_at: Option<u64>,
+}
+
+
+/// The causes of a possible loss one poll met.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Losses {
+    pub line_too_long: bool,
+    pub line_unreadable: bool,
+    pub spool_full: bool,
+    pub file_missed: bool,
+    pub records_cut: bool,
+}
+
+
+/// The spool line of a classified export line and its `event.action`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FimRecord {
+    pub action: &'static str,
+    pub line: String,
 }
 
 
@@ -1209,6 +1282,7 @@ pub struct Paths {
     pub lock: SpoolLock,
     pub spawn: SpawnFn,
     pub host: Option<String>,
+    pub monotonic: MonotonicFn,
 }
 
 
@@ -1223,7 +1297,7 @@ pub enum Stop {
 }
 
 
-/// What one poll did.
+/// What one poll did; `fim_*` count file records only, `too_long` and `unreadable` the lines that may have hidden one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub spooled: u64,
@@ -1231,6 +1305,11 @@ pub struct Report {
     pub unknown: u64,
     pub oversized: u64,
     pub fim: u64,
+    pub fim_weak: u64,
+    pub fim_unnamed: u64,
+    pub fim_cut: u64,
+    pub too_long: u64,
+    pub unreadable: u64,
     pub collapsed: u64,
     pub dedup_table_full: u64,
     pub rotated: bool,

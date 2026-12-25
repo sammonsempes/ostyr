@@ -2,6 +2,7 @@ use crate::harness::{bounded, client_paths, empty_revocation, make_platform, ser
 use crate::harness::{init_logging, long_tempdir};
 use crate::pki::{agent_spec, AGENT_URI, SERVER_NAME};
 use crate::services::patient_settings;
+use crate::spool_refused::captured_log;
 use crate::state::{envelope_source, make_state, new_stored, recording_sink};
 use crate::types::{BodyItem, TestResult};
 use agent_channel::client::connect_channel;
@@ -921,6 +922,7 @@ fn a_failed_connection_is_a_fixed_connect_error_whatever_the_cause() -> TestResu
 #[test]
 fn a_guard_whose_removal_fails_logs_and_drops_without_panicking() -> TestResult {
     init_logging()?;
+    let (captured, _guard) = captured_log();
     let staging = Arc::new(null_dir(Path::new("/dev/null"))?);
     drop(StagedGuard {
         dir: Arc::clone(&staging),
@@ -934,5 +936,9 @@ fn a_guard_whose_removal_fails_logs_and_drops_without_panicking() -> TestResult 
         remove: failing_remove,
         keep: true,
     });
+    let log = String::from_utf8(captured.lock().map_err(|_| "poisoned")?.clone())?;
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains("staged package file could not be removed"), "{log}");
+    assert!(log.contains("kind=Other"), "{log}");
     Ok(())
 }
