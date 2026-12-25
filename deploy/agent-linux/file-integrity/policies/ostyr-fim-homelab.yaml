@@ -1,0 +1,238 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fim-homelab
+spec:
+  kprobes:
+  - call: security_file_permission
+    syscall: false
+    args:
+    - index: 0
+      type: file
+    - index: 1
+      type: int
+    data:
+    - index: 0
+      type: int32
+      source: current_task
+      resolve: cred.user_ns.level
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/group
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+      - index: 1
+        operator: Mask
+        values:
+        - "2"
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/systemd/system/
+      - index: 1
+        operator: Mask
+        values:
+        - "2"
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+  - call: security_path_truncate
+    syscall: false
+    args:
+    - index: 0
+      type: path
+    data:
+    - index: 0
+      type: int32
+      source: current_task
+      resolve: cred.user_ns.level
+    ignore:
+      callNotFound: true
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/group
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+  - call: security_file_truncate
+    syscall: false
+    args:
+    - index: 0
+      type: file
+    data:
+    - index: 0
+      type: int32
+      source: current_task
+      resolve: cred.user_ns.level
+    ignore:
+      callNotFound: true
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/group
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+  - call: security_path_mknod
+    syscall: false
+    args:
+    - index: 0
+      type: path
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/systemd/system
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+  - call: security_mmap_file
+    syscall: false
+    args:
+    - index: 0
+      type: file
+    - index: 1
+      type: uint32
+    - index: 2
+      type: uint32
+    - index: 0
+      type: uint32
+      resolve: f_mode
+    data:
+    - index: 0
+      type: int32
+      source: current_task
+      resolve: cred.user_ns.level
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - args:
+        - 0
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/group
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+      - args:
+        - 2
+        operator: Mask
+        values:
+        - "1"
+      - args:
+        - 3
+        operator: Mask
+        values:
+        - "2"
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - args:
+        - 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/systemd/system/
+      - args:
+        - 2
+        operator: Mask
+        values:
+        - "1"
+      - args:
+        - 3
+        operator: Mask
+        values:
+        - "2"
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"

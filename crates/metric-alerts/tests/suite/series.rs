@@ -1,5 +1,5 @@
 use crate::common::types::TestResult;
-use crate::stub::{read_request, reply, CLEAN_NAMES};
+use crate::stub::{accept_guarded, read_request, reply, CLEAN_NAMES};
 use metric_alerts::fetch::{agent_for, FetchError, FetchSettings, DEFAULT_TIMEOUT_MS};
 use metric_alerts::query::{parse_tenant_id, MetricQuery};
 use metric_alerts::series::{
@@ -587,7 +587,7 @@ fn a_profile_that_changed_a_setting_is_refused_before_the_query_is_sent() -> Tes
     let (bound, port) = listener()?;
     let accepting = bound.try_clone()?;
     let server = std::thread::spawn(move || -> io::Result<()> {
-        let (mut stream, _) = accepting.accept()?;
+        let mut stream = accept_guarded(&accepting)?;
         read_request(&mut stream)?;
         let body = format!("{}\nmax_threads\n", CLEAN_NAMES.join("\n"));
         let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
@@ -607,7 +607,7 @@ fn a_budget_spent_between_the_check_and_the_query_and_a_lost_connection_send_not
     let (bound, port) = listener()?;
     let accepting = bound.try_clone()?;
     let server = std::thread::spawn(move || -> io::Result<()> {
-        let (mut stream, _) = accepting.accept()?;
+        let mut stream = accept_guarded(&accepting)?;
         read_request(&mut stream)?;
         let body = format!("{}\n", CLEAN_NAMES.join("\n"));
         let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
@@ -637,7 +637,7 @@ fn a_budget_spent_between_the_check_and_the_query_and_a_lost_connection_send_not
 fn a_connection_that_dies_after_the_check_is_unavailable() -> TestResult {
     let (bound, port) = listener()?;
     let server = std::thread::spawn(move || -> io::Result<()> {
-        let (mut stream, _) = bound.accept()?;
+        let mut stream = accept_guarded(&bound)?;
         read_request(&mut stream)?;
         let body = format!("{}\n", CLEAN_NAMES.join("\n"));
         let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());

@@ -2,6 +2,8 @@ use crate::canonical::{render_line, restrict_parameters, seal};
 use crate::error::AuditError;
 use crate::model::{NewEntry, Record, GENESIS_HASH};
 #[cfg(unix)]
+use crate::torn::{continue_repaired, Place, RepairSteps, SYSTEM_STEPS};
+#[cfg(unix)]
 use crate::trusted::open_trusted_parent;
 use crate::types::Slot;
 #[cfg(unix)]
@@ -20,6 +22,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 
@@ -61,6 +64,7 @@ pub struct AuditLog<Output> {
     pub sync: fn(&mut Output) -> io::Result<()>,
     pub pending: Mutex<PendingQueue>,
     pub wake: Condvar,
+    pub writable: AtomicBool,
 }
 
 
@@ -85,7 +89,14 @@ pub fn new_log<Output: Write>(writer: Output, head: &str, sync: fn(&mut Output) 
         sync,
         pending: Mutex::new(PendingQueue::default()),
         wake: Condvar::new(),
+        writable: AtomicBool::new(true),
     }
+}
+
+
+/// False once a write, flush or sync failed or a writer panicked, until a group is written again; takes no lock.
+pub fn can_write<Output>(log: &AuditLog<Output>) -> bool {
+    log.writable.load(Ordering::Acquire)
 }
 
 
@@ -180,7 +191,7 @@ pub fn handle_facts(file: &File) -> io::Result<HandleFacts> {
 }
 
 
-/// The two system calls of an anchored open, injected so tests can seek the reopened file, fail the reopen or hide /proc.
+/// The system calls of an open and of a repair, injected so tests can seek the reopened file, fail a call or hide /proc.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy)]
 pub struct Opener {
@@ -188,6 +199,7 @@ pub struct Opener {
     pub reopen: Reopener,
     pub walked: Walked,
     pub proc_fd_dir: &'static str,
+    pub steps: RepairSteps,
 }
 
 
@@ -201,6 +213,7 @@ pub const SYSTEM_OPENER: Opener = Opener {
     reopen: open_with,
     walked: no_pause,
     proc_fd_dir: PROC_FD_DIR,
+    steps: SYSTEM_STEPS,
 };
 
 
@@ -375,7 +388,7 @@ pub fn first_error(error: AuditError, cleanup: Result<(), Errno>) -> Result<File
 #[cfg(unix)]
 pub fn log_cleanup_failure(errno: &Errno) {
     let reason = errno.to_string();
-    tracing::warn!(reason, "new audit log not removed");
+    tracing::warn!(reason, "new audit file not removed");
 }
 
 
@@ -403,13 +416,20 @@ pub fn create_after_proc_check(parent: &OwnedFd, leaf: &OsStr, opener: &Opener) 
 #[cfg(unix)]
 pub fn open_checked(path: &Path, opener: &Opener) -> Result<File, AuditError> {
     let (parent, leaf) = walk_to_parent(path, opener)?;
+    open_or_create(&parent, leaf, opener)
+}
+
+
+/// A missing log is created below the walked directory.
+#[cfg(unix)]
+pub fn open_or_create(parent: &OwnedFd, leaf: &OsStr, opener: &Opener) -> Result<File, AuditError> {
     match open_anchored_below(
-        &parent,
+        parent,
         leaf,
         OFlags::RDWR | OFlags::APPEND | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
         opener,
     ) {
-        Err(AuditError::Io(error)) if error.kind() == io::ErrorKind::NotFound => create_after_proc_check(&parent, leaf, opener),
+        Err(AuditError::Io(error)) if error.kind() == io::ErrorKind::NotFound => create_after_proc_check(parent, leaf, opener),
         other => other,
     }
 }
@@ -424,7 +444,7 @@ pub fn open_checked(path: &Path) -> Result<File, AuditError> {
 }
 
 
-/// Opens (creating if needed) an append-only file without following a link or blocking, judges the handle, verifies its chain and continues it.
+/// Opens (creating if needed) an append-only file without following a link or blocking, judges the handle, verifies its chain, repairs a cut last line and continues it.
 #[cfg(unix)]
 pub fn open_file_log(path: &Path) -> Result<AuditLog<File>, AuditError> {
     open_file_log_with(path, &SYSTEM_OPENER)
@@ -433,7 +453,14 @@ pub fn open_file_log(path: &Path) -> Result<AuditLog<File>, AuditError> {
 
 #[cfg(unix)]
 pub fn open_file_log_with(path: &Path, opener: &Opener) -> Result<AuditLog<File>, AuditError> {
-    open_checked(path, opener).and_then(continue_log)
+    let (parent, leaf) = walk_to_parent(path, opener)?;
+    let place = Place {
+        parent: &parent,
+        leaf,
+        path,
+        opener,
+    };
+    open_or_create(&parent, leaf, opener).and_then(|file| continue_repaired(&place, file))
 }
 
 
@@ -443,6 +470,7 @@ pub fn open_file_log(path: &Path) -> Result<AuditLog<File>, AuditError> {
 }
 
 
+/// Verifies and continues a log the caller opened; a cut last line is refused, never repaired.
 pub fn continue_log(file: File) -> Result<AuditLog<File>, AuditError> {
     let report = verify(BufReader::new(&file), None)?;
     Ok(new_log(file, &report.head, sync_file))
@@ -517,6 +545,7 @@ impl<Output> Drop for Leadership<'_, Output> {
     fn drop(&mut self) {
         let mut queue = self.log.pending.lock().unwrap_or_else(PoisonError::into_inner);
         if std::thread::panicking() {
+            self.log.writable.store(false, Ordering::Release);
             self.group.iter().for_each(|slot| leave_outcome(slot, Err(AuditError::LogPoisoned)));
         }
         queue.leader_active = false;
@@ -549,6 +578,7 @@ pub fn leave_outcome(slot: &Slot, outcome: Result<Record, AuditError>) {
 
 /// A poisoned writer lock: every queued entry is refused.
 pub fn fail_pending<Output>(log: &AuditLog<Output>) {
+    log.writable.store(false, Ordering::Release);
     let mut queue = log.pending.lock().unwrap_or_else(PoisonError::into_inner);
     queue
         .entries
@@ -583,6 +613,7 @@ pub fn flush_group<Output: Write>(leadership: &mut Leadership<'_, Output>, state
     } else {
         commit_group(leadership.log.sync, state, group)
     };
+    leadership.log.writable.store(!state.poisoned, Ordering::Release);
     publish(leadership.log, outcomes);
 }
 

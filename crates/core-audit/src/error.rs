@@ -1,4 +1,5 @@
 use std::io;
+use std::path::PathBuf;
 use thiserror::Error;
 
 
@@ -47,6 +48,18 @@ pub enum AuditError {
     ForeignOwner { owner: u32, expected: u32 },
     #[error("the audit log has {links} links, expected one")]
     LinkedFile { links: u64 },
+    #[error("another process holds the audit log with an exclusive lock")]
+    LockedElsewhere,
+    #[error("{max} cut ends of the audit log are already kept in {}: read them, move them to another directory, then start again", directory.display())]
+    TooManyTornFiles { directory: PathBuf, max: usize },
+    #[error("cannot use `{name}`, the kept copy of the cut end of the audit log: {source}")]
+    TornCopyRefused {
+        name: String,
+        #[source]
+        source: Box<AuditError>,
+    },
+    #[error("`{name}` should hold the cut end of the audit log but holds other bytes: move it to another directory, then start again")]
+    TornCopyDiffers { name: String },
     #[error("line {line}: the record is longer than {max} bytes")]
     RecordTooLong { line: usize, max: usize },
     #[error("the record is {size} bytes, the limit is {max}")]

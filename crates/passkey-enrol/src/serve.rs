@@ -37,6 +37,7 @@ use core_config::watch::watch_files;
 use core_pg::connect::connect_current;
 use core_pg::migrate::migrate;
 use core_pg::settings::{open_settings, PgSettings};
+use std::borrow::Cow;
 use std::io::stdout;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -58,6 +59,10 @@ pub const FINISH_PATH: &str = "/enrol/finish";
 
 
 pub const PAGE_HTML: &str = include_str!("../static/enrol.html");
+
+
+/// The one tag of the page that `page_html` rewrites.
+pub const MAIN_TAG: &str = "<main>";
 
 
 pub const PAGE_SCRIPT: &str = include_str!("../static/enrol.js");
@@ -91,7 +96,7 @@ pub const SIGHUP: i32 = 1;
 
 
 /// The page policy is exactly `PAGE_CSP`: core-api keeps no other handler policy.
-pub fn page_reply(body: &'static str, content_type: &'static str) -> Response {
+pub fn page_reply(body: Cow<'static, str>, content_type: &'static str) -> Response {
     (
         [
             (CONTENT_TYPE, HeaderValue::from_static(content_type)),
@@ -103,13 +108,21 @@ pub fn page_reply(body: &'static str, content_type: &'static str) -> Response {
 }
 
 
-pub async fn page_endpoint() -> Response {
-    page_reply(PAGE_HTML, HTML_TYPE)
+/// The page with the checked `sign_in_url` of one settings snapshot in the `data-sign-in` attribute of `main`, or the fixed text without it.
+pub fn page_html(settings: &EnrolSettings) -> Cow<'static, str> {
+    settings.sign_in_url.as_ref().map_or(Cow::Borrowed(PAGE_HTML), |url| {
+        Cow::Owned(PAGE_HTML.replacen(MAIN_TAG, &format!("<main data-sign-in=\"{url}\">"), 1))
+    })
+}
+
+
+pub async fn page_endpoint(Extension(runtime): Extension<Arc<Runtime>>) -> Response {
+    page_reply(page_html(&current_config(&runtime.enrol)), HTML_TYPE)
 }
 
 
 pub async fn script_endpoint() -> Response {
-    page_reply(PAGE_SCRIPT, SCRIPT_TYPE)
+    page_reply(Cow::Borrowed(PAGE_SCRIPT), SCRIPT_TYPE)
 }
 
 
