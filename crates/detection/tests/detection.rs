@@ -36,7 +36,7 @@ use detection::id::{event_identity, payload_hash, set_digest, MAX_EVENT_ID_CHARS
 use detection::model::RetroService;
 use detection::model::{
     AlertRecord, AlertStore, CommitPolicy, Detector, FixedPaths, LossTiming, Losses, PgStore, SinkKind, LATE_ALERT_MS, LOSS_REPORT_SECONDS,
-    MAX_ALERTS_PER_BATCH, MAX_ALERT_LINE_BYTES, MAX_GROUP_FIELDS, MAX_STORED_EVENT_IDS,
+    MAX_ALERTS_PER_BATCH, MAX_ALERT_LINE_BYTES, MAX_GROUP_FIELDS, MAX_STORED_EVENT_IDS, SHARES_PER_BATCH,
 };
 use detection::pg::{
     alert_of, commit_pg, commit_pg_unless_stopped, commit_with, has_open_link, late_key, open_pg_store, open_pg_store_with, pg_commit,
@@ -59,11 +59,12 @@ use detection::store::{
     bound_record, commit_alerts, cut_text, file_commit, line_id, load_seen, move_file, new_store, open_alert_store, rotate_to_new, rotated_name,
     sync_directory, temp_name, OMITTED_KEY,
 };
-use detection::types::{AlertSinkFn, AlertSyncFn, AlertWriter, RotateFn};
+use detection::types::{AlertSinkFn, AlertSyncFn, AlertWriter, RotateFn, SourcedAlert};
 use fake::{Fake, Mode, Reply};
 use nats_stub::{kill_connections, lock, start_stub, wait_until, Queued, Stub};
 use rcgen::SanType;
 use serde_json::Value;
+use siem_ingest::identity::{is_agent_id, MAX_AGENT_ID_BYTES};
 use siem_ingest::losses::count_hole;
 use siem_ingest::model::{Document, Identity, Pipeline, Wiring};
 use siem_ingest::pipeline::run_cycle;
@@ -916,6 +917,7 @@ fn record(id: &str, tenant: &str) -> AlertRecord {
         last_ms: 1,
         event_ids: vec!["e1".to_owned()],
         dedupe: None,
+        agent_id: None,
     }
 }
 
@@ -2430,7 +2432,7 @@ fn a_redelivered_late_batch_gives_the_same_alerts_and_a_failed_commit_restores_t
     let stored = records_of(&gear.output)?;
     assert_eq!(stored.len(), THREE);
     assert_eq!(gear.detector.late.load(Ordering::SeqCst), 1);
-    let ids = |alerts: Vec<Alert>| -> Vec<String> { alerts.into_iter().map(|alert| record_of("a", alert).id).collect() };
+    let ids = |alerts: Vec<SourcedAlert>| -> Vec<String> { alerts.into_iter().map(|found| record_of("a", found).id).collect() };
     let again = ids(collect_alerts(&engine, &batch, &AtomicU64::new(0)));
     assert_eq!(again, stored.iter().skip(1).map(|record| record.id.clone()).collect::<Vec<String>>());
     detect_batch(&gear.detector, "a", &batch)?;
@@ -2791,16 +2793,19 @@ fn the_record_id_is_the_alert_store_id_and_matches_the_t163_vector() -> TestResu
     assert!(vector.starts_with("2d6c7e2f"), "{vector}");
     let record = record_of(
         "a",
-        stream_correlation::window::Alert {
-            rule_id: "r".to_owned(),
-            rule_title: "R".to_owned(),
-            level: stream_correlation::level::Level::Medium,
-            group: Default::default(),
-            first_ms: 0,
-            last_ms: 1,
-            event_ids: vec!["e2".to_owned(), "e1".to_owned()],
-            dedupe: None,
-        },
+        (
+            Alert {
+                rule_id: "r".to_owned(),
+                rule_title: "R".to_owned(),
+                level: Level::Medium,
+                group: Default::default(),
+                first_ms: 0,
+                last_ms: 1,
+                event_ids: vec!["e2".to_owned(), "e1".to_owned()],
+                dedupe: None,
+            },
+            None,
+        ),
     );
     assert_eq!(record.id, vector);
     Ok(())
@@ -3010,6 +3015,7 @@ fn alert_record(tenant: &str, events: &[&str]) -> AlertRecord {
         last_ms: 1,
         event_ids: events.iter().map(|event| (*event).to_owned()).collect(),
         dedupe: None,
+        agent_id: None,
     }
 }
 
@@ -4573,7 +4579,6 @@ fn a_postgres_batch_with_one_bad_dedupe_key_stores_every_alert_and_counts_the_on
 }
 
 
-#[cfg(unix)]
 const EXCEPTION_SEEN: &str = "title: Whoami seen
 id: whoami-seen
 correlation:
@@ -4645,6 +4650,7 @@ fn rename_in(dir: &Path, text: &str) -> io::Result<()> {
 }
 
 
+/// The effect is the only proof of a reload: the audit record is written before the swap (the next test), so each try is a new event until one alerts.
 #[test]
 fn an_exceptions_file_replaced_while_the_service_runs_takes_effect_without_a_signal() -> TestResult {
     let stub = start_stub(None, |_| ())?;
@@ -4653,41 +4659,388 @@ fn an_exceptions_file_replaced_while_the_service_runs_takes_effect_without_a_sig
     let extra = format!("exceptions_file: {}/exceptions.yaml\n", dir.path().display());
     fs::write(&path, detection_yaml(dir.path(), stub.port, &extra))?;
     lock(&stub.hub).queue.push_back(queued("events.a", &whoami("e1", 0)));
-    let gave_up = Arc::new(AtomicBool::new(false));
+    let ended = Arc::new(AtomicBool::new(false));
     let hub = Arc::clone(&stub.hub);
     let helper_dir = dir.path().to_path_buf();
-    let helper_gave_up = Arc::clone(&gave_up);
+    let helper_ended = Arc::clone(&ended);
     let helper = std::thread::spawn(move || {
-        let first_acked = (0..RETRIES).any(|_| {
-            let done = !lock(&hub).acks.is_empty();
-            if !done {
-                std::thread::sleep(POLL);
-            }
-            done
-        });
-        let reloaded = first_acked
-            && (0..RETRIES).any(|attempt| {
-                let written = !attempt.is_multiple_of(REWRITE_EVERY) || rename_in(&helper_dir, EXCEPTION_FOR_H9).is_ok();
-                let done = written && fs::read_to_string(helper_dir.join("audit.log")).is_ok_and(|text| !text.is_empty());
+        let acked = |count: usize| {
+            (0..RETRIES).any(|_| {
+                let done = lock(&hub).acks.len() >= count;
                 if !done {
                     std::thread::sleep(POLL);
                 }
                 done
+            })
+        };
+        let alerted = || fs::read_to_string(helper_dir.join("alerts.jsonl")).is_ok_and(|text| !text.is_empty());
+        let silent = acked(1) && !alerted();
+        let applied = silent
+            && (0..RETRIES).any(|attempt| {
+                let written = !attempt.is_multiple_of(REWRITE_EVERY) || rename_in(&helper_dir, EXCEPTION_FOR_H9).is_ok();
+                lock(&hub).queue.push_back(queued("events.a", &whoami(&format!("try{attempt}"), 1)));
+                let judged = written && acked(attempt + TWO);
+                std::thread::sleep(POLL);
+                judged && alerted()
             });
-        if reloaded {
-            lock(&hub).queue.push_back(queued("events.a", &whoami("e2", 1)));
-        } else {
-            helper_gave_up.store(true, Ordering::SeqCst);
-        }
-        reloaded
+        helper_ended.store(true, Ordering::SeqCst);
+        applied
     });
-    let watched = Arc::clone(&stub.hub);
-    let stopping = Arc::clone(&gave_up);
-    let stop = Box::new(move || stopping.load(Ordering::SeqCst) || lock(&watched).acks.len() >= TWO);
-    run_service(&path, stop, file_commit)?;
-    assert!(helper.join().map_err(|_| "helper panicked")?, "the replacement never reloaded");
+    let stopping = Arc::clone(&ended);
+    run_service(&path, Box::new(move || stopping.load(Ordering::SeqCst)), file_commit)?;
+    assert!(helper.join().map_err(|_| "helper panicked")?, "the replacement never took effect");
     let records = parse_records(&fs::read_to_string(dir.path().join("alerts.jsonl"))?)?;
-    assert_eq!(records.len(), 1);
-    assert!(records.iter().all(|record| record.rule_id == "whoami-seen"));
+    assert!(!records.is_empty());
+    assert!(records
+        .iter()
+        .all(|record| record.rule_id == "whoami-seen" && record.event_ids.iter().all(|id| id.starts_with("try"))));
+    Ok(())
+}
+
+
+/// The swap is held on an event: the record is there, the old exception still judges, and the new one does once released.
+#[test]
+fn an_audited_exceptions_change_has_no_effect_before_its_swap() -> TestResult {
+    let bench = bench(&[WHOAMI, SEEN_ONCE])?;
+    fs::write(bench.dir.path().join("exceptions.yaml"), EXCEPTION_FOR_H1)?;
+    let text = fs::read_to_string(&bench.path)?;
+    fs::write(
+        &bench.path,
+        format!("{text}exceptions_file: {}/exceptions.yaml\n", bench.dir.path().display()),
+    )?;
+    let (entered_sender, entered) = channel::<()>();
+    let (release, released) = channel::<()>();
+    let slots = Mutex::new((entered_sender, released));
+    let written = Shared::default();
+    let log = genesis_log(written.clone());
+    let audit = move |entry: NewEntry| {
+        let recorded = append(&log, entry);
+        let held = slots.lock().map_err(|_| AuditError::LogPoisoned)?;
+        held.0.send(()).map_err(|_| AuditError::LogPoisoned)?;
+        held.1.recv_timeout(COMMIT_HANG_GUARD).map_err(|_| AuditError::LogPoisoned)?;
+        recorded
+    };
+    let rules = Arc::new(open_rules_engine(
+        bench.path.clone(),
+        fixed_of(&bench.path)?,
+        Box::new(audit),
+        context(&bench.path),
+    )?);
+    let held = Bench {
+        rules: Arc::clone(&rules),
+        ..bench
+    };
+    let gear = default_gear(&held);
+    rename_in(held.dir.path(), EXCEPTION_FOR_H9)?;
+    let reloading = std::thread::spawn(move || matches!(reload(&rules), ReloadOutcome::Refused { .. }));
+    entered.recv_timeout(COMMIT_HANG_GUARD)?;
+    let audited = !text_of(&written)?.is_empty();
+    let before = detect_batch(&gear.detector, "a", &documents(&[whoami("e1", 0)]));
+    let silent = records_of(&gear.output)?.is_empty();
+    release.send(())?;
+    assert!(!reloading.join().map_err(|_| "the reload panicked")?);
+    before?;
+    assert!(audited && silent);
+    detect_batch(&gear.detector, "a", &documents(&[whoami("e2", 1)]))?;
+    assert_eq!(records_of(&gear.output)?.len(), 1);
+    Ok(())
+}
+
+
+const CUT_LINE: &str = "alerts over the batch limits refused";
+
+
+const TEN: usize = 10;
+
+
+const TWELVE: usize = 12;
+
+
+const SERVICE_EVENTS: usize = 1000;
+
+
+const SERVICE_RULES: usize = 5;
+
+
+fn sent_by(agent_id: &str, payload: &str) -> Document {
+    Document {
+        agent_id: Some(agent_id.to_owned()),
+        ..document(payload)
+    }
+}
+
+
+/// `count` events of one agent, each its own payload.
+fn flood_of(agent_id: &str, count: usize) -> Vec<Document> {
+    (0..count)
+        .map(|number| sent_by(agent_id, &whoami(&format!("{agent_id}-{number}"), number % SECONDS_PER_MINUTE)))
+        .collect()
+}
+
+
+fn agents_of(records: &[AlertRecord]) -> Vec<Option<&str>> {
+    records.iter().map(|record| record.agent_id.as_deref()).collect()
+}
+
+
+fn stored_by(records: &[AlertRecord], agent_id: Option<&str>) -> usize {
+    records.iter().filter(|record| record.agent_id.as_deref() == agent_id).count()
+}
+
+
+fn seen_as(id: &str) -> String {
+    SEEN_ONCE.replace("whoami-seen", id)
+}
+
+
+fn told_cut(gear: &Gear, batch: &[Document]) -> Result<String, Box<dyn Error + Send + Sync>> {
+    captured_logs(|| detect_batch(&gear.detector, "a", batch))
+}
+
+
+#[test]
+fn each_alert_of_one_event_reaches_the_store_with_the_certificate_that_sent_it_never_the_claimed_one() -> TestResult {
+    let (mut database, bench) = pg_bench()?;
+    let detector = pg_detector(&bench)?;
+    let claims = event_text("e1", "/bin/whoami", 0, r#","agent":{"id":"pc02"},"ostyr":{"agent":"pc02"}"#);
+    let batch = [sent_by("pc01", &claims), sent_by("pc02", &whoami("e2", 1)), document(&whoami("e3", TWO))];
+    detect_batch(&detector, "a", &batch)?;
+    let items = dedupe_items(&statements_of(&mut database))?;
+    let agents: Vec<Option<&str>> = items.iter().map(|item| item.get("agent_id").and_then(Value::as_str)).collect();
+    assert_eq!(agents, [Some("pc01"), Some("pc02"), None]);
+    let events: Vec<Option<&str>> = items
+        .iter()
+        .map(|item| item.pointer("/alert/event_ids/0").and_then(Value::as_str))
+        .collect();
+    assert!(events
+        .iter()
+        .zip(["e1:", "e2:", "e3:"])
+        .all(|(id, start)| id.is_some_and(|text| text.starts_with(start))));
+    Ok(())
+}
+
+
+#[test]
+fn an_alert_of_several_events_names_no_agent_whoever_sent_them() -> TestResult {
+    for senders in [["pc01", "pc01", "pc02"], ["pc01", "pc01", "pc01"]] {
+        let bench = bench(&[WHOAMI, SEEN_TWICE, &seen_thrice("thrice", "")])?;
+        let gear = default_gear(&bench);
+        let batch: Vec<Document> = senders
+            .iter()
+            .enumerate()
+            .map(|(number, agent)| sent_by(agent, &whoami(&format!("e{number}"), number)))
+            .collect();
+        detect_batch(&gear.detector, "a", &batch)?;
+        let records = records_of(&gear.output)?;
+        let counted: Vec<usize> = records.iter().map(|record| record.event_ids.len()).collect();
+        assert_eq!((agents_of(&records), counted), (vec![None, None], vec![TWO, THREE]));
+    }
+    Ok(())
+}
+
+
+/// Else a full share of the last sender would swallow the alert of a victim's window.
+#[test]
+fn the_event_that_completes_a_window_of_others_is_not_charged_to_its_sender() -> TestResult {
+    let bench = bench(&[WHOAMI, &seen_thrice("thrice", ""), SEEN_ONCE])?;
+    let gear = gear(&bench, (1, THREE));
+    let batch = [
+        sent_by("victim", &whoami("v1", 0)),
+        sent_by("evil", &whoami("x1", 1)),
+        sent_by("evil", &whoami("x2", TWO)),
+    ];
+    detect_batch(&gear.detector, "a", &batch)?;
+    let records = records_of(&gear.output)?;
+    assert_eq!(agents_of(&records), [Some("victim"), Some("evil"), None]);
+    assert_eq!(records.last().map(|record| record.rule_id.as_str()), Some("thrice"));
+    assert_eq!(gear.detector.refused.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+
+#[test]
+fn an_agent_that_floods_a_batch_loses_its_own_alerts_and_the_last_of_another_is_stored() -> TestResult {
+    let bench = bench(&[WHOAMI, SEEN_ONCE])?;
+    let gear = gear(&bench, (FIVE, THREE));
+    let mut batch = flood_of("evil", FIVE + THREE);
+    batch.extend(flood_of("victim", 1));
+    let told = told_cut(&gear, &batch)?;
+    let records = records_of(&gear.output)?;
+    assert_eq!((stored_by(&records, Some("evil")), stored_by(&records, Some("victim"))), (FIVE, 1));
+    assert_eq!(gear.detector.refused.load(Ordering::SeqCst), THREE as u64);
+    assert_eq!(told.matches(CUT_LINE).count(), 1, "{told}");
+    let line = "tenant=\"a\" over_share=3 over_total=0 agents=\"evil=3\" others=\"0 agents, 0 alerts\"";
+    assert!(told.contains(line), "{told}");
+    assert!(told_cut(&gear, &flood_of("calm", FIVE))?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn in_a_full_share_each_rule_has_its_turn_and_what_is_kept_stays_in_the_order_found() -> TestResult {
+    let id_tool = |number: usize| sent_by("pc01", &event_text(&format!("i{number}"), "/usr/bin/id", number, ""));
+    let bench = bench(&[WHOAMI, SEEN_ONCE, NOT_WHOAMI, ID_SEEN])?;
+    let gear = gear(&bench, (FIVE, THREE));
+    let mut batch = flood_of("pc01", TEN);
+    batch.extend([id_tool(1), id_tool(TWO)]);
+    detect_batch(&gear.detector, "a", &batch)?;
+    let kept: Vec<String> = records_of(&gear.output)?
+        .iter()
+        .flat_map(|record| record.event_ids.iter().filter_map(|id| id.split(':').next().map(str::to_owned)))
+        .collect();
+    assert_eq!(kept, ["pc01-0", "pc01-1", "pc01-2", "i1", "i2"]);
+    Ok(())
+}
+
+
+#[test]
+fn ten_floods_fill_the_total_in_turns_and_the_two_alerts_of_the_last_agent_are_stored() -> TestResult {
+    let bench = bench(&[WHOAMI, SEEN_ONCE])?;
+    let gear = gear(&bench, (TEN, THREE));
+    let mut batch: Vec<Document> = (0..TEN).flat_map(|number| flood_of(&format!("evil{number}"), TEN - 1)).collect();
+    batch.extend(flood_of("victim", TWO));
+    let told = told_cut(&gear, &batch)?;
+    let records = records_of(&gear.output)?;
+    assert_eq!((records.len(), stored_by(&records, Some("victim"))), (TEN * SHARES_PER_BATCH, TWO));
+    assert!((0..TEN).all(|number| (TWO..=THREE).contains(&stored_by(&records, Some(&format!("evil{number}"))))));
+    assert_eq!(gear.detector.refused.load(Ordering::SeqCst), (batch.len() - records.len()) as u64);
+    assert!(told.contains("over_share=0 over_total=62 "), "{told}");
+    Ok(())
+}
+
+
+#[test]
+fn the_line_of_a_cut_names_ten_agents_the_largest_first_then_counts_the_others() -> TestResult {
+    let bench = bench(&[WHOAMI, SEEN_ONCE])?;
+    let gear = gear(&bench, (1, THREE));
+    let mut batch: Vec<Document> = (1..TWELVE).flat_map(|number| flood_of(&format!("pc{number:02}"), number + 1)).collect();
+    batch.extend((0..TWELVE + 1).map(|number| document(&whoami(&format!("n{number}"), number))));
+    let told = told_cut(&gear, &batch)?;
+    let named = "agents=\"(no agent)=13, pc11=12, pc10=11, pc09=10, pc08=9, pc07=8, pc06=7, pc05=6, pc04=5, pc03=3\"";
+    assert!(told.contains("over_share=78 over_total=9 "), "{told}");
+    assert!(told.contains(&format!("{named} others=\"2 agents, 3 alerts\"")), "{told}");
+    Ok(())
+}
+
+
+/// The alerts one service run stores for `SERVICE_EVENTS` events of `agents` agents in one batch, each event seen by `rules` rules.
+fn service_flood(agents: usize, rules: usize) -> Result<Vec<AlertRecord>, Box<dyn Error + Send + Sync>> {
+    let stub = start_stub(None, |_| ())?;
+    let seen: Vec<String> = (0..rules).map(|number| seen_as(&format!("seen-{number}"))).collect();
+    let mut texts = vec![WHOAMI];
+    texts.extend(seen.iter().map(String::as_str));
+    let (dir, path) = write_bench(&texts, stub.port, "")?;
+    let settings = fs::read_to_string(&path)?
+        .replace("max_batch_messages: 1\n", "max_batch_messages: 1000\n  max_batch_age_seconds: 14\n")
+        .replace("nats_fetch_deadline_ms: 200\n", "nats_fetch_deadline_ms: 14000\n");
+    fs::write(&path, settings)?;
+    lock(&stub.hub).queue.extend((0..SERVICE_EVENTS).map(|number| Queued {
+        message_ids: vec![format!("a:pc{}:1:{number}", number % agents)],
+        ..queued("events.a", &whoami(&format!("e{number}"), number % SECONDS_PER_MINUTE))
+    }));
+    let hub = Arc::clone(&stub.hub);
+    run_service(&path, Box::new(move || lock(&hub).acks.len() >= SERVICE_EVENTS), file_commit)?;
+    parse_records(&fs::read_to_string(dir.path().join("alerts.jsonl"))?)
+}
+
+
+#[test]
+fn the_shipped_share_is_a_thousand_for_each_agent_and_three_thousand_for_the_batch() -> TestResult {
+    let alone = service_flood(1, TWO)?;
+    assert_eq!((alone.len(), stored_by(&alone, Some("pc0"))), (SERVICE_EVENTS, SERVICE_EVENTS));
+    let several = service_flood(TWO * TWO, SERVICE_RULES)?;
+    assert_eq!(several.len(), THREE * SERVICE_EVENTS);
+    assert_eq!(stored_by(&several, Some("pc3")), THREE * SERVICE_EVENTS / (TWO * TWO));
+    Ok(())
+}
+
+
+#[test]
+fn a_file_filled_by_a_whole_batch_opens_again() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("alerts.jsonl");
+    let batch: Vec<AlertRecord> = (0..MAX_ALERTS_PER_BATCH * SHARES_PER_BATCH)
+        .map(|number| record(&format!("x{number}"), "a"))
+        .collect();
+    let store = open_alert_store(&path, TWO, TWO)?;
+    file_commit(&store, "a", &[record("first", "a")])?;
+    file_commit(&store, "a", &batch)?;
+    drop(store);
+    assert_eq!(seen_of(&open_alert_store(&path, TWO, TWO)?)?.len(), batch.len() + 1);
+    Ok(())
+}
+
+
+#[test]
+fn two_agents_that_name_one_host_fold_apart_and_one_agent_folds_with_itself() -> TestResult {
+    let database = database()?;
+    let bench = bench_with(&[WHOAMI, EXCEPTION_SEEN], &format!("sink: postgres\n{}", database.section))?;
+    let mut held = database;
+    let detector = pg_detector(&bench)?;
+    let batch = [
+        sent_by("evil", &whoami("e1", 0)),
+        sent_by("victim", &whoami("e2", 1)),
+        sent_by("victim", &whoami("e3", TWO)),
+        document(&whoami("e4", THREE)),
+    ];
+    detect_batch(&detector, "a", &batch)?;
+    let items = dedupe_items(&statements_of(&mut held))?;
+    let keys: Vec<&str> = items.iter().filter_map(|item| item.get("dedupe_key").and_then(Value::as_str)).collect();
+    assert_eq!(keys.len(), batch.len());
+    assert_eq!(keys.get(1), keys.get(TWO));
+    assert_eq!(keys.iter().collect::<HashSet<_>>().len(), THREE);
+    Ok(())
+}
+
+
+#[test]
+fn a_commit_that_fails_then_the_redelivery_gives_the_same_alerts_and_agents_and_counts_the_cut_once() -> TestResult {
+    let bench = bench(&[WHOAMI, SEEN_ONCE])?;
+    let gear = gear(&bench, (TWO, THREE));
+    let mut batch = flood_of("pc01", THREE);
+    batch.extend(flood_of("pc02", 1));
+    gear.fail.store(true, Ordering::SeqCst);
+    assert!(detect_batch(&gear.detector, "a", &batch).is_err());
+    assert_eq!(gear.detector.refused.load(Ordering::SeqCst), 0);
+    gear.fail.store(false, Ordering::SeqCst);
+    detect_batch(&gear.detector, "a", &batch)?;
+    let stored = records_of(&gear.output)?;
+    assert_eq!(agents_of(&stored), [Some("pc01"), Some("pc01"), Some("pc02")]);
+    assert_eq!(gear.detector.refused.load(Ordering::SeqCst), 1);
+    detect_batch(&gear.detector, "a", &batch)?;
+    assert_eq!(records_of(&gear.output)?, stored);
+    Ok(())
+}
+
+
+/// What the bus accepts as an agent is what the store keeps, so no alert loses its name between the two.
+#[test]
+fn the_bus_and_the_store_agree_on_what_an_agent_id_is() -> TestResult {
+    let (longest, longer) = ("a".repeat(HEX_LEN), "a".repeat(HEX_LEN + 1));
+    let texts = [
+        "pc01", "PC_01-b", "-", "0", "", "pc.corp", "a:b", "a b", "\u{e9}", "a\n", &longest, &longer,
+    ];
+    let bus: Vec<bool> = texts.iter().map(|text| is_agent_id(text, MAX_AGENT_ID_BYTES)).collect();
+    let store: Vec<bool> = texts.iter().map(|text| alerts::store::is_agent_id(text)).collect();
+    assert_eq!(bus, store);
+    assert_eq!(bus.iter().filter(|accepted| **accepted).count(), FIVE);
+    Ok(())
+}
+
+
+#[test]
+fn a_line_written_before_the_agent_was_kept_loads_and_one_without_an_agent_is_written_as_before() -> TestResult {
+    let old = r#"{"id":"x","tenant":"a","rule_id":"r","rule_title":"R","level":"low","group":{},"first_ms":0,"last_ms":1,"event_ids":["e1"]}"#;
+    let record: AlertRecord = serde_json::from_str(old)?;
+    assert_eq!(record.agent_id, None);
+    assert_eq!(serde_json::to_string(&record)?, old);
+    let named = AlertRecord {
+        agent_id: Some("pc01".to_owned()),
+        ..record
+    };
+    assert_eq!(
+        serde_json::from_str::<AlertRecord>(&serde_json::to_string(&bound_record(&named))?)?,
+        named
+    );
     Ok(())
 }

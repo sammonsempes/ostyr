@@ -1,8 +1,8 @@
 use crate::error::SinkError;
 use crate::id::set_digest;
 use crate::model::{
-    AlertRecord, AlertStore, PgStore, HOST_FIELD, LATE_ALERT_MS, LATE_KEY_DOMAIN, MAX_EVENT_MS, MICROS_PER_MILLI, MICROS_PER_SECOND, MIN_EVENT_MS,
-    NANOS_PER_MILLI, REPLACEMENT, USER_FIELD,
+    AlertRecord, AlertStore, PgStore, AGENT_KEY_DOMAIN, HOST_FIELD, LATE_ALERT_MS, LATE_KEY_DOMAIN, MAX_EVENT_MS, MICROS_PER_MILLI,
+    MICROS_PER_SECOND, MIN_EVENT_MS, NANOS_PER_MILLI, REPLACEMENT, USER_FIELD,
 };
 use crate::retro_step::MILLIS_PER_SECOND;
 use crate::store::bound_record;
@@ -10,10 +10,10 @@ use crate::types::{MicrosFn, RuntimeBuildFn};
 use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN};
 use alerts::error::StoreError;
 use alerts::id::{absorb, alert_id};
-use alerts::model::{Alert, DedupeInput, DedupeReport, Severity};
+use alerts::model::{Alert, AttributedAlert, DedupeInput, DedupeReport, Severity};
 use alerts::pg::pg_executor;
 use alerts::store::{
-    check_alert, check_dedupe, insert_alerts_deduped, summarise, MAX_ALERTS_PER_INSERT, MAX_EVENT_IDS, MAX_EVENT_ID_CHARS, MAX_RULE_ID_CHARS,
+    check_alert, check_dedupe, insert_attributed, summarise, MAX_ALERTS_PER_INSERT, MAX_EVENT_IDS, MAX_EVENT_ID_CHARS, MAX_RULE_ID_CHARS,
     MAX_TITLE_CHARS, MIGRATIONS, MIGRATION_NAMESPACE,
 };
 use alerts::types::Executor;
@@ -231,17 +231,27 @@ pub fn late_key(key: &str) -> String {
 }
 
 
-/// As `dedupe_input` at the commit time: a late record folds only with other late ones, a record on time keeps its key.
+/// The key an alert that names an agent folds on, so an agent claiming another's host never opens the fold the other's alert falls into.
+pub fn agent_key(agent_id: &str, key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(AGENT_KEY_DOMAIN);
+    absorb(&mut hasher, agent_id);
+    absorb(&mut hasher, key);
+    format!("{:x}", hasher.finalize())
+}
+
+
+/// As `dedupe_input` at the commit time: the agent's own key first, then a late record folds only with other late ones; without either the key is kept.
 pub fn dedupe_input_at(record: &AlertRecord, created_micros: u64) -> Option<DedupeInput> {
     let late = is_late(delay_ms(record.last_ms, created_micros));
     dedupe_input(record).map(|input| {
-        if late {
-            DedupeInput {
-                key: late_key(&input.key),
-                ..input
-            }
-        } else {
-            input
+        let own = match &record.agent_id {
+            Some(agent_id) => agent_key(agent_id, &input.key),
+            None => input.key,
+        };
+        DedupeInput {
+            key: if late { late_key(&own) } else { own },
+            window_ms: input.window_ms,
         }
     })
 }
@@ -282,13 +292,19 @@ pub fn commit_with(
     created_micros: u64,
 ) -> Result<usize, SinkError> {
     let scope = tenant_scope(tenant).map_err(SinkError::Database)?;
-    let mapped: Vec<(Alert, Option<DedupeInput>)> = records
+    let mapped: Vec<AttributedAlert> = records
         .iter()
-        .map(|record| alert_of(record, created_micros).map(|alert| (alert, dedupe_input_at(record, created_micros))))
+        .map(|record| {
+            alert_of(record, created_micros).map(|alert| AttributedAlert {
+                alert,
+                dedupe: dedupe_input_at(record, created_micros),
+                agent_id: record.agent_id.clone(),
+            })
+        })
         .collect::<Result<_, SinkError>>()?;
     let total = mapped.chunks(MAX_ALERTS_PER_INSERT).try_fold(DedupeReport::default(), |sum, chunk| {
         runtime
-            .block_on(insert_alerts_deduped(exec, &scope, chunk))
+            .block_on(insert_attributed(exec, &scope, chunk))
             .map(|report| add_reports(&sum, &report))
             .map_err(SinkError::Store)
     })?;

@@ -6,8 +6,9 @@ use alerts::store::{check_dedupe, MAX_ALERTS_PER_INSERT, MAX_SUMMARY_BYTES};
 use alerts::types::RowFuture;
 use core_pg::scope::TenantScope;
 use detection::model::{AlertRecord, HOST_FIELD, MAX_FIELD_CHARS, MAX_GROUP_FIELDS};
-use detection::pg::{alert_of, commit_with, dedupe_input, dedupe_input_at};
+use detection::pg::{agent_key, alert_of, commit_with, dedupe_input, dedupe_input_at, late_key};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 use stream_correlation::dedupe::{dedupe_spec, DedupeRule};
@@ -56,6 +57,18 @@ const CONTAINER: &str = "c0ffee";
 const FAR_FUTURE_MS: i64 = i64::MAX;
 
 
+/// SHA-256 over the length-prefixed `victim` and `c0ffee`, computed apart, as the next two.
+const ENGINE_KEY: &str = "b332196b0dc6bb1b01f1abdaaa89c65783227d57fde225163e7e407e4e7dfc58";
+
+
+/// SHA-256 over eight bytes 0xff, then the length-prefixed engine key.
+const LATE_KEY: &str = "744e638253dc8e3b632fd83351d20d7faa05a7fb657cc508916efe3f7ce22a26";
+
+
+/// SHA-256 over seven bytes 0xff and one 0xfe, then the length-prefixed `pc01` and engine key.
+const AGENT_KEY: &str = "fc5182f447095a1f682975d85b41fb34117f6b1b6c12f96539bf4763c4beb3fe";
+
+
 fn rule() -> DedupeRule {
     DedupeRule {
         key: vec![HOST_FIELD.to_owned(), "container.id".to_owned()],
@@ -78,6 +91,7 @@ fn shell(id: &str, host: &str, container: &str, last_ms: i64) -> AlertRecord {
         last_ms,
         event_ids: vec![id.to_owned()],
         dedupe: Some(dedupe_spec(&rule(), &event)),
+        agent_id: None,
     }
 }
 
@@ -307,5 +321,49 @@ fn every_statement_of_a_commit_uses_the_same_clock() -> TestResult {
     assert_eq!(first.get("dedupe_key"), Some(&json!(late.key)));
     assert!(items.iter().all(|item| item.get("dedupe_key") == first.get("dedupe_key")));
     assert!(items.iter().all(|item| item.pointer("/alert/created") == Some(&json!(COMMIT_MICROS))));
+    Ok(())
+}
+
+
+fn of_agent(agent_id: &str, record: AlertRecord) -> AlertRecord {
+    AlertRecord {
+        agent_id: Some(agent_id.to_owned()),
+        ..record
+    }
+}
+
+
+#[test]
+fn the_key_of_an_agent_is_its_own_on_time_and_late() -> TestResult {
+    let (live, late) = (aged("e1", 0), aged("e2", HOUR_MS));
+    let engine = engine_key(&live)?;
+    let keys = sent_keys(
+        &[
+            of_agent("evil", live.clone()),
+            of_agent(VICTIM, live.clone()),
+            of_agent("evil", late.clone()),
+            of_agent(VICTIM, late.clone()),
+            live,
+            late,
+        ],
+        COMMIT_MICROS,
+    )?;
+    let own = agent_key(VICTIM, &engine);
+    assert_eq!(keys.get(1), Some(&Some(own.clone())));
+    assert_eq!(keys.get(1 + 1 + 1), Some(&Some(late_key(&own))));
+    assert_eq!(keys.iter().flatten().collect::<BTreeSet<_>>().len(), keys.len());
+    Ok(())
+}
+
+
+/// The digests of the two markers over the same texts never meet, whatever an event or an agent is called.
+#[test]
+fn the_keys_are_pinned_and_without_an_agent_they_are_those_of_before() -> TestResult {
+    let key = engine_key(&aged("e1", 0))?;
+    assert_eq!(key, ENGINE_KEY);
+    assert_eq!(one_key(aged("e1", 0))?, ENGINE_KEY);
+    assert_eq!(one_key(aged("e1", HOUR_MS))?, LATE_KEY);
+    assert_eq!(one_key(of_agent("pc01", aged("e1", 0)))?, AGENT_KEY);
+    assert_ne!(agent_key("ab", "c"), agent_key("a", "bc"));
     Ok(())
 }
