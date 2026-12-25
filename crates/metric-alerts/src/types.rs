@@ -22,6 +22,10 @@ pub type BucketStats = BTreeMap<u64, crate::baseline::BucketStat>;
 pub type Labels = BTreeMap<String, String>;
 
 
+/// Values listed by label name, as `except` writes them.
+pub type LabelValues = BTreeMap<String, Vec<String>>;
+
+
 pub type QueryParams = Vec<(String, String)>;
 
 

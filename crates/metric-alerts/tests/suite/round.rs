@@ -111,6 +111,7 @@ fn rule(id: &str, metric: &str, condition: Condition, hold_for: u64) -> Rule {
         metric: metric.to_owned(),
         selector: BTreeMap::new(),
         for_each: None,
+        except: BTreeMap::new(),
         condition,
         hold_for,
         close_after: STEP,
@@ -435,6 +436,7 @@ fn every_failure_has_a_fixed_class() -> TestResult {
     assert_eq!(fetch(FetchError::TooLarge), "too_large");
     assert_eq!(fetch(FetchError::TooManyPoints), "too_large");
     assert_eq!(fetch(FetchError::Malformed(LineFaults::default())), "malformed");
+    assert_eq!(fetch(FetchError::UrlTooLong(1)), "url_too_long");
     assert_eq!(fetch(FetchError::Stopped), "stopped");
     assert_eq!(fetch(FetchError::User), "settings");
     assert_eq!(class_of(&RoundFault::Query(RuleError::TimeOutOfRange)), "query");

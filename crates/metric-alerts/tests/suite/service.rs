@@ -133,6 +133,7 @@ fn threshold_rule() -> Rule {
         metric: "disk.used".to_owned(),
         selector: BTreeMap::new(),
         for_each: None,
+        except: BTreeMap::new(),
         condition: Condition::Threshold {
             direction: Direction::Above,
             threshold: THRESHOLD,

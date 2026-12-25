@@ -27,6 +27,7 @@ mod stop;
 mod stop_bound;
 #[path = "../common/stub.rs"]
 mod stub;
+mod url_bound;
 #[cfg(unix)]
 mod verdict;
 mod windows;

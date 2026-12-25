@@ -262,6 +262,23 @@ fn a_label_name_outside_the_grammar_is_shown_as_a_digest() -> TestResult {
 
 
 #[test]
+fn a_path_is_shown_and_no_other_text_is() -> TestResult {
+    let at = format!("/{}", "a".repeat(MAX_TOKEN_CHARS - 1));
+    let over = format!("/{}", "a".repeat(MAX_TOKEN_CHARS));
+    for path in ["/", "//", "/srv/data", "/srv/My-disk_1.0", at.as_str()] {
+        assert_eq!(shown(path), path);
+        assert!(!is_token(path));
+    }
+    for other in ["", " /", "/a b", "-x", "/<script>", "/a\nb", "/a\u{202e}b", "\\srv", over.as_str()] {
+        assert!(shown(other).starts_with('#') && shown(other).len() == DIGEST_LEN, "{other:?}");
+    }
+    let title = title_of("disk", &labels(&[("host.id", "pc01"), ("mountpoint", "/srv/data")]));
+    assert_eq!(title, "Metric alert disk host.id=pc01 mountpoint=/srv/data");
+    Ok(())
+}
+
+
+#[test]
 fn too_many_labels_are_listed_then_counted() -> TestResult {
     let scope = tenant_scope("acme")?;
     let many: Vec<(String, String)> = (0..=MAX_LABELS).map(|index| (format!("k{index:02}"), "v".to_owned())).collect();

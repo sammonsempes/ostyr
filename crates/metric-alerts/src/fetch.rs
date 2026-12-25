@@ -4,7 +4,7 @@ use core_config::error::ConfigError;
 use core_config::load::load_file;
 use core_pg::error::PgError;
 use core_pg::password::{read_limited, read_password};
-use percent_encoding::percent_decode_str;
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::Deserialize;
 use siem_ingest::clickhouse::{classify_reply, classify_transport, exception_code, new_agent, KEY_HEADER, USER_HEADER};
 use siem_ingest::error::{InsertClass, InsertError, SettingsError as UrlError};
@@ -46,6 +46,18 @@ pub const FORMAT_SUFFIX: &str = " FORMAT TabSeparated";
 
 
 pub const PARAM_PREFIX: &str = "param_";
+
+
+/// Longest request URL: the `http` crate refuses a longer one and `ureq` panics on that refusal.
+pub const MAX_REQUEST_URL_BYTES: usize = 65_534;
+
+
+/// What a URL query keeps as it is (RFC 3986 "unreserved"); every other byte takes three.
+pub const QUERY_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+
+
+/// The `?` or `&` before a pair and the `=` inside it.
+pub const PAIR_MARKS: usize = 2;
 
 
 /// Lines refused in a reply, by kind; the whole fetch fails when any is non-zero and no line content is kept.
@@ -125,6 +137,8 @@ pub enum FetchError {
         .0.columns, .0.timestamp, .0.value, .0.non_finite, .0.label
     )]
     Malformed(LineFaults),
+    #[error("the request URL is {0} bytes, at most {MAX_REQUEST_URL_BYTES} allowed, no query was sent")]
+    UrlTooLong(usize),
     #[error("the service is stopping, no query was sent")]
     Stopped,
 }
@@ -155,6 +169,25 @@ pub fn escape_param(value: &str) -> String {
         }
         escaped
     })
+}
+
+
+/// A name and a value as the request URL writes them.
+pub fn url_pair(name: &str, value: &str) -> (String, String) {
+    let encoded = |text: &str| utf8_percent_encode(text, QUERY_ENCODE_SET).to_string();
+    (encoded(name), encoded(value))
+}
+
+
+/// A query parameter as the request URL writes it: ClickHouse's own escape first, then the URL's.
+pub fn param_pair(name: &str, value: &str) -> (String, String) {
+    url_pair(&format!("{PARAM_PREFIX}{name}"), &escape_param(value))
+}
+
+
+/// The bytes the pairs take in the request URL, their marks included.
+pub fn pairs_bytes(pairs: &[(String, String)]) -> usize {
+    pairs.iter().map(|(name, value)| name.len() + value.len() + PAIR_MARKS).sum()
 }
 
 
@@ -396,7 +429,7 @@ pub fn left_of(remaining: Duration, elapsed: &ElapsedFn) -> Result<Duration, Fet
 }
 
 
-/// One POST: the two URL settings, the query's own params (escaped), the statement as body; only a transport failure is an error here.
+/// One POST: the two URL settings, the query's own params (escaped), the statement as body; a URL over `MAX_REQUEST_URL_BYTES` is refused before `ureq` gets it, else only a transport failure is an error here.
 pub fn send_statement(
     agent: &Agent,
     settings: &FetchSettings,
@@ -405,13 +438,19 @@ pub fn send_statement(
     params: &[(String, String)],
     remaining: Duration,
 ) -> Result<Response<Body>, FetchError> {
-    let with_url = url_settings(settings.database.as_deref())
+    let pinned = url_settings(settings.database.as_deref());
+    let pairs: Vec<(String, String)> = pinned
         .iter()
-        .fold(agent.post(&settings.url), |builder, (name, value)| builder.query(*name, value));
-    let builder = params.iter().fold(with_url, |builder, (name, value)| {
-        builder.query(format!("{PARAM_PREFIX}{name}"), escape_param(value))
-    });
-    builder
+        .map(|(name, value)| url_pair(name, value))
+        .chain(params.iter().map(|(name, value)| param_pair(name, value)))
+        .collect();
+    let url_bytes = settings.url.len() + pairs_bytes(&pairs);
+    (url_bytes <= MAX_REQUEST_URL_BYTES)
+        .then_some(())
+        .ok_or(FetchError::UrlTooLong(url_bytes))?;
+    agent
+        .post(&settings.url)
+        .query_pairs_raw(pairs)
         .header(USER_HEADER, &settings.user)
         .header(KEY_HEADER, password)
         .config()

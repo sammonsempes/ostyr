@@ -224,6 +224,7 @@ pub fn rule_with(condition: Condition) -> Rule {
         metric: "host.cpu".to_owned(),
         selector: BTreeMap::from([("host".to_owned(), "web'`\n{x:String}".to_owned())]),
         for_each: None,
+        except: BTreeMap::new(),
         condition,
         hold_for: HOLD,
         close_after: HOUR,

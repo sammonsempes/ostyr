@@ -83,6 +83,7 @@ pub fn rule(condition: Condition, hold_for: u64, selector: &[(&str, &str)]) -> R
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect::<BTreeMap<_, _>>(),
         for_each: None,
+        except: BTreeMap::new(),
         condition,
         hold_for,
         close_after: STEP,

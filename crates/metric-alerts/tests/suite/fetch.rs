@@ -159,6 +159,7 @@ fn query() -> Result<MetricQuery, Box<dyn Error>> {
         metric: "disk.used".to_string(),
         selector,
         for_each: None,
+        except: BTreeMap::new(),
         condition: Condition::Threshold {
             direction: Direction::Above,
             threshold: THRESHOLD,

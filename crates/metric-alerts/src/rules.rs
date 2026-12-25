@@ -2,7 +2,7 @@ use crate::baseline::season_seconds;
 use crate::error::RuleError;
 use crate::model::{Capacity, Condition, Direction, Rule, RuleFile};
 use crate::round::MAX_ROUND_STATES;
-use crate::sets::{set_fault, MAX_SETS_PER_RULE};
+use crate::sets::{except_bytes, except_fault, set_fault, MAX_EXCEPTED_URL_BYTES, MAX_SETS_PER_RULE};
 use crate::token::is_token;
 use crate::types::Labels;
 use core_config::error::ConfigError;
@@ -125,12 +125,21 @@ pub fn validate_rule(file: &str, rule: &Rule) -> Result<(), RuleError> {
         ("condition", condition_ok(&rule.condition)),
     ];
     let broken = checks.iter().find(|check| !check.1).map(|check| check.0);
-    broken.or_else(|| set_fault(rule)).map_or(Ok(()), |field| {
-        Err(RuleError::Invalid {
-            file: file.to_string(),
-            rule: rule.id.clone(),
-            field,
-        })
+    broken
+        .or_else(|| set_fault(rule))
+        .or_else(|| except_fault(rule))
+        .map_or(Ok(()), |field| {
+            Err(RuleError::Invalid {
+                file: file.to_string(),
+                rule: rule.id.clone(),
+                field,
+            })
+        })?;
+    let bytes = except_bytes(rule);
+    (bytes <= MAX_EXCEPTED_URL_BYTES).then_some(()).ok_or_else(|| RuleError::ExceptTooLong {
+        file: file.to_string(),
+        rule: rule.id.clone(),
+        bytes,
     })
 }
 

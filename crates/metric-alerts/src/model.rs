@@ -1,5 +1,5 @@
 use crate::sets::written_list;
-use crate::types::Labels;
+use crate::types::{LabelValues, Labels};
 use serde::Deserialize;
 
 
@@ -84,6 +84,8 @@ pub struct Rule {
     pub selector: Labels,
     #[serde(default, deserialize_with = "written_list")]
     pub for_each: Option<Vec<String>>,
+    #[serde(default)]
+    pub except: LabelValues,
     pub condition: Condition,
     #[serde(rename = "for", default)]
     pub hold_for: u64,

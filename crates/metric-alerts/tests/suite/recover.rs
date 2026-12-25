@@ -181,6 +181,7 @@ fn rule(id: &str, condition: Condition) -> Rule {
         metric: "disk.used".to_owned(),
         selector: BTreeMap::new(),
         for_each: None,
+        except: BTreeMap::new(),
         condition,
         hold_for: 0,
         close_after: STEP,

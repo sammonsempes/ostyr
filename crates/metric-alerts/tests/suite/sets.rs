@@ -6,10 +6,12 @@ use metric_alerts::error::RuleError;
 use metric_alerts::fetch::{parse_sets, FetchError, MAX_FETCH_BYTES, MAX_FETCH_POINTS};
 use metric_alerts::model::{Condition, Direction, Rule, RuleFile, Severity};
 use metric_alerts::query::{MetricQuery, SetQuery};
-use metric_alerts::round::{evaluate_round, Fetches, RoundOutcome, RoundStates, MAX_ROUND_STATES};
+use metric_alerts::round::{evaluate_round, Fetches, RoundOutcome, RoundStates, MAX_ROUND_FIRINGS, MAX_ROUND_STATES};
 use metric_alerts::rules::{parse_rules, states_of, MAX_LABEL_LEN};
 use metric_alerts::service::{run_pass, Live, ServiceSettings};
-use metric_alerts::sets::{data_sql, list_sql, minutes_of, MAX_SETS_PER_HOST, MAX_SETS_PER_RULE};
+use metric_alerts::sets::{
+    data_sql, list_sql, minutes_of, LISTED_PER_RULE, MAX_EXCEPTED_VALUES, MAX_NOT_WATCHED_PER_RULE, MAX_SETS_PER_HOST, MAX_SETS_PER_RULE,
+};
 use metric_alerts::state::AlertState;
 use metric_alerts::types::{FetchResult, Labels, SetResult, TenantStates};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -20,9 +22,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::future::ready;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+use tracing::Dispatch;
 
 
 /// 20 seconds past a whole minute.
@@ -111,6 +115,35 @@ const PLAIN_BESIDE_FOUR: usize = 200;
 
 
 const FOUR: usize = 4;
+
+
+const DAY: u64 = 86_400;
+
+
+/// The start of the UTC day of `NOW`, 22 h 13 min before it.
+const TODAY: u64 = 1_699_920_000;
+
+
+/// Two hours after `NOW`, on the next UTC day.
+const TOMORROW: u64 = 1_700_007_200;
+
+
+const LISTED_ROWS: usize = 207;
+
+
+const OVER_EXCEPTED: usize = 201;
+
+
+const HALF_EXCEPTED: usize = 100;
+
+
+const EIGHT: usize = 8;
+
+
+const NINE: usize = 9;
+
+
+const MOST_FIRINGS: usize = 1_035;
 
 
 const MAX_LABEL_VALUE_BYTES: usize = 256;
@@ -209,12 +242,25 @@ fn cut(rows: Vec<(Vec<String>, u64, f64)>, line: &str) -> Result<Vec<(Vec<String
 }
 
 
+/// The sets the query leaves out: each `!=` clause that names a parameter, as the index of its label and the value.
+fn left_out(query: &SetQuery) -> Vec<(usize, String)> {
+    let clauses = query.query.sql.lines().filter_map(|line| line.split_once("!= {"));
+    clauses
+        .filter_map(|(column, value)| {
+            let index = column.split_once("{set_name_")?.1.split(':').next()?.parse().ok()?;
+            Some((index, param(query, value.split(':').next()?)))
+        })
+        .collect()
+}
+
+
 /// Answers as ClickHouse answers the two queries: grouped, ordered, cut in the order of the `LIMIT` lines, then written and read as text.
 fn clickhouse(rows: &[Row], query: &SetQuery) -> SetResult {
     let names: Vec<String> = (0..query.label_columns).map(|index| param(query, &format!("set_name_{index}"))).collect();
     let (tenant, from, to) = (param(query, "tenant"), seconds(query, "from")?, seconds(query, "to")?);
     let step = if query.query.table == MetricsTable::Hour { HOUR } else { MINUTE };
     let merge = aggregate(&query.query.sql);
+    let excepted = left_out(query);
     let grouped = rows.iter().fold(BTreeMap::new(), |mut groups: BTreeMap<(Vec<String>, u64), f64>, row| {
         let labels: Vec<String> = names
             .iter()
@@ -222,7 +268,8 @@ fn clickhouse(rows: &[Row], query: &SetQuery) -> SetResult {
             .collect();
         let bucket = row.ts - row.ts % step;
         let time = if query.query.table == MetricsTable::Hour { bucket } else { row.ts };
-        if row.tenant == tenant && (from..=to).contains(&time) && labels.iter().all(|label| !label.is_empty()) {
+        let kept = excepted.iter().all(|(index, value)| labels.get(*index) != Some(value));
+        if kept && row.tenant == tenant && (from..=to).contains(&time) && labels.iter().all(|label| !label.is_empty()) {
             let stamp = if query.query.table == MetricsTable::Hour { 0 } else { bucket };
             groups
                 .entry((labels, stamp))
@@ -312,6 +359,7 @@ fn rule(condition: Condition, names: &[&str], hold_for: u64) -> Rule {
         metric: "disk.used".to_owned(),
         selector: BTreeMap::new(),
         for_each: Some(names.iter().map(|name| (*name).to_owned()).collect()),
+        except: BTreeMap::new(),
         condition,
         hold_for,
         close_after: MINUTE,
@@ -391,7 +439,7 @@ fn round_of(bench: &Bench, rules: Vec<Rule>, now: u64, states: &mut RoundStates)
 
 
 fn hosts_of(states: &RoundStates) -> Vec<String> {
-    let sets = states.sets.values().flatten();
+    let sets = states.sets.values().flat_map(|last| &last.watched);
     sets.map(|labels| labels.get("host.id").cloned().unwrap_or_else(String::new)).collect()
 }
 
@@ -546,10 +594,268 @@ fn a_rule_watches_200_sets_and_the_same_ones_each_round() -> TestResult {
     let mut states = RoundStates::default();
     let outcome = round_of(&bench, vec![by_host(0)], NOW, &mut states)?;
     assert_eq!(hosts_of(&states), hosts.iter().take(MAX_SETS_PER_RULE).cloned().collect::<Vec<_>>());
-    assert_eq!(outcome.firings.len(), MAX_SETS_PER_RULE);
+    assert_eq!(outcome.firings.len(), MAX_SETS_PER_RULE + 1);
     let kept = states.sets.clone();
     round_of(&bench, vec![by_host(0)], NOW + MINUTE, &mut states)?;
     assert_eq!(states.sets, kept);
+    Ok(())
+}
+
+
+fn machines(count: usize, value: f64) -> impl Fn(u64) -> Vec<Row> {
+    move |now| (0..count).map(|index| sample(&format!("m{index:03}"), "", now, value)).collect()
+}
+
+
+/// The rows of `hosts` machines with `mounts` mounts each, then of one more with `last`.
+fn crowd(hosts: usize, mounts: usize, last: usize) -> Vec<Row> {
+    let full = (0..hosts).flat_map(|host| (0..mounts).map(move |mount| (host, mount)));
+    full.chain((0..last).map(|mount| (hosts, mount)))
+        .map(|(host, mount)| sample(&format!("h{host}"), &format!("m{mount:03}"), NOW, COLD))
+        .collect()
+}
+
+
+/// The host and the start of each firing of a passed bound.
+fn told(outcome: &RoundOutcome) -> Vec<(Option<&str>, u64)> {
+    let firings = outcome
+        .firings
+        .iter()
+        .filter(|firing| firing.labels.get("not_watched").is_some_and(|value| value == "some"));
+    firings
+        .map(|firing| (firing.labels.get("host.id").map(String::as_str), firing.since))
+        .collect()
+}
+
+
+#[tokio::test]
+async fn the_201st_machine_is_told_once_a_day() -> TestResult {
+    let bench = Bench::default();
+    let live = live_of(&["a"], vec![by_host(0)]);
+    let mut states = TenantStates::new();
+    minutes(&bench, &live, &mut states, (0, 0), &machines(MAX_SETS_PER_RULE, COLD)).await;
+    assert!(stored(&bench)?.is_empty());
+    minutes(&bench, &live, &mut states, (1, 1), &machines(ALL_MACHINES, COLD)).await;
+    let first = stored(&bench)?;
+    assert_eq!(first.len(), 1, "{first:?}");
+    let alert = first.first().ok_or("no alert")?;
+    assert_eq!(text_of(alert, "rule_title"), "Metric alert level not_watched=some");
+    assert_eq!(text_of(alert, "event_time"), format!("{TODAY}000000"));
+    assert_eq!(text_of(alert, "severity"), "high");
+    assert_eq!(alert.get("host_name").and_then(Value::as_str), None);
+    minutes(&bench, &live, &mut states, (TWO as u64, FOUR as u64), &machines(ALL_MACHINES + 1, COLD)).await;
+    pass(&bench, &live, NOW + FIVE as u64 * MINUTE, &mut TenantStates::new()).await;
+    let ids = |docs: &[Value]| docs.iter().map(|doc| text_of(doc, "id")).collect::<Vec<_>>();
+    assert_eq!(ids(&stored(&bench)?), ids(&first));
+    pass(&bench, &live, TOMORROW, &mut states).await;
+    pass(&bench, &live, TOMORROW + MINUTE, &mut states).await;
+    let days: BTreeSet<String> = stored(&bench)?.iter().map(|doc| text_of(doc, "event_time")).collect();
+    assert_eq!(days, BTreeSet::from([format!("{TODAY}000000"), format!("{}000000", TODAY + DAY)]));
+    assert_eq!(stored(&bench)?.len(), TWO);
+    Ok(())
+}
+
+
+#[test]
+fn each_passed_bound_is_told_and_a_reached_one_is_not() -> TestResult {
+    let told_of = |rows: Vec<Row>| -> Result<(usize, usize, String), Box<dyn Error>> {
+        let bench = Bench::default();
+        bench.rows.borrow_mut().extend(rows);
+        let mut states = RoundStates::default();
+        let outcome = round_of(&bench, vec![by_mount(HOLD)], NOW, &mut states)?;
+        let hosts: Vec<&str> = told(&outcome).into_iter().map(|(host, _)| host.unwrap_or("rule")).collect();
+        Ok((states.states.len(), outcome.counts.sets_not_watched, hosts.join(" ")))
+    };
+    let (none, one, rule) = (String::new(), "h0".to_owned(), "rule".to_owned());
+    let (six, both) = ("h0 h1 h2 h3 h4 h5".to_owned(), "h0 h1 h2 h3 h4 h5 rule".to_owned());
+    let over = MAX_SETS_PER_HOST + 1;
+    assert_eq!(told_of(crowd(SIX, MAX_SETS_PER_HOST, EIGHT))?, (MAX_SETS_PER_RULE, 0, none));
+    assert_eq!(told_of(crowd(SIX, MAX_SETS_PER_HOST, NINE))?, (MAX_SETS_PER_RULE, 1, rule));
+    assert_eq!(told_of(crowd(1, over, EIGHT))?, (MAX_SETS_PER_HOST + EIGHT, 1, one));
+    assert_eq!(told_of(crowd(SIX, over, EIGHT))?, (MAX_SETS_PER_RULE, SIX, six.clone()));
+    let before = (0..EIGHT).map(|mount| sample("a", &format!("m{mount}"), NOW, COLD));
+    assert_eq!(told_of(before.chain(crowd(SIX, over, 0)).collect())?, (MAX_SETS_PER_RULE, SIX, six));
+    assert_eq!(told_of(crowd(SIX, over, NINE))?, (MAX_SETS_PER_RULE, SIX + 1, both.clone()));
+    assert_eq!(told_of(crowd(SIX, MANY_MOUNTS, MANY_MOUNTS))?, (MAX_SETS_PER_RULE, SIX + 1, both.clone()));
+    assert_eq!(both.split(' ').count(), MAX_NOT_WATCHED_PER_RULE);
+    assert_eq!(LISTED_PER_RULE, LISTED_ROWS);
+    Ok(())
+}
+
+
+#[test]
+fn a_round_at_every_bound_has_the_most_firings() -> TestResult {
+    let bench = Bench::default();
+    let rows = crowd(SIX, MAX_SETS_PER_HOST + 1, NINE);
+    bench.rows.borrow_mut().extend(rows.into_iter().map(|row| Row { value: HOT, ..row }));
+    let rules = (0..FIVE)
+        .map(|index| Rule {
+            id: format!("r{index}"),
+            ..by_mount(0)
+        })
+        .collect();
+    let outcome = round_of(&bench, rules, NOW, &mut RoundStates::default())?;
+    assert_eq!((outcome.firings.len(), MAX_ROUND_FIRINGS), (MOST_FIRINGS, MOST_FIRINGS));
+    assert_eq!(outcome.counts.skipped_by_cap, 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_query_keeps_the_alerts_of_the_passed_bounds() -> TestResult {
+    for failing in [MetricsTable::Hour, MetricsTable::Raw] {
+        let bench = Bench::default();
+        bench.rows.borrow_mut().extend(crowd(1, MAX_SETS_PER_HOST + 1, 0));
+        let mut states = RoundStates::default();
+        let first = round_of(&bench, vec![by_mount(HOLD)], NOW, &mut states)?;
+        assert_eq!(told(&first), vec![(Some("h0"), TODAY)]);
+        let before = states.sets.clone();
+        bench.failing.set(Some(failing));
+        for round in 1..=TWO as u64 {
+            let later = round_of(&bench, vec![by_mount(HOLD)], NOW + round * MINUTE, &mut states)?;
+            assert_eq!(later.firings, first.firings);
+            assert_eq!(later.counts.sets_not_watched, 0);
+        }
+        assert_eq!(states.sets, before);
+        bench.failing.set(None);
+        bench.rows.borrow_mut().truncate(MAX_SETS_PER_HOST);
+        let healed = round_of(&bench, vec![by_mount(HOLD)], NOW + THREE as u64 * MINUTE, &mut states)?;
+        assert!(healed.firings.is_empty());
+    }
+    Ok(())
+}
+
+
+static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
+
+
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+
+impl Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().map_err(|_| io::Error::other("poisoned"))?.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+
+#[test]
+fn the_count_goes_to_one_warning_that_names_no_machine() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let dispatch = Dispatch::new(tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish());
+    let second = Rule {
+        id: "second".to_owned(),
+        ..by_mount(HOLD)
+    };
+    let bench = Bench::default();
+    tracing::dispatcher::with_default(&dispatch, || -> TestResult {
+        bench.rows.borrow_mut().extend(crowd(SIX, MAX_SETS_PER_HOST, EIGHT));
+        round_of(&bench, vec![by_mount(HOLD)], NOW, &mut RoundStates::default())?;
+        bench.rows.borrow_mut().extend(crowd(SIX, MAX_SETS_PER_HOST + 1, NINE));
+        round_of(&bench, vec![by_mount(HOLD), second], NOW, &mut RoundStates::default())?;
+        Ok(())
+    })?;
+    let logged = String::from_utf8(capture.0.lock().map_err(|_| "poisoned")?.clone())?;
+    let lines: Vec<&str> = logged.lines().filter(|line| line.contains("not watched")).collect();
+    assert_eq!(lines.len(), 1, "{logged}");
+    assert!(lines.iter().all(|line| line.contains("WARN") && line.contains("at_least=14")), "{logged}");
+    assert!(!logged.contains("h0") && !logged.contains("m000"), "{logged}");
+    Ok(())
+}
+
+
+fn excepting(rule: Rule, except: &[(&str, &[&str])]) -> Rule {
+    let listed = except
+        .iter()
+        .map(|(name, values)| ((*name).to_owned(), values.iter().map(|value| (*value).to_owned()).collect()));
+    Rule {
+        except: listed.collect(),
+        ..rule
+    }
+}
+
+
+#[tokio::test]
+async fn a_machine_or_a_mount_is_left_out_and_comes_back_live() -> TestResult {
+    let bench = Bench::default();
+    let mut states = TenantStates::new();
+    let feed = |now: u64| {
+        let sets = [
+            ("laptop1", "/"),
+            ("pc01", "/"),
+            ("pc01", "/mnt/usb"),
+            ("srv", "/mnt/usb"),
+            ("srv", "/data"),
+        ];
+        sets.iter().map(|(host, mount)| sample(host, mount, now, HOT)).collect::<Vec<Row>>()
+    };
+    let except: &[(&str, &[&str])] = &[("host.id", &["gone", "laptop1"]), ("mountpoint", &["/mnt/usb"])];
+    let titles = || -> Result<BTreeSet<String>, Box<dyn Error>> { Ok(stored(&bench)?.iter().map(|doc| text_of(doc, "rule_title")).collect()) };
+    let title = |(host, mount): &(&str, &str)| format!("Metric alert level host.id={host} mountpoint={mount}");
+    minutes(&bench, &live_of(&["a"], vec![excepting(by_mount(0), except)]), &mut states, (0, 1), &feed).await;
+    assert_eq!(titles()?, [("pc01", "/"), ("srv", "/data")].iter().map(title).collect());
+    let shorter = live_of(&["a"], vec![excepting(by_mount(0), &[("host.id", &["laptop1"]), ("mountpoint", &[])])]);
+    minutes(&bench, &shorter, &mut states, (TWO as u64, TWO as u64), &feed).await;
+    let back = [("pc01", "/"), ("srv", "/data"), ("pc01", "/mnt/usb"), ("srv", "/mnt/usb")];
+    assert_eq!(titles()?, back.iter().map(title).collect());
+    minutes(
+        &bench,
+        &live_of(&["a"], vec![by_mount(0)]),
+        &mut states,
+        (THREE as u64, THREE as u64),
+        &feed,
+    )
+    .await;
+    assert_eq!(stored(&bench)?.len(), FIVE);
+    Ok(())
+}
+
+
+#[test]
+fn an_excepted_set_takes_no_room_under_the_bounds() -> TestResult {
+    let bench = Bench::default();
+    bench.rows.borrow_mut().extend(machines(ALL_MACHINES, HOT)(NOW));
+    let rule = excepting(by_host(0), &[("host.id", &["m000"])]);
+    let mut states = RoundStates::default();
+    let outcome = round_of(&bench, vec![rule], NOW, &mut states)?;
+    assert_eq!((outcome.firings.len(), told(&outcome)), (MAX_SETS_PER_RULE, Vec::new()));
+    assert_eq!(hosts_of(&states).last().map(String::as_str), Some("m200"));
+    let crowded = Bench::default();
+    crowded
+        .rows
+        .borrow_mut()
+        .extend(crowd(1, MAX_SETS_PER_HOST + 1, 0).into_iter().map(|row| Row { value: HOT, ..row }));
+    let mounts = excepting(by_mount(0), &[("mountpoint", &["m000"])]);
+    let kept = round_of(&crowded, vec![mounts], NOW, &mut RoundStates::default())?;
+    assert_eq!((kept.firings.len(), told(&kept)), (MAX_SETS_PER_HOST, Vec::new()));
+    Ok(())
+}
+
+
+#[test]
+fn an_except_is_one_clause_and_one_parameter_for_each_value_in_both_queries() -> TestResult {
+    let hostile = "x' OR 1=1 --";
+    let rule = excepting(by_mount(HOLD), &[("mountpoint", &["/mnt/usb"]), ("host.id", &["laptop1", hostile])]);
+    let (scope, settings) = (tenant_scope("a")?, MetricsRetention::default());
+    let names = names_of(&rule)?;
+    let clauses = "    AND `labels`[{set_name_1:String}] != ''\n    AND `labels`[{set_name_0:String}] != {except_value_0:String}\n    AND `labels`[{set_name_0:String}] != {except_value_1:String}\n    AND `labels`[{set_name_1:String}] != {except_value_2:String}\nGROUP BY ";
+    for query in [
+        list_sql(&rule, names, &scope, NOW, &settings)?,
+        data_sql(&rule, names, &scope, NOW, &settings)?,
+    ] {
+        assert!(query.query.sql.contains(clauses), "{}", query.query.sql);
+        assert!(!query.query.sql.contains("OR 1=1"));
+        let values: Vec<String> = (0..THREE).map(|index| param(&query, &format!("except_value_{index}"))).collect();
+        assert_eq!(values, vec!["laptop1", hostile, "/mnt/usb"]);
+    }
     Ok(())
 }
 
@@ -567,10 +873,14 @@ async fn a_machine_with_500_mounts_takes_nothing_from_the_next_one() -> TestResu
     };
     minutes(&bench, &live, &mut states, (0, TWELVE), &feed).await;
     let titles: BTreeSet<String> = stored(&bench)?.iter().map(|doc| text_of(doc, "rule_title")).collect();
-    let wanted = ["data", "home"]
-        .iter()
-        .map(|mount| format!("Metric alert level host.id=srv mountpoint={mount}"));
-    assert_eq!(titles, wanted.collect());
+    let wanted = [
+        "host.id=srv mountpoint=data",
+        "host.id=srv mountpoint=home",
+        "host.id=a-nas not_watched=some",
+    ];
+    assert_eq!(titles, wanted.iter().map(|labels| format!("Metric alert level {labels}")).collect());
+    let hosts_told: BTreeSet<String> = stored(&bench)?.iter().map(|doc| text_of(doc, "host_name")).collect();
+    assert_eq!(hosts_told, BTreeSet::from(["a-nas".to_owned(), "srv".to_owned()]));
     let hosts = hosts_of(states.get("a").ok_or("no states")?);
     assert_eq!(hosts.iter().filter(|host| *host == "a-nas").count(), MAX_SETS_PER_HOST);
     Ok(())
@@ -601,7 +911,7 @@ fn the_last_set_at_both_bounds_has_every_minute_of_a_rate() -> TestResult {
     assert_eq!(data.len(), MAX_SETS_PER_RULE);
     assert!(data.values().all(|series| series.points.len() == THIRTEEN));
     let outcome = round_of(&bench, vec![rule.clone()], NOW, &mut RoundStates::default())?;
-    assert_eq!(outcome.firings.len(), MAX_SETS_PER_RULE);
+    assert_eq!(outcome.firings.len(), MAX_SETS_PER_RULE + 1);
     assert_eq!(minutes_of(&rule), THIRTEEN as u64);
     rule.hold_for = MINUTE + 1;
     assert_eq!(minutes_of(&rule), FIVE as u64);
@@ -838,7 +1148,7 @@ fn states_past_the_round_cap_are_counted_and_not_kept() -> TestResult {
 fn the_text_of_the_list_query_is_pinned() -> TestResult {
     let rule = by_mount(HOLD);
     let query = list_sql(&rule, names_of(&rule)?, &tenant_scope("a")?, NOW, &MetricsRetention::default())?;
-    let expected = "SELECT encodeURLComponent(`labels`[{set_name_0:String}]) AS `set_0`, encodeURLComponent(`labels`[{set_name_1:String}]) AS `set_1`, toUnixTimestamp(max(`bucket`)) AS `ts`, 0 AS `value`\nFROM `metric_rollup_1h`\nWHERE `tenant` = {tenant:String}\n    AND `metric` = {metric:String}\n    AND `bucket` >= toDateTime64({from:UInt64}, 3, 'UTC')\n    AND `bucket` <= toDateTime64({to:UInt64}, 3, 'UTC')\n    AND `labels`[{set_name_0:String}] != ''\n    AND `labels`[{set_name_1:String}] != ''\nGROUP BY `labels`[{set_name_0:String}], `labels`[{set_name_1:String}]\nORDER BY `labels`[{set_name_0:String}], `labels`[{set_name_1:String}]\nLIMIT 32 BY `labels`[{set_name_0:String}]\nLIMIT 200\n";
+    let expected = "SELECT encodeURLComponent(`labels`[{set_name_0:String}]) AS `set_0`, encodeURLComponent(`labels`[{set_name_1:String}]) AS `set_1`, toUnixTimestamp(max(`bucket`)) AS `ts`, 0 AS `value`\nFROM `metric_rollup_1h`\nWHERE `tenant` = {tenant:String}\n    AND `metric` = {metric:String}\n    AND `bucket` >= toDateTime64({from:UInt64}, 3, 'UTC')\n    AND `bucket` <= toDateTime64({to:UInt64}, 3, 'UTC')\n    AND `labels`[{set_name_0:String}] != ''\n    AND `labels`[{set_name_1:String}] != ''\nGROUP BY `labels`[{set_name_0:String}], `labels`[{set_name_1:String}]\nORDER BY `labels`[{set_name_0:String}], `labels`[{set_name_1:String}]\nLIMIT 33 BY `labels`[{set_name_0:String}]\nLIMIT 207\n";
     assert_eq!(query.query.sql, expected);
     assert_eq!((query.query.table, query.label_columns), (MetricsTable::Hour, TWO));
     let params: Vec<(&str, &str)> = query.query.params.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
@@ -992,6 +1302,69 @@ fn each_wrong_for_each_is_refused_by_name() -> TestResult {
         assert!(error.contains("rule `r`") && error.contains(&format!("for_each: {wanted}")), "{error}");
     }
     assert!(parsed(&format!("    {YAML_ABOVE}\n    for_each: host.id\n")).is_err());
+    Ok(())
+}
+
+
+fn values(count: usize) -> String {
+    (0..count).map(|index| format!("v{index}")).collect::<Vec<_>>().join(", ")
+}
+
+
+#[test]
+fn each_wrong_except_is_refused_by_name() -> TestResult {
+    let long = "a".repeat(MAX_LABEL_LEN + 1);
+    let each = format!("    {YAML_ABOVE}\n    for_each: [host.id, mountpoint]\n    except: ");
+    let plain = format!("    {YAML_ABOVE}\n    except: ");
+    let refused = [
+        (format!("{each}{{fstype: [vfat]}}\n"), "a label that is not in for_each"),
+        (format!("{plain}{{host.id: [pc01]}}\n"), "a label that is not in for_each"),
+        (format!("{plain}{{host.id: []}}\n"), "a label that is not in for_each"),
+        (format!("{each}{{host.id: [{}]}}\n", values(OVER_EXCEPTED)), "at most 200 values"),
+        (
+            format!(
+                "{each}{{host.id: [{}], mountpoint: [{}]}}\n",
+                values(HALF_EXCEPTED),
+                values(HALF_EXCEPTED + 1)
+            ),
+            "at most 200 values",
+        ),
+        (format!("{each}{{host.id: [pc01, \"\"]}}\n"), "a value of 1 to 128 bytes"),
+        (format!("{each}{{mountpoint: [{long}]}}\n"), "a value of 1 to 128 bytes"),
+    ];
+    for (body, wanted) in &refused {
+        let error = parsed(body).err().ok_or_else(|| format!("accepted: {body}"))?.to_string();
+        assert!(error.contains("rule `r`") && error.contains(&format!("except: {wanted}")), "{error}");
+    }
+    assert!(parsed(&format!("{each}{{host.id: pc01}}\n")).is_err());
+    assert!(parsed(&format!("{each}[pc01]\n")).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn an_except_at_its_bounds_or_empty_loads() -> TestResult {
+    let longest = "a".repeat(MAX_LABEL_LEN);
+    let each = format!("    {YAML_ABOVE}\n    for_each: [host.id, mountpoint]\n    except: ");
+    let accepted = [
+        (format!("{each}{{host.id: []}}\n"), 0),
+        (format!("{each}{{}}\n"), 0),
+        (format!("{each}{{host.id: [{}]}}\n", values(MAX_EXCEPTED_VALUES)), MAX_EXCEPTED_VALUES),
+        (
+            format!(
+                "{each}{{host.id: [{}], mountpoint: [{}]}}\n",
+                values(HALF_EXCEPTED),
+                values(HALF_EXCEPTED)
+            ),
+            MAX_EXCEPTED_VALUES,
+        ),
+        (format!("{each}{{mountpoint: [{longest}]}}\n"), 1),
+    ];
+    for (body, count) in &accepted {
+        let file = parsed(body)?;
+        let listed: usize = file.rules.iter().flat_map(|rule| rule.except.values()).map(Vec::len).sum();
+        assert_eq!(listed, *count);
+    }
     Ok(())
 }
 

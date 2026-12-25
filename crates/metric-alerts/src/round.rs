@@ -9,7 +9,7 @@ use crate::fingerprint::fingerprint;
 use crate::model::{Condition, Rule, RuleFile};
 use crate::query::{baseline_sql, capacity_sql, rule_sql};
 use crate::recover::{held_since, needs_recovery};
-use crate::sets::{read_sets, set_state};
+use crate::sets::{read_sets, set_state, LastSets, MAX_NOT_WATCHED_PER_RULE, MAX_SETS_PER_RULE};
 use crate::state::AlertState;
 use crate::types::{FetchFn, Labels, Point, SetFetchFn, Timestamp};
 use alerts::error::StoreError;
@@ -17,13 +17,17 @@ use alerts::types::Executor;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
 use siem_ingest::error::InsertClass;
-use siem_schema::metrics::MetricsRetention;
+use siem_schema::metrics::{MetricsRetention, SECONDS_PER_DAY};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 use tracing::warn;
 
 
 pub const MAX_ROUND_STATES: usize = 1000;
+
+
+/// The most firings a round of a loaded file stores: one per state, and the alerts of the passed bounds of its rules with `for_each`.
+pub const MAX_ROUND_FIRINGS: usize = MAX_ROUND_STATES + MAX_ROUND_STATES / MAX_SETS_PER_RULE * MAX_NOT_WATCHED_PER_RULE;
 
 
 /// The value a non-finite row carries in an absence series, where only the timestamp is read.
@@ -39,7 +43,7 @@ pub struct RoundStates {
     pub recovery_attempts: BTreeMap<String, u32>,
     pub candidates: BTreeMap<String, Timestamp>,
     pub states: BTreeMap<String, AlertState>,
-    pub sets: BTreeMap<String, Vec<Labels>>,
+    pub sets: BTreeMap<String, LastSets>,
 }
 
 
@@ -74,6 +78,7 @@ pub struct RoundCounts {
     pub baseline_dropped: usize,
     pub non_finite_buckets: usize,
     pub non_finite_rules: usize,
+    pub sets_not_watched: usize,
 }
 
 
@@ -128,7 +133,7 @@ pub struct Accumulator {
     pub firings: Vec<Firing>,
     pub counts: RoundCounts,
     pub evaluated_keys: BTreeSet<String>,
-    pub sets: BTreeMap<String, Vec<Labels>>,
+    pub sets: BTreeMap<String, LastSets>,
 }
 
 
@@ -156,6 +161,7 @@ pub fn class_of(fault: &RoundFault) -> &'static str {
         RoundFault::Fetch(FetchError::Body(_)) => "body",
         RoundFault::Fetch(FetchError::TooLarge | FetchError::TooManyPoints) => "too_large",
         RoundFault::Fetch(FetchError::Malformed(_)) => "malformed",
+        RoundFault::Fetch(FetchError::UrlTooLong(_)) => "url_too_long",
         RoundFault::Fetch(FetchError::Stopped) => "stopped",
         RoundFault::Fetch(_) => "settings",
     }
@@ -310,23 +316,37 @@ pub fn step_rule(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>) 
 }
 
 
-/// One rule over each of its sets; a failed list or data query is one failure and leaves the last sets of the rule, their states and their firings as they were.
+/// One rule over each of its sets, and one firing for each bound they pass; a failed list or data query is one failure and leaves the last sets of the rule, their states and their firings as they were.
 pub fn step_sets(mut acc: Accumulator, rule: &Rule, names: &[String], context: &RoundContext<'_>) -> Accumulator {
-    let sets: Vec<(Labels, Option<SeriesData>)> = match read_sets(rule, names, context) {
+    let (sets, not_watched): (Vec<(Labels, Option<SeriesData>)>, Vec<Labels>) = match read_sets(rule, names, context) {
         Ok(found) => {
-            let buckets: usize = found.iter().map(|(_, data)| data.non_finite.len()).sum();
+            let buckets: usize = found.series.iter().map(|(_, data)| data.non_finite.len()).sum();
             acc.counts.evaluated += 1;
             acc.counts.non_finite_buckets += buckets;
             acc.counts.non_finite_rules += usize::from(buckets > 0);
-            found.into_iter().map(|(labels, data)| (labels, Some(data))).collect()
+            acc.counts.sets_not_watched += found.more;
+            let series = found.series.into_iter().map(|(labels, data)| (labels, Some(data)));
+            (series.collect(), found.not_watched)
         }
         Err(fault) => {
             count_fault(&mut acc, &fault);
-            let last = context.states.sets.get(&rule.id);
-            last.into_iter().flatten().map(|labels| (labels.clone(), None)).collect()
+            let last = context.states.sets.get(&rule.id).cloned().unwrap_or_else(LastSets::default);
+            (last.watched.into_iter().map(|labels| (labels, None)).collect(), last.not_watched)
         }
     };
-    acc.sets.insert(rule.id.clone(), sets.iter().map(|(labels, _)| labels.clone()).collect());
+    let today = AlertState::Firing {
+        since: context.now - context.now % SECONDS_PER_DAY,
+    };
+    acc.firings
+        .extend(not_watched.iter().filter_map(|labels| firing_of(context, rule, labels, &today)));
+    let watched_now = sets.iter().map(|(labels, _)| labels.clone()).collect();
+    acc.sets.insert(
+        rule.id.clone(),
+        LastSets {
+            watched: watched_now,
+            not_watched,
+        },
+    );
     sets.into_iter().fold(acc, |done, (labels, data)| {
         let series = watched(&done, rule, labels, context);
         let state = data.map_or(series.previous, |found| set_state(rule, &found.points, &series.previous, context.now));
@@ -373,6 +393,10 @@ pub fn evaluate_round(
     let baseline_dropped = done.counts.baseline_dropped;
     if baseline_learning > 0 || baseline_dropped > 0 {
         warn!(baseline_learning, baseline_dropped, "baseline samples unscored or refused");
+    }
+    let at_least = done.counts.sets_not_watched;
+    if at_least > 0 {
+        warn!(at_least, "label sets past the bounds are not watched");
     }
     states.candidates.retain(|key, _| !done.evaluated_keys.contains(key));
     states.states = done.next;
