@@ -66,7 +66,8 @@ main{padding:1rem}table{border-collapse:collapse;width:100%}th,td{border-bottom:
 .sev-low{color:#0a6}.sev-medium{color:#b80}.sev-high{color:#c30}.sev-critical{color:#c00;font-weight:bold}\
 form.go{display:inline;margin:0}td button,main>form.go button{color:#06c}label{display:block;margin:.5rem 0}.notice{color:#c00}\
 .absent{color:#666;font-style:italic}dt{font-weight:bold}\
-main>form{margin:.5rem 0}textarea{display:block;width:100%;min-height:6rem}.comment{white-space:pre-wrap;border:1px solid #ccc;padding:.5rem}";
+main>form{margin:.5rem 0}textarea{display:block;width:100%;min-height:6rem}.comment{white-space:pre-wrap;border:1px solid #ccc;padding:.5rem}\
+.log,.log>div{overflow-wrap:anywhere;white-space:pre-wrap;overflow:hidden}";
 
 
 /// Text from the API or any peer: control and bidirectional-override characters replaced by U+FFFD, long values cut with a visible count.
@@ -2103,6 +2104,10 @@ pub const EVENT_CUT_IP: usize = 64;
 pub const EVENT_CUT_PROCESS: usize = 128;
 
 
+/// The events API's `MESSAGE_CUT`.
+pub const EVENT_CUT_MESSAGE: usize = 512;
+
+
 pub const EVENT_COLUMNS: [&str; 12] = [
     "events_col_time",
     "events_col_host",
@@ -2199,6 +2204,23 @@ pub fn event_row(language: Language, event: &EventRowView) -> Markup {
             td { (event_text(language, &event.destination_ip, event.destination_ip_omitted, EVENT_CUT_IP)) }
             td { (port) }
             td { (event_text(language, &event.process, event.process_omitted, EVENT_CUT_PROCESS)) }
+        }
+        @if !event.message.is_empty() { (event_message_row(language, event)) }
+    }
+}
+
+
+/// The text of the log line over the full width: our label, the text alone in its own element, then the bytes the API left out.
+pub fn event_message_row(language: Language, event: &EventRowView) -> Markup {
+    html! {
+        tr {
+            td class="log" colspan=(EVENT_COLUMNS.len()) {
+                strong { (text(language, "events_message")) }
+                div class="comment" { (clip(language, &event.message, EVENT_CUT_MESSAGE)) }
+                @if event.message_omitted > 0 {
+                    span class="notice" { (counted_notice(language, "events_omitted_one", "events_omitted", event.message_omitted)) }
+                }
+            }
         }
     }
 }

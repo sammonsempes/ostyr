@@ -92,6 +92,7 @@ pub struct StubState {
     pub cert_paths: Mutex<Vec<String>>,
     pub hunt_paths: Mutex<Vec<String>>,
     pub events_paths: Mutex<Vec<String>>,
+    pub events_items: Mutex<Option<Vec<Value>>>,
     pub state_paths: Mutex<Vec<String>>,
     pub vuln_paths: Mutex<Vec<String>>,
     pub dhcp_paths: Mutex<Vec<String>>,
@@ -1300,7 +1301,10 @@ pub fn events_hostile_items() -> Vec<Value> {
 pub async fn events_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
     note_forwarded(&state, &headers);
     state.events_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
-    if authorised(&headers) {
+    let items = state.events_items.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let (true, Some(rows)) = (authorised(&headers), items) {
+        Json(events_reply(rows, None, false)).into_response()
+    } else if authorised(&headers) {
         match mode_of(&state) {
             Mode::Status(status) => error_reply(status),
             Mode::UnreadableAlert => (
@@ -2316,6 +2320,7 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         cert_paths: Mutex::new(Vec::new()),
         hunt_paths: Mutex::new(Vec::new()),
         events_paths: Mutex::new(Vec::new()),
+        events_items: Mutex::new(None),
         state_paths: Mutex::new(Vec::new()),
         vuln_paths: Mutex::new(Vec::new()),
         dhcp_paths: Mutex::new(Vec::new()),

@@ -3,7 +3,7 @@ use crate::types::TextTable;
 use patch_rollout::deploy::{INTERRUPTED, PROTECTED_PACKAGE_LOST, ROLLBACK_FAILED, TOO_MANY_FAILURES};
 
 
-pub const TEXT_COUNT: usize = 650;
+pub const TEXT_COUNT: usize = 651;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -672,6 +672,7 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("events_col_destination", "Destination IP"),
     ("events_col_port", "Port"),
     ("events_col_process", "Process"),
+    ("events_message", "Log text"),
     ("error_read_limit", "The read passed its limit: narrow the window or the host."),
     ("nav_deployments", "Deployments"),
     ("title_deployments", "Software deployments"),
@@ -1389,6 +1390,7 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("events_col_destination", "IP destination"),
     ("events_col_port", "Port"),
     ("events_col_process", "Processus"),
+    ("events_message", "Texte du journal"),
     ("error_read_limit", "La lecture a dépassé sa limite : réduisez la fenêtre ou l'hôte."),
     ("nav_deployments", "Déploiements"),
     ("title_deployments", "Déploiements de logiciels"),
