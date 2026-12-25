@@ -1,5 +1,6 @@
 use crate::baseline::season_seconds;
 use crate::error::RuleError;
+use crate::hourly::RULE_FAILING_ID;
 use crate::model::{Capacity, Condition, Direction, Rule, RuleFile};
 use crate::round::MAX_ROUND_STATES;
 use crate::sets::{except_bytes, except_fault, set_fault, MAX_EXCEPTED_URL_BYTES, MAX_SETS_PER_RULE};
@@ -115,7 +116,7 @@ pub fn states_of(rule_file: &RuleFile) -> usize {
 
 pub fn validate_rule(file: &str, rule: &Rule) -> Result<(), RuleError> {
     let checks = [
-        ("id", is_token(&rule.id)),
+        ("id", is_token(&rule.id) && rule.id != RULE_FAILING_ID),
         ("metric", bounded(&rule.metric, MAX_METRIC_LEN)),
         ("selector", labels_ok(&rule.selector)),
         ("labels", labels_ok(&rule.labels)),

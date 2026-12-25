@@ -85,6 +85,7 @@ const CODE_RULES: [(&str, &str); 29] = [
     ("intel-feeds", "intel.retro_match.ip"),
     ("intel-feeds", "intel.retro_match.truncated"),
     ("metric-alerts", "metric."),
+    ("metric-alerts", "metric-alerts.rule_failing"),
     ("passkey-enrol", "enrol.credential_drift"),
     ("passkey-enrol", "enrol.check_unavailable"),
     ("phishing-report", "phishing.reported"),

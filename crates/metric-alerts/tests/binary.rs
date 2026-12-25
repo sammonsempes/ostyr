@@ -530,3 +530,46 @@ async fn a_refused_reload_thread_stops_the_start_with_the_named_error() -> TestR
     assert!(!format!("{error:?} {shown}").contains("os error"));
     Ok(())
 }
+
+
+/// A hang guard, not a speed bound: the record of a reload is waited for one minute at most.
+const AUDIT_ATTEMPTS: u32 = 600;
+
+
+const AUDIT_PAUSE: Duration = Duration::from_millis(100);
+
+
+const FLEET_RULE: &str = "  - id: down\n    metric: m\n    for_each: [host.id]\n    condition: {kind: absence, interval: 60}\n    close_after: 60\n    severity: high\n    runbook: r\n";
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_running_service_refuses_a_rule_on_silent_machines_while_its_pause_is_61() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let (_closed, port) = closed_socket()?;
+    let site = write_site(dir.path(), fake.port, &ca_pem, port, "[a]")?;
+    let text = fs::read_to_string(&site.settings_file)?;
+    fs::write(&site.settings_file, text.replace("round_seconds: 30", "round_seconds: 61"))?;
+    let mut child = spawn_service(&site.settings_file)?;
+    let mut reader = BufReader::new(child.stderr.take().ok_or("no stderr")?);
+    tokio::task::block_in_place(|| wait_for_line(&mut reader, ROUND_DONE))?;
+    let file = site.dir.join("audit.log");
+    let before = fs::read_to_string(&file)?.lines().count();
+    fs::write(site.dir.join("rules.yaml"), format!("{RULES}{FLEET_RULE}"))?;
+    signal(&child, "-HUP")?;
+    let audited = tokio::task::block_in_place(|| {
+        (0..AUDIT_ATTEMPTS).find_map(|_| {
+            std::thread::sleep(AUDIT_PAUSE);
+            let read = fs::read_to_string(&file).unwrap_or_else(|error| error.to_string());
+            (read.lines().count() > before).then_some(read)
+        })
+    });
+    signal(&child, "-TERM")?;
+    tokio::task::block_in_place(|| finish(child, reader))?;
+    let audit = audited.ok_or("no audit record of the reload")?;
+    let refused = audit
+        .lines()
+        .any(|line| line.contains("denied") && line.contains("rules.yaml") && line.contains("round_seconds is 61, at most 60"));
+    assert!(refused, "{audit}");
+    Ok(())
+}

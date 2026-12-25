@@ -1,4 +1,6 @@
+use crate::alerting::Firing;
 use crate::fetch::{FetchError, SeriesData};
+use crate::hourly::{Failing, Told};
 use crate::query::{MetricQuery, SetQuery};
 use crate::round::RoundStates;
 use crate::service::{Live, PassReport};
@@ -24,6 +26,22 @@ pub type Labels = BTreeMap<String, String>;
 
 /// Values listed by label name, as `except` writes them.
 pub type LabelValues = BTreeMap<String, Vec<String>>;
+
+
+/// The last alert of each series, by the key of the series.
+pub type ToldSeries = BTreeMap<String, Told>;
+
+
+/// Alerts told in the last hour, by rule id and `host.id`.
+pub type HostCounts = BTreeMap<(String, String), usize>;
+
+
+/// Firings under the limits of the hour, each with the key of its series.
+pub type SeriesFirings = Vec<(String, Firing)>;
+
+
+/// The rules that fail at every round, by id.
+pub type Failures = BTreeMap<String, Failing>;
 
 
 pub type QueryParams = Vec<(String, String)>;
@@ -59,6 +77,10 @@ pub type PassFuture = Pin<Box<dyn Future<Output = PassReport>>>;
 
 /// Runs one pass over every tenant for a snapshot at a reading of the clock.
 pub type PassFn<'a> = dyn FnMut(Live, Timestamp) -> PassFuture + 'a;
+
+
+/// The `round_seconds` a reload of the rules is checked against.
+pub type PauseFn = dyn Fn() -> u64 + Send + Sync;
 
 
 /// The sleep between two rounds.

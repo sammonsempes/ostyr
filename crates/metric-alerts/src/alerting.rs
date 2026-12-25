@@ -1,6 +1,7 @@
 //! Firing metric rules as alerts of the alert store.
 
 use crate::fingerprint::fingerprint;
+use crate::hourly::RULE_FAILING_ID;
 use crate::model::Severity as RuleSeverity;
 use crate::token::{is_token, shown};
 use crate::types::{Labels, Timestamp};
@@ -76,6 +77,16 @@ pub fn severity_of(severity: RuleSeverity) -> Severity {
 }
 
 
+/// The rule id of the stored alert: `metric.` and the id of the rule, but the alert of a rule that cannot be judged has its own.
+pub fn stored_rule_id(rule_id: &str) -> String {
+    if rule_id == RULE_FAILING_ID {
+        rule_id.to_owned()
+    } else {
+        format!("{RULE_ID_PREFIX}{rule_id}")
+    }
+}
+
+
 /// The rule id is a token, `since` fits in alert microseconds and there are at most `MAX_FIRING_LABELS` labels; label texts never invalidate a firing.
 pub fn is_valid(firing: &Firing) -> bool {
     firing
@@ -112,7 +123,7 @@ pub fn title_of(rule_id: &str, labels: &Labels) -> String {
 /// One alert, or `None` when the firing is of another tenant or its rule id, `since` or label count is outside its bounds.
 pub fn alert_of(scope: &TenantScope, firing: &Firing, now: Timestamp) -> Option<Alert> {
     let tenant = tenant_of(scope).to_owned();
-    let rule_id = format!("{RULE_ID_PREFIX}{}", firing.rule_id);
+    let rule_id = stored_rule_id(&firing.rule_id);
     let pairs: Vec<(String, String)> = firing.labels.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
     let event_ids = vec![
         format!("rule:{}", firing.rule_id),

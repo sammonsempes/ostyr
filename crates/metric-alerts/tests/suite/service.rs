@@ -11,8 +11,8 @@ use metric_alerts::query::MetricQuery;
 use metric_alerts::round::RoundStates;
 use metric_alerts::serve::{boxed_reload_audit, exit_code, seconds_since_epoch, ServeError};
 use metric_alerts::service::{
-    load_settings, next_now, open_rules, open_service_settings_from, run_pass, serve, tenant_round, tenants_of, Heartbeat, Live, PassReport,
-    ServeEnd, ServiceSettings, MAX_TENANTS,
+    coming_pause, load_settings, next_now, open_rules, open_service_settings_from, run_pass, serve, tenant_round, tenants_of, Heartbeat, Live,
+    PassReport, ServeEnd, ServiceSettings, MAX_TENANTS, MIN_ROUND_SECONDS,
 };
 use metric_alerts::types::{FetchResult, InterruptWait, PassFuture, TenantStates, Timestamp};
 use serde_json::Value;
@@ -42,7 +42,7 @@ const QUIET: f64 = 10.0;
 const ROUND_SECONDS: u64 = 60;
 
 
-const OTHER_ROUND_SECONDS: u64 = 120;
+const OTHER_ROUND_SECONDS: u64 = 45;
 
 
 const TOO_SHORT: u64 = 29;
@@ -359,7 +359,7 @@ fn a_rules_edit_is_reloaded_and_audited_and_a_bad_edit_keeps_the_old_rules() -> 
     let audit_path = dir.path().join("audit.log");
     let log = Arc::new(open_file_log(&audit_path)?);
     let file = put(dir.path(), "rules.yaml", GOOD_RULES)?;
-    let engine = open_rules(&file, boxed_reload_audit(&log))?;
+    let engine = open_rules(&file, Box::new(|| MIN_ROUND_SECONDS), boxed_reload_audit(&log))?;
     fs::write(&file, MORE_RULES)?;
     let outcome = reload(&engine);
     assert!(
@@ -381,7 +381,7 @@ fn a_rules_edit_is_reloaded_and_audited_and_a_bad_edit_keeps_the_old_rules() -> 
 fn a_missing_rules_file_fails_the_open() -> TestResult {
     let dir = tempdir()?;
     let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
-    assert!(open_rules(&dir.path().join("absent.yaml"), boxed_reload_audit(&log)).is_err());
+    assert!(open_rules(&dir.path().join("absent.yaml"), Box::new(|| MIN_ROUND_SECONDS), boxed_reload_audit(&log)).is_err());
     Ok(())
 }
 
@@ -647,5 +647,120 @@ async fn a_stop_already_set_runs_no_tenant_and_sends_no_query() -> TestResult {
     assert_eq!(calls.get(), NO_CALLS);
     assert!(states.is_empty());
     assert!(stored_by(&store)?.is_empty());
+    Ok(())
+}
+
+
+/// A rule that watches for silent machines, and the two kinds next to it that take any pause.
+const FLEET_RULES: &str = "rules:\n  - id: down\n    metric: m\n    for_each: [host.id]\n    condition: {kind: absence, interval: 60}\n    close_after: 60\n    severity: high\n    runbook: r\n";
+
+
+const OTHER_RULES: &str = "rules:\n  - id: gone\n    metric: m\n    condition: {kind: absence, interval: 60}\n    close_after: 60\n    severity: high\n    runbook: r\n  - id: level\n    metric: m\n    for_each: [host.id]\n    condition: {kind: threshold, direction: above, threshold: 90}\n    close_after: 60\n    severity: high\n    runbook: r\n";
+
+
+const OVER_FLEET_PAUSE: u64 = 61;
+
+
+const FLEET_PAUSE: u64 = 60;
+
+
+/// The settings and the rules of one directory, written as a push of Git would.
+struct Pair {
+    dir: tempfile::TempDir,
+}
+
+
+fn write_settings(pair: &Pair, round_seconds: u64) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let rules = pair.dir.path().join("rules.yaml");
+    let text = settings_text(round_seconds, MAX_TENANTS, "[a]", "/a.log", "/p.yaml");
+    put(
+        pair.dir.path(),
+        "s.yaml",
+        &text.replace(&absolute("/r.yaml"), &rules.display().to_string()),
+    )
+}
+
+
+fn write_rules(pair: &Pair, text: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    put(pair.dir.path(), "rules.yaml", text)
+}
+
+
+fn sentence(round_seconds: u64) -> String {
+    format!("round_seconds is {round_seconds}, at most 60 with the rule `down` (absence with for_each): with a longer pause, a machine that sends every few minutes can hide a dead one")
+}
+
+
+#[test]
+fn a_pause_over_60_with_a_rule_on_silent_machines_is_refused_at_start_and_at_reload() -> TestResult {
+    let pair = Pair { dir: tempdir()? };
+    let log = Arc::new(open_file_log(&pair.dir.path().join("audit.log"))?);
+    write_rules(&pair, FLEET_RULES)?;
+    let file = write_settings(&pair, OVER_FLEET_PAUSE)?;
+    let error = open_service_settings_from(&file, load_settings(&file)?, boxed_reload_audit(&log))
+        .err()
+        .ok_or("expected a refusal")?;
+    assert!(error.to_string().contains(&sentence(OVER_FLEET_PAUSE)), "{error}");
+    write_settings(&pair, FLEET_PAUSE)?;
+    let engine = open_service_settings_from(&file, load_settings(&file)?, boxed_reload_audit(&log))?;
+    write_settings(&pair, OVER_FLEET_PAUSE)?;
+    let reason = sentence(OVER_FLEET_PAUSE);
+    let refused = reload(&engine);
+    assert!(
+        matches!(&refused, ReloadOutcome::Refused { reason: found } if found.contains(&reason)),
+        "{refused:?}"
+    );
+    assert_eq!(current_config(&engine).round_seconds, FLEET_PAUSE);
+    write_rules(&pair, OTHER_RULES)?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(current_config(&engine).round_seconds, OVER_FLEET_PAUSE);
+    Ok(())
+}
+
+
+#[test]
+fn a_long_pause_is_not_applied_while_the_rules_cannot_be_read() -> TestResult {
+    let pair = Pair { dir: tempdir()? };
+    let log = Arc::new(open_file_log(&pair.dir.path().join("audit.log"))?);
+    write_rules(&pair, "rules: [\n")?;
+    let file = write_settings(&pair, FLEET_PAUSE)?;
+    let engine = open_service_settings_from(&file, load_settings(&file)?, boxed_reload_audit(&log))?;
+    write_settings(&pair, OVER_FLEET_PAUSE)?;
+    let refused = reload(&engine);
+    assert!(
+        matches!(&refused, ReloadOutcome::Refused { reason } if reason.contains("rules.yaml")),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_rule_on_silent_machines_is_refused_while_the_pause_is_over_60() -> TestResult {
+    let pair = Pair { dir: tempdir()? };
+    let log = Arc::new(open_file_log(&pair.dir.path().join("audit.log"))?);
+    let rules_file = write_rules(&pair, OTHER_RULES)?;
+    let file = write_settings(&pair, OVER_FLEET_PAUSE)?;
+    let settings = Arc::new(open_service_settings_from(&file, load_settings(&file)?, boxed_reload_audit(&log))?);
+    let rules = open_rules(&rules_file, coming_pause(Arc::clone(&settings)), boxed_reload_audit(&log))?;
+    write_rules(&pair, FLEET_RULES)?;
+    let refused = reload(&rules);
+    let reason = sentence(OVER_FLEET_PAUSE);
+    assert!(
+        matches!(&refused, ReloadOutcome::Refused { reason: found } if found.contains(&reason)),
+        "{refused:?}"
+    );
+    assert_eq!(current_config(&rules).rules.len(), TWO);
+    write_settings(&pair, FLEET_PAUSE)?;
+    assert!(matches!(reload(&rules), ReloadOutcome::Applied { .. }));
+    assert!(matches!(reload(&settings), ReloadOutcome::Applied { .. }));
+    write_rules(&pair, GOOD_RULES)?;
+    write_settings(&pair, OVER_FLEET_PAUSE)?;
+    assert!(matches!(reload(&rules), ReloadOutcome::Applied { .. }));
+    write_rules(&pair, FLEET_RULES)?;
+    assert!(matches!(reload(&settings), ReloadOutcome::Refused { .. }));
+    assert!(matches!(reload(&rules), ReloadOutcome::Applied { .. }));
+    let (pause, watched) = (current_config(&settings).round_seconds, current_config(&rules).rules.len());
+    assert_eq!((pause, watched), (FLEET_PAUSE, 1));
     Ok(())
 }

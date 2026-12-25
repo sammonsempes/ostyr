@@ -8,7 +8,7 @@ use common::types::TestResult;
 use core_audit::log::{append, genesis_log};
 use core_config::signal::spawn_named;
 use core_config::types::ReloadBody;
-use metric_alerts::service::open_rules;
+use metric_alerts::service::{open_rules, MIN_ROUND_SECONDS};
 use metric_alerts::signals::{early_reload_streams, production_spawn, signal_stoppers, ReloadStartError};
 use std::error::Error;
 use std::fs;
@@ -121,7 +121,11 @@ fn a_refused_reload_thread_is_a_named_error_and_leaves_no_thread_nor_handler() -
     let rules_file = dir.path().join("rules.yaml");
     fs::write(&rules_file, RULES)?;
     let log = genesis_log(io::sink());
-    let engine = Arc::new(open_rules(&rules_file, Box::new(move |entry| append(&log, entry)))?);
+    let engine = Arc::new(open_rules(
+        &rules_file,
+        Box::new(|| MIN_ROUND_SECONDS),
+        Box::new(move |entry| append(&log, entry)),
+    )?);
     let threads = thread_count()?;
     let warm_up = early_reload_streams()?;
     let before = open_descriptors()?;
