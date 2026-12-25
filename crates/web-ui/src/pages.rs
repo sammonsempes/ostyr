@@ -1,9 +1,10 @@
 use crate::api::{
-    encode_asset_id, host_of_asset, oncall_action_name, oncall_action_states, parse_dhcp_address, parse_dhcp_mac, risk_kind, valid_asset_id,
-    valid_case_id, valid_desktop_id, valid_dhcp_hostname, valid_id, valid_oncall_text, valid_pack_id, valid_shell_hash, valid_shell_reference,
-    valid_shell_subject, valid_sla_report_id, valid_state_asset, valid_state_id, valid_vuln_asset, valid_vuln_field, vuln_score, CERT_FILTERS,
-    MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES, MAX_RISK_VALUE, MIN_SHELL_FRAMES, NETWORK_ASSET_PAGE, NETWORK_KIND, NETWORK_MAX_ASSET_PAGES,
-    NETWORK_MAX_DEVICES, OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, VULN_CVSS_MAX, VULN_EPSS_MAX,
+    encode_asset_id, host_of_asset, oncall_action_name, oncall_action_states, parse_dhcp_address, parse_dhcp_mac, risk_kind, utc_moment,
+    valid_asset_id, valid_case_id, valid_desktop_id, valid_dhcp_hostname, valid_id, valid_oncall_text, valid_pack_id, valid_shell_hash,
+    valid_shell_reference, valid_shell_subject, valid_sla_report_id, valid_state_asset, valid_state_id, valid_vuln_asset, valid_vuln_field,
+    vuln_score, CERT_FILTERS, MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES, MAX_RISK_VALUE, MIN_SHELL_FRAMES, NETWORK_ASSET_PAGE, NETWORK_KIND,
+    NETWORK_MAX_ASSET_PAGES, NETWORK_MAX_DEVICES, OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, VERDICT_DEFAULT,
+    VULN_CVSS_MAX, VULN_EPSS_MAX,
 };
 use crate::error::ApiFailure;
 use crate::forms::{
@@ -15,16 +16,17 @@ use crate::model::{
     BackupItem, BackupListView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, DeploymentDetail,
     DeploymentDevice, DeploymentSummary, DesktopFacts, DesktopListView, DesktopRowView, EventRowView, EventsPageView, EventsQuery, FindingView,
     FindingsView, GrcListView, GrcReportItem, GrcReportView, GroupListView, GroupView, HostCell, HostOs, HostRow, HostSeen, InterfacesCell, Language,
-    LeaseView, LinksPanel, LookupView, NetworkDetail, NetworkHostRow, NetworkRow, NetworkSeen, NetworkView, ObservableView, ObservablesPanel,
-    OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunView, PlaybookTrace, PostureFindingView,
-    PostureRunView, PostureView, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery,
-    ShellSessionView, SlaLineView, SlaListView, SlaReportItem, SlaReportView, StateAssetView, StateListView, StateView, StatusIncidentView,
-    TraceStepView, TrafficCell, TriageView, VulnAssetView, VulnCell, VulnListView, VulnView, WorkstationRow,
+    LeaseView, LinksPanel, ListLook, LookDate, LookupView, Menu, NetworkDetail, NetworkHostRow, NetworkRow, NetworkSeen, NetworkView, ObservableView,
+    ObservablesPanel, OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunView, PlaybookTrace,
+    PostureFindingView, PostureRunView, PostureView, ReportState, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd,
+    ShellFacts, ShellListView, ShellQuery, ShellSessionView, SlaLineView, SlaListView, SlaReportItem, SlaReportView, StateAssetView, StateListView,
+    StateView, StatusIncidentView, TraceStepView, TrafficCell, TriageView, VulnAssetView, VulnCell, VulnListView, VulnView, WorkstationRow,
 };
 use crate::step_up::{StepUpSummary, DEPLOYMENT_KIND, STEP_UP_ROWS_MAX, STEP_UP_VALUE_CHARS};
 use crate::strings::{
-    allowed_actions, case_severity_class, case_severity_key, desktop_state_key, dhcp_action_key, language_tag, posture_severity_key,
-    posture_status_key, resolution_key, severity_class, severity_key, shell_reason_key, status_key, task_status_key, text, triage_key, MISSING_TEXT,
+    allowed_actions, case_severity_class, case_severity_key, checked_triage_status, desktop_state_key, dhcp_action_key, language_tag,
+    posture_severity_key, posture_status_key, resolution_key, severity_class, severity_key, shell_reason_key, status_key, task_status_key, text,
+    triage_key, MISSING_TEXT,
 };
 use crate::types::Form;
 use crate::way_out::{HOME_PATH, LOGIN_PATH};
@@ -32,7 +34,7 @@ use ecs_normalise::suricata::{is_unsafe, REPLACEMENT};
 use maud::{html, Markup, DOCTYPE};
 use serde_json::{Map, Value};
 use time::format_description::well_known::Rfc3339;
-use time::{OffsetDateTime, UtcOffset};
+use time::OffsetDateTime;
 
 
 pub const MAX_FIELD_CHARS: usize = 256;
@@ -48,6 +50,10 @@ pub const MAX_EVENT_IDS: usize = 50;
 
 
 pub const MAX_TEXT_CHARS: usize = 4096;
+
+
+/// The lines of a note or description shown, beside `MAX_TEXT_CHARS` characters in all.
+pub const MAX_TEXT_LINES: usize = 64;
 
 
 pub const MAX_TASKS: usize = 64;
@@ -208,12 +214,18 @@ pub const NAV: [(&str, &str); 25] = [
 ];
 
 
-pub fn layout(language: Language, title_key: &str, csrf: Option<&str>, body: Markup) -> Markup {
-    layout_with(language, title_key, csrf, csrf, body)
+/// The links of the bar in the order of `NAV`, without the hidden ones; a hidden page still answers at its address.
+pub fn menu_links(hidden: &[String]) -> Vec<(&'static str, &'static str)> {
+    NAV.into_iter().filter(|(path, _)| !hidden.iter().any(|page| page == path)).collect()
 }
 
 
-pub fn layout_with(language: Language, title_key: &str, csrf: Option<&str>, switch: Option<&str>, body: Markup) -> Markup {
+pub fn layout(language: Language, title_key: &str, menu: Option<Menu<'_>>, body: Markup) -> Markup {
+    layout_with(language, title_key, menu, menu.map(|shown| shown.csrf), body)
+}
+
+
+pub fn layout_with(language: Language, title_key: &str, menu: Option<Menu<'_>>, switch: Option<&str>, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
         html lang=(language_tag(language)) {
@@ -226,10 +238,10 @@ pub fn layout_with(language: Language, title_key: &str, csrf: Option<&str>, swit
             body {
                 header {
                     strong { (text(language, "app_name")) }
-                    @if let Some(token) = csrf {
-                        @for (path, label) in &NAV { (go(path, text(language, label))) }
+                    @if let Some(shown) = menu {
+                        @for (path, label) in menu_links(shown.hidden) { (go(path, text(language, label))) }
                         form method="post" action="/logout" {
-                            input type="hidden" name="csrf" value=(token);
+                            input type="hidden" name="csrf" value=(shown.csrf);
                             button type="submit" { (text(language, "nav_logout")) }
                         }
                     }
@@ -361,12 +373,12 @@ pub fn check_step_up(language: Language, summary: &StepUpSummary) -> Result<(), 
 
 
 /// The facts, the passkey button, then the form the script submits once the API verified the passkey; an unreadable fact refuses the page.
-pub fn step_up_page(language: Language, csrf: &str, summary: &StepUpSummary) -> Result<Markup, ApiFailure> {
+pub fn step_up_page(language: Language, menu: Menu<'_>, summary: &StepUpSummary) -> Result<Markup, ApiFailure> {
     check_step_up(language, summary)?;
     Ok(layout(
         language,
         "title_step_up",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_step_up")) }
             div { (text(language, "step_up_intro")) }
@@ -376,14 +388,14 @@ pub fn step_up_page(language: Language, csrf: &str, summary: &StepUpSummary) -> 
                 }
                 tr { th { (text(language, "step_up_digest")) } td { (summary.digest) } }
             }
-            button type="button" id="step-up-confirm" data-kind=(DEPLOYMENT_KIND) data-id=(summary.request_id) data-csrf=(csrf) {
+            button type="button" id="step-up-confirm" data-kind=(DEPLOYMENT_KIND) data-id=(summary.request_id) data-csrf=(menu.csrf) {
                 (text(language, "step_up_confirm"))
             }
             @for (outcome, key) in &STEP_UP_OUTCOMES {
                 div class="notice" id=(format!("step-up-{outcome}")) data-outcome hidden { (text(language, key)) }
             }
             form method="post" action=(summary.action) id="step-up-form" hidden {
-                input type="hidden" name="csrf" value=(csrf);
+                input type="hidden" name="csrf" value=(menu.csrf);
                 input type="hidden" name="request_id" value=(summary.request_id);
                 input type="hidden" name="digest" value=(summary.digest);
                 @for (name, value) in &summary.fields {
@@ -434,6 +446,16 @@ pub fn alert_hits(alert: &Alert) -> u64 {
 }
 
 
+/// The words of the detail page; a word this version does not know is said to be unknown and shown beside it.
+pub fn triage_cell(language: Language, status: Option<&str>) -> String {
+    match status {
+        None => text(language, "triage_state_new").to_owned(),
+        Some(word) if checked_triage_status(word).is_some() => text(language, triage_key(word)).to_owned(),
+        Some(word) => format!("{} ({})", text(language, "unknown"), clip_identity(language, word, MAX_FIELD_CHARS)),
+    }
+}
+
+
 pub fn alert_row(language: Language, alert: &Alert) -> Markup {
     html! {
         tr {
@@ -442,17 +464,18 @@ pub fn alert_row(language: Language, alert: &Alert) -> Markup {
             td { (optional_identity(language, alert.host_name.as_ref())) }
             td { (optional_identity(language, alert.user_name.as_ref())) }
             td { (clip(language, &alert.event_time, MAX_FIELD_CHARS)) }
+            td { (triage_cell(language, alert.triage_status.as_deref())) }
             td { (alert_hits(alert)) }
         }
     }
 }
 
 
-pub fn alerts_page(language: Language, csrf: &str, page: &AlertPage) -> Markup {
+pub fn alerts_page(language: Language, menu: Menu<'_>, page: &AlertPage) -> Markup {
     layout(
         language,
         "title_alerts",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_alerts")) }
             @if page.items.is_empty() {
@@ -466,6 +489,7 @@ pub fn alerts_page(language: Language, csrf: &str, page: &AlertPage) -> Markup {
                             th { (text(language, "col_host")) }
                             th { (text(language, "col_user")) }
                             th { (text(language, "col_time")) }
+                            th { (text(language, "triage_heading")) }
                             th { (text(language, "col_count")) }
                         }
                     }
@@ -549,12 +573,12 @@ pub fn triage_form(language: Language, csrf: &str, id: &str, triage: Option<&Tri
 }
 
 
-pub fn alert_page(language: Language, csrf: &str, detail: &AlertDetailView, note: Option<&'static str>) -> Markup {
+pub fn alert_page(language: Language, menu: Menu<'_>, detail: &AlertDetailView, note: Option<&'static str>) -> Markup {
     let alert = &detail.alert;
     layout(
         language,
         "title_alert",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (clip(language, &alert.rule_title, MAX_FIELD_CHARS)) }
             (done_note(language, note))
@@ -586,7 +610,7 @@ pub fn alert_page(language: Language, csrf: &str, detail: &AlertDetailView, note
             }
             (summary_list(language, &alert.summary))
             (triage_summary(language, detail.triage.as_ref()))
-            (triage_form(language, csrf, &alert.id, detail.triage.as_ref()))
+            (triage_form(language, menu.csrf, &alert.id, detail.triage.as_ref()))
             (go("/alerts", text(language, "alert_back")))
         },
     )
@@ -628,11 +652,11 @@ pub fn case_row(language: Language, case: &CaseSummaryView) -> Markup {
 }
 
 
-pub fn cases_page(language: Language, csrf: &str, page: &CasePageView, limit: Option<u32>) -> Markup {
+pub fn cases_page(language: Language, menu: Menu<'_>, page: &CasePageView, limit: Option<u32>) -> Markup {
     layout(
         language,
         "title_cases",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_cases")) }
             @if page.items.is_empty() {
@@ -699,11 +723,11 @@ pub fn asset_row_readable(language: Language, asset: &AssetSummaryView) -> Marku
 }
 
 
-pub fn assets_page(language: Language, csrf: &str, page: &AssetPageView, limit: Option<u32>) -> Markup {
+pub fn assets_page(language: Language, menu: Menu<'_>, page: &AssetPageView, limit: Option<u32>) -> Markup {
     layout(
         language,
         "title_assets",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_assets")) }
             @if page.items.is_empty() {
@@ -816,11 +840,11 @@ pub fn more_assets_notice(language: Language, more: bool) -> Markup {
 }
 
 
-pub fn hosts_page(language: Language, csrf: &str, rows: &[HostRow], more: bool) -> Markup {
+pub fn hosts_page(language: Language, menu: Menu<'_>, rows: &[HostRow], more: bool) -> Markup {
     layout(
         language,
         "title_hosts",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_hosts")) }
             (more_assets_notice(language, more))
@@ -1064,11 +1088,11 @@ pub fn network_hosts(language: Language, view: &NetworkView) -> Markup {
 }
 
 
-pub fn network_page(language: Language, csrf: &str, view: &NetworkView) -> Markup {
+pub fn network_page(language: Language, menu: Menu<'_>, view: &NetworkView) -> Markup {
     layout(
         language,
         "title_network",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_network")) }
             (network_notices(language, view))
@@ -1110,18 +1134,45 @@ pub fn host_os_text(language: Language, os: &HostOs) -> String {
 }
 
 
+pub fn dated(language: Language, key: &str, at: i64) -> String {
+    text(language, key).replace("{date}", &format_time(language, at))
+}
+
+
+/// The date of a look on its own, or why it vouches for nothing.
+pub fn look_text(language: Language, look: LookDate) -> String {
+    match look {
+        LookDate::Recent(at) => format_time(language, at),
+        LookDate::Old(at) => dated(language, "vulns_since", at),
+        LookDate::Unknown => text(language, "vulns_date_unknown").to_owned(),
+    }
+}
+
+
+/// "None open" is written only here, for a list that is empty after a complete recent look.
 pub fn vuln_cell_text(language: Language, cell: &VulnCell) -> String {
     match cell {
-        VulnCell::Open { count, truncated, skipped } => {
+        VulnCell::Open {
+            count,
+            truncated,
+            skipped,
+            look,
+        } => {
             let plus = if *truncated { "+" } else { "" };
             let more = if *skipped > 0 {
                 format!(" ({skipped} {})", text(language, "ws_vulns_skipped"))
             } else {
                 String::new()
             };
-            format!("{count}{plus}{more}")
+            let when = match look {
+                LookDate::Recent(_) => String::new(),
+                LookDate::Old(_) | LookDate::Unknown => format!(" ({})", look_text(language, *look)),
+            };
+            format!("{count}{plus}{more}{when}")
         }
-        VulnCell::NoneOpen => text(language, "vulns_none").to_owned(),
+        VulnCell::Empty(LookDate::Recent(at)) => dated(language, "vulns_none", *at),
+        VulnCell::Empty(look) => look_text(language, *look),
+        VulnCell::NeverChecked => text(language, "vulns_never").to_owned(),
         VulnCell::NotScanned => failed_text(language, "not scanned"),
         VulnCell::Failed(word) => failed_text(language, word),
     }
@@ -1146,11 +1197,11 @@ pub fn workstation_row(language: Language, row: &WorkstationRow) -> Markup {
 }
 
 
-pub fn workstations_page(language: Language, csrf: &str, rows: &[WorkstationRow], more: bool) -> Markup {
+pub fn workstations_page(language: Language, menu: Menu<'_>, rows: &[WorkstationRow], more: bool) -> Markup {
     layout(
         language,
         "title_workstations",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_workstations")) }
             (more_assets_notice(language, more))
@@ -1179,12 +1230,12 @@ pub fn workstations_page(language: Language, csrf: &str, rows: &[WorkstationRow]
 }
 
 
-pub fn asset_page(language: Language, csrf: &str, asset: &AssetDetailView) -> Markup {
+pub fn asset_page(language: Language, menu: Menu<'_>, asset: &AssetDetailView) -> Markup {
     let counts = asset.summary.counts;
     layout(
         language,
         "title_asset",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_asset")) " " (asset.summary.id) }
             dl {
@@ -1282,8 +1333,25 @@ pub fn resolution_text(language: Language, resolution: Option<&String>) -> &'sta
 }
 
 
-pub fn description_text(language: Language, description: Option<&String>) -> String {
-    description.map_or_else(|| text(language, "none").to_owned(), |value| clip(language, value, MAX_TEXT_CHARS))
+/// Free text line by line: at most `MAX_TEXT_CHARS` characters and `MAX_TEXT_LINES` lines, the notice counts the characters both left out.
+pub fn text_lines(language: Language, value: &str) -> Markup {
+    let whole = value.replace("\r\n", "\n");
+    let within: String = whole.chars().take(MAX_TEXT_CHARS).collect();
+    let kept: String = within.split_inclusive('\n').take(MAX_TEXT_LINES).collect();
+    let omitted = whole.chars().count() - kept.chars().count();
+    html! {
+        div class="log" {
+            @for line in kept.split_terminator('\n') { div { (clip(language, line, MAX_TEXT_CHARS)) br; } }
+        }
+        @if omitted > 0 {
+            div class="notice" { "... [" (omitted) " " (text(language, "text_omitted")) "]" }
+        }
+    }
+}
+
+
+pub fn description_text(language: Language, description: Option<&String>) -> Markup {
+    description.map_or_else(|| html! { (text(language, "none")) }, |value| text_lines(language, value))
 }
 
 
@@ -1417,7 +1485,7 @@ pub fn case_forms(language: Language, csrf: &str, case: &CaseDetailView) -> Mark
 /// The case page with both panels, and the note of the write that led to it.
 pub fn case_page(
     language: Language,
-    csrf: &str,
+    menu: Menu<'_>,
     case: &CaseDetailView,
     (panel, observables): (&LinksPanel, &ObservablesPanel),
     note: Option<&'static str>,
@@ -1426,7 +1494,7 @@ pub fn case_page(
     layout(
         language,
         "title_case",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (clip(language, &summary.title, MAX_FIELD_CHARS)) }
             (done_note(language, note))
@@ -1456,7 +1524,7 @@ pub fn case_page(
             (case_counts(language, case))
             (links_panel(language, &summary.id, panel))
             (observables_panel(language, observables))
-            (case_forms(language, csrf, case))
+            (case_forms(language, menu.csrf, case))
             (go("/cases",text(language, "case_back")))
         },
     )
@@ -1543,11 +1611,11 @@ pub fn risk_filter(language: Language) -> Markup {
 }
 
 
-pub fn risk_page(language: Language, csrf: &str, list: &RiskListView) -> Markup {
+pub fn risk_page(language: Language, menu: Menu<'_>, list: &RiskListView) -> Markup {
     layout(
         language,
         "title_risk",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_risk")) }
             (risk_filter(language))
@@ -1576,12 +1644,12 @@ pub fn risk_page(language: Language, csrf: &str, list: &RiskListView) -> Markup 
 }
 
 
-pub fn risk_entity_page(language: Language, csrf: &str, detail: &RiskDetailView) -> Markup {
+pub fn risk_entity_page(language: Language, menu: Menu<'_>, detail: &RiskDetailView) -> Markup {
     let entity = &detail.entity;
     layout(
         language,
         "title_risk_entity",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_risk_entity")) " " (entity.id) }
             (risk_banner(language, &detail.truncated))
@@ -1676,11 +1744,11 @@ pub fn cert_filter_forms(language: Language) -> Markup {
 }
 
 
-pub fn certs_page(language: Language, csrf: &str, list: &CertListView, filter: &str) -> Markup {
+pub fn certs_page(language: Language, menu: Menu<'_>, list: &CertListView, filter: &str) -> Markup {
     layout(
         language,
         "title_certs",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_certs")) }
             (cert_filter_forms(language))
@@ -1719,13 +1787,13 @@ pub fn certs_page(language: Language, csrf: &str, list: &CertListView, filter: &
 }
 
 
-pub fn cert_page(language: Language, csrf: &str, detail: &CertDetailView) -> Markup {
+pub fn cert_page(language: Language, menu: Menu<'_>, detail: &CertDetailView) -> Markup {
     let cert = &detail.cert;
     let self_signed = if cert.self_signed { "cert_yes" } else { "cert_no" };
     layout(
         language,
         "title_cert",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_cert")) " " (cert.fingerprint) }
             dl {
@@ -1781,16 +1849,9 @@ pub fn cert_page(language: Language, csrf: &str, detail: &CertDetailView) -> Mar
 }
 
 
-pub const MAX_YEAR: i32 = 9999;
-
-
 /// A window end as UTC RFC 3339, `None` unless it parses and the UTC date stays within years 0 to 9999.
 pub fn window_time(value: &str) -> Option<String> {
-    OffsetDateTime::parse(value, &Rfc3339)
-        .ok()
-        .and_then(|moment| moment.checked_to_offset(UtcOffset::UTC))
-        .filter(|utc| (0..=MAX_YEAR).contains(&utc.year()))
-        .and_then(|utc| utc.format(&Rfc3339).ok())
+    utc_moment(value).and_then(|utc| utc.format(&Rfc3339).ok())
 }
 
 
@@ -1879,7 +1940,7 @@ pub fn group_row(language: Language, group: &GroupView) -> Markup {
 }
 
 
-pub fn groups_page(language: Language, csrf: &str, list: &GroupListView) -> Markup {
+pub fn groups_page(language: Language, menu: Menu<'_>, list: &GroupListView) -> Markup {
     let oldest = list.oldest_read.as_deref().map_or_else(
         || text(language, "none_marker").to_owned(),
         |time| clip_identity(language, time, MAX_FIELD_CHARS),
@@ -1890,7 +1951,7 @@ pub fn groups_page(language: Language, csrf: &str, list: &GroupListView) -> Mark
     layout(
         language,
         "title_groups",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_groups")) }
             @if !list.complete {
@@ -1925,11 +1986,11 @@ pub fn groups_page(language: Language, csrf: &str, list: &GroupListView) -> Mark
 }
 
 
-pub fn hunts_page(language: Language, csrf: &str, list: &FindingsView) -> Markup {
+pub fn hunts_page(language: Language, menu: Menu<'_>, list: &FindingsView) -> Markup {
     layout(
         language,
         "title_hunts",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_hunts")) }
             (hunts_notices(language, list))
@@ -2123,13 +2184,13 @@ pub fn events_filter_form(language: Language, query: &EventsQuery) -> Markup {
 }
 
 
-pub fn events_page(language: Language, csrf: &str, page: &EventsPageView, query: &EventsQuery) -> Markup {
+pub fn events_page(language: Language, menu: Menu<'_>, page: &EventsPageView, query: &EventsQuery) -> Markup {
     let from = events_time(language, page.from_ms);
     let before = events_time(language, page.before_ms);
     layout(
         language,
         "title_events",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_events")) }
             (events_filter_form(language, query))
@@ -2248,11 +2309,29 @@ pub fn state_filter_form(language: Language, verdict: &str, baseline: Option<&st
 }
 
 
-pub fn compliance_page(language: Language, csrf: &str, list: &StateListView, verdict: &str, baseline: Option<&str>) -> Markup {
+/// Why the list is empty; `reports` is known only when nothing narrowed the list.
+pub fn empty_state_key(list: &StateListView, verdict: &str, reports: Option<ReportState>) -> &'static str {
+    match reports {
+        _ if list.skipped > 0 => "compliance_no_readable",
+        Some(ReportState::Absent) => "compliance_never",
+        Some(ReportState::Unknown) => "compliance_report_unknown",
+        Some(ReportState::Present) if verdict == VERDICT_DEFAULT => "compliance_no_failed",
+        Some(ReportState::Present) | None => "compliance_empty",
+    }
+}
+
+
+pub fn compliance_page(
+    language: Language,
+    menu: Menu<'_>,
+    list: &StateListView,
+    (verdict, baseline): (&str, Option<&str>),
+    reports: Option<ReportState>,
+) -> Markup {
     layout(
         language,
         "title_compliance",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_compliance")) }
             (state_filter_form(language, verdict, baseline))
@@ -2260,7 +2339,7 @@ pub fn compliance_page(language: Language, csrf: &str, list: &StateListView, ver
                 div class="notice" { (counted_notice(language, "compliance_skipped_one", "compliance_skipped", list.skipped)) }
             }
             @if list.items.is_empty() {
-                div { (text(language, if list.skipped > 0 { "compliance_no_readable" } else { "compliance_empty" })) }
+                div { (text(language, empty_state_key(list, verdict, reports))) }
             } @else {
                 table {
                     (state_head(language, true))
@@ -2284,11 +2363,11 @@ pub fn compliance_page(language: Language, csrf: &str, list: &StateListView, ver
 }
 
 
-pub fn compliance_asset_page(language: Language, csrf: &str, asset: &str, detail: &StateAssetView) -> Markup {
+pub fn compliance_asset_page(language: Language, menu: Menu<'_>, asset: &str, detail: &StateAssetView) -> Markup {
     layout(
         language,
         "title_compliance_asset",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_compliance_asset")) " " (asset) }
             @if detail.skipped > 0 {
@@ -2395,18 +2474,58 @@ pub fn vuln_head(language: Language, with_asset: bool) -> Markup {
 }
 
 
-pub fn vulns_page(language: Language, csrf: &str, list: &VulnListView) -> Markup {
+pub fn last_line(language: Language, when: &str) -> String {
+    text(language, "vulns_last").replace("{when}", when)
+}
+
+
+/// How far the list can be trusted: when the machines were looked at and which one was left behind.
+pub fn list_look_lines(language: Language, look: ListLook) -> Markup {
+    let last = |date: LookDate| last_line(language, &look_text(language, date));
+    let checked = |machines: u64| text(language, "vulns_machines").replace("{count}", &machines.to_string());
+    html! {
+        @match look {
+            ListLook::Never => { div { (text(language, "vulns_never_run")) } }
+            ListLook::Complete { machines, last: at } => {
+                div { (last(LookDate::Recent(at))) }
+                div { (checked(machines)) }
+            }
+            ListLook::Partial { machines, last: at, oldest } => {
+                div { (last(LookDate::Recent(at))) }
+                div { (checked(machines)) }
+                div class="notice" { (dated(language, "vulns_oldest", oldest)) }
+            }
+            ListLook::Old(at) => { div class="notice" { (last(LookDate::Old(at))) } }
+            ListLook::Unknown => { div class="notice" { (last(LookDate::Unknown)) } }
+        }
+    }
+}
+
+
+/// The sentence of an empty list; `None` when the dates above it already say why nothing can be promised.
+pub fn empty_vulns_key(list: &VulnListView, look: ListLook, first_page: bool) -> Option<&'static str> {
+    match look {
+        _ if list.skipped > 0 || list.next_cursor.is_some() => Some("vulns_no_readable"),
+        _ if !first_page => Some("vulns_end"),
+        ListLook::Complete { .. } => Some("vulns_empty"),
+        _ => None,
+    }
+}
+
+
+pub fn vulns_page(language: Language, menu: Menu<'_>, list: &VulnListView, look: ListLook, first_page: bool) -> Markup {
     layout(
         language,
         "title_vulns",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_vulns")) }
+            (list_look_lines(language, look))
             @if list.skipped > 0 {
                 div class="notice" { (counted_notice(language, "vulns_skipped_one", "vulns_skipped", list.skipped)) }
             }
             @if list.items.is_empty() {
-                div { (text(language, if list.skipped > 0 { "vulns_no_readable" } else { "vulns_empty" })) }
+                @if let Some(key) = empty_vulns_key(list, look, first_page) { div { (text(language, key)) } }
             } @else {
                 table {
                     (vuln_head(language, true))
@@ -2426,13 +2545,33 @@ pub fn vulns_page(language: Language, csrf: &str, list: &VulnListView) -> Markup
 }
 
 
-pub fn vuln_asset_page(language: Language, csrf: &str, asset: &str, detail: &VulnAssetView) -> Markup {
+/// The answer to a 404 of the API: nobody has looked at this machine, which is not the same as nothing found.
+pub fn vuln_never_body(language: Language, asset: &str) -> Markup {
+    html! {
+        h1 { (text(language, "title_vuln_asset")) " " (asset) }
+        div { (last_line(language, text(language, "vulns_never"))) }
+    }
+}
+
+
+/// The sentence of an empty answer; `None` when its date already says why nothing can be promised.
+pub fn empty_asset_key(detail: &VulnAssetView, look: LookDate) -> Option<&'static str> {
+    match look {
+        _ if detail.skipped > 0 || detail.truncated => Some("vulns_no_readable"),
+        LookDate::Recent(_) => Some("vulns_empty"),
+        LookDate::Old(_) | LookDate::Unknown => None,
+    }
+}
+
+
+pub fn vuln_asset_page(language: Language, menu: Menu<'_>, asset: &str, detail: &VulnAssetView, look: LookDate) -> Markup {
     layout(
         language,
         "title_vuln_asset",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_vuln_asset")) " " (asset) }
+            div { (last_line(language, &look_text(language, look))) }
             @if detail.skipped > 0 {
                 div class="notice" { (counted_notice(language, "vulns_skipped_one", "vulns_skipped", detail.skipped)) }
             }
@@ -2440,7 +2579,7 @@ pub fn vuln_asset_page(language: Language, csrf: &str, asset: &str, detail: &Vul
                 div class="notice" { (text(language, "vulns_truncated")) }
             }
             @if detail.items.is_empty() {
-                div { (text(language, if detail.skipped > 0 { "vulns_no_readable" } else { "vulns_empty" })) }
+                @if let Some(key) = empty_asset_key(detail, look) { div { (text(language, key)) } }
             } @else {
                 table {
                     (vuln_head(language, false))
@@ -2533,25 +2672,25 @@ pub fn oncall_head(language: Language) -> Markup {
 
 
 /// The create form: the tenant and the start time are never fields; the handler checks every value again.
-pub fn status_incident_page(language: Language, csrf: &str) -> Markup {
+pub fn status_incident_page(language: Language, menu: Menu<'_>) -> Markup {
     layout(
         language,
         "title_status_incident",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_status_incident")) }
-            (form_markup(language, csrf, &STATUS_FORM, "/status-incidents", &Form::new()))
+            (form_markup(language, menu.csrf, &STATUS_FORM, "/status-incidents", &Form::new()))
         },
     )
 }
 
 
 /// The answer to a created incident: two checked numbers, no form (a second submit would open a second incident).
-pub fn status_incident_opened_page(language: Language, csrf: &str, incident: &StatusIncidentView) -> Markup {
+pub fn status_incident_opened_page(language: Language, menu: Menu<'_>, incident: &StatusIncidentView) -> Markup {
     layout(
         language,
         "title_status_incident",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_status_incident")) }
             div {
@@ -2563,11 +2702,11 @@ pub fn status_incident_opened_page(language: Language, csrf: &str, incident: &St
 }
 
 
-pub fn oncall_page(language: Language, csrf: &str, list: &OncallListView) -> Markup {
+pub fn oncall_page(language: Language, menu: Menu<'_>, list: &OncallListView) -> Markup {
     layout(
         language,
         "title_oncall",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_oncall")) }
             @if list.skipped > 0 {
@@ -2588,11 +2727,11 @@ pub fn oncall_page(language: Language, csrf: &str, list: &OncallListView) -> Mar
 }
 
 
-pub fn oncall_alert_page(language: Language, csrf: &str, alert: &OncallAlertView, note: Option<&'static str>) -> Markup {
+pub fn oncall_alert_page(language: Language, menu: Menu<'_>, alert: &OncallAlertView, note: Option<&'static str>) -> Markup {
     layout(
         language,
         "title_oncall_alert",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_oncall_alert")) " " (alert.id) }
             (done_note(language, note))
@@ -2603,7 +2742,7 @@ pub fn oncall_alert_page(language: Language, csrf: &str, alert: &OncallAlertView
             @if readable_oncall(alert).is_some() {
                 @for action in [OncallAction::Acknowledge, OncallAction::Resolve] {
                     @if oncall_action_states(action).contains(&alert.state.as_str()) {
-                        (oncall_change_form(language, csrf, alert.id, action))
+                        (oncall_change_form(language, menu.csrf, alert.id, action))
                     }
                 }
             }
@@ -2729,17 +2868,17 @@ pub fn dhcp_result(language: Language, found: &LookupView) -> Markup {
 }
 
 
-pub fn dhcp_page(language: Language, csrf: &str, found: Option<&LookupView>) -> Markup {
+pub fn dhcp_page(language: Language, menu: Menu<'_>, found: Option<&LookupView>) -> Markup {
     layout(
         language,
         "title_dhcp",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_dhcp")) }
             h2 { (text(language, "dhcp_at_title")) }
-            (form_markup(language, csrf, &LEASE_AT_FORM, "/dhcp", &Form::new()))
+            (form_markup(language, menu.csrf, &LEASE_AT_FORM, "/dhcp", &Form::new()))
             h2 { (text(language, "dhcp_mac_title")) }
-            (form_markup(language, csrf, &LEASE_MAC_FORM, "/dhcp", &Form::new()))
+            (form_markup(language, menu.csrf, &LEASE_MAC_FORM, "/dhcp", &Form::new()))
             @if let Some(result) = found {
                 (dhcp_result(language, result))
             }
@@ -2847,24 +2986,24 @@ pub fn posture_head(language: Language) -> Markup {
 }
 
 
-pub fn posture_form_page(language: Language, csrf: &str) -> Markup {
+pub fn posture_form_page(language: Language, menu: Menu<'_>) -> Markup {
     layout(
         language,
         "title_posture",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_posture")) }
-            (form_markup(language, csrf, &POSTURE_FORM, "/posture", &Form::new()))
+            (form_markup(language, menu.csrf, &POSTURE_FORM, "/posture", &Form::new()))
         },
     )
 }
 
 
-pub fn posture_page(language: Language, csrf: &str, account: &str, view: &PostureView) -> Markup {
+pub fn posture_page(language: Language, menu: Menu<'_>, account: &str, view: &PostureView) -> Markup {
     layout(
         language,
         "title_posture",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_posture")) " " (account) }
             (posture_header(language, view))
@@ -2979,15 +3118,15 @@ pub fn desktop_head(language: Language) -> Markup {
 }
 
 
-pub fn desktop_page(language: Language, csrf: &str, list: &DesktopListView, note: Option<&'static str>) -> Markup {
+pub fn desktop_page(language: Language, menu: Menu<'_>, list: &DesktopListView, note: Option<&'static str>) -> Markup {
     layout(
         language,
         "title_desktop",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_desktop")) }
             (done_note(language, note))
-            (form_markup(language, csrf, &DESKTOP_FORM, "/remote-desktop/requests", &Form::new()))
+            (form_markup(language, menu.csrf, &DESKTOP_FORM, "/remote-desktop/requests", &Form::new()))
             div { (text(language, "desktop_no_link")) }
             @if list.skipped > 0 {
                 div class="notice" { (counted_notice(language, "desktop_skipped_one", "desktop_skipped", list.skipped)) }
@@ -3014,17 +3153,17 @@ pub fn desktop_page(language: Language, csrf: &str, list: &DesktopListView, note
 
 
 /// The answer to a created request: the id is the only handle (pending requests are not listed), and the open form carries it.
-pub fn desktop_created_page(language: Language, csrf: &str, request_id: &str, expires_at: &str) -> Markup {
+pub fn desktop_created_page(language: Language, menu: Menu<'_>, request_id: &str, expires_at: &str) -> Markup {
     layout(
         language,
         "title_desktop",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_desktop")) }
             div { (text(language, "desktop_created")) " " (request_id) }
             div { (text(language, "desktop_expires")) " " (expires_at) }
             form method="post" action="/remote-desktop/open" {
-                input type="hidden" name="csrf" value=(csrf);
+                input type="hidden" name="csrf" value=(menu.csrf);
                 input type="hidden" name="request_id" value=(request_id);
                 button type="submit" { (text(language, "desktop_open_submit")) }
             }
@@ -3140,11 +3279,11 @@ pub fn shell_filter_form(language: Language, query: &ShellQuery) -> Markup {
 }
 
 
-pub fn shell_page(language: Language, csrf: &str, list: &ShellListView, query: &ShellQuery) -> Markup {
+pub fn shell_page(language: Language, menu: Menu<'_>, list: &ShellListView, query: &ShellQuery) -> Markup {
     layout(
         language,
         "title_shell",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_shell")) }
             (shell_filter_form(language, query))
@@ -3222,11 +3361,11 @@ pub fn shell_detail_rows(language: Language, view: &ShellSessionView, facts: &Sh
 }
 
 
-pub fn shell_detail_page(language: Language, csrf: &str, view: &ShellSessionView) -> Markup {
+pub fn shell_detail_page(language: Language, menu: Menu<'_>, view: &ShellSessionView) -> Markup {
     layout(
         language,
         "title_shell_session",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_shell_session")) }
             @if let Some(facts) = readable_shell(view) {
@@ -3288,11 +3427,11 @@ pub fn backup_row(language: Language, item: &BackupItem) -> Markup {
 }
 
 
-pub fn backup_page(language: Language, csrf: &str, list: &BackupListView) -> Markup {
+pub fn backup_page(language: Language, menu: Menu<'_>, list: &BackupListView) -> Markup {
     layout(
         language,
         "title_backups",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_backups")) }
             @if list.truncated {
@@ -3324,14 +3463,14 @@ pub fn backup_page(language: Language, csrf: &str, list: &BackupListView) -> Mar
 }
 
 
-pub fn grc_page(language: Language, csrf: &str, list: &GrcListView, framework: Option<&str>) -> Markup {
+pub fn grc_page(language: Language, menu: Menu<'_>, list: &GrcListView, framework: Option<&str>) -> Markup {
     layout(
         language,
         "title_grc",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_grc")) }
-            (form_markup(language, csrf, &REPORT_FORM, "/grc", &values_of(&[("framework", framework.unwrap_or(""))])))
+            (form_markup(language, menu.csrf, &REPORT_FORM, "/grc", &values_of(&[("framework", framework.unwrap_or(""))])))
             @if list.items.is_empty() {
                 div { (text(language, "report_empty")) }
             } @else {
@@ -3362,11 +3501,11 @@ pub fn fact_row(language: Language, key: &str, value: &str) -> Markup {
 }
 
 
-pub fn grc_report_page(language: Language, csrf: &str, report: &GrcReportView) -> Markup {
+pub fn grc_report_page(language: Language, menu: Menu<'_>, report: &GrcReportView) -> Markup {
     layout(
         language,
         "title_grc_report",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_grc_report")) " " (report.id) }
             table {
@@ -3412,11 +3551,11 @@ pub fn sla_row(language: Language, item: &SlaReportItem) -> Markup {
 }
 
 
-pub fn sla_page(language: Language, csrf: &str, list: &SlaListView) -> Markup {
+pub fn sla_page(language: Language, menu: Menu<'_>, list: &SlaListView) -> Markup {
     layout(
         language,
         "title_sla",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_sla")) }
             @if list.items.is_empty() {
@@ -3466,11 +3605,11 @@ pub fn sla_line_row(language: Language, line: &SlaLineView) -> Markup {
 }
 
 
-pub fn sla_report_page(language: Language, csrf: &str, report: &SlaReportView) -> Markup {
+pub fn sla_report_page(language: Language, menu: Menu<'_>, report: &SlaReportView) -> Markup {
     layout(
         language,
         "title_sla_report",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_sla_report")) " " (report.id) }
             table {
@@ -3530,11 +3669,11 @@ pub fn playbook_row(language: Language, item: &PlaybookRunItem) -> Markup {
 }
 
 
-pub fn playbook_page(language: Language, csrf: &str, list: &PlaybookListView) -> Markup {
+pub fn playbook_page(language: Language, menu: Menu<'_>, list: &PlaybookListView) -> Markup {
     layout(
         language,
         "title_playbooks",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_playbooks")) }
             @if list.items.is_empty() {
@@ -3638,11 +3777,11 @@ pub fn playbook_trace_table(language: Language, trace: &PlaybookTrace) -> Markup
 }
 
 
-pub fn playbook_run_page(language: Language, csrf: &str, view: &PlaybookRunView) -> Markup {
+pub fn playbook_run_page(language: Language, menu: Menu<'_>, view: &PlaybookRunView) -> Markup {
     layout(
         language,
         "title_playbook_run",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_playbook_run")) " " (view.run.id) }
             table {
@@ -3692,11 +3831,11 @@ pub fn incomplete_notice(language: Language, truncated: bool, budget_reached: bo
 }
 
 
-pub fn attack_page(language: Language, csrf: &str, list: &AttackListView) -> Markup {
+pub fn attack_page(language: Language, menu: Menu<'_>, list: &AttackListView) -> Markup {
     layout(
         language,
         "title_attack",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_attack")) }
             @if list.items.is_empty() {
@@ -3724,11 +3863,11 @@ pub fn attack_page(language: Language, csrf: &str, list: &AttackListView) -> Mar
 }
 
 
-pub fn attack_report_page(language: Language, csrf: &str, report: &AttackReportView) -> Markup {
+pub fn attack_report_page(language: Language, menu: Menu<'_>, report: &AttackReportView) -> Markup {
     layout(
         language,
         "title_attack_report",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_attack_report")) " " (report.id) }
             (incomplete_notice(language, report.truncated, report.budget_reached, report.unsearched > 0))
@@ -3797,11 +3936,11 @@ pub fn deployment_summary_row(language: Language, line: Option<&DeploymentSummar
 }
 
 
-pub fn deployments_page(language: Language, csrf: &str, list: &[Option<DeploymentSummary>]) -> Markup {
+pub fn deployments_page(language: Language, menu: Menu<'_>, list: &[Option<DeploymentSummary>]) -> Markup {
     layout(
         language,
         "title_deployments",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_deployments")) }
             @if list.is_empty() {
@@ -3832,12 +3971,12 @@ pub fn deployment_device_row(language: Language, row: Option<&DeploymentDevice>)
 
 
 /// One deployment and its waves in file order: no form, no script; every text of the reply is clipped and escaped.
-pub fn deployment_page(language: Language, csrf: &str, detail: &DeploymentDetail) -> Markup {
+pub fn deployment_page(language: Language, menu: Menu<'_>, detail: &DeploymentDetail) -> Markup {
     let identity = |value: &str| clip_identity(language, value, MAX_FIELD_CHARS);
     layout(
         language,
         "title_deployment",
-        Some(csrf),
+        Some(menu),
         html! {
             h1 { (text(language, "title_deployment")) " " (identity(&detail.name)) }
             @if let Some(key) = detail.stop_key {

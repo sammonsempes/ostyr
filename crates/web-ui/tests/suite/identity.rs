@@ -1,3 +1,4 @@
+use crate::harness::menu;
 use crate::types::TestResult;
 use serde_json::{json, Map};
 use web_ui::model::{
@@ -61,6 +62,7 @@ fn alert_with(host: &str, user: &str, rule: &str, event: &str, name: &str, value
         summary_truncated: false,
         hit_count: None,
         last_seen: None,
+        triage_status: None,
     }
 }
 
@@ -68,7 +70,7 @@ fn alert_with(host: &str, user: &str, rule: &str, event: &str, name: &str, value
 fn alert_list(alert: Alert) -> String {
     alerts_page(
         Language::English,
-        "t",
+        menu("t"),
         &AlertPage {
             items: vec![alert],
             next_cursor: None,
@@ -84,7 +86,7 @@ fn alert_pages(value: &str) -> Vec<String> {
     vec![
         alert_page(
             language,
-            "t",
+            menu("t"),
             &AlertDetailView {
                 alert: alert_with(value, other, other, other, other, other),
                 triage: None,
@@ -94,7 +96,7 @@ fn alert_pages(value: &str) -> Vec<String> {
         .into_string(),
         alert_page(
             language,
-            "t",
+            menu("t"),
             &AlertDetailView {
                 alert: alert_with(other, value, other, other, other, other),
                 triage: None,
@@ -104,7 +106,7 @@ fn alert_pages(value: &str) -> Vec<String> {
         .into_string(),
         alert_page(
             language,
-            "t",
+            menu("t"),
             &AlertDetailView {
                 alert: alert_with(other, other, value, other, other, other),
                 triage: None,
@@ -114,7 +116,7 @@ fn alert_pages(value: &str) -> Vec<String> {
         .into_string(),
         alert_page(
             language,
-            "t",
+            menu("t"),
             &AlertDetailView {
                 alert: alert_with(other, other, other, value, other, other),
                 triage: None,
@@ -124,7 +126,7 @@ fn alert_pages(value: &str) -> Vec<String> {
         .into_string(),
         alert_page(
             language,
-            "t",
+            menu("t"),
             &AlertDetailView {
                 alert: alert_with(other, other, other, other, value, other),
                 triage: None,
@@ -134,7 +136,7 @@ fn alert_pages(value: &str) -> Vec<String> {
         .into_string(),
         alert_page(
             language,
-            "t",
+            menu("t"),
             &AlertDetailView {
                 alert: alert_with(other, other, other, other, other, value),
                 triage: None,
@@ -172,7 +174,7 @@ fn case_summary(assignee: &str, title: &str) -> CaseSummaryView {
 fn case_list(summary: CaseSummaryView) -> String {
     cases_page(
         Language::English,
-        "t",
+        menu("t"),
         &CasePageView {
             items: vec![summary],
             next_cursor: None,
@@ -194,7 +196,7 @@ fn case_pages(value: &str) -> Vec<String> {
     };
     vec![
         case_list(case_summary(value, "t")),
-        case_page(language, "t", &detail, (&LinksPanel::Absent, &ObservablesPanel::Absent), None).into_string(),
+        case_page(language, menu("t"), &detail, (&LinksPanel::Absent, &ObservablesPanel::Absent), None).into_string(),
     ]
 }
 
@@ -233,7 +235,7 @@ fn asset_detail(kind: &str, lifecycle: &str, key: &str, key_value: &str, name: &
 fn asset_list(summary: AssetSummaryView) -> String {
     assets_page(
         Language::English,
-        "t",
+        menu("t"),
         &AssetPageView {
             items: vec![summary],
             next_cursor: None,
@@ -250,13 +252,13 @@ fn asset_pages(value: &str) -> Vec<String> {
     vec![
         asset_list(asset_summary(value, other)),
         asset_list(asset_summary(other, value)),
-        asset_page(language, "t", &asset_detail(value, other, other, other, other, other, other)).into_string(),
-        asset_page(language, "t", &asset_detail(other, value, other, other, other, other, other)).into_string(),
-        asset_page(language, "t", &asset_detail(other, other, value, other, other, other, other)).into_string(),
-        asset_page(language, "t", &asset_detail(other, other, other, value, other, other, other)).into_string(),
-        asset_page(language, "t", &asset_detail(other, other, other, other, value, other, other)).into_string(),
-        asset_page(language, "t", &asset_detail(other, other, other, other, other, value, other)).into_string(),
-        asset_page(language, "t", &asset_detail(other, other, other, other, other, other, value)).into_string(),
+        asset_page(language, menu("t"), &asset_detail(value, other, other, other, other, other, other)).into_string(),
+        asset_page(language, menu("t"), &asset_detail(other, value, other, other, other, other, other)).into_string(),
+        asset_page(language, menu("t"), &asset_detail(other, other, value, other, other, other, other)).into_string(),
+        asset_page(language, menu("t"), &asset_detail(other, other, other, value, other, other, other)).into_string(),
+        asset_page(language, menu("t"), &asset_detail(other, other, other, other, value, other, other)).into_string(),
+        asset_page(language, menu("t"), &asset_detail(other, other, other, other, other, value, other)).into_string(),
+        asset_page(language, menu("t"), &asset_detail(other, other, other, other, other, other, value)).into_string(),
     ]
 }
 
@@ -296,7 +298,7 @@ fn cert_detail(subject: &str, issuer: &str, key_type: &str, dns: &str, kind: &st
 fn cert_list(cert: CertView) -> String {
     certs_page(
         Language::English,
-        "t",
+        menu("t"),
         &CertListView {
             items: vec![cert],
             skipped: 0,
@@ -315,11 +317,11 @@ fn cert_pages(value: &str) -> Vec<String> {
         cert_list(cert_with(value, other, other, other)),
         cert_list(cert_with(other, value, other, other)),
         cert_list(cert_with(other, other, value, other)),
-        cert_page(language, "t", &cert_detail(value, other, other, other, other, other)).into_string(),
-        cert_page(language, "t", &cert_detail(other, value, other, other, other, other)).into_string(),
-        cert_page(language, "t", &cert_detail(other, other, value, other, other, other)).into_string(),
-        cert_page(language, "t", &cert_detail(other, other, other, other, value, other)).into_string(),
-        cert_page(language, "t", &cert_detail(other, other, other, other, other, value)).into_string(),
+        cert_page(language, menu("t"), &cert_detail(value, other, other, other, other, other)).into_string(),
+        cert_page(language, menu("t"), &cert_detail(other, value, other, other, other, other)).into_string(),
+        cert_page(language, menu("t"), &cert_detail(other, other, value, other, other, other)).into_string(),
+        cert_page(language, menu("t"), &cert_detail(other, other, other, other, value, other)).into_string(),
+        cert_page(language, menu("t"), &cert_detail(other, other, other, other, other, value)).into_string(),
     ]
 }
 
@@ -399,7 +401,7 @@ fn a_dns_name_is_ascii_or_marked() -> TestResult {
     let cyrillic = cert_list(cert_with("s", "i", "k", "\u{430}dmin.corp"));
     assert_ne!(genuine, cyrillic);
     assert!(cyrillic.contains("\u{fffd}dmin.corp"));
-    let detail = cert_page(Language::English, "t", &cert_detail("s", "i", "k", "\u{430}dmin.corp", "k", "r")).into_string();
+    let detail = cert_page(Language::English, menu("t"), &cert_detail("s", "i", "k", "\u{430}dmin.corp", "k", "r")).into_string();
     assert!(detail.contains("\u{fffd}dmin.corp"));
     Ok(())
 }
@@ -429,7 +431,7 @@ fn free_text_keeps_a_no_break_space_before_a_colon() -> TestResult {
         template: None,
         tasks: Vec::new(),
     };
-    let page = case_page(language, "t", &detail, (&LinksPanel::Absent, &ObservablesPanel::Absent), None).into_string();
+    let page = case_page(language, menu("t"), &detail, (&LinksPanel::Absent, &ObservablesPanel::Absent), None).into_string();
     assert!(page.contains("Note\u{a0}: texte"));
     assert!(!page.contains("Note\u{fffd}"));
     assert!(case_list(case_summary("alice", "Note\u{a0}: texte")).contains("Note\u{a0}: texte"));

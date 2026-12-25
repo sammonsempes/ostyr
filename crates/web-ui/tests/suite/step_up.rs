@@ -1,3 +1,4 @@
+use crate::harness::menu;
 use crate::logging;
 use crate::types::{TestError, TestResult};
 use axum::body::{to_bytes, Body, Bytes};
@@ -855,7 +856,7 @@ fn summary() -> StepUpSummary {
 
 
 fn page_of(summary: &StepUpSummary) -> Result<Markup, ApiFailure> {
-    step_up_page(Language::English, PLACEHOLDER_CSRF, summary)
+    step_up_page(Language::English, menu(PLACEHOLDER_CSRF), summary)
 }
 
 
@@ -885,7 +886,7 @@ fn the_page_shows_every_fact_and_carries_the_hidden_final_form() -> TestResult {
         assert!(body.contains(&expected), "{expected}: {body}");
     }
     std::fs::write(concat!(env!("CARGO_TARGET_TMPDIR"), "/step-up-page.html"), &body)?;
-    let french = step_up_page(Language::French, PLACEHOLDER_CSRF, &summary())?.0;
+    let french = step_up_page(Language::French, menu(PLACEHOLDER_CSRF), &summary())?.0;
     assert!(french.contains("Confirmer avec votre clé d'accès") && !french.contains("???") && !body.contains("???"));
     Ok(())
 }

@@ -1,4 +1,4 @@
-use crate::harness::{fire, get, get_with, location_of, sign_in, Harness, API_TIMEOUT, CONNECTIONS, LIMITS, WALL_NOW};
+use crate::harness::{fire, get, get_with, location_of, menu, sign_in, Harness, API_TIMEOUT, CONNECTIONS, LIMITS, WALL_NOW};
 use crate::logging;
 use crate::stub::{asset, start_stub, Mode, TOKEN};
 use crate::types::{TestError, TestResult};
@@ -667,7 +667,7 @@ fn the_page_text_covers_every_cell_kind() -> TestResult {
     assert_eq!(host_seen_text(Language::French, &HostSeen::Missing), FRENCH_NA);
     assert_eq!(host_seen_text(Language::English, &HostSeen::Failed("busy")), "n/a (busy)");
     assert_eq!(host_cell_text(Language::English, &HostCell::Percent(DISK_PATTERN_CALLS as u8)), "5%");
-    let empty = hosts_page(Language::English, "tok", &[], false).into_string();
+    let empty = hosts_page(Language::English, menu("tok"), &[], false).into_string();
     assert!(empty.contains("No asset."), "{empty}");
     let unreadable = HostRow {
         id: "a\u{202e}b".to_owned(),
@@ -676,7 +676,7 @@ fn the_page_text_covers_every_cell_kind() -> TestResult {
         memory: HostCell::Missing,
         disk: HostCell::Missing,
     };
-    let page = hosts_page(Language::English, "tok", &[unreadable], false).into_string();
+    let page = hosts_page(Language::English, menu("tok"), &[unreadable], false).into_string();
     assert!(page.contains("Unreadable asset.") && !page.contains("a\u{202e}b"), "{page}");
     Ok(())
 }

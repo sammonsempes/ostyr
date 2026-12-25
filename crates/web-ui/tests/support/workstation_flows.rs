@@ -1,5 +1,5 @@
 use super::host_flows::{cells, forbidden, full, not_found, plain_rules, recorded, rig, rig_with, Ask, Behaviour, Rig, Rules};
-use crate::harness::{fire, get_with, location_of, sign_in};
+use crate::harness::{fire, get_with, location_of, menu, sign_in, WALL_NOW};
 use crate::stub::{asset_detail, attribute, vuln_asset, vuln_good, vuln_item};
 use crate::types::{TestError, TestResult};
 use axum::http::StatusCode;
@@ -11,11 +11,14 @@ use web_ui::api::{
     WORKSTATION_CALLS_PER_ROW,
 };
 use web_ui::error::MAX_WORKSTATIONS;
-use web_ui::model::{AssetDetailView, HostCell, HostOs, HostRow, HostSeen, Language, VulnAssetView, VulnCell, WorkstationRow};
+use web_ui::model::{AssetDetailView, HostCell, HostOs, HostRow, HostSeen, Language, LookDate, VulnAssetView, VulnCell, WorkstationRow};
 use web_ui::pages::{host_os_text, vuln_cell_text, workstations_page};
 
 
 const TWO: usize = 2;
+
+
+const LOOK: LookDate = LookDate::Recent(1_699_952_400);
 
 
 const SKIPPED: u64 = 3;
@@ -306,16 +309,18 @@ async fn a_403_on_the_metrics_leaves_the_vulnerability_read_alone() -> TestResul
 
 
 #[tokio::test]
-async fn a_missing_vulnerability_row_is_none_open_and_never_a_zero() -> TestResult {
+async fn a_machine_the_api_does_not_know_is_never_checked_and_never_a_zero_or_none_open() -> TestResult {
     let rig = rig_with(&["name:agent:aaa", "name:agent:bbb"], desk_full, &rules(os_by_name, not_found)).await?;
     let body = workstations_body(&rig, &["aaa", "bbb"]).await?;
     assert!(
-        body.contains("<td>none open</td>") && body.contains("<td>n/a (not scanned)</td>"),
+        body.contains("<td>never checked</td>") && !body.contains("none open") && body.contains("<td>n/a (not scanned)</td>"),
         "{body}"
     );
     assert!(!body.contains("<td>0</td>"), "{body}");
     let empty = rig_with(&["name:agent:aaa"], full, &rules(linux_all, empty_ok)).await?;
-    assert!(workstations_body(&empty, &["aaa"]).await?.contains("<td>none open</td>"));
+    assert!(workstations_body(&empty, &["aaa"])
+        .await?
+        .contains("<td>none open (checked 2023-11-14T09:00:00Z)</td>"));
     Ok(())
 }
 
@@ -490,29 +495,32 @@ fn the_pure_rules_decide_the_os_the_drive_and_the_vulnerability_cell() -> TestRe
         let listed: Vec<Value> = (0..items).map(|_| vuln_item(&vuln_good("a"))).collect();
         Ok(serde_json::from_value(vuln_asset(listed, skipped, truncated))?)
     };
-    assert_eq!(vuln_cell(&view(0, 0, false)?), VulnCell::NoneOpen);
+    assert_eq!(vuln_cell(&view(0, 0, false)?, WALL_NOW), VulnCell::Empty(LOOK));
     assert_eq!(
-        vuln_cell(&view(0, 0, true)?),
+        vuln_cell(&view(0, 0, true)?, WALL_NOW),
         VulnCell::Open {
             count: 0,
             truncated: true,
-            skipped: 0
+            skipped: 0,
+            look: LOOK,
         }
     );
     assert_eq!(
-        vuln_cell(&view(0, 1, false)?),
+        vuln_cell(&view(0, 1, false)?, WALL_NOW),
         VulnCell::Open {
             count: 0,
             truncated: false,
-            skipped: 1
+            skipped: 1,
+            look: LOOK,
         }
     );
     assert_eq!(
-        vuln_cell(&view(TWO, 0, false)?),
+        vuln_cell(&view(TWO, 0, false)?, WALL_NOW),
         VulnCell::Open {
             count: TWO as u64,
             truncated: false,
-            skipped: 0
+            skipped: 0,
+            look: LOOK,
         }
     );
     Ok(())
@@ -533,12 +541,12 @@ fn the_page_text_covers_every_cell_kind() -> TestResult {
             &VulnCell::Open {
                 count: FIVE,
                 truncated: true,
-                skipped: 0
+                skipped: 0,
+                look: LOOK,
             }
         ),
         "5+"
     );
-    assert_eq!(vuln_cell_text(Language::French, &VulnCell::NoneOpen), "aucune ouverte");
     assert_eq!(vuln_cell_text(english, &VulnCell::NotScanned), "n/a (not scanned)");
     assert_eq!(vuln_cell_text(english, &VulnCell::Failed("busy")), "n/a (busy)");
     let unreadable = WorkstationRow {
@@ -550,9 +558,9 @@ fn the_page_text_covers_every_cell_kind() -> TestResult {
             disk: HostCell::Missing,
         },
         os: HostOs::Unknown,
-        vulns: VulnCell::NoneOpen,
+        vulns: VulnCell::NeverChecked,
     };
-    let page = workstations_page(english, "tok", &[unreadable], false).into_string();
+    let page = workstations_page(english, menu("tok"), &[unreadable], false).into_string();
     assert!(page.contains("Unreadable asset.") && !page.contains("a\u{202e}b"), "{page}");
     Ok(())
 }

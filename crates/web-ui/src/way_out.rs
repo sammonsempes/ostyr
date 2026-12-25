@@ -1,9 +1,9 @@
 use crate::api::{encode_asset_id, parse_oncall_id, valid_case_id, valid_id};
 use crate::error::ApiFailure;
 use crate::model::{Language, WebState};
-use crate::pages::{layout, way_out, NAV};
+use crate::pages::{error_body, layout, way_out, NAV};
 use crate::routes::{html_response, language_of, refusal};
-use crate::session::find_session;
+use crate::session::{find_session, menu_of};
 use crate::strings::text;
 use crate::types::{Form, SharedWeb};
 use axum::extract::{MatchedPath, Request, State};
@@ -205,11 +205,24 @@ pub fn unread_path(response: &Response) -> bool {
 
 pub fn refusal_page(state: &WebState, asked: &Asked, status: StatusCode, refusal: &Refusal) -> Response {
     let principal = find_session(state, &asked.headers);
-    let csrf = principal.as_ref().map(|found| found.csrf.as_str());
+    let menu = principal.as_ref().map(menu_of);
     let back = asked.route.as_deref().and_then(|route| parent_of(route, asked.uri.path(), status));
     let done = done_asked(asked).map(|key| text(refusal.language, key));
-    let body = way_out(refusal.language, csrf.is_some(), done, &refusal.body, back.as_ref());
-    html_response(status, &layout(refusal.language, refusal.title, csrf, body), &[])
+    let absent = status == StatusCode::FORBIDDEN && absent_page(state, asked);
+    let reason = if absent {
+        error_body(refusal.language, "error_absent_page")
+    } else {
+        refusal.body.clone()
+    };
+    let body = way_out(refusal.language, menu.is_some(), done, &reason, back.as_ref());
+    html_response(status, &layout(refusal.language, refusal.title, menu, body), &[])
+}
+
+
+/// The API gives the same 403 for a module that is off and for a missing right, so only the setting tells them apart.
+pub fn absent_page(state: &WebState, asked: &Asked) -> bool {
+    let list = asked.route.as_deref().and_then(list_of);
+    list.is_some_and(|(address, _)| state.absent_pages.load().contains(&address))
 }
 
 

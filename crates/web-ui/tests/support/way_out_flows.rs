@@ -13,6 +13,7 @@ use core_auth::random::os_random;
 use secrecy::SecretString;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use web_ui::api::{MAX_COMMENT_CHARS, RUN_CHANGED_KEY};
 use web_ui::error::ApiFailure;
 use web_ui::forms::{
@@ -1054,6 +1055,7 @@ async fn only_a_replaced_run_links_to_the_first_page_of_findings() -> TestResult
     let principal = Principal {
         token: SecretString::from("tok-x".to_owned()),
         csrf: "token".to_owned(),
+        hidden: Arc::default(),
         key: String::new(),
     };
     let values = Form::from([("account".to_owned(), "acc-1".to_owned())]);

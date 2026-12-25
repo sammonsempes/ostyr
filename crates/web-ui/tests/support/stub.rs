@@ -96,6 +96,8 @@ pub struct StubState {
     pub events_items: Mutex<Option<Vec<Value>>>,
     pub state_paths: Mutex<Vec<String>>,
     pub vuln_paths: Mutex<Vec<String>>,
+    pub vuln_reply: Mutex<Option<Value>>,
+    pub state_replies: Mutex<BTreeMap<String, (StatusCode, Value)>>,
     pub dhcp_paths: Mutex<Vec<String>>,
     pub posture_paths: Mutex<Vec<String>>,
     pub shell_paths: Mutex<Vec<String>>,
@@ -1484,7 +1486,10 @@ pub fn state_hostile_items(asset: &str) -> Vec<Value> {
 pub async fn state_list_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
     note_forwarded(&state, &headers);
     state.state_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
-    if authorised(&headers) {
+    let planted = planted_states(&state, &uri);
+    if let Some((status, reply)) = planted.filter(|_| authorised(&headers)) {
+        (status, Json(reply)).into_response()
+    } else if authorised(&headers) {
         match mode_of(&state) {
             Mode::Status(status) => error_reply(status),
             Mode::Oversize => "x".repeat(OVERSIZE_BYTES).into_response(),
@@ -1624,13 +1629,35 @@ pub fn vuln_item(fields: &VulnFields<'_>) -> Value {
 }
 
 
+pub const VULN_SCANNED_ASSETS: u64 = 2;
+
+
+/// Thirteen hours before the harness clock.
+pub const VULN_SCANNED_AT: &str = "2023-11-14T09:00:00Z";
+
+
+pub fn planted_vulns(state: &StubState) -> Option<Value> {
+    state.vuln_reply.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+
+/// The reply a test planted for the asked verdict.
+pub fn planted_states(state: &StubState, uri: &axum::http::Uri) -> Option<(StatusCode, Value)> {
+    let verdict = uri.query()?.split('&').find_map(|pair| pair.strip_prefix("verdict="))?;
+    state.state_replies.lock().unwrap_or_else(PoisonError::into_inner).get(verdict).cloned()
+}
+
+
 pub fn vuln_list(items: Vec<Value>, skipped: u32, next: Option<&str>) -> Value {
-    json!({"items": items, "skipped": skipped, "next_cursor": next})
+    json!({
+        "items": items, "skipped": skipped, "next_cursor": next,
+        "scanned_assets": VULN_SCANNED_ASSETS, "oldest_scan_at": VULN_SCANNED_AT, "last_scan_at": VULN_SCANNED_AT
+    })
 }
 
 
 pub fn vuln_asset(items: Vec<Value>, skipped: u32, truncated: bool) -> Value {
-    json!({"items": items, "skipped": skipped, "truncated": truncated})
+    json!({"items": items, "skipped": skipped, "truncated": truncated, "scanned_at": VULN_SCANNED_AT})
 }
 
 
@@ -1686,7 +1713,10 @@ pub fn vuln_hostile_items(asset: &str) -> Vec<Value> {
 pub async fn vuln_list_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
     note_forwarded(&state, &headers);
     state.vuln_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
-    if authorised(&headers) {
+    let planted = planted_vulns(&state);
+    if let Some(reply) = planted.filter(|_| authorised(&headers)) {
+        Json(reply).into_response()
+    } else if authorised(&headers) {
         match mode_of(&state) {
             Mode::Status(status) => error_reply(status),
             Mode::Oversize => "x".repeat(OVERSIZE_BYTES).into_response(),
@@ -1726,7 +1756,10 @@ pub async fn vuln_asset_handler(
 ) -> Response {
     note_forwarded(&state, &headers);
     state.vuln_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
-    if authorised(&headers) {
+    let planted = planted_vulns(&state);
+    if let Some(reply) = planted.filter(|_| authorised(&headers)) {
+        Json(reply).into_response()
+    } else if authorised(&headers) {
         match mode_of(&state) {
             Mode::Status(status) => error_reply(status),
             Mode::Oversize => "x".repeat(OVERSIZE_BYTES).into_response(),
@@ -2336,6 +2369,8 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         events_items: Mutex::new(None),
         state_paths: Mutex::new(Vec::new()),
         vuln_paths: Mutex::new(Vec::new()),
+        vuln_reply: Mutex::new(None),
+        state_replies: Mutex::new(BTreeMap::new()),
         dhcp_paths: Mutex::new(Vec::new()),
         posture_paths: Mutex::new(Vec::new()),
         shell_paths: Mutex::new(Vec::new()),

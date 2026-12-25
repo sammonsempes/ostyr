@@ -12,6 +12,8 @@ mod forwarding_flows;
 mod group_flows;
 #[path = "../support/host_flows.rs"]
 mod host_flows;
+#[path = "../support/known_flows.rs"]
+mod known_flows;
 #[path = "../support/link_flows.rs"]
 mod link_flows;
 #[path = "../support/network_flows.rs"]
@@ -2846,7 +2848,9 @@ async fn the_compliance_list_shows_rows_notices_filters_and_the_next_page() -> T
     assert_eq!(location_of(&anonymous).as_deref(), Some("/login"));
     set_mode(&rig, Mode::Chunked)?;
     let empty = fire(&rig, get_with("/compliance", &session)).await?;
-    assert!(empty.body.contains("No control in this state.") && !empty.body.contains("could not be read") && !empty.body.contains("Next controls"));
+    assert!(
+        empty.body.contains("No report has been made yet.") && !empty.body.contains("could not be read") && !empty.body.contains("Next controls")
+    );
     set_mode(&rig, Mode::BadId)?;
     let none_readable = fire(&rig, get_with("/compliance", &session)).await?;
     assert!(none_readable.body.contains("No readable control on this page.") && none_readable.body.contains("1 row could not be read."));

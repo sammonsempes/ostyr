@@ -4,11 +4,11 @@ use crate::model::{
     Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AssetSummaryView, AttackBodyScan,
     AttackListView, AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, DesktopListView, DesktopListWire,
     DesktopRowView, DhcpQuery, EventsPageView, EventsQuery, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView, HostCell, HostOs,
-    HostRow, HostSeen, InterfacesCell, LookupView, NetworkDetail, NetworkHostRow, NetworkListing, NetworkRow, NetworkSeen, NetworkView,
-    NewObservable, NewStatusIncident, ObservableListView, OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem,
-    PlaybookRunScan, PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView, RiskListView, SeriesPointView, SeriesReplyView, ShellListView,
-    ShellQuery, ShellSessionView, SlaBodyScan, SlaListView, SlaReportView, StateAssetView, StateListView, StatusIncidentView, TraceStepView,
-    TrafficCell, VulnAssetView, VulnCell, VulnListView, WorkstationRow,
+    HostRow, HostSeen, InterfacesCell, ListLook, LookDate, LookupView, NetworkDetail, NetworkHostRow, NetworkListing, NetworkRow, NetworkSeen,
+    NetworkView, NewObservable, NewStatusIncident, ObservableListView, OncallAction, OncallAlertView, OncallListView, PlaybookListView,
+    PlaybookRunItem, PlaybookRunScan, PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView, RiskListView, SeriesPointView, SeriesReplyView,
+    ShellListView, ShellQuery, ShellSessionView, SlaBodyScan, SlaListView, SlaReportView, StateAssetView, StateListView, StatusIncidentView,
+    TraceStepView, TrafficCell, VulnAssetView, VulnCell, VulnListView, WorkstationRow,
 };
 use crate::strings::checked_triage_status;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -23,6 +23,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
+use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, UtcOffset};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout_at, Instant};
 use unicode_bidi::{BidiInfo, Level};
@@ -986,20 +988,68 @@ pub async fn read_os(run: &HostsRun<'_>, stopped: &mut Option<&'static str>, id:
 }
 
 
-pub fn vuln_cell(view: &VulnAssetView) -> VulnCell {
+/// A parsed RFC 3339 time in UTC, `None` when the UTC date leaves the years 0 to 9999.
+pub fn utc_moment(value: &str) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(value, &Rfc3339)
+        .ok()
+        .and_then(|moment| moment.checked_to_offset(UtcOffset::UTC))
+        .filter(|utc| (0..=MAX_YEAR).contains(&utc.year()))
+}
+
+
+pub const MAX_YEAR: i32 = 9999;
+
+
+/// Eight days: the look reads seven days of inventories, so an older one vouches for nothing.
+pub const LOOK_MAX_AGE_SECONDS: i64 = 691_200;
+
+
+/// One day of clock difference; a date further in the future is not believed.
+pub const LOOK_MAX_AHEAD_SECONDS: i64 = 86_400;
+
+
+pub fn look_date(value: Option<&str>, now: i64) -> LookDate {
+    match value.and_then(utc_moment).map(OffsetDateTime::unix_timestamp) {
+        Some(at) if at > now.saturating_add(LOOK_MAX_AHEAD_SECONDS) => LookDate::Unknown,
+        Some(at) if at < now.saturating_sub(LOOK_MAX_AGE_SECONDS) => LookDate::Old(at),
+        Some(at) => LookDate::Recent(at),
+        None => LookDate::Unknown,
+    }
+}
+
+
+/// The oldest date decides as much as the last one: a machine left behind is named, and a pair that contradicts itself is not believed.
+pub fn list_look(list: &VulnListView, first_page: bool, now: i64) -> ListLook {
+    let undated = list.last_scan_at.is_none() && list.oldest_scan_at.is_none();
+    let nothing = first_page && list.items.is_empty() && list.skipped == 0 && list.next_cursor.is_none();
+    let last_look = look_date(list.last_scan_at.as_deref(), now);
+    let oldest_look = look_date(list.oldest_scan_at.as_deref(), now);
+    match (list.scanned_assets, last_look, oldest_look) {
+        (Some(0), _, _) if undated && nothing => ListLook::Never,
+        (Some(machines @ 1..), LookDate::Recent(last), LookDate::Recent(_)) => ListLook::Complete { machines, last },
+        (Some(machines @ 1..), LookDate::Recent(last), LookDate::Old(oldest)) => ListLook::Partial { machines, last, oldest },
+        (Some(1..), LookDate::Old(last), LookDate::Old(_)) => ListLook::Old(last),
+        _ => ListLook::Unknown,
+    }
+}
+
+
+pub fn vuln_cell(view: &VulnAssetView, now: i64) -> VulnCell {
+    let look = look_date(view.scanned_at.as_deref(), now);
     if view.items.is_empty() && !view.truncated && view.skipped == 0 {
-        VulnCell::NoneOpen
+        VulnCell::Empty(look)
     } else {
         VulnCell::Open {
             count: view.items.len() as u64,
             truncated: view.truncated,
             skipped: view.skipped,
+            look,
         }
     }
 }
 
 
-/// The vulnerability read of a Linux host; a `404` is nothing open, and its stop state is its own, so a refusal here leaves the metric cells filled.
+/// The vulnerability read of a Linux host; a `404` is a machine never checked, and its stop state is its own, so a refusal here leaves the metric cells filled.
 pub async fn read_vulns(run: &HostsRun<'_>, vuln_stopped: &mut Option<&'static str>, host: &str) -> Result<VulnCell, ApiFailure> {
     match held_word(run, vuln_stopped) {
         Some(word) => Ok(VulnCell::Failed(word)),
@@ -1011,8 +1061,8 @@ pub async fn read_vulns(run: &HostsRun<'_>, vuln_stopped: &mut Option<&'static s
                 .and_then(|bytes| scan_state_items(&bytes, MAX_VULN_ASSET_ITEMS).map(|()| bytes))
                 .and_then(|bytes| serde_json::from_slice::<VulnAssetView>(&bytes).map_err(ApiFailure::from));
             match read {
-                Ok(view) => Ok(vuln_cell(&view)),
-                Err(ApiFailure::NotFound) => Ok(VulnCell::NoneOpen),
+                Ok(view) => Ok(vuln_cell(&view, run.to.cast_signed())),
+                Err(ApiFailure::NotFound) => Ok(VulnCell::NeverChecked),
                 Err(ApiFailure::Unauthorized) => Err(ApiFailure::Unauthorized),
                 Err(failure) => Ok(VulnCell::Failed(failure_noted(run, vuln_stopped, &failure))),
             }
@@ -2291,10 +2341,30 @@ pub async fn list_states(
     baseline: Option<&str>,
     cursor: Option<&str>,
 ) -> Result<StateListView, ApiFailure> {
-    let bytes = call(client, source, Method::GET, &states_path(verdict, baseline, cursor), Some(token), None).await?;
-    scan_state_items(&bytes, COMPLIANCE_LIMIT as usize)?;
+    read_states(client, source, token, &states_path(verdict, baseline, cursor), COMPLIANCE_LIMIT as usize).await
+}
+
+
+pub async fn read_states(client: &ApiClient, source: IpAddr, token: &SecretString, path: &str, max: usize) -> Result<StateListView, ApiFailure> {
+    let bytes = call(client, source, Method::GET, path, Some(token), None).await?;
+    scan_state_items(&bytes, max)?;
     let list: StateListView = serde_json::from_slice(&bytes)?;
     check_state_list(&list).map(|()| list)
+}
+
+
+/// One row of any verdict is enough to know that a report exists.
+pub const REPORT_PROBE: &str = "compliance/state?verdict=all&limit=1";
+
+
+pub async fn probe_reports(client: &ApiClient, source: IpAddr, token: &SecretString) -> Result<StateListView, ApiFailure> {
+    read_states(client, source, token, REPORT_PROBE, 1).await
+}
+
+
+/// Nothing at all in the first page of a whole verdict: the one answer that leaves open whether a report exists.
+pub fn no_state(list: &StateListView, baseline: Option<&str>, cursor: Option<&str>) -> bool {
+    list.items.is_empty() && list.skipped == 0 && list.next_cursor.is_none() && baseline.is_none() && cursor.is_none()
 }
 
 
@@ -2409,7 +2479,7 @@ pub async fn list_vulns(client: &ApiClient, source: IpAddr, token: &SecretString
 }
 
 
-/// An asset outside the store's grammar is a missing asset without any call.
+/// An asset outside the store's grammar is `BadId` without any call: only the API can say that a machine was never checked.
 pub async fn get_vuln_asset(client: &ApiClient, source: IpAddr, token: &SecretString, asset: &str) -> Result<VulnAssetView, ApiFailure> {
     if valid_vuln_asset(asset) {
         let path = format!("vulnerabilities/assets/{}", encode_asset_id(asset));
@@ -2417,7 +2487,7 @@ pub async fn get_vuln_asset(client: &ApiClient, source: IpAddr, token: &SecretSt
         scan_state_items(&bytes, MAX_VULN_ASSET_ITEMS)?;
         serde_json::from_slice(&bytes).map_err(ApiFailure::from)
     } else {
-        Err(ApiFailure::NotFound)
+        Err(ApiFailure::BadId)
     }
 }
 

@@ -69,6 +69,8 @@ pub fn new_state(client: ApiClient, limits: WebLimits, clock: ClockFn, wall: Wal
         passkey: AtomicBool::new(false),
         forwarders: ArcSwap::from_pointee(Vec::new()),
         workstations: ArcSwap::from_pointee(Vec::new()),
+        hidden_links: ArcSwap::from_pointee(Vec::new()),
+        absent_pages: ArcSwap::from_pointee(Vec::new()),
         ignored_forwarding: AtomicU64::new(0),
         refused_forwarding: AtomicU64::new(0),
         limits,
@@ -103,6 +105,8 @@ pub fn apply_pending(state: &WebState, tls: &Option<RustlsConfig>, pending: &Pen
         state.passkey.store(ready.login == LoginMode::Passkey, Ordering::SeqCst);
         state.forwarders.store(Arc::new(ready.forwarders));
         state.workstations.store(Arc::new(ready.workstations));
+        state.hidden_links.store(Arc::new(ready.hidden_links));
+        state.absent_pages.store(Arc::new(ready.absent_pages));
         tls.iter().zip(ready.tls).for_each(|(handle, config)| handle.reload_from_config(config));
     });
 }
@@ -174,6 +178,8 @@ pub async fn serve_web(settings_file: &Path, handle: ServerHandle) -> Result<(),
     state.passkey.store(prepared.login == LoginMode::Passkey, Ordering::SeqCst);
     state.forwarders.store(Arc::new(prepared.forwarders));
     state.workstations.store(Arc::new(prepared.workstations));
+    state.hidden_links.store(Arc::new(prepared.hidden_links));
+    state.absent_pages.store(Arc::new(prepared.absent_pages));
     let tls = prepared.tls.map(RustlsConfig::from_config);
     let subscriber = reload_subscriber(config.clone(), state.clone(), tls.clone(), PendingRuntime::default());
     let engine = Arc::new(build_engine(config.clone(), settings_file, subscriber, audit));

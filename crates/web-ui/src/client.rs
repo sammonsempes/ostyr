@@ -1,6 +1,7 @@
 use crate::config::tls_files;
-use crate::error::{WebError, MAX_SESSIONS, MAX_USER_SESSIONS, MAX_WORKSTATIONS};
+use crate::error::{WebError, MAX_MENU_PAGES, MAX_SESSIONS, MAX_USER_SESSIONS, MAX_WORKSTATIONS};
 use crate::model::{ApiClient, ApiSection, Prepared, WebConfig};
+use crate::pages::NAV;
 use core_api::config::parse_forwarders;
 use core_api::server::load_tls;
 use core_config::parse::read_text_capped;
@@ -124,11 +125,28 @@ pub fn check_workstations(ids: &[String]) -> Result<(), WebError> {
 }
 
 
+/// Pages of the menu, by their address: at most `MAX_MENU_PAGES`, each an address of `NAV`, none twice.
+pub fn check_menu_pages(setting: &'static str, pages: &[String]) -> Result<(), WebError> {
+    let distinct = pages.iter().collect::<HashSet<_>>().len();
+    if pages.len() > MAX_MENU_PAGES {
+        Err(WebError::MenuPages(setting, "too many pages"))
+    } else if !pages.iter().all(|page| NAV.iter().any(|(path, _)| path == page)) {
+        Err(WebError::MenuPages(setting, "a page is not an address of the menu"))
+    } else if distinct != pages.len() {
+        Err(WebError::MenuPages(setting, "a page is listed twice"))
+    } else {
+        Ok(())
+    }
+}
+
+
 /// Everything a reload needs, built and checked before anything is swapped.
 pub fn prepare(config: &WebConfig) -> Result<Prepared, WebError> {
     check_user_sessions(config.max_sessions_per_user)?;
     check_sessions(config.max_sessions)?;
     check_workstations(&config.workstations)?;
+    check_menu_pages("hidden_links", &config.hidden_links)?;
+    check_menu_pages("absent_pages", &config.absent_pages)?;
     let forwarders = parse_forwarders(&config.trusted_forwarders)?;
     let tls = tls_files(config)
         .map(|files| load_tls(&files).map(|loaded| Arc::new(loaded.config)))
@@ -141,5 +159,7 @@ pub fn prepare(config: &WebConfig) -> Result<Prepared, WebError> {
         login: config.login,
         forwarders,
         workstations: config.workstations.clone(),
+        hidden_links: config.hidden_links.clone(),
+        absent_pages: config.absent_pages.clone(),
     })
 }

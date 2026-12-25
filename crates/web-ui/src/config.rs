@@ -133,6 +133,8 @@ pub fn config_state(config: &WebConfig) -> ConfigState {
         ("login", login_name(config.login).to_owned()),
         ("trusted_forwarders", config.trusted_forwarders.clone()),
         ("workstations", config.workstations.join(",")),
+        ("hidden_links", config.hidden_links.join(",")),
+        ("absent_pages", config.absent_pages.join(",")),
         ("audit_file", config.audit_file.display().to_string()),
     ]
     .into_iter()

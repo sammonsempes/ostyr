@@ -2,15 +2,15 @@ use crate::api::{
     cert_filter, checked_observable, checked_status_incident, events_window, get_alert, get_asset, get_attack, get_case, get_cert, get_dhcp, get_grc,
     get_grc_csv, get_oncall_alert, get_playbook_run, get_posture, get_risk_entity, get_shell_session, get_sla, get_sla_csv, get_state_asset,
     get_vuln_asset, list_alerts, list_assets, list_attack, list_backups, list_case_links, list_case_observables, list_cases, list_certs,
-    list_desktop_sessions, list_events, list_findings, list_grc, list_groups, list_oncall, list_playbook_runs, list_risk, list_shell_sessions,
-    list_sla, list_states, list_vulns, login, logout, parse_dhcp_address, parse_dhcp_mac, parse_dhcp_time, parse_dhcp_window, post_alert_triage,
-    post_case_action, post_case_comment, post_case_link, post_case_observable, post_desktop_open, post_desktop_request, post_oncall_change,
-    post_status_incident, probe_dhcp, probe_posture, read_hosts, read_network, read_workstations, risk_kind, shell_open_filter, valid_asset_cursor,
-    valid_case_id, valid_cert_cursor, valid_cursor, valid_desktop_cursor, valid_desktop_id, valid_events_cursor, valid_events_host,
-    valid_hunt_cursor, valid_id, valid_shell_cursor, valid_shell_filter_requester, valid_shell_reference, valid_state_cursor, valid_state_id,
-    valid_vuln_cursor, verdict_filter, DesktopCreatedView, HostsRun, DEFAULT_EVENTS_WINDOW, FORWARDED, HOSTS_DEADLINE, MAX_COMMENT_CHARS,
-    MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS, MAX_STATUS_NOTE_CHARS, MAX_STATUS_SERVICE_CHARS, MAX_STATUS_TITLE_CHARS, RUN_CHANGED_KEY,
-    SECONDS_PER_DAY, VERDICT_DEFAULT,
+    list_desktop_sessions, list_events, list_findings, list_grc, list_groups, list_look, list_oncall, list_playbook_runs, list_risk,
+    list_shell_sessions, list_sla, list_states, list_vulns, login, logout, look_date, no_state, parse_dhcp_address, parse_dhcp_mac, parse_dhcp_time,
+    parse_dhcp_window, post_alert_triage, post_case_action, post_case_comment, post_case_link, post_case_observable, post_desktop_open,
+    post_desktop_request, post_oncall_change, post_status_incident, probe_dhcp, probe_posture, probe_reports, read_hosts, read_network,
+    read_workstations, risk_kind, shell_open_filter, valid_asset_cursor, valid_case_id, valid_cert_cursor, valid_cursor, valid_desktop_cursor,
+    valid_desktop_id, valid_events_cursor, valid_events_host, valid_hunt_cursor, valid_id, valid_shell_cursor, valid_shell_filter_requester,
+    valid_shell_reference, valid_state_cursor, valid_state_id, valid_vuln_cursor, verdict_filter, DesktopCreatedView, HostsRun,
+    DEFAULT_EVENTS_WINDOW, FORWARDED, HOSTS_DEADLINE, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS,
+    MAX_STATUS_NOTE_CHARS, MAX_STATUS_SERVICE_CHARS, MAX_STATUS_TITLE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY, VERDICT_ALL, VERDICT_DEFAULT,
 };
 use crate::deployments::{show_deployment, show_deployments};
 use crate::error::{ApiFailure, FormRefusal, SessionError};
@@ -19,21 +19,21 @@ use crate::forms::{
     LEASE_MAC_FORM, LINK_FORM, OBSERVABLE_FORM, POSTURE_FORM, REPORT_FORM, SHELL_FORM, STATE_FORM, STATUS_FORM, TRIAGE_FORM,
 };
 use crate::model::{
-    ApiClient, AssetPageView, DhcpQuery, EventsQuery, Language, LinksPanel, ObservablesPanel, OncallAction, Opened, Principal, ShellQuery, WebLimits,
-    WebState,
+    ApiClient, AssetPageView, DhcpQuery, EventsQuery, Language, LinksPanel, ObservablesPanel, OncallAction, Opened, Principal, ReportState,
+    ShellQuery, StateListView, WebLimits, WebState,
 };
 use crate::pages::{
     alert_page, alerts_page, asset_page, assets_page, attack_page, attack_report_page, backup_page, case_page, cases_page, cert_page, certs_page,
     compliance_asset_page, compliance_page, desktop_created_page, desktop_page, dhcp_page, error_body, events_page, grc_page, grc_report_page,
     groups_page, hosts_page, hunts_page, login_page, network_page, oncall_alert_page, oncall_page, passkey_login_page, playbook_page,
     playbook_run_page, posture_form_page, posture_page, posture_refused_body, risk_entity_page, risk_page, shell_detail_page, shell_page, sla_page,
-    sla_report_page, status_incident_opened_page, status_incident_page, vuln_asset_page, vulns_page, window_time, workstations_page, PASSKEY_SCRIPT,
-    STEP_UP_SCRIPT, STYLESHEET,
+    sla_report_page, status_incident_opened_page, status_incident_page, vuln_asset_page, vuln_never_body, vulns_page, window_time, workstations_page,
+    PASSKEY_SCRIPT, STEP_UP_SCRIPT, STYLESHEET,
 };
 use crate::passkey::{passkey_finish_submit, passkey_start_submit};
 use crate::session::{
-    admit_login, clear_cookie, cookie_value, create_session, csrf_matches, drop_session, find_session, new_secret, set_cookie, LANGUAGE_COOKIE,
-    LANGUAGE_COOKIE_SECONDS, LOGIN_COOKIE, LOGIN_COOKIE_SECONDS, SESSION_COOKIE,
+    admit_login, clear_cookie, cookie_value, create_session, csrf_matches, drop_session, find_session, menu_of, new_secret, set_cookie,
+    LANGUAGE_COOKIE, LANGUAGE_COOKIE_SECONDS, LOGIN_COOKIE, LOGIN_COOKIE_SECONDS, SESSION_COOKIE,
 };
 use crate::step_up::{step_up_begin_submit, step_up_complete_submit};
 use crate::strings::{checked_action, checked_triage_status};
@@ -680,7 +680,7 @@ pub async fn show_alerts_page(state: &WebState, source: IpAddr, headers: &Header
     let page = list_alerts(&client, source, &principal.token, cursor, limit)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &alerts_page(language, &principal.csrf, &page), &[]))
+    Ok(html_response(StatusCode::OK, &alerts_page(language, menu_of(&principal), &page), &[]))
 }
 
 
@@ -702,7 +702,7 @@ pub async fn show_alert_page(state: &WebState, source: IpAddr, headers: &HeaderM
     let alert = get_alert(&client, source, &principal.token, id)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    let page = alert_page(language, &principal.csrf, &alert, done_text(query));
+    let page = alert_page(language, menu_of(&principal), &alert, done_text(query));
     Ok(html_response(StatusCode::OK, &page, &[]))
 }
 
@@ -727,7 +727,11 @@ pub async fn show_cases_page(state: &WebState, source: IpAddr, headers: &HeaderM
     let page = list_cases(&client, source, &principal.token, cursor, limit)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &cases_page(language, &principal.csrf, &page, limit), &[]))
+    Ok(html_response(
+        StatusCode::OK,
+        &cases_page(language, menu_of(&principal), &page, limit),
+        &[],
+    ))
 }
 
 
@@ -789,7 +793,7 @@ pub async fn show_case_page(
     let observables = load_observables(state, &client, source, &principal, language, id).await?;
     Ok(html_response(
         StatusCode::OK,
-        &case_page(language, &principal.csrf, &case, (&panel, &observables), done_text(query)),
+        &case_page(language, menu_of(&principal), &case, (&panel, &observables), done_text(query)),
         &[],
     ))
 }
@@ -827,7 +831,11 @@ pub async fn show_assets_page(state: &WebState, source: IpAddr, headers: &Header
     let page = list_assets(&client, source, &principal.token, cursor, limit)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &assets_page(language, &principal.csrf, &page, limit), &[]))
+    Ok(html_response(
+        StatusCode::OK,
+        &assets_page(language, menu_of(&principal), &page, limit),
+        &[],
+    ))
 }
 
 
@@ -885,7 +893,7 @@ pub async fn show_hosts_page(state: &WebState, source: IpAddr, headers: &HeaderM
     let more = fetch.page.next_cursor.is_some();
     Ok(html_response(
         StatusCode::OK,
-        &hosts_page(fetch.language, &fetch.principal.csrf, &rows, more),
+        &hosts_page(fetch.language, menu_of(&fetch.principal), &rows, more),
         &[],
     ))
 }
@@ -905,7 +913,7 @@ pub async fn show_workstations_page(state: &WebState, source: IpAddr, headers: &
     let more = fetch.page.next_cursor.is_some();
     Ok(html_response(
         StatusCode::OK,
-        &workstations_page(fetch.language, &fetch.principal.csrf, &rows, more),
+        &workstations_page(fetch.language, menu_of(&fetch.principal), &rows, more),
         &[],
     ))
 }
@@ -931,7 +939,7 @@ pub async fn show_network_page(state: &WebState, source: IpAddr, headers: &Heade
     let view = read_network(&run)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &network_page(language, &principal.csrf, &view), &[]))
+    Ok(html_response(StatusCode::OK, &network_page(language, menu_of(&principal), &view), &[]))
 }
 
 
@@ -947,7 +955,7 @@ pub async fn show_asset_page(state: &WebState, source: IpAddr, headers: &HeaderM
     let asset = get_asset(&client, source, &principal.token, id)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &asset_page(language, &principal.csrf, &asset), &[]))
+    Ok(html_response(StatusCode::OK, &asset_page(language, menu_of(&principal), &asset), &[]))
 }
 
 
@@ -986,7 +994,7 @@ pub async fn show_risk_page(state: &WebState, source: IpAddr, headers: &HeaderMa
     let list = list_risk(&client, source, &principal.token, kind)
         .await
         .map_err(|failure| Box::new(risk_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &risk_page(language, &principal.csrf, &list), &[]))
+    Ok(html_response(StatusCode::OK, &risk_page(language, menu_of(&principal), &list), &[]))
 }
 
 
@@ -1007,7 +1015,11 @@ pub async fn show_risk_entity_page(state: &WebState, source: IpAddr, headers: &H
     let detail = get_risk_entity(&client, source, &principal.token, kind, id)
         .await
         .map_err(|failure| Box::new(risk_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &risk_entity_page(language, &principal.csrf, &detail), &[]))
+    Ok(html_response(
+        StatusCode::OK,
+        &risk_entity_page(language, menu_of(&principal), &detail),
+        &[],
+    ))
 }
 
 
@@ -1058,7 +1070,11 @@ pub async fn show_certs_page(state: &WebState, source: IpAddr, headers: &HeaderM
     let list = list_certs(&client, source, &principal.token, cursor, expiring_before((state.wall)(), filter))
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &certs_page(language, &principal.csrf, &list, filter), &[]))
+    Ok(html_response(
+        StatusCode::OK,
+        &certs_page(language, menu_of(&principal), &list, filter),
+        &[],
+    ))
 }
 
 
@@ -1079,7 +1095,7 @@ pub async fn show_cert_page(state: &WebState, source: IpAddr, headers: &HeaderMa
     let detail = get_cert(&client, source, &principal.token, fingerprint)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &cert_page(language, &principal.csrf, &detail), &[]))
+    Ok(html_response(StatusCode::OK, &cert_page(language, menu_of(&principal), &detail), &[]))
 }
 
 
@@ -1134,7 +1150,7 @@ pub async fn show_events_page(state: &WebState, source: IpAddr, headers: &Header
         .map_err(|failure| Box::new(form_failure(state, &principal, language, (&draft, first_page(query)), &failure)))?;
     Ok(html_response(
         StatusCode::OK,
-        &events_page(language, &principal.csrf, &page, &checked),
+        &events_page(language, menu_of(&principal), &page, &checked),
         &[],
     ))
 }
@@ -1157,7 +1173,7 @@ pub async fn show_groups_page(state: &WebState, source: IpAddr, headers: &Header
     let client = state.api.load_full();
     let outcome = list_groups(&client, source, &principal.token).await;
     match outcome {
-        Ok(list) => Ok(html_response(StatusCode::OK, &groups_page(language, &principal.csrf, &list), &[])),
+        Ok(list) => Ok(html_response(StatusCode::OK, &groups_page(language, menu_of(&principal), &list), &[])),
         Err(ApiFailure::TooLarge) => {
             tracing::warn!(class = "groups_too_large", "Alert groups reply over the cap");
             Err(Box::new(refusal(language, StatusCode::BAD_GATEWAY, "groups_too_large")))
@@ -1185,7 +1201,7 @@ pub async fn show_hunts_page(state: &WebState, source: IpAddr, headers: &HeaderM
     let list = list_findings(&client, source, &principal.token, cursor)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &hunts_page(language, &principal.csrf, &list), &[]))
+    Ok(html_response(StatusCode::OK, &hunts_page(language, menu_of(&principal), &list), &[]))
 }
 
 
@@ -1226,6 +1242,41 @@ pub fn parse_state_cursor(query: &BTreeMap<String, String>) -> Result<Option<&st
 }
 
 
+/// Rows that could not be read prove nothing, and neither does a failed read.
+pub fn report_state(probe: &Result<StateListView, ApiFailure>) -> ReportState {
+    match probe {
+        Ok(list) if !list.items.is_empty() => ReportState::Present,
+        Ok(list) if no_state(list, None, None) => ReportState::Absent,
+        _ => ReportState::Unknown,
+    }
+}
+
+
+/// Asks for one row of any verdict only when an empty answer leaves the question open; a list of every verdict has answered it.
+pub async fn read_report_state(
+    client: &ApiClient,
+    source: IpAddr,
+    principal: &Principal,
+    open: bool,
+    verdict: &str,
+) -> Result<Option<ReportState>, ApiFailure> {
+    match (open, verdict) {
+        (false, _) => Ok(None),
+        (true, VERDICT_ALL) => Ok(Some(ReportState::Absent)),
+        (true, _) => match probe_reports(client, source, &principal.token).await {
+            Err(ApiFailure::Unauthorized) => Err(ApiFailure::Unauthorized),
+            probe => {
+                if let Err(failure) = &probe {
+                    let class = failure_class(failure);
+                    tracing::warn!(class, "the compliance report probe failed");
+                }
+                Ok(Some(report_state(&probe)))
+            }
+        },
+    }
+}
+
+
 pub async fn show_compliance_page(
     state: &WebState,
     source: IpAddr,
@@ -1241,9 +1292,13 @@ pub async fn show_compliance_page(
     let list = list_states(&client, source, &principal.token, verdict, baseline, cursor)
         .await
         .map_err(|failure| Box::new(form_failure(state, &principal, language, (&draft, first_page(query)), &failure)))?;
+    let open = no_state(&list, baseline, cursor);
+    let reports = read_report_state(&client, source, &principal, open, verdict)
+        .await
+        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
     Ok(html_response(
         StatusCode::OK,
-        &compliance_page(language, &principal.csrf, &list, verdict, baseline),
+        &compliance_page(language, menu_of(&principal), &list, (verdict, baseline), reports),
         &[],
     ))
 }
@@ -1268,7 +1323,7 @@ pub async fn show_compliance_asset_page(state: &WebState, source: IpAddr, header
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
     Ok(html_response(
         StatusCode::OK,
-        &compliance_asset_page(language, &principal.csrf, asset, &detail),
+        &compliance_asset_page(language, menu_of(&principal), asset, &detail),
         &[],
     ))
 }
@@ -1304,7 +1359,12 @@ pub async fn show_vulns_page(state: &WebState, source: IpAddr, headers: &HeaderM
     let list = list_vulns(&client, source, &principal.token, cursor)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &vulns_page(language, &principal.csrf, &list), &[]))
+    let look = list_look(&list, cursor.is_none(), (state.wall)());
+    Ok(html_response(
+        StatusCode::OK,
+        &vulns_page(language, menu_of(&principal), &list, look, cursor.is_none()),
+        &[],
+    ))
 }
 
 
@@ -1322,14 +1382,18 @@ pub async fn show_vuln_asset_page(state: &WebState, source: IpAddr, headers: &He
     let language = language_of(headers);
     let principal = current_principal(state, headers)?;
     let client = state.api.load_full();
-    let detail = get_vuln_asset(&client, source, &principal.token, asset)
-        .await
-        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(
-        StatusCode::OK,
-        &vuln_asset_page(language, &principal.csrf, asset, &detail),
-        &[],
-    ))
+    match get_vuln_asset(&client, source, &principal.token, asset).await {
+        Ok(detail) => {
+            let look = look_date(detail.scanned_at.as_deref(), (state.wall)());
+            let page = vuln_asset_page(language, menu_of(&principal), asset, &detail, look);
+            Ok(html_response(StatusCode::OK, &page, &[]))
+        }
+        Err(ApiFailure::NotFound) => {
+            let body = vuln_never_body(language, asset);
+            Ok(refused_body(language, StatusCode::NOT_FOUND, "title_vuln_asset", body))
+        }
+        Err(failure) => Err(Box::new(api_failure(state, &principal, language, &failure))),
+    }
 }
 
 
@@ -1350,7 +1414,7 @@ pub async fn show_oncall_page(state: &WebState, source: IpAddr, headers: &Header
     let list = list_oncall(&client, source, &principal.token)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &oncall_page(language, &principal.csrf, &list), &[]))
+    Ok(html_response(StatusCode::OK, &oncall_page(language, menu_of(&principal), &list), &[]))
 }
 
 
@@ -1366,7 +1430,7 @@ pub async fn show_oncall_alert_page(state: &WebState, source: IpAddr, headers: &
     let alert = get_oncall_alert(&client, source, &principal.token, id)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    let page = oncall_alert_page(language, &principal.csrf, &alert, done_text(query));
+    let page = oncall_alert_page(language, menu_of(&principal), &alert, done_text(query));
     Ok(html_response(StatusCode::OK, &page, &[]))
 }
 
@@ -1437,7 +1501,11 @@ pub async fn show_grc_page(state: &WebState, source: IpAddr, headers: &HeaderMap
     let list = list_grc(&client, source, &principal.token, framework)
         .await
         .map_err(|failure| Box::new(form_failure(state, &principal, language, (&draft, first_page(query)), &failure)))?;
-    Ok(html_response(StatusCode::OK, &grc_page(language, &principal.csrf, &list, framework), &[]))
+    Ok(html_response(
+        StatusCode::OK,
+        &grc_page(language, menu_of(&principal), &list, framework),
+        &[],
+    ))
 }
 
 
@@ -1458,7 +1526,7 @@ pub async fn show_backups_page(state: &WebState, source: IpAddr, headers: &Heade
     let list = list_backups(&client, source, &principal.token)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &backup_page(language, &principal.csrf, &list), &[]))
+    Ok(html_response(StatusCode::OK, &backup_page(language, menu_of(&principal), &list), &[]))
 }
 
 
@@ -1474,7 +1542,11 @@ pub async fn show_grc_report_page(state: &WebState, source: IpAddr, headers: &He
     let report = get_grc(&client, source, &principal.token, id)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &grc_report_page(language, &principal.csrf, &report), &[]))
+    Ok(html_response(
+        StatusCode::OK,
+        &grc_report_page(language, menu_of(&principal), &report),
+        &[],
+    ))
 }
 
 
@@ -1535,7 +1607,7 @@ pub async fn show_sla_page(state: &WebState, source: IpAddr, headers: &HeaderMap
     let list = list_sla(&client, source, &principal.token, parse_sla_cursor(query))
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &sla_page(language, &principal.csrf, &list), &[]))
+    Ok(html_response(StatusCode::OK, &sla_page(language, menu_of(&principal), &list), &[]))
 }
 
 
@@ -1561,7 +1633,7 @@ pub async fn show_playbooks_page(
     let list = list_playbook_runs(&client, source, &principal.token, parse_sla_cursor(query))
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &playbook_page(language, &principal.csrf, &list), &[]))
+    Ok(html_response(StatusCode::OK, &playbook_page(language, menu_of(&principal), &list), &[]))
 }
 
 
@@ -1582,7 +1654,11 @@ pub async fn show_playbook_run_page(state: &WebState, source: IpAddr, headers: &
     let view = get_playbook_run(&client, source, &principal.token, id)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &playbook_run_page(language, &principal.csrf, &view), &[]))
+    Ok(html_response(
+        StatusCode::OK,
+        &playbook_run_page(language, menu_of(&principal), &view),
+        &[],
+    ))
 }
 
 
@@ -1603,7 +1679,11 @@ pub async fn show_sla_report_page(state: &WebState, source: IpAddr, headers: &He
     let report = get_sla(&client, source, &principal.token, id)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &sla_report_page(language, &principal.csrf, &report), &[]))
+    Ok(html_response(
+        StatusCode::OK,
+        &sla_report_page(language, menu_of(&principal), &report),
+        &[],
+    ))
 }
 
 
@@ -1662,7 +1742,7 @@ pub async fn show_attack_page(state: &WebState, source: IpAddr, headers: &Header
     let list = list_attack(&client, source, &principal.token)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &attack_page(language, &principal.csrf, &list), &[]))
+    Ok(html_response(StatusCode::OK, &attack_page(language, menu_of(&principal), &list), &[]))
 }
 
 
@@ -1680,7 +1760,7 @@ pub async fn show_attack_report_page(state: &WebState, source: IpAddr, headers: 
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
     Ok(html_response(
         StatusCode::OK,
-        &attack_report_page(language, &principal.csrf, &report),
+        &attack_report_page(language, menu_of(&principal), &report),
         &[],
     ))
 }
@@ -1954,7 +2034,7 @@ pub fn status_limits(limits: &WebLimits) -> WebLimits {
 pub async fn show_status_incident_page(state: &WebState, headers: &HeaderMap) -> Result<Response, Refused> {
     let language = language_of(headers);
     let principal = current_principal(state, headers)?;
-    Ok(html_response(StatusCode::OK, &status_incident_page(language, &principal.csrf), &[]))
+    Ok(html_response(StatusCode::OK, &status_incident_page(language, menu_of(&principal)), &[]))
 }
 
 
@@ -1984,7 +2064,7 @@ pub async fn submit_status_incident(state: &WebState, source: IpAddr, headers: &
         .map_err(|failure| Box::new(form_failure(state, &principal, language, (&draft, true), &failure)))?;
     Ok(html_response(
         StatusCode::OK,
-        &status_incident_opened_page(language, &principal.csrf, &opened),
+        &status_incident_opened_page(language, menu_of(&principal), &opened),
         &[],
     ))
 }
@@ -2112,7 +2192,11 @@ pub async fn show_dhcp_page(state: &WebState, source: IpAddr, headers: &HeaderMa
             None
         }
     };
-    Ok(html_response(StatusCode::OK, &dhcp_page(language, &principal.csrf, found.as_ref()), &[]))
+    Ok(html_response(
+        StatusCode::OK,
+        &dhcp_page(language, menu_of(&principal), found.as_ref()),
+        &[],
+    ))
 }
 
 
@@ -2155,7 +2239,7 @@ pub async fn show_posture_page(
         .map_err(|failure| Box::new(posture_failure(state, &principal, language, (&draft, cursor.is_none()), &failure)))?;
     Ok(html_response(
         StatusCode::OK,
-        &posture_page(language, &principal.csrf, account, &view),
+        &posture_page(language, menu_of(&principal), account, &view),
         &[],
     ))
 }
@@ -2177,7 +2261,7 @@ pub async fn show_posture_form_page(
             probe_posture(&client, source, &principal.token)
                 .await
                 .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-            Ok(html_response(StatusCode::OK, &posture_form_page(language, &principal.csrf), &[]))
+            Ok(html_response(StatusCode::OK, &posture_form_page(language, menu_of(&principal)), &[]))
         }
     }
 }
@@ -2223,7 +2307,7 @@ pub async fn show_desktop_page(state: &WebState, source: IpAddr, headers: &Heade
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
     Ok(html_response(
         StatusCode::OK,
-        &desktop_page(language, &principal.csrf, &list, done_text(query)),
+        &desktop_page(language, menu_of(&principal), &list, done_text(query)),
         &[],
     ))
 }
@@ -2266,7 +2350,7 @@ pub async fn submit_desktop_request(state: &WebState, source: IpAddr, headers: &
     let expires_at = checked_desktop_created(&created).map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
     Ok(html_response(
         StatusCode::OK,
-        &desktop_created_page(language, &principal.csrf, &created.request_id, &expires_at),
+        &desktop_created_page(language, menu_of(&principal), &created.request_id, &expires_at),
         &[],
     ))
 }
@@ -2345,7 +2429,7 @@ pub async fn show_shell_page(state: &WebState, source: IpAddr, headers: &HeaderM
         .map_err(|failure| Box::new(form_failure(state, &principal, language, (&draft, first_page(query)), &failure)))?;
     Ok(html_response(
         StatusCode::OK,
-        &shell_page(language, &principal.csrf, &list, &checked),
+        &shell_page(language, menu_of(&principal), &list, &checked),
         &[],
     ))
 }
@@ -2370,7 +2454,7 @@ pub async fn show_shell_session_page(state: &WebState, source: IpAddr, headers: 
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
     Ok(html_response(
         StatusCode::OK,
-        &shell_detail_page(language, &principal.csrf, &session),
+        &shell_detail_page(language, menu_of(&principal), &session),
         &[],
     ))
 }
