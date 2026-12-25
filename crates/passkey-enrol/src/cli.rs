@@ -4,23 +4,27 @@ use crate::ceremony::canonical_origin;
 use crate::decoy::{generate_point, run_decoy, DECOY_COMMAND};
 use crate::error::{CliError, EnrolError, ZitadelFault};
 use crate::recorded::read_decoy;
+use crate::seal::code_key;
 use crate::serve::real_http;
 use crate::settings::{load_enrol_settings, zitadel_origin, EnrolSettings, ACTOR};
 use crate::store::{check_user, issue_with, revoke_user};
-use crate::types::{AppendFn, FillFn, HttpBuilder, OpenFn, PublicKeyFn};
+use crate::types::{AppendFn, CodeKey, FillFn, HttpBuilder, OpenFn, PublicKeyFn};
 use crate::zitadel::{get_user_id, ZitadelTarget};
-use core_api::config::SETTING_AUDIT_LOG;
+use core_api::config::{api_config, SETTING_AUDIT_LOG};
+use core_api::error::StartupError;
+use core_api::state::read_configured_key;
 use core_api::types::TokenFn;
 use core_api::zitadel_login::read_token;
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, continue_locked_log, AuditLog};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::load::load_module;
+use core_config::model::ModuleConfig;
 use core_pg::connect::connect;
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
 use core_pg::settings::load_settings;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use std::fs::{File, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -97,6 +101,9 @@ pub const LINK_PUNCTUATION: &[u8] = b"._:/#-";
 pub const UNDEFINED_TABLE: &str = "42P01";
 
 
+pub const UNDEFINED_COLUMN: &str = "42703";
+
+
 /// Which command the first argument named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandKind {
@@ -143,8 +150,9 @@ pub const PRODUCTION: Deps = Deps {
 };
 
 
-/// What `prepare` read: both settings files, the tenant's organisation and the two audit log paths.
+/// What `prepare` read: both settings files (the module as the service reads it), the tenant's organisation and the two audit log paths.
 pub struct Prepared {
+    pub module: ModuleConfig,
     pub settings: EnrolSettings,
     pub organisation: String,
     pub service_log: PathBuf,
@@ -239,6 +247,7 @@ pub fn prepare(request: &Request) -> Result<Prepared, CliError> {
         .ok_or(CliError::UnknownTenant)?;
     let cli_log = cli_log_path(&service_log)?;
     Ok(Prepared {
+        module,
         settings,
         organisation,
         service_log,
@@ -400,10 +409,11 @@ pub async fn connect_store(settings: &EnrolSettings) -> Result<(Client, Duration
 }
 
 
-/// A missing table is a named refusal; every other store error keeps its own fixed text.
+/// A missing table and one from before the signature are named refusals; every other store error keeps its own fixed text.
 pub fn store_refusal(error: EnrolError) -> CliError {
     match error {
         EnrolError::Pg(PgError::Server { ref code, .. }) if code == UNDEFINED_TABLE => CliError::NoTable,
+        EnrolError::Pg(PgError::Server { ref code, .. }) if code == UNDEFINED_COLUMN => CliError::OldTable,
         other => CliError::Store(other),
     }
 }
@@ -461,10 +471,24 @@ pub fn refuse_decoy(prepared: &Prepared, request: &Request) -> Result<(), CliErr
 }
 
 
-/// Checks the user, takes the audit lock, issues, audits, then prints the link as the only stdout line.
+/// The module's key file as the service reads it, the empty setting included.
+pub fn read_store_key(module: &ModuleConfig) -> Result<SecretSlice<u8>, StartupError> {
+    Ok(read_configured_key(&api_config(module)?)?)
+}
+
+
+/// The key that signs the codes, read at each run, so a new key file is used by the next command.
+pub fn signing_key(prepared: &Prepared) -> Result<CodeKey, CliError> {
+    let store_key = read_store_key(&prepared.module).map_err(|error| CliError::CodeKey(Box::new(error)))?;
+    Ok(code_key(&store_key)?)
+}
+
+
+/// Reads the signing key, checks the user, takes the audit lock, issues, audits, then prints the link as the only stdout line.
 pub async fn run_issue(request: &Request, prepared: &Prepared, deps: &Deps, out: &mut dyn Write) -> Result<(), CliError> {
     let prefix = link_prefix(&prepared.settings.rp_origin, &request.tenant)?;
     refuse_decoy(prepared, request)?;
+    let key = signing_key(prepared)?;
     check_user_usable(prepared, request, deps.build_http)?;
     let log = open_cli_audit(prepared, deps)?;
     let (client, deadline) = connect_store(&prepared.settings).await?;
@@ -476,7 +500,7 @@ pub async fn run_issue(request: &Request, prepared: &Prepared, deps: &Deps, out:
         &request.user_id,
         Duration::from_secs(ttl_seconds),
         &refusals,
-        deps.fill,
+        (&key, deps.fill),
         deadline,
     )
     .await

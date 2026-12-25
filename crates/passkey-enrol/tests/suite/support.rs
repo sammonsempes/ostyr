@@ -1,13 +1,16 @@
 use core_pg::connect::connect;
 use core_pg::settings::{parse_settings, PgSettings};
+use passkey_enrol::code::digest_of;
+use passkey_enrol::seal::{code_key, sign_code, ClaimedRow};
 #[cfg(unix)]
 use passkey_enrol::selfcheck::{identity_of, micros_of, new_selfcheck, Checked, SelfCheck, Verdict};
 #[cfg(unix)]
 use passkey_enrol::settings::{zitadel_origin, EnrolSettings};
-use passkey_enrol::store::{CLAIM_SQL, COUNT_SQL, INSERT_SQL, PURGE_SQL, SPEND_SQL};
+use passkey_enrol::store::{CLAIM_SQL, CLOCK_SQL, COUNT_SQL, INSERT_SQL, PURGE_SQL, SPEND_SQL};
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, int8_cell, Fake, Mode, Reply, INT4_OID, INT8_OID, TEXT_OID};
 use rcgen::SanType;
+use secrecy::SecretSlice;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
@@ -50,9 +53,49 @@ pub const FILL_BYTE: u8 = 7;
 pub const GENERATION: i32 = 2;
 
 
+pub const CLAIM_COLUMNS: [i32; 4] = [TEXT_OID, INT4_OID, INT8_OID, BYTEA_OID];
+
+
+/// The fill of the key file the served tests use.
+pub const KEY_FILL: u8 = 5;
+
+
+pub const OTHER_KEY_FILL: u8 = 6;
+
+
+pub const KEY_BYTES: usize = 32;
+
+
+/// An expiry far after both the fixed clock and the real one.
+pub const FAR_EXPIRES: i64 = 4_000_000_000;
+
+
+pub fn store_key(fill: u8) -> SecretSlice<u8> {
+    SecretSlice::from(vec![fill; KEY_BYTES])
+}
+
+
+/// A row as `issue` writes it under the key file of that fill.
+pub fn row_under(fill: u8, (tenant, user, code): (&str, &str, &str), expires: i64) -> Result<ClaimedRow, Box<dyn Error>> {
+    let mac = sign_code(&code_key(&store_key(fill))?, (tenant, user), &digest_of(code), expires);
+    Ok(ClaimedRow {
+        user_id: user.to_owned(),
+        generation: GENERATION,
+        expires: Some(expires),
+        mac: Some(mac.as_ref().to_vec()),
+    })
+}
+
+
+pub fn signed_row(tenant: &str, user: &str, code: &str) -> Result<Option<ClaimedRow>, Box<dyn Error>> {
+    row_under(KEY_FILL, (tenant, user, code), FAR_EXPIRES).map(Some)
+}
+
+
 pub struct Script {
     pub count: Mutex<Option<i64>>,
-    pub claim_row: Mutex<Option<(String, i32)>>,
+    pub clock: Mutex<i64>,
+    pub claim_row: Mutex<Option<ClaimedRow>>,
     pub claim_columns: Mutex<Vec<i32>>,
     pub spend_row: AtomicBool,
     pub failing: Mutex<Vec<(&'static str, &'static str)>>,
@@ -67,8 +110,9 @@ pub fn locked<Value>(mutex: &Mutex<Value>) -> MutexGuard<'_, Value> {
 pub fn new_script() -> Arc<Script> {
     Arc::new(Script {
         count: Mutex::new(Some(0)),
+        clock: Mutex::new(CLOCK_SECONDS),
         claim_row: Mutex::new(None),
-        claim_columns: Mutex::new(vec![TEXT_OID, INT4_OID]),
+        claim_columns: Mutex::new(CLAIM_COLUMNS.to_vec()),
         spend_row: AtomicBool::new(false),
         failing: Mutex::new(Vec::new()),
     })
@@ -81,8 +125,13 @@ pub fn typed(parameters: Vec<i32>, columns: Vec<i32>, rows: Vec<Vec<Option<Vec<u
 
 
 pub fn claim_reply(script: &Script) -> Reply {
-    let rows = locked(&script.claim_row).clone().map_or_else(Vec::new, |(user, generation)| {
-        vec![vec![Some(user.into_bytes()), Some(generation.to_be_bytes().to_vec())]]
+    let rows = locked(&script.claim_row).as_ref().map_or_else(Vec::new, |row| {
+        vec![vec![
+            Some(row.user_id.clone().into_bytes()),
+            Some(row.generation.to_be_bytes().to_vec()),
+            row.expires.map(|expires| expires.to_be_bytes().to_vec()),
+            row.mac.clone(),
+        ]]
     });
     typed(vec![TEXT_OID, BYTEA_OID, INT4_OID, INT4_OID], locked(&script.claim_columns).clone(), rows)
 }
@@ -101,7 +150,9 @@ pub fn answer(script: &Script, sql: &str) -> Reply {
     } else if sql == PURGE_SQL {
         typed(vec![TEXT_OID, INT4_OID], vec![], vec![])
     } else if sql == INSERT_SQL {
-        typed(vec![TEXT_OID, TEXT_OID, BYTEA_OID, INT4_OID], vec![], vec![])
+        typed(vec![TEXT_OID, TEXT_OID, BYTEA_OID, INT8_OID, BYTEA_OID], vec![], vec![])
+    } else if sql == CLOCK_SQL {
+        typed(vec![], vec![INT8_OID], vec![vec![int8_cell(*locked(&script.clock))]])
     } else if sql == CLAIM_SQL {
         claim_reply(script)
     } else if sql == SPEND_SQL {

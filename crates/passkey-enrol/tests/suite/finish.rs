@@ -1,6 +1,6 @@
 use crate::serve::{applied_marked, env_with, send, start_with, stop, HANG_GUARD};
 use crate::start::{kit_with, runtime_on, stand_in};
-use crate::support::{answer, count_of, drain, new_script, pg_file, Script, GENERATION};
+use crate::support::{answer, count_of, drain, new_script, pg_file, signed_row, Script, GENERATION};
 use crate::zitadel::locked;
 use core_api::types::ZitadelHttpFn;
 use core_api::zitadel_login::CallLimits;
@@ -281,7 +281,7 @@ async fn serve() -> Result<Served, Box<dyn Error>> {
     let dir = tempdir()?;
     let environment = env_with(dir.path(), Arc::new(move |sql| answer(&handler_script, sql))).await?;
     let running = start_with(environment.arguments.clone(), finish_builder).await?;
-    *locked(&script.claim_row) = Some((USER_OK.to_owned(), GENERATION));
+    *locked(&script.claim_row) = signed_row("acme", USER_OK, CODE)?;
     script.spend_row.store(true, Ordering::SeqCst);
     Ok(Served {
         running,
@@ -299,7 +299,7 @@ pub struct Started {
 
 
 async fn begin(served: &Served, user: &str) -> Result<Started, Box<dyn Error>> {
-    *locked(&served.script.claim_row) = Some((user.to_owned(), GENERATION));
+    *locked(&served.script.claim_row) = signed_row("acme", user, CODE)?;
     let reply = send(
         served.running.address,
         "POST",

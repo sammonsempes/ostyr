@@ -1,32 +1,36 @@
 use crate::live::recording_audit;
-use crate::serve::{env_with, send, send_with, start_with, stop};
+use crate::serve::{applied_marked, env_with, send, send_with, start_with, stop};
 use crate::settings::shipped_in;
 use crate::support::{
-    answer, count_of, drain, fill_failing, fill_pattern, healthy_for, new_script, pg_file, Script, ENROL_PAT, ENROL_USER, GENERATION,
+    answer, capture, count_of, drain, fill_failing, fill_pattern, healthy_for, hex_of, logged, new_script, pg_file, row_under, signed_row, store_key,
+    write_secret, Script, ENROL_PAT, ENROL_USER, FAR_EXPIRES, GENERATION, KEY_BYTES, KEY_FILL, OTHER_KEY_FILL,
 };
 use crate::types::{Built, Log, Seen};
 use crate::zitadel::locked;
 use core_api::types::{TokenFn, ZitadelHttpFn};
 use core_api::zitadel_login::CallLimits;
-use core_audit::model::NewEntry;
+use core_audit::model::{NewEntry, Outcome};
 use core_config::reload::{current_config, reload, ReloadOutcome};
 use core_pg::settings::open_settings;
 use openidconnect::http::{Request, Response, StatusCode};
 use openidconnect::HttpResponse;
-use passkey_enrol::error::{ServeError, ZitadelFault};
+use passkey_enrol::code::digest_of;
+use passkey_enrol::error::{EnrolError, ServeError, ZitadelFault};
 use passkey_enrol::limits::{CODE_CHARS, ENROL_DB_PERMITS, ENROL_PENDING_PER_TENANT, ENROL_STARTS_PER_SOURCE};
 use passkey_enrol::registry::{admit_claim, new_admission, pending, Registry};
+use passkey_enrol::seal::{ClaimedRow, REASON_EXPIRED, REASON_NOT_OURS, REASON_UNSIGNED};
 use passkey_enrol::selfcheck::{Reason, Verdict, VERDICT_MAX_AGE_MICROS};
 use passkey_enrol::serve::{pg_context, Runtime, START_PATH, UNAVAILABLE_BODY};
 use passkey_enrol::settings::{load_enrol_settings, open_enrol_engine, EnrolSettings};
 use passkey_enrol::start::{
-    audit_refused, new_ceremony_id, organisation_of, parse_start, plain, refusal_response, refused_after_claim, run_start, AuditNote, Refused,
-    StartRefusal, NOT_USABLE_BODY, REASON_OPTIONS, REASON_UNAVAILABLE, REASON_USER,
+    audit_refused, new_ceremony_id, organisation_of, parse_start, plain, refusal_response, refused_after_claim, refused_claim, run_start, AuditNote,
+    Refused, StartRefusal, NOT_USABLE_BODY, REASON_OPTIONS, REASON_UNAVAILABLE, REASON_USER, REJECTED_LOG,
 };
-use passkey_enrol::store::{Claim, CLAIM_SQL};
+use passkey_enrol::store::{Claim, CLAIM_SQL, UNREADABLE_USER};
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode};
 use rcgen::SanType;
+use secrecy::SecretSlice;
 use serde_json::{json, Value};
 use std::error::Error;
 use std::fs;
@@ -130,6 +134,9 @@ const STATUS_INTERNAL: u16 = 500;
 
 
 const MARKER_PEER_SOURCES: usize = 5;
+
+
+const LONG_USER: usize = 33;
 
 
 fn ip(last: usize) -> IpAddr {
@@ -298,8 +305,19 @@ async fn kit() -> Result<Kit, Box<dyn Error>> {
 }
 
 
-fn claim_for(kit: &Kit, user: &str) {
-    *locked(&kit.script.claim_row) = Some((user.to_owned(), GENERATION));
+fn claim_in(kit: &Kit, tenant: &str, user: &str) -> Result<(), Box<dyn Error>> {
+    *locked(&kit.script.claim_row) = signed_row(tenant, user, &code())?;
+    Ok(())
+}
+
+
+fn claim_for(kit: &Kit, user: &str) -> Result<(), Box<dyn Error>> {
+    claim_in(kit, "acme", user)
+}
+
+
+fn live_key() -> Arc<SecretSlice<u8>> {
+    Arc::new(store_key(KEY_FILL))
 }
 
 
@@ -314,7 +332,7 @@ fn code() -> String {
 
 
 async fn start_as(kit: &Kit, source: IpAddr, body: &str) -> Result<Value, Refused> {
-    run_start(&kit.runtime, source, body.as_bytes(), fill_pattern).await
+    run_start(&kit.runtime, source, body.as_bytes(), fill_pattern, &live_key).await
 }
 
 
@@ -415,7 +433,7 @@ fn the_two_refusals_have_fixed_bodies_and_statuses() -> Result<(), Box<dyn Error
 #[tokio::test(flavor = "multi_thread")]
 async fn a_valid_start_claims_registers_and_keeps_the_ceremony_under_its_snapshot() -> Result<(), Box<dyn Error>> {
     let mut kit = kit().await?;
-    claim_for(&kit, USER_OK);
+    claim_for(&kit, USER_OK)?;
     let reply = start_as(&kit, ip(1), &body_of("acme", &code()))
         .await
         .map_err(|refused| format!("{refused:?}"))?;
@@ -459,7 +477,7 @@ async fn a_valid_start_claims_registers_and_keeps_the_ceremony_under_its_snapsho
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_refused_before_the_claim_sends_no_statement_and_no_zitadel_call() -> Result<(), Box<dyn Error>> {
     let mut kit = kit().await?;
-    claim_for(&kit, USER_OK);
+    claim_for(&kit, USER_OK)?;
     let refused = [
         String::new(),
         "{\"tenant\":\"acme\"}".to_owned(),
@@ -480,8 +498,8 @@ async fn a_request_refused_before_the_claim_sends_no_statement_and_no_zitadel_ca
 #[tokio::test(flavor = "multi_thread")]
 async fn a_random_source_that_fails_refuses_before_any_statement() -> Result<(), Box<dyn Error>> {
     let mut kit = kit().await?;
-    claim_for(&kit, USER_OK);
-    let refused = run_start(&kit.runtime, ip(1), body_of("acme", &code()).as_bytes(), fill_failing).await;
+    claim_for(&kit, USER_OK)?;
+    let refused = run_start(&kit.runtime, ip(1), body_of("acme", &code()).as_bytes(), fill_failing, &live_key).await;
     assert_eq!(refused.err(), Some(plain(StartRefusal::Unavailable)));
     assert_eq!(claims_sent(&mut kit), 0);
     assert_eq!(calls_made(&kit), 0);
@@ -497,7 +515,7 @@ async fn an_unknown_or_spent_code_and_a_failing_claim_are_refused_without_a_zita
         Some(plain(StartRefusal::NotUsable))
     );
     locked(&kit.script.failing).push((CLAIM_SQL, "XX000"));
-    claim_for(&kit, USER_OK);
+    claim_for(&kit, USER_OK)?;
     assert_eq!(
         start_as(&kit, ip(1), &body_of("acme", &code())).await.err(),
         Some(plain(StartRefusal::Unavailable))
@@ -521,7 +539,7 @@ async fn each_zitadel_refusal_after_the_claim_names_its_reason_and_releases_the_
         (USER_BAD_OPTIONS, StartRefusal::Unavailable, REASON_OPTIONS, TWO),
     ];
     for (user, refusal, reason, calls) in cases {
-        claim_for(&kit, user);
+        claim_for(&kit, user)?;
         locked(&kit.log).clear();
         let refused = start_as(&kit, ip(1), &body_of("acme", &code())).await.err().ok_or("accepted")?;
         assert_eq!(refused.refusal, refusal, "{user}");
@@ -534,7 +552,7 @@ async fn each_zitadel_refusal_after_the_claim_names_its_reason_and_releases_the_
         assert_eq!(calls_made(&kit), calls, "{user}");
         assert_eq!(pending(&kit.runtime.registry, Instant::now()), 0, "{user}");
     }
-    claim_for(&kit, USER_OK);
+    claim_for(&kit, USER_OK)?;
     let wrong_tenant = start_as(&kit, ip(1), &body_of("globex", &code())).await.err().ok_or("accepted")?;
     assert_eq!(wrong_tenant.refusal, StartRefusal::NotUsable);
     Ok(())
@@ -544,7 +562,7 @@ async fn each_zitadel_refusal_after_the_claim_names_its_reason_and_releases_the_
 #[tokio::test(flavor = "multi_thread")]
 async fn the_per_source_cap_refuses_the_fifth_start_before_any_statement() -> Result<(), Box<dyn Error>> {
     let mut kit = kit().await?;
-    claim_for(&kit, USER_OK);
+    claim_for(&kit, USER_OK)?;
     for _ in 0..ENROL_STARTS_PER_SOURCE {
         assert!(start_as(&kit, ip(1), &body_of("acme", &code())).await.is_ok());
     }
@@ -568,7 +586,7 @@ async fn the_per_source_cap_refuses_the_fifth_start_before_any_statement() -> Re
 #[tokio::test(flavor = "multi_thread")]
 async fn the_per_tenant_cap_refuses_a_new_source_before_any_statement() -> Result<(), Box<dyn Error>> {
     let mut kit = kit().await?;
-    claim_for(&kit, USER_OK);
+    claim_for(&kit, USER_OK)?;
     let sources = ENROL_PENDING_PER_TENANT / ENROL_STARTS_PER_SOURCE;
     for source in 1..=sources {
         for _ in 0..ENROL_STARTS_PER_SOURCE {
@@ -579,7 +597,7 @@ async fn the_per_tenant_cap_refuses_a_new_source_before_any_statement() -> Resul
     let refused = start_as(&kit, ip(sources + 1), &body_of("acme", &code())).await;
     assert_eq!(refused.err(), Some(plain(StartRefusal::Unavailable)));
     assert_eq!(claims_sent(&mut kit), 0);
-    claim_for(&kit, USER_GLOBEX);
+    claim_in(&kit, "globex", USER_GLOBEX)?;
     assert!(start_as(&kit, ip(sources + 1), &body_of("globex", &code())).await.is_ok());
     Ok(())
 }
@@ -588,7 +606,7 @@ async fn the_per_tenant_cap_refuses_a_new_source_before_any_statement() -> Resul
 #[tokio::test(flavor = "multi_thread")]
 async fn a_busy_source_or_database_refuses_before_the_claim_statement() -> Result<(), Box<dyn Error>> {
     let mut kit = kit().await?;
-    claim_for(&kit, USER_OK);
+    claim_for(&kit, USER_OK)?;
     let held = admit_claim(&kit.runtime.admission, ip(1)).map_err(|busy| format!("{busy:?}"))?;
     assert_eq!(
         start_as(&kit, ip(1), &body_of("acme", &code())).await.err(),
@@ -619,7 +637,7 @@ async fn a_database_that_cannot_be_reached_is_unavailable_and_a_bad_origin_is_un
     let pg = pg_file(dir.path(), held.local_addr()?.port(), &pki.ca_pem)?;
     let log: Log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (runtime, _entries) = runtime_on(dir.path(), &pg, |_settings| {}, &log)?;
-    let refused = run_start(&runtime, ip(1), body_of("acme", &code()).as_bytes(), fill_pattern).await;
+    let refused = run_start(&runtime, ip(1), body_of("acme", &code()).as_bytes(), fill_pattern, &live_key).await;
     assert_eq!(refused.err(), Some(plain(StartRefusal::Unavailable)));
     assert_eq!(pending(&runtime.registry, Instant::now()), 0);
     let other = tempdir()?;
@@ -629,7 +647,7 @@ async fn a_database_that_cannot_be_reached_is_unavailable_and_a_bad_origin_is_un
         |settings| settings.zitadel_base_url = "http://insecure.example.test".to_owned(),
         &log,
     )?;
-    let broken_refused = run_start(&broken, ip(1), body_of("acme", &code()).as_bytes(), fill_pattern).await;
+    let broken_refused = run_start(&broken, ip(1), body_of("acme", &code()).as_bytes(), fill_pattern, &live_key).await;
     assert_eq!(broken_refused.err(), Some(plain(StartRefusal::Unavailable)));
     drop(held);
     Ok(())
@@ -662,7 +680,7 @@ fn token_fn() -> TokenFn {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_settings_reload_between_two_starts_leaves_the_first_ceremony_on_its_snapshot() -> Result<(), Box<dyn Error>> {
     let kit = kit().await?;
-    claim_for(&kit, USER_OK);
+    claim_for(&kit, USER_OK)?;
     assert!(start_as(&kit, ip(1), &body_of("acme", &code())).await.is_ok());
     let file = kit.dir.path().join("enrol.yaml");
     fs::write(
@@ -686,7 +704,7 @@ async fn a_settings_reload_between_two_starts_leaves_the_first_ceremony_on_its_s
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reload_during_the_start_leaves_the_ceremony_and_the_registration_on_the_snapshot() -> Result<(), Box<dyn Error>> {
     let kit = kit().await?;
-    claim_for(&kit, USER_OK);
+    claim_for(&kit, USER_OK)?;
     let file = kit.dir.path().join("enrol.yaml");
     let original = fs::read_to_string(&file)?;
     let edited = original
@@ -719,7 +737,7 @@ async fn a_reload_during_the_start_leaves_the_ceremony_and_the_registration_on_t
         finish: passkey_enrol::registry::new_finish_admission(passkey_enrol::limits::ENROL_FINISH_MAX),
         selfcheck,
     });
-    let reply = run_start(&runtime, ip(1), body_of("acme", &code()).as_bytes(), fill_pattern)
+    let reply = run_start(&runtime, ip(1), body_of("acme", &code()).as_bytes(), fill_pattern, &live_key)
         .await
         .map_err(|refused| format!("{refused:?}"))?;
     assert_eq!(current_config(&runtime.enrol).rp_id, "moved.example.test");
@@ -774,7 +792,7 @@ fn audit_text(served: &Served) -> Result<String, Box<dyn Error>> {
 async fn the_route_answers_a_valid_start_and_refuses_every_probe_with_the_same_bytes() -> Result<(), Box<dyn Error>> {
     let mut served = serve_start().await?;
     let address = served.running.address;
-    *locked(&served.script.claim_row) = Some((USER_OK.to_owned(), GENERATION));
+    *locked(&served.script.claim_row) = signed_row("acme", USER_OK, MARKER_CODE)?;
     let started = send(address, "POST", START_PATH, &body_of("acme", MARKER_CODE)).await?;
     assert_eq!(started.status, STATUS_OK);
     assert_eq!(
@@ -810,7 +828,7 @@ async fn stop_served(served: Served) -> Result<(), Box<dyn Error>> {
 async fn the_code_is_read_from_the_body_only_never_from_a_query_string() -> Result<(), Box<dyn Error>> {
     let mut served = serve_start().await?;
     let address = served.running.address;
-    *locked(&served.script.claim_row) = Some((USER_OK.to_owned(), GENERATION));
+    *locked(&served.script.claim_row) = signed_row("acme", USER_OK, MARKER_CODE)?;
     let path = format!("{START_PATH}?code={MARKER_CODE}&tenant=acme");
     let queried = send(address, "POST", &path, "{}").await?;
     assert_eq!((queried.status, queried.body.as_str()), (STATUS_BAD, NOT_USABLE_BODY));
@@ -828,7 +846,7 @@ async fn the_code_is_read_from_the_body_only_never_from_a_query_string() -> Resu
 async fn a_forwarding_header_from_an_untrusted_peer_never_changes_the_source() -> Result<(), Box<dyn Error>> {
     let mut served = serve_start().await?;
     let address = served.running.address;
-    *locked(&served.script.claim_row) = Some((USER_OK.to_owned(), GENERATION));
+    *locked(&served.script.claim_row) = signed_row("acme", USER_OK, MARKER_CODE)?;
     let mut statuses = Vec::new();
     for source in 0..MARKER_PEER_SOURCES {
         let header = format!(
@@ -854,10 +872,10 @@ async fn a_refusal_after_the_claim_is_one_audit_record_and_a_refusal_before_it_i
     let before = send(address, "POST", START_PATH, &body_of("acme", MARKER_CODE)).await?;
     assert_eq!(before.status, STATUS_BAD);
     assert!(!audit_text(&served)?.contains("enrol.passkey"));
-    *locked(&served.script.claim_row) = Some((USER_OTHER_ORG.to_owned(), GENERATION));
+    *locked(&served.script.claim_row) = signed_row("acme", USER_OTHER_ORG, MARKER_CODE)?;
     let reply = send(address, "POST", START_PATH, &body_of("acme", MARKER_CODE)).await?;
     assert_eq!((reply.status, reply.body.as_str()), (STATUS_BAD, NOT_USABLE_BODY));
-    *locked(&served.script.claim_row) = Some((USER_GET_FAILS.to_owned(), GENERATION));
+    *locked(&served.script.claim_row) = signed_row("acme", USER_GET_FAILS, MARKER_CODE)?;
     let down = send(address, "POST", START_PATH, &body_of("acme", MARKER_CODE)).await?;
     assert_eq!((down.status, down.body.as_str()), (STATUS_UNAVAILABLE, UNAVAILABLE_BODY));
     let text = audit_text(&served)?;
@@ -875,11 +893,159 @@ async fn a_refusal_after_the_claim_is_one_audit_record_and_a_refusal_before_it_i
 }
 
 
+struct Forged {
+    row: ClaimedRow,
+    reason: &'static str,
+    target: &'static str,
+}
+
+
+fn forged_rows() -> Result<Vec<Forged>, Box<dyn Error>> {
+    let good = || row_under(KEY_FILL, ("acme", USER_OK, MARKER_CODE), FAR_EXPIRES);
+    let unsigned = ClaimedRow {
+        expires: None,
+        mac: None,
+        ..good()?
+    };
+    let long_user = ClaimedRow {
+        user_id: "9".repeat(LONG_USER),
+        expires: None,
+        mac: None,
+        ..good()?
+    };
+    let renamed = ClaimedRow {
+        user_id: USER_INACTIVE.to_owned(),
+        ..good()?
+    };
+    let elsewhere = row_under(OTHER_KEY_FILL, ("acme", USER_OK, MARKER_CODE), FAR_EXPIRES)?;
+    let ended = row_under(KEY_FILL, ("acme", USER_OK, MARKER_CODE), 1)?;
+    let rows = [
+        (unsigned, REASON_UNSIGNED, USER_OK),
+        (long_user, REASON_UNSIGNED, UNREADABLE_USER),
+        (renamed, REASON_NOT_OURS, USER_INACTIVE),
+        (elsewhere, REASON_NOT_OURS, USER_OK),
+        (ended, REASON_EXPIRED, USER_OK),
+    ];
+    Ok(rows.into_iter().map(|(row, reason, target)| Forged { row, reason, target }).collect())
+}
+
+
+fn without_id(reply: &crate::serve::Reply) -> (u16, Vec<(String, Vec<String>)>, String) {
+    let headers = reply
+        .headers
+        .iter()
+        .filter(|(name, _)| !["x-request-id", "date"].contains(&name.as_str()))
+        .map(|(name, values)| (name.clone(), values.clone()))
+        .collect();
+    (reply.status, headers, reply.body.clone())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_this_service_did_not_sign_is_answered_like_an_unknown_code_and_audited_as_denied() -> Result<(), Box<dyn Error>> {
+    let served = serve_start().await?;
+    let address = served.running.address;
+    let unknown = send(address, "POST", START_PATH, &body_of("acme", MARKER_CODE)).await?;
+    assert_eq!((unknown.status, unknown.body.as_str()), (STATUS_BAD, NOT_USABLE_BODY));
+    let mac_text = hex_of(&forged_rows()?.pop().and_then(|forged| forged.row.mac).ok_or("no signature")?);
+    for (index, Forged { row, reason, target }) in forged_rows()?.into_iter().enumerate() {
+        *locked(&served.script.claim_row) = Some(row);
+        let refused = send(address, "POST", START_PATH, &body_of("acme", MARKER_CODE)).await?;
+        assert_eq!(without_id(&refused), without_id(&unknown), "{reason}");
+        let text = audit_text(&served)?;
+        let records: Vec<&str> = text.lines().filter(|line| line.contains("enrol.passkey")).collect();
+        assert_eq!(records.len(), index + 1, "{text}");
+        let record: Value = serde_json::from_str(records.last().ok_or("no record")?)?;
+        let field = |path: &str| record.pointer(path).and_then(Value::as_str).unwrap_or("absent").to_owned();
+        assert_eq!(field("/outcome"), "denied");
+        assert_eq!(field("/target"), target);
+        assert_eq!(field("/parameters/reason"), reason);
+        assert_eq!(field("/parameters/tenant"), "acme");
+        assert_eq!(
+            record.pointer("/parameters").and_then(Value::as_object).map(serde_json::Map::len),
+            Some(TWO)
+        );
+    }
+    let text = audit_text(&served)?;
+    let digest = hex_of(&digest_of(MARKER_CODE));
+    assert!(
+        !text.contains(MARKER_CODE) && !text.contains(&digest) && !text.contains(&mac_text),
+        "{text}"
+    );
+    *locked(&served.script.claim_row) = signed_row("acme", USER_OK, MARKER_CODE)?;
+    assert_eq!(send(address, "POST", START_PATH, &body_of("acme", MARKER_CODE)).await?.status, STATUS_OK);
+    stop_served(served).await
+}
+
+
+#[test]
+fn a_refused_row_leaves_one_error_line_with_its_reason_and_nothing_else_of_it() -> Result<(), Box<dyn Error>> {
+    let (dispatch, buffer) = capture();
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let refused = refused_claim(
+        EnrolError::Rejected {
+            reason: REASON_NOT_OURS,
+            user_id: USER_OK.to_owned(),
+        },
+        "acme",
+    );
+    assert_eq!((refused.refusal, refused.outcome), (StartRefusal::NotUsable, Outcome::Denied));
+    let text = logged(&buffer);
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(
+        text.contains("ERROR") && text.contains(REJECTED_LOG) && text.contains(REASON_NOT_OURS),
+        "{text}"
+    );
+    assert!(!text.contains(USER_OK), "{text}");
+    let quiet = refused_claim(EnrolError::NotUsable, "acme");
+    assert_eq!(quiet, plain(StartRefusal::NotUsable));
+    assert_eq!(logged(&buffer).lines().count(), 1);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_without_a_key_of_its_own_accepts_no_code() -> Result<(), Box<dyn Error>> {
+    let mut kit = kit().await?;
+    claim_for(&kit, USER_OK)?;
+    let body = body_of("acme", &code());
+    let refused = run_start(&kit.runtime, ip(1), body.as_bytes(), fill_pattern, &|| Arc::new(store_key(0))).await;
+    assert_eq!(refused.err(), Some(plain(StartRefusal::Unavailable)));
+    assert_eq!(claims_sent(&mut kit), 0);
+    assert_eq!(calls_made(&kit), 0);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_key_file_ends_the_old_codes_and_serves_the_new_ones_without_a_restart() -> Result<(), Box<dyn Error>> {
+    let served = serve_start().await?;
+    let address = served.running.address;
+    let body = body_of("acme", MARKER_CODE);
+    let old = || row_under(KEY_FILL, ("acme", USER_OK, MARKER_CODE), FAR_EXPIRES);
+    let new = || row_under(OTHER_KEY_FILL, ("acme", USER_OK, MARKER_CODE), FAR_EXPIRES);
+    *locked(&served.script.claim_row) = Some(old()?);
+    assert_eq!(send(address, "POST", START_PATH, &body).await?.status, STATUS_OK);
+    let next = served.dir.path().join("next.key");
+    write_secret(&next, &[OTHER_KEY_FILL; KEY_BYTES])?;
+    fs::rename(&next, served.dir.path().join("store.key"))?;
+    let applied = applied_marked(&served.dir.path().join("audit.log"), "module.yaml", "key_file changed").await?;
+    assert_eq!(applied.len(), 1, "{applied:?}");
+    *locked(&served.script.claim_row) = Some(old()?);
+    let refused = send(address, "POST", START_PATH, &body).await?;
+    assert_eq!((refused.status, refused.body.as_str()), (STATUS_BAD, NOT_USABLE_BODY));
+    assert!(audit_text(&served)?.contains(REASON_NOT_OURS));
+    *locked(&served.script.claim_row) = Some(new()?);
+    assert_eq!(send(address, "POST", START_PATH, &body).await?.status, STATUS_OK);
+    stop_served(served).await
+}
+
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failing_audit_log_turns_a_refused_start_into_a_500() -> Result<(), Box<dyn Error>> {
     let served = serve_start().await?;
     let address = served.running.address;
-    *locked(&served.script.claim_row) = Some((USER_OTHER_ORG.to_owned(), GENERATION));
+    *locked(&served.script.claim_row) = signed_row("acme", USER_OTHER_ORG, MARKER_CODE)?;
     let state = served.running.listener.state.get().ok_or("no state")?;
     state.audit.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).poisoned = true;
     let reply = send(address, "POST", START_PATH, &body_of("acme", MARKER_CODE)).await?;
@@ -913,7 +1079,7 @@ async fn refused_before_any_io(kit: &mut Kit) -> Result<(), Box<dyn Error>> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_is_refused_before_any_claim_without_a_verdict_or_on_a_drift_or_a_stale_one() -> Result<(), Box<dyn Error>> {
     let mut kit = kit().await?;
-    claim_for(&kit, USER_OK);
+    claim_for(&kit, USER_OK)?;
     let healthy = locked(&kit.runtime.selfcheck.state).last.clone().ok_or("no verdict")?;
     drop_verdict(&kit);
     refused_before_any_io(&mut kit).await?;
@@ -932,7 +1098,7 @@ async fn a_start_is_refused_before_any_claim_without_a_verdict_or_on_a_drift_or_
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verdict_is_not_reused_after_the_recorded_ids_change_and_serves_again_when_they_return() -> Result<(), Box<dyn Error>> {
     let mut kit = kit().await?;
-    claim_for(&kit, USER_OK);
+    claim_for(&kit, USER_OK)?;
     let settings = current_config(&kit.runtime.enrol);
     let original = fs::read_to_string(&settings.recorded_ids_file)?;
     fs::write(&settings.recorded_ids_file, original.replace(ENROL_PAT, "400000000000000077"))?;

@@ -1,5 +1,8 @@
 use crate::serve::{env_with, RECORDED_DECOY, TOKEN_TEXT};
-use crate::support::{answer, count_of, drain, fill_pattern, fixed_clock, new_script, Script, CLOCK_SECONDS, FILL_BYTE, USER};
+use crate::support::{
+    answer, count_of, drain, fill_pattern, fixed_clock, hex_of, new_script, store_key, write_secret, Script, CLOCK_SECONDS, FILL_BYTE, KEY_FILL,
+    OTHER_KEY_FILL, USER,
+};
 use core_api::zitadel_login::CallLimits;
 use core_audit::log::append_declared;
 use core_audit::model::{NewEntry, Record};
@@ -12,10 +15,12 @@ use passkey_enrol::cli::{
     prepare, run_cli, run_command, run_issue, Deps, CLI_AUDIT_FILE, DEFAULT_TTL_MINUTES, LOCK_ATTEMPTS, LOCK_PAUSE_MILLIS, PRODUCTION,
     REASON_PRINT_FAILED, REASON_REVOKED,
 };
+use passkey_enrol::code::digest_of;
 use passkey_enrol::error::{CliError, EnrolError, ServeError, ZitadelFault};
 use passkey_enrol::limits::MAX_USER_ID_CHARS;
+use passkey_enrol::seal::{code_key, sign_code};
 use passkey_enrol::settings::EnrolSettings;
-use passkey_enrol::store::REVOKE_USER_SQL;
+use passkey_enrol::store::{INSERT_SQL, REVOKE_USER_SQL};
 use pg_fake::fake::{Fake, Reply};
 use serde_json::{json, Value};
 use std::error::Error;
@@ -28,6 +33,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use tokio::runtime::Builder;
+
+
+const KEY_CASES: usize = 3;
 
 
 const ORG_ACME: &str = "280000000000000001";
@@ -548,6 +556,89 @@ async fn a_missing_table_is_a_named_refusal_and_no_migration_runs() -> Result<()
     let seen = statements(&mut rig);
     assert_eq!(count_of(&seen, "CREATE TABLE"), 0);
     assert_eq!(count_of(&seen, "schema_migrations"), 0);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_from_before_the_signature_is_a_named_refusal_and_prints_no_link() -> Result<(), Box<dyn Error>> {
+    let rig = rig().await?;
+    crate::support::locked(&rig.script.failing).push(("code_mac", "42703"));
+    let issued = ran(&command(&rig, "issue", "acme", USER, &[]), &deps()).await?;
+    assert_eq!((issued.code, issued.out.as_str()), (1, ""));
+    assert!(issued.err.contains("table is of an older version"), "{}", issued.err);
+    assert!(reasons(&rig)?.is_empty());
+    Ok(())
+}
+
+
+fn inserted(rig: &mut Rig) -> Result<String, Box<dyn Error>> {
+    let seen = statements(rig);
+    let insert = seen.iter().position(|statement| statement == INSERT_SQL).ok_or("no insert")?;
+    Ok(seen.get(insert + 1).ok_or("no parameters")?.clone())
+}
+
+
+fn expected_insert(fill: u8, out: &str) -> Result<String, Box<dyn Error>> {
+    let digest = digest_of(out.trim_end().strip_prefix(LINK_START).ok_or("no link")?);
+    let expires = CLOCK_SECONDS + SECONDS_IN_HOUR;
+    let mac = sign_code(&code_key(&store_key(fill))?, ("acme", USER), &digest, expires);
+    Ok(format!(
+        "PARAMS acme|{USER}|oid17:{}|{expires}|oid17:{}",
+        hex_of(&digest),
+        hex_of(mac.as_ref())
+    ))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_signs_with_the_key_file_of_the_module_as_it_is_at_that_run() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig().await?;
+    let arguments = command(&rig, "issue", "acme", USER, &[]);
+    let first = ran(&arguments, &deps()).await?;
+    assert_eq!(inserted(&mut rig)?, expected_insert(KEY_FILL, &first.out)?);
+    write_secret(&rig.dir.path().join("store.key"), &[OTHER_KEY_FILL; CODE_BYTES])?;
+    let second = ran(&arguments, &deps()).await?;
+    assert_eq!(inserted(&mut rig)?, expected_insert(OTHER_KEY_FILL, &second.out)?);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_file_that_cannot_sign_refuses_issue_before_any_io_and_never_a_revocation() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig().await?;
+    let key_file = rig.dir.path().join("store.key");
+    let cases: [(&[u8], &str); KEY_CASES] = [
+        (&[0; CODE_BYTES], "holds no key that can sign"),
+        (&[KEY_FILL; CODE_BYTES - 1], "cannot read the key that signs"),
+        (&[], "cannot read the key that signs"),
+    ];
+    for (bytes, text) in cases {
+        write_secret(&key_file, bytes)?;
+        let refused = ran(&command(&rig, "issue", "acme", USER, &[]), &refusing_deps()).await?;
+        assert_eq!((refused.code, refused.out.as_str()), (1, ""));
+        assert!(refused.err.contains(text), "{}", refused.err);
+    }
+    fs::remove_file(&key_file)?;
+    let absent = ran(&command(&rig, "issue", "acme", USER, &[]), &refusing_deps()).await?;
+    assert!(absent.err.contains("cannot read the key that signs"), "{}", absent.err);
+    assert!(statements(&mut rig).is_empty());
+    let revoked = ran(&command(&rig, "revoke", "acme", USER, &[]), &deps()).await?;
+    assert_eq!(revoked.code, 0, "{}", revoked.err);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_module_that_the_service_refuses_signs_nothing() -> Result<(), Box<dyn Error>> {
+    let rig = rig().await?;
+    let module = rig.arguments.first().ok_or("no module file")?.clone();
+    let text = fs::read_to_string(&module)?;
+    let kept: Vec<&str> = text.lines().filter(|line| !line.contains("key_file")).collect();
+    fs::write(&module, format!("{}\n", kept.join("\n")))?;
+    let refused = ran(&command(&rig, "issue", "acme", USER, &[]), &deps()).await?;
+    assert_eq!((refused.code, refused.out.as_str()), (1, ""));
+    assert!(refused.err.contains("cannot read the key that signs"), "{}", refused.err);
     Ok(())
 }
 

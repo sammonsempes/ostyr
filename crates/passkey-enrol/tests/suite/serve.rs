@@ -1,5 +1,5 @@
 use crate::settings::{with_sign_in, SHIPPED};
-use crate::support::{pg_file, write_secret, ENROL_PAT, ENROL_USER};
+use crate::support::{pg_file, write_secret, ENROL_PAT, ENROL_USER, KEY_BYTES, KEY_FILL};
 use core_api::middleware::{PAGE_CSP, SECURITY_HEADERS};
 use core_api::model::Requirement;
 use core_api::server::{listening_address, new_listener, stop_listener};
@@ -52,9 +52,6 @@ const RELOAD_POLL: Duration = Duration::from_millis(10);
 pub const APPLIED: &str = "applied";
 
 
-const KEY_FILL: u8 = 5;
-
-
 const STATUS_OK: u16 = 200;
 
 
@@ -65,9 +62,6 @@ const STATUS_UNAUTHORIZED: u16 = 401;
 
 
 const STATUS_BAD_REQUEST: u16 = 400;
-
-
-const KEY_BYTES: usize = 32;
 
 
 const OWNER_ONLY: u32 = 0o600;
