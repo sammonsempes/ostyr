@@ -12,6 +12,10 @@ use std::time::Duration;
 const START_READS: u64 = 4;
 
 
+/// The two reads of open alerts and the close in flight when the stop is asked.
+const CLOSING: u64 = 3;
+
+
 const MILLIS: u64 = 1_000;
 
 
@@ -27,7 +31,7 @@ fn statement_cut(statement_secs: u64) -> u64 {
 
 fn stop_bound(connect_secs: u64, statement_secs: u64, timeout_ms: u64) -> u64 {
     let recoveries = MAX_ROUND_STATES as u64;
-    let stores = MAX_ROUND_FIRINGS.div_ceil(MAX_ALERTS_PER_INSERT) as u64;
+    let stores = MAX_ROUND_FIRINGS.div_ceil(MAX_ALERTS_PER_INSERT) as u64 + CLOSING;
     connect_secs + recoveries * statement_cut(statement_secs) + timeout_ms / MILLIS + stores * statement_cut(statement_secs)
 }
 
@@ -45,7 +49,7 @@ fn start_bound(connect_secs: u64, statement_secs: u64) -> u64 {
 fn the_documented_stop_bound_is_built_from_the_code_constants() -> TestResult {
     let text = notes()?;
     let margin = CLIENT_DEADLINE_MARGIN.as_secs();
-    let stores = MAX_ROUND_FIRINGS.div_ceil(MAX_ALERTS_PER_INSERT);
+    let stores = MAX_ROUND_FIRINGS.div_ceil(MAX_ALERTS_PER_INSERT) as u64 + CLOSING;
     let formula = format!(
         "stop >= connect_timeout_secs + {MAX_ROUND_STATES} x ({QUERY_WINDOWS} x statement_timeout_secs + {margin}) + timeout_ms / 1000 + {stores} x ({QUERY_WINDOWS} x statement_timeout_secs + {margin})"
     );

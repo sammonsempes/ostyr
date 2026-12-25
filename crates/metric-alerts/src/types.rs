@@ -2,6 +2,7 @@ use crate::alerting::Firing;
 use crate::fetch::{FetchError, SeriesData};
 use crate::hourly::{Failing, Told};
 use crate::query::{MetricQuery, SetQuery};
+use crate::quiet::Quiet;
 use crate::round::RoundStates;
 use crate::service::{Live, PassReport};
 use std::collections::BTreeMap;
@@ -38,6 +39,14 @@ pub type HostCounts = BTreeMap<(String, String), usize>;
 
 /// Firings under the limits of the hour, each with the key of its series.
 pub type SeriesFirings = Vec<(String, Firing)>;
+
+
+/// The series asked of the store by their keys, each with its rule id and the latest start an alert of it may have.
+pub type AskedSeries = BTreeMap<String, (String, Timestamp)>;
+
+
+/// What each watched series says of its return, by key.
+pub type QuietSeries = BTreeMap<String, Quiet>;
 
 
 /// The rules that fail at every round, by id.

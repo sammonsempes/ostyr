@@ -2,6 +2,7 @@
 
 use crate::alerting::{firing_alerts, store_firing_alerts, Firing};
 use crate::baseline::scored_of;
+use crate::close::Returned;
 use crate::error::RuleError;
 use crate::evaluate::{evaluate_with_capacity, Inputs};
 use crate::fetch::{FetchError, SeriesData};
@@ -10,15 +11,17 @@ use crate::fleet::{step_fleet, Fleet};
 use crate::hourly::{failing_firings, failing_with, told_in_hour};
 use crate::model::{Condition, Rule, RuleFile};
 use crate::query::{baseline_sql, capacity_sql, rule_sql};
+use crate::quiet::{back_since, judged, round_run, Judged, Quiet, Run};
 use crate::recover::{held_since, needs_recovery};
 use crate::rules::MAX_RULES;
-use crate::sets::{read_sets, set_state, start_of_day, LastSets};
+use crate::sets::{crowded_labels, passed_labels, read_sets, set_state, start_of_day, LastSets, MAX_SILENT_SECONDS};
 use crate::state::AlertState;
-use crate::types::{Failures, FetchFn, Labels, Point, SeriesFirings, SetFetchFn, Timestamp, ToldSeries};
+use crate::types::{Failures, FetchFn, Labels, Point, QuietSeries, SeriesFirings, SetFetchFn, Timestamp, ToldSeries};
 use alerts::error::StoreError;
 use alerts::types::Executor;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
+use metrics_ingest::host::HOST_LABEL;
 use siem_ingest::error::InsertClass;
 use siem_schema::metrics::MetricsRetention;
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,7 +40,16 @@ pub const MAX_ROUND_FIRINGS: usize = MAX_ROUND_STATES + MAX_RULES;
 pub const NON_FINITE_PRESENCE: f64 = 0.0;
 
 
-/// Previous state per `fingerprint(rule id, labels of the firing)`, the last sets of each rule with `for_each` and the fleet of each one on absence, rebuilt every round, so a rule that left the file leaves all three; `told` is the table of the hourly limits, `failing` the rules that fail, `pause` is the live time between two rounds, written by `run_pass`.
+/// What this process knows of the levels a former one may have told: `met` the rules that answered once, `unsure` the series of their first answer never seen quiet and never looked up, `matched` those that an open alert tells already.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Known {
+    pub met: BTreeSet<String>,
+    pub unsure: BTreeSet<String>,
+    pub matched: BTreeSet<String>,
+}
+
+
+/// Previous state per `fingerprint(rule id, labels of the firing)`, the last sets of each rule with `for_each` and the fleet of each one on absence, rebuilt every round, so a rule that left the file leaves all three; `told` is the table of the hourly limits, `failing` the rules that fail, `quiet` what each series says of its return, `pause` is the live time between two rounds, written by `run_pass`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoundStates {
     pub tenant: Option<String>,
@@ -50,6 +62,8 @@ pub struct RoundStates {
     pub fleets: BTreeMap<String, Fleet>,
     pub told: ToldSeries,
     pub failing: Failures,
+    pub quiet: QuietSeries,
+    pub known: Known,
     pub pause: u64,
 }
 
@@ -91,9 +105,11 @@ pub struct RoundCounts {
 }
 
 
+/// `returned` are the series that are back to normal and whose open alerts the store has not given yet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoundOutcome {
     pub firings: Vec<Firing>,
+    pub returned: Vec<Returned>,
     pub counts: RoundCounts,
 }
 
@@ -112,7 +128,7 @@ pub enum RoundFault {
 /// What one rule produced: its new state and whether a metric capacity was missing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Evaluated {
-    pub state: AlertState,
+    pub judged: Judged,
     pub capacity_missing: bool,
     pub learning: usize,
     pub dropped: usize,
@@ -147,6 +163,9 @@ pub struct Accumulator {
     pub evaluated_keys: BTreeSet<String>,
     pub sets: BTreeMap<String, LastSets>,
     pub fleets: BTreeMap<String, Fleet>,
+    pub quiet: QuietSeries,
+    pub returned: Vec<Returned>,
+    pub known: Known,
 }
 
 
@@ -230,20 +249,17 @@ pub fn evaluate_rule(rule: &Rule, context: &RoundContext<'_>, previous: &AlertSt
         .unwrap_or_else(SeriesData::default);
     let series = presence_of(rule, &data);
     let scored = scored_of(&rule.condition, &series, &history.points);
+    let inputs = Inputs {
+        capacity,
+        history: &history.points,
+    };
     let resumed = candidate
         .filter(|since| held_since(rule, query.table, &series, *since, context.now))
         .map_or(*previous, |since| AlertState::Firing { since });
+    let state = evaluate_with_capacity(rule, &series, &inputs, &resumed, context.now);
+    let before = (&resumed, last_run(context, &state_key(rule)));
     Ok(Evaluated {
-        state: evaluate_with_capacity(
-            rule,
-            &series,
-            &Inputs {
-                capacity,
-                history: &history.points,
-            },
-            &resumed,
-            context.now,
-        ),
+        judged: judged(rule, (&series, &inputs), before, state, (context.now, context.states.pause)),
         capacity_missing: capacity_query.is_some() && capacity.is_none(),
         learning: scored.learning,
         dropped: scored.dropped,
@@ -284,9 +300,60 @@ pub fn watched(acc: &Accumulator, rule: &Rule, labels: Labels, context: &RoundCo
 }
 
 
-/// Lists the firing of the new state and keeps the state, unless the round is full.
-pub fn record(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>, series: Watched, state: AlertState) -> Accumulator {
-    let firing = firing_of(context, rule, &series.labels, &state);
+pub fn last_run(context: &RoundContext<'_>, key: &str) -> Option<Run> {
+    context.states.quiet.get(key).and_then(|quiet| quiet.run)
+}
+
+
+/// Keeps the run of a series and lists the series once it is back since `back` and the store was not asked for it yet; a series that fires is asked for again.
+pub fn note_quiet(
+    mut acc: Accumulator,
+    context: &RoundContext<'_>,
+    (rule_id, key): (&str, &str),
+    (run, back): (Option<Run>, Option<Timestamp>),
+    fires: bool,
+) -> Accumulator {
+    let asked = !fires && context.states.quiet.get(key).is_some_and(|quiet| quiet.asked);
+    acc.returned.extend(back.filter(|_| !asked).map(|since| Returned {
+        key: key.to_owned(),
+        rule_id: rule_id.to_owned(),
+        since,
+    }));
+    acc.quiet.insert(key.to_owned(), Quiet { run, asked });
+    acc
+}
+
+
+/// A level has no start of its own in the store after a restart, so a former process may have told it under another one.
+pub fn is_level(rule: &Rule) -> bool {
+    matches!(
+        rule.condition,
+        Condition::Threshold { .. } | Condition::Rate { .. } | Condition::Baseline { .. }
+    )
+}
+
+
+/// What the round knows of the series: nothing any more once its points show it out of a breach. Answers whether an open alert tells it already.
+pub fn note_known(acc: &mut Accumulator, rule: &Rule, context: &RoundContext<'_>, key: &str, judged: &Judged) -> bool {
+    let old = &context.states.known;
+    let first = judged.answered && is_level(rule) && !old.met.contains(&rule.id);
+    let matched = !judged.calm && old.matched.contains(key);
+    if !judged.calm && (first || old.unsure.contains(key)) {
+        acc.known.unsure.insert(key.to_owned());
+    }
+    if matched {
+        acc.known.matched.insert(key.to_owned());
+    }
+    matched
+}
+
+
+/// Lists the firing of the new state, unless an open alert tells it already, and keeps the state, unless the round is full.
+pub fn record(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>, series: Watched, judged: Judged) -> Accumulator {
+    let state = judged.state;
+    let told = note_known(&mut acc, rule, context, &series.key, &judged);
+    let fires = matches!(state, AlertState::Firing { .. });
+    let firing = firing_of(context, rule, &series.labels, &state).filter(|_| !told);
     if rule.for_each.is_some() {
         acc.hourly.extend(firing.map(|found| (series.key.clone(), found)));
     } else {
@@ -295,6 +362,8 @@ pub fn record(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>, ser
     if series.capped {
         acc.counts.skipped_by_cap += 1;
     } else {
+        let back = back_since(judged.run, rule.close_after, context.now);
+        acc = note_quiet(acc, context, (&rule.id, &series.key), (judged.run, back), fires);
         acc.next.insert(series.key, state);
     }
     acc
@@ -309,6 +378,17 @@ pub fn count_fault(acc: &mut Accumulator, rule: &Rule, fault: &RoundFault) {
 }
 
 
+/// A series whose query failed: its state is kept; the run of a level waits, since the next window may still show every minute, and any other ends.
+pub fn unanswered(rule: &Rule, context: &RoundContext<'_>, series: &Watched) -> Judged {
+    Judged {
+        state: series.previous,
+        run: last_run(context, &series.key).filter(|_| is_level(rule)),
+        calm: false,
+        answered: false,
+    }
+}
+
+
 pub fn step_rule(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>) -> Accumulator {
     let series = watched(&acc, rule, rule.selector.clone(), context);
     let candidate = context.states.candidates.get(&series.key).copied();
@@ -317,8 +397,9 @@ pub fn step_rule(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>) 
     } else {
         evaluate_rule(rule, context, &series.previous, candidate)
     };
-    let state = match attempt {
+    let judged = match attempt {
         Ok(evaluated) => {
+            acc.known.met.insert(rule.id.clone());
             acc.evaluated_keys.insert(series.key.clone());
             acc.counts.evaluated += 1;
             acc.counts.capacity_missing += usize::from(evaluated.capacity_missing);
@@ -326,14 +407,14 @@ pub fn step_rule(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>) 
             acc.counts.baseline_dropped += evaluated.dropped;
             acc.counts.non_finite_buckets += evaluated.non_finite_buckets;
             acc.counts.non_finite_rules += usize::from(evaluated.non_finite_buckets > 0);
-            evaluated.state
+            evaluated.judged
         }
         Err(fault) => {
             count_fault(&mut acc, rule, &fault);
-            series.previous
+            unanswered(rule, context, &series)
         }
     };
-    record(acc, rule, context, series, state)
+    record(acc, rule, context, series, judged)
 }
 
 
@@ -354,6 +435,7 @@ pub fn step_sets(mut acc: Accumulator, rule: &Rule, names: &[String], context: &
     let (sets, not_watched): (Vec<(Labels, Option<SeriesData>)>, Vec<Labels>) = match read_sets(rule, names, context) {
         Ok(found) => {
             let buckets: usize = found.series.iter().map(|(_, data)| data.non_finite.len()).sum();
+            acc.known.met.insert(rule.id.clone());
             acc.counts.evaluated += 1;
             acc.counts.non_finite_buckets += buckets;
             acc.counts.non_finite_rules += usize::from(buckets > 0);
@@ -373,8 +455,40 @@ pub fn step_sets(mut acc: Accumulator, rule: &Rule, names: &[String], context: &
     };
     sets.into_iter().fold(keep_sets(acc, rule, context, last), |done, (labels, data)| {
         let series = watched(&done, rule, labels, context);
-        let state = data.map_or(series.previous, |found| set_state(rule, &found.points, &series.previous, context.now));
-        record(done, rule, context, series, state)
+        let judged = data.map_or_else(
+            || unanswered(rule, context, &series),
+            |found| {
+                let state = set_state(rule, &found.points, &series.previous, context.now);
+                let before = (&series.previous, last_run(context, &series.key));
+                judged(
+                    rule,
+                    (&found.points, &Inputs::default()),
+                    before,
+                    state,
+                    (context.now, context.states.pause),
+                )
+            },
+        );
+        record(done, rule, context, series, judged)
+    })
+}
+
+
+/// Follows the return of each `not_watched` alert of a rule: its bound kept in every round since the day began, or the alert that the same day would raise again has the id of the closed one.
+pub fn note_bounds(acc: Accumulator, rule: &Rule, context: &RoundContext<'_>, limited: &BTreeSet<(String, String)>) -> Accumulator {
+    let last = acc.sets.get(&rule.id).cloned().unwrap_or_else(LastSets::default);
+    let answered = !acc.faults.contains_key(&rule.id);
+    let hosts: BTreeSet<&String> = last.watched.iter().filter_map(|labels| labels.get(HOST_LABEL)).collect();
+    let of_hosts = hosts
+        .into_iter()
+        .map(|host| (crowded_labels(host), limited.contains(&(rule.id.clone(), host.clone()))));
+    let longest = MAX_SILENT_SECONDS.saturating_add(context.states.pause);
+    [(passed_labels(), false)].into_iter().chain(of_hosts).fold(acc, |done, (labels, over)| {
+        let key = series_key(rule, &labels);
+        let passed = over || last.not_watched.contains(&labels);
+        let run = (answered && !passed).then(|| round_run(last_run(context, &key), context.now, context.now, longest));
+        let back = back_since(run, rule.close_after, context.now).filter(|since| *since <= start_of_day(context.now));
+        note_quiet(done, context, (&rule.id, &key), (run, back), passed)
     })
 }
 
@@ -405,8 +519,14 @@ pub fn evaluate_round(
         evaluated_keys: BTreeSet::new(),
         sets: BTreeMap::new(),
         fleets: BTreeMap::new(),
+        quiet: QuietSeries::new(),
+        returned: Vec::new(),
+        known: Known {
+            met: states.known.met.clone(),
+            ..Known::default()
+        },
     };
-    let done = rules.rules.iter().fold(start, |acc, rule| match (&rule.for_each, &rule.condition) {
+    let mut done = rules.rules.iter().fold(start, |acc, rule| match (&rule.for_each, &rule.condition) {
         (Some(names), Condition::Absence { interval }) => step_fleet(acc, rule, names, *interval, &context),
         (Some(names), _) => step_sets(acc, rule, names, &context),
         (None, _) => step_rule(acc, rule, &context),
@@ -427,19 +547,24 @@ pub fn evaluate_round(
         warn!(at_least, "label sets past the bounds are not watched");
     }
     let failing = failing_with(&states.failing, &done.faults, now);
-    let hourly = [done.hourly, failing_firings(&rules.rules, &failing, tenant, now)].concat();
+    let hourly = [std::mem::take(&mut done.hourly), failing_firings(&rules.rules, &failing, tenant, now)].concat();
     let hour = told_in_hour(&states.told, hourly, now);
     let (held, limited) = (hour.held, hour.limited.len());
     if held > 0 {
         info!(held, limited, "alerts held by the hourly limits");
     }
+    let watching = rules.rules.iter().filter(|rule| rule.for_each.is_some());
+    done = watching.fold(done, |acc, rule| note_bounds(acc, rule, &context, &hour.limited));
     states.candidates.retain(|key, _| !done.evaluated_keys.contains(key));
     states.states = done.next;
     states.sets = done.sets;
     states.fleets = done.fleets;
     states.failing = failing;
     states.told = hour.told;
+    states.quiet = done.quiet;
+    states.known = done.known;
     Ok(RoundOutcome {
+        returned: done.returned,
         firings: [done.firings, hour.firings].concat(),
         counts: RoundCounts {
             held,

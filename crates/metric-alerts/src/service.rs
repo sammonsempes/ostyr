@@ -1,11 +1,12 @@
 //! The service rounds: settings, the rules and settings reload engines, one pass over every tenant and the round loop.
 
+use crate::close::{already_open, close_returned, firing_key};
 use crate::error::RuleError;
 use crate::fetch::FetchError;
 use crate::model::{Condition, RuleFile};
 use crate::query::{parse_tenant_id, MetricQuery, SetQuery};
 use crate::recover::{recover_states, recovery_class};
-use crate::round::{evaluate_round, store_round, Fetches, RoundError, RoundStates};
+use crate::round::{evaluate_round, store_round, Fetches, RoundError, RoundOutcome, RoundStates};
 use crate::rules::load_rules;
 use crate::types::{InterruptWait, LiveFn, NowFn, PassFn, PauseFn, TenantStates, Timestamp, WaitFn};
 use alerts::error::StoreError;
@@ -104,7 +105,9 @@ pub struct TenantReport {
     pub recovered: usize,
     pub evaluated: usize,
     pub firings: usize,
+    pub known: usize,
     pub stored: usize,
+    pub closed: usize,
 }
 
 
@@ -379,7 +382,26 @@ pub fn guarded_fetch<Asked, Reply>(
 }
 
 
-/// A store fault of the recovery is logged by class and retried next round; the evaluation still runs. A stop drops the evaluation unstored. What was not stored was not told: the table of the hourly limits goes back.
+/// Stores the firings that no open alert tells already; what was looked up is settled only once they are stored. Answers how many were told already and how many were new.
+pub async fn store_new(
+    exec: Executor<'_, '_>,
+    scope: &TenantScope,
+    outcome: &mut RoundOutcome,
+    now: Timestamp,
+    states: &mut RoundStates,
+) -> Result<(usize, usize), StoreError> {
+    let (asked, open) = already_open(exec, scope, &outcome.firings, now, &states.known.unsure).await;
+    outcome.firings.retain(|firing| !open.contains(&firing_key(firing)));
+    let stored = store_round(exec, scope, outcome, now).await?;
+    states.known.unsure.retain(|key| !asked.contains(key));
+    states.told.retain(|key, _| !open.contains(key));
+    let known = open.len();
+    states.known.matched.extend(open);
+    Ok((known, stored))
+}
+
+
+/// A store fault of the recovery is logged by class and retried next round; the evaluation still runs. A stop drops the evaluation unstored. What was not stored was not told: the table of the hourly limits goes back. The alerts of the series that are back are closed last.
 pub async fn attempt(
     exec: Executor<'_, '_>,
     fetch: Fetches<'_>,
@@ -404,18 +426,21 @@ pub async fn attempt(
         sets: &sets,
     };
     let told = states.told.clone();
-    let outcome = evaluate_round(rules, scope, now, &MetricsRetention::default(), guarded, states)?;
+    let mut outcome = evaluate_round(rules, scope, now, &MetricsRetention::default(), guarded, states)?;
     let result = if stop.load(Ordering::SeqCst) {
         Err(TenantFault::Stopped)
     } else {
-        store_round(exec, scope, &outcome, now).await.map_err(TenantFault::from)
+        store_new(exec, scope, &mut outcome, now, states).await.map_err(TenantFault::from)
     };
-    let stored = result.inspect_err(|_| states.told = told)?;
+    let (known, stored) = result.inspect_err(|_| states.told = told)?;
+    let closed = close_returned(exec, stop, scope, outcome.returned, now, states).await;
     Ok(TenantReport {
         recovered,
         evaluated: outcome.counts.evaluated,
         firings: outcome.firings.len(),
+        known,
         stored,
+        closed,
     })
 }
 
@@ -437,9 +462,11 @@ pub async fn tenant_round(
                 recovered,
                 evaluated,
                 firings,
+                known,
                 stored,
+                closed,
             } = report;
-            info!(tenant, recovered, evaluated, firings, stored, "tenant round done");
+            info!(tenant, recovered, evaluated, firings, known, stored, closed, "tenant round done");
             true
         }
         Err(fault) => {

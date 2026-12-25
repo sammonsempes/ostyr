@@ -826,7 +826,7 @@ fn a_reload_adds_a_baseline_rule_and_an_invalid_one_keeps_the_old_rules() -> Tes
     let dir = tempfile::tempdir()?;
     let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
     let path = dir.path().join("rules.yaml");
-    fs::write(&path, file_text("{kind: absence, interval: 60}"))?;
+    fs::write(&path, file_text("{kind: absence, interval: 20}"))?;
     let engine = open_rules(&path, Box::new(|| MIN_ROUND_SECONDS), boxed_reload_audit(&log))?;
     let good = condition_text("day", FIVE_DAYS, "3", "", THREE, "0.5");
     fs::write(&path, file_text(&good))?;

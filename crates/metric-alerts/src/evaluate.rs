@@ -33,13 +33,9 @@ pub fn evaluate(rule: &Rule, series: &[Point], previous: &AlertState, now: Times
 pub fn evaluate_with_capacity(rule: &Rule, series: &[Point], inputs: &Inputs<'_>, previous: &AlertState, now: Timestamp) -> AlertState {
     let held = match &rule.condition {
         Condition::Absence { interval } => absence_start(series, *interval, previous, now),
-        Condition::Threshold { direction, threshold, clear } => level_start(&sorted(series), &level_of(*direction, *threshold, *clear), previous),
-        Condition::Rate { direction, threshold, clear } => level_start(&rates(&sorted(series)), &level_of(*direction, *threshold, *clear), previous),
-        Condition::Baseline { deviations, clear, .. } => level_start(
-            &scored_of(&rule.condition, series, inputs.history).scores,
-            &level_of(Direction::Above, *deviations, *clear),
-            previous,
-        ),
+        Condition::Threshold { .. } | Condition::Rate { .. } | Condition::Baseline { .. } => {
+            leveled(rule, series, inputs).and_then(|(samples, level)| level_start(&samples, &level, previous))
+        }
         Condition::Forecast {
             window,
             capacity,
@@ -55,6 +51,20 @@ pub fn evaluate_with_capacity(rule: &Rule, series: &[Point], inputs: &Inputs<'_>
         ),
     };
     next_state(previous, held, rule, now)
+}
+
+
+/// The samples of a level rule in time order and the level they are held against; `None` for a rule with no level.
+pub fn leveled(rule: &Rule, series: &[Point], inputs: &Inputs<'_>) -> Option<(Vec<Point>, Level)> {
+    match &rule.condition {
+        Condition::Threshold { direction, threshold, clear } => Some((sorted(series), level_of(*direction, *threshold, *clear))),
+        Condition::Rate { direction, threshold, clear } => Some((rates(&sorted(series)), level_of(*direction, *threshold, *clear))),
+        Condition::Baseline { deviations, clear, .. } => Some((
+            scored_of(&rule.condition, series, inputs.history).scores,
+            level_of(Direction::Above, *deviations, *clear),
+        )),
+        Condition::Absence { .. } | Condition::Forecast { .. } => None,
+    }
 }
 
 

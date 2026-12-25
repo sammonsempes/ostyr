@@ -4,7 +4,8 @@ use crate::error::RuleError;
 use crate::evaluate::ABSENCE_INTERVALS;
 use crate::model::Rule;
 use crate::query::{open_filters, time_column, MetricQuery, SetQuery};
-use crate::round::{count_fault, firing_of, keep_sets, record, series_key, watched, Accumulator, RoundContext, RoundFault};
+use crate::quiet::{back_since, longest_pause, round_run, Judged, Run};
+use crate::round::{count_fault, firing_of, keep_sets, last_run, note_quiet, record, series_key, watched, Accumulator, RoundContext, RoundFault};
 use crate::sets::{labels_of, not_watched_labels, quoted_time, set_columns, LastSets, SetCut, MAX_SETS_PER_RULE, SEEN_WITHIN_SECONDS};
 use crate::state::{active_since, next_state, AlertState};
 use crate::types::{Labels, Timestamp};
@@ -184,7 +185,7 @@ pub fn read_fleet(rule: &Rule, names: &[String], interval: u64, context: &RoundC
 
 /// The run of answers with this one: it starts again after a gap longer than `ABSENCE_INTERVALS` and the pause of the loop.
 pub fn answers_with(previous: Option<(Timestamp, Timestamp)>, now: Timestamp, interval: u64, pause: u64) -> (Timestamp, Timestamp) {
-    let longest = ABSENCE_INTERVALS.saturating_mul(interval).saturating_add(pause);
+    let longest = longest_pause(interval, pause);
     let first = previous
         .filter(|(_, last)| now.saturating_sub(*last) <= longest)
         .map_or(now, |(first, _)| first);
@@ -285,17 +286,23 @@ pub fn alone_of<'a>(group: &[&'a Machine], signs: &Signs, fleet: &AlertState) ->
 }
 
 
-/// The verdict of each machine and the new state of the fleet; an empty list changes nothing.
-pub fn judge(rule: &Rule, machines: &[Machine], signs: Option<&Signs>, fleet: &AlertState) -> (Vec<Verdict>, AlertState) {
+/// The verdict of each machine and of the fleet; an empty list changes nothing.
+pub fn judge(machines: &[Machine], signs: Option<&Signs>, fleet: &AlertState) -> (Vec<Verdict>, Verdict) {
     match signs {
         Some(seen) => {
             let group = together(machines, seen);
             let alone = alone_of(&group, seen, fleet);
             let verdicts = machines.iter().map(|machine| verdict_of(machine, alone, seen)).collect();
-            (verdicts, state_after(rule, fleet, fleet_verdict(&group, seen), seen.now))
+            (verdicts, fleet_verdict(&group, seen))
         }
-        None => (Vec::new(), *fleet),
+        None => (Vec::new(), Verdict::Unchanged),
     }
+}
+
+
+/// The run of a machine or of the fleet, back to normal since `first` at the latest; any verdict but `Present` ends it.
+pub fn run_after(verdict: Verdict, previous: Option<Run>, first: Timestamp, now: Timestamp, longest: u64) -> Option<Run> {
+    (verdict == Verdict::Present).then(|| round_run(previous, first, now, longest))
 }
 
 
@@ -311,14 +318,17 @@ pub fn cut_machines(machines: Vec<Machine>) -> (Vec<Machine>, usize) {
 /// One round of the rule: a failed query leaves its machines, its fleet and their firings as they were, and is no answer.
 pub fn step_fleet(mut acc: Accumulator, rule: &Rule, names: &[String], interval: u64, context: &RoundContext<'_>) -> Accumulator {
     let mut fleet = context.states.fleets.get(&rule.id).copied().unwrap_or_else(Fleet::default);
+    let (now, longest) = (context.now, longest_pause(interval, context.states.pause));
+    let mut whole = Verdict::Unchanged;
     let (judged, not_watched): (Vec<(Labels, Verdict)>, Vec<Labels>) = match read_fleet(rule, names, interval, context) {
         Ok(read) => {
             let answers = answers_with(fleet.answers, context.now, interval, context.states.pause);
             let signs = signs_of(&read, answers, interval);
             let (machines, more) = cut_machines(read.machines);
-            let (verdicts, state) = judge(rule, &machines, signs.as_ref(), &fleet.state);
+            let (verdicts, verdict) = judge(&machines, signs.as_ref(), &fleet.state);
+            whole = verdict;
             fleet = Fleet {
-                state,
+                state: state_after(rule, &fleet.state, whole, now),
                 answers: Some(answers),
             };
             acc.counts.evaluated += 1;
@@ -341,8 +351,13 @@ pub fn step_fleet(mut acc: Accumulator, rule: &Rule, names: &[String], interval:
         }
     };
     let all = Labels::from([(HOSTS_LABEL.to_owned(), HOSTS_ALL.to_owned())]);
+    let key = series_key(rule, &all);
     let firing = firing_of(context, rule, &all, &fleet.state);
-    acc.hourly.extend(firing.map(|found| (series_key(rule, &all), found)));
+    let steady_since = now.saturating_sub(STEADY_INTERVALS.saturating_mul(interval));
+    let run = run_after(whole, last_run(context, &key), steady_since, now, longest);
+    let back = back_since(run, rule.close_after, now);
+    acc = note_quiet(acc, context, (&rule.id, &key), (run, back), firing.is_some());
+    acc.hourly.extend(firing.map(|found| (key, found)));
     acc.fleets.insert(rule.id.clone(), fleet);
     let last = LastSets {
         watched: judged.iter().map(|(labels, _)| labels.clone()).collect(),
@@ -350,7 +365,12 @@ pub fn step_fleet(mut acc: Accumulator, rule: &Rule, names: &[String], interval:
     };
     judged.into_iter().fold(keep_sets(acc, rule, context, last), |done, (labels, verdict)| {
         let series = watched(&done, rule, labels, context);
-        let state = state_after(rule, &series.previous, verdict, context.now);
-        record(done, rule, context, series, state)
+        let found = Judged {
+            state: state_after(rule, &series.previous, verdict, now),
+            run: run_after(verdict, last_run(context, &series.key), now, now, longest),
+            calm: false,
+            answered: true,
+        };
+        record(done, rule, context, series, found)
     })
 }

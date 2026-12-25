@@ -8,7 +8,7 @@ use metric_alerts::fetch::{parse_points, parse_sets, FetchError};
 use metric_alerts::fleet::{answers_with, gaps_sql, heard, last_points_sql, signs_of, FleetRead, Gaps, Machine, MAX_FLEET_INTERVAL_SECONDS};
 use metric_alerts::model::{Condition, Rule, RuleFile, Severity};
 use metric_alerts::query::{MetricQuery, SetQuery};
-use metric_alerts::recover::{needs_recovery, recoverable};
+use metric_alerts::recover::{needs_recovery, recoverable, RECOVER_SQL};
 use metric_alerts::round::{evaluate_round, series_key, Fetches, RoundStates, MAX_ROUND_STATES};
 use metric_alerts::rules::parse_rules;
 use metric_alerts::service::{run_pass, Live, ServiceSettings};
@@ -112,10 +112,10 @@ const BEFORE: u64 = 390;
 
 
 #[derive(Clone)]
-struct Row {
-    tenant: String,
-    host: String,
-    ts: u64,
+pub struct Row {
+    pub tenant: String,
+    pub host: String,
+    pub ts: u64,
 }
 
 
@@ -154,10 +154,9 @@ fn number(params: &QueryParams, name: &str) -> Result<u64, FetchError> {
 
 
 /// The rows a query reads: its tenant, its machines with a name, its bounds on time.
-fn rows_of(bench: &Bench, params: &QueryParams) -> Result<Vec<Row>, FetchError> {
+fn rows_of(rows: &[Row], params: &QueryParams) -> Result<Vec<Row>, FetchError> {
     let (tenant, from) = (param(params, "tenant"), number(params, "from")?);
     let to = number(params, "to").unwrap_or(u64::MAX);
-    let rows = bench.rows.borrow();
     let read = rows
         .iter()
         .filter(|row| Some(&row.tenant) == tenant.as_ref() && !row.host.is_empty() && (from..=to).contains(&row.ts));
@@ -166,8 +165,8 @@ fn rows_of(bench: &Bench, params: &QueryParams) -> Result<Vec<Row>, FetchError> 
 
 
 /// The list as ClickHouse answers it: the last point of each machine, by name, cut at the `LIMIT` of the text.
-fn list(bench: &Bench, asked: &SetQuery) -> SetResult {
-    let last = rows_of(bench, &asked.query.params)?
+pub fn list(rows: &[Row], asked: &SetQuery) -> SetResult {
+    let last = rows_of(rows, &asked.query.params)?
         .into_iter()
         .fold(BTreeMap::new(), |mut seen: BTreeMap<String, u64>, row| {
             let newest = seen.entry(row.host).or_insert(row.ts);
@@ -186,10 +185,10 @@ fn list(bench: &Bench, asked: &SetQuery) -> SetResult {
 
 
 /// The row of gaps as ClickHouse answers it.
-fn gaps(bench: &Bench, asked: &MetricQuery) -> FetchResult {
+pub fn gaps(rows: &[Row], asked: &MetricQuery) -> FetchResult {
     let to = number(&asked.params, "to")?;
     let (near, far) = (number(&asked.params, "near")?, number(&asked.params, "far")?);
-    let points: BTreeSet<u64> = rows_of(bench, &asked.params)?.iter().map(|row| row.ts).chain([to]).collect();
+    let points: BTreeSet<u64> = rows_of(rows, &asked.params)?.iter().map(|row| row.ts).chain([to]).collect();
     let before = [0].into_iter().chain(points.iter().copied());
     let pairs: Vec<(u64, u64)> = points.iter().copied().zip(before).collect();
     let widest = |bound: u64| pairs.iter().filter(|(at, _)| *at > bound).map(|(at, earlier)| at - earlier).max();
@@ -236,8 +235,8 @@ async fn pass(bench: &Bench, live: &Live, now: u64, states: &mut TenantStates) {
         Box::pin(ready(store(alerts, (tenant_of(&scope), sql), &params)))
     };
     let fetch = Fetches {
-        series: &|query| unless(bench, Failing::Gaps, gaps(bench, query)),
-        sets: &|query| unless(bench, Failing::List, list(bench, query)),
+        series: &|query| unless(bench, Failing::Gaps, gaps(&bench.rows.borrow(), query)),
+        sets: &|query| unless(bench, Failing::List, list(&bench.rows.borrow(), query)),
     };
     run_pass(&exec, fetch, live, START + now, states).await;
 }
@@ -672,7 +671,8 @@ async fn a_failed_round_keeps_the_states_and_is_counted_once() -> TestResult {
         let bench = Bench::default();
         let mut states = TenantStates::new();
         play_on(&bench, &live, &mut states, &points, (0, STOP + LONG_PAUSE)).await?;
-        let before = states.clone();
+        let mut before = states.clone();
+        assert!(before.values().all(|round| round.quiet.values().any(|quiet| quiet.run.is_some())));
         bench.failing.set(Some(fault));
         let told = play_on(&bench, &live, &mut states, &points, (STOP + LONG_PAUSE, STOP + HOUR)).await?;
         let since = START + STOP + LONG_PAUSE;
@@ -685,7 +685,10 @@ async fn a_failed_round_keeps_the_states_and_is_counted_once() -> TestResult {
         states.values_mut().for_each(|round| {
             round.failing.clear();
             round.told.retain(|_, entry| entry.place.is_some());
+            assert!(round.quiet.values().all(|quiet| quiet.run.is_none()));
+            round.quiet.clear();
         });
+        before.values_mut().for_each(|round| round.quiet.clear());
         assert_eq!(states, before);
         let title = "Metric alert metric-alerts.rule_failing reason=unavailable rule=down".to_owned();
         assert_eq!(told, vec![(STOP + LONG_PAUSE + LONG_PAUSE, title)]);
@@ -736,7 +739,7 @@ async fn a_restart_gives_the_same_alerts_and_reads_none_back() -> TestResult {
         let again = play_on(&bench, &live, &mut TenantStates::new(), &points, (STOP + HOUR, END)).await?;
         assert!(again.is_empty());
         let asked = bench.alerts.asked.lock().map_err(|_poisoned| "poisoned")?;
-        assert!(!asked.is_empty() && asked.iter().all(|(_, sql)| sql.contains("INSERT INTO alerts")));
+        assert!(!asked.is_empty() && asked.iter().all(|(_, sql)| sql != RECOVER_SQL));
     }
     Ok(())
 }
@@ -816,7 +819,8 @@ async fn two_tenants_never_share_a_fleet() -> TestResult {
     let names: Vec<String> = stored(&bench)?.values().map(who).collect();
     assert_eq!(names, vec!["pc01".to_owned()]);
     let asked = bench.alerts.asked.lock().map_err(|_poisoned| "poisoned")?;
-    assert!(!asked.is_empty() && asked.iter().all(|(tenant, _)| tenant == "b"));
+    let mut inserts = asked.iter().filter(|(_, sql)| sql.contains("INSERT INTO alerts")).peekable();
+    assert!(inserts.peek().is_some() && inserts.all(|(tenant, _)| tenant == "b"));
     Ok(())
 }
 
@@ -861,8 +865,8 @@ fn a_round_counts_the_rule_and_the_machines_it_leaves() -> TestResult {
         START + STOP,
         &MetricsRetention::default(),
         Fetches {
-            series: &|query| gaps(&bench, query),
-            sets: &|query| list(&bench, query),
+            series: &|query| gaps(&bench.rows.borrow(), query),
+            sets: &|query| list(&bench.rows.borrow(), query),
         },
         &mut RoundStates::default(),
     )?
@@ -958,7 +962,8 @@ fn gaps_at(ages: &[u64]) -> Result<(u64, f64), Box<dyn Error>> {
     feed(&bench, &table(&[("pc01", points)]), STOP);
     let rule = down();
     let asked = gaps_sql(&rule, &["host.id".to_owned()], INTERVAL, &tenant_scope("a")?, START + STOP)?;
-    gaps(&bench, &asked)?.points.first().copied().ok_or_else(|| "no row".into())
+    let rows = bench.rows.borrow();
+    gaps(&rows, &asked)?.points.first().copied().ok_or_else(|| "no row".into())
 }
 
 
@@ -1028,7 +1033,7 @@ fn the_text_of_the_gaps_is_pinned() -> TestResult {
 
 
 fn parsed(body: &str) -> Result<RuleFile, RuleError> {
-    let text = format!("rules:\n  - id: r\n    metric: m\n    close_after: 60\n    severity: low\n    runbook: r\n{body}");
+    let text = format!("rules:\n  - id: r\n    metric: m\n    close_after: 129603\n    severity: low\n    runbook: r\n{body}");
     parse_rules(&mut text.as_bytes(), "rules.yaml")
 }
 

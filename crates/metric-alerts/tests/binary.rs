@@ -539,7 +539,7 @@ const AUDIT_ATTEMPTS: u32 = 600;
 const AUDIT_PAUSE: Duration = Duration::from_millis(100);
 
 
-const FLEET_RULE: &str = "  - id: down\n    metric: m\n    for_each: [host.id]\n    condition: {kind: absence, interval: 60}\n    close_after: 60\n    severity: high\n    runbook: r\n";
+const FLEET_RULE: &str = "  - id: down\n    metric: m\n    for_each: [host.id]\n    condition: {kind: absence, interval: 60}\n    close_after: 180\n    severity: high\n    runbook: r\n";
 
 
 #[tokio::test(flavor = "multi_thread")]
