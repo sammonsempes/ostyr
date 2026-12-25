@@ -1,16 +1,17 @@
 use crate::support::scoped_logging;
-use crate::types::{ExecStateRow, StateRow, TestResult};
+use crate::types::{ExecStateRow, Job, StateRow, TestResult};
 use agent_channel::app::{reload_context, shared_log_audit};
+use agent_channel::blocking::spawn_named;
 use agent_channel::types::PauseFuture;
 use agent_linux::error::SourceError;
 use agent_linux::exec_events::ThreadDelivery;
-use agent_linux::exec_events::{status_timestamp, Delivery, ExecSink};
+use agent_linux::exec_events::{status_timestamp, Delivery, ExecSink, STATUS_INTERVAL_SECONDS};
 use agent_linux::exec_probe::{
     audit_file_loads, deliver_decoy_losses, end_on_spool_error, file_step, finish, join_ended, named_entry, not_built, observe, probe_entry, record,
     run_exec_controller, settle_ended, settle_file, spawn_thread, start, start_if_due, stop_exec_controller, tick, Attached, Controller, FileStep,
-    ProbeEnv, ProbeRun, ACTION_FILE_LOAD, ACTION_FILE_STATE, ACTION_FILE_UNLOAD, ACTION_LOAD, ACTION_UNLOAD, EXEC_PROBE_JOIN_POLL_MILLIS,
-    EXEC_PROBE_LOAD_DEADLINE_SECONDS, EXEC_PROBE_RETRY_SECONDS, PRODUCTION_PROBE, RESULT_ABANDONED, RESULT_ATTACHED, RESULT_FAILED, RESULT_LOADED,
-    RESULT_UNLOADED, RESULT_UNLOAD_UNKNOWN,
+    ProbeEnv, ProbeRun, ACTION_EXEC_STATE, ACTION_FILE_LOAD, ACTION_FILE_STATE, ACTION_FILE_UNLOAD, ACTION_LOAD, ACTION_UNLOAD, AUDIT_TARGET,
+    EXEC_PROBE_JOIN_POLL_MILLIS, EXEC_PROBE_LOAD_DEADLINE_SECONDS, EXEC_PROBE_RETRY_SECONDS, PRODUCTION_PROBE, RESULT_ABANDONED, RESULT_ATTACHED,
+    RESULT_FAILED, RESULT_LOADED, RESULT_UNLOADED, RESULT_UNLOAD_UNKNOWN, STATUS_THREAD, THREAD_SILENT_SECONDS,
 };
 use agent_linux::file_canary::{spawn_touch, CanaryEnv, CanaryState, CanaryTarget, FILE_CANARY_DRAINS};
 use agent_linux::file_decoy::{DecoyBook, DecoyEnv, DECOY_REFRESH_SECONDS};
@@ -258,6 +259,13 @@ fn decoy_environment() -> DecoyEnv {
 }
 
 
+/// Runs a status append before the tick goes on.
+fn run_inline(_name: &'static str, job: Job) -> io::Result<()> {
+    job();
+    Ok(())
+}
+
+
 fn environment(probe: ProbeFn) -> ProbeEnv {
     std::sync::LazyLock::force(&crate::support::ANCHOR);
     let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("exec-probe-sink-{}", std::process::id()));
@@ -267,9 +275,11 @@ fn environment(probe: ProbeFn) -> ProbeEnv {
         probe,
         canary: CanaryEnv {
             target: None,
+            fallback: None,
             spawn: spawn_touch,
         },
         spawn: spawn_thread,
+        worker: run_inline,
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
             cgroup: crate::support::no_cgroup_env(),
@@ -873,7 +883,7 @@ fn a_thread_with_nothing_pending_writes_its_first_line_and_no_final_one() -> Tes
     wait_until(|| exec_states(&env).is_ok_and(|rows| rows.len() == 1))?;
     let stopping = tick(started, false, 1, &env, sink.audit.as_ref());
     wait_until(|| finished(&stopping))?;
-    assert_eq!(exec_states(&env)?, vec![attached_row(state_of("attached", None))]);
+    assert_eq!(exec_states(&env)?, vec![unjudged_row(state_of("attached", None))]);
     Ok(())
 }
 
@@ -1979,9 +1989,14 @@ fn controller_row(state: &str, reason: Option<&str>) -> ExecStateRow {
 }
 
 
-/// A line of the attached thread, the cgroup probe being in this state.
-fn attached_row((cgroup, reason): StateRow) -> ExecStateRow {
-    ("attached".to_owned(), None, Some(cgroup), reason)
+/// A line of the attached thread before any round could run, the cgroup probe being in this state.
+fn unjudged_row(cgroup: StateRow) -> ExecStateRow {
+    thread_row(state_of("unconfirmed", Some("canary_unavailable")), cgroup)
+}
+
+
+fn thread_row((state, reason): StateRow, (cgroup, cgroup_reason): StateRow) -> ExecStateRow {
+    (state, reason, Some(cgroup), cgroup_reason)
 }
 
 
@@ -2040,7 +2055,7 @@ fn a_healthy_probe_without_losses_writes_a_line_each_minute() -> TestResult {
     wait_until(|| exec_states(&env).is_ok_and(|rows| rows.len() == FILE_DELIVERIES + 1))?;
     let stopping = tick(started, false, 1, &env, sink.audit.as_ref());
     wait_until(|| finished(&stopping))?;
-    assert_eq!(exec_states(&env)?, vec![attached_row(state_of("attached", None)); FILE_DELIVERIES + 1]);
+    assert_eq!(exec_states(&env)?, vec![unjudged_row(state_of("attached", None)); FILE_DELIVERIES + 1]);
     let lines = exec_status_lines(&env)?;
     let stamps: Vec<Option<&str>> = lines
         .iter()
@@ -2078,16 +2093,30 @@ fn settle_without(
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
+    let silent = lossy(0)
+        .map(|drain| Drained {
+            records: Vec::new(),
+            ..drain
+        })
+        .map_err(|_| LoadError::Parse)?;
+    let both = |canary: Vec<FileRecord>, exec: Drained| file_poll_of(canary).into_iter().chain(poll_of(exec)).collect::<Vec<_>>();
     attached(lost, false);
-    deliver(file_poll_of(Vec::new()));
-    (0..FILE_CANARY_DRAINS).for_each(|_| {
-        let canary = FileRecord {
-            pid: child_pid(),
-            inode: FILE_INODE,
-            ..file_record()
-        };
-        deliver(file_poll_of(vec![canary]));
-    });
+    deliver(both(Vec::new(), silent.clone()));
+    (1..FILE_CANARY_DRAINS).for_each(|_| deliver(both(Vec::new(), silent.clone())));
+    let pid = child_pid();
+    let canary = FileRecord {
+        pid,
+        inode: FILE_INODE,
+        ..file_record()
+    };
+    let child = Drained {
+        records: vec![ExecRecord {
+            pid,
+            ..decode_exec(&[0; EXEC_RECORD_BYTES]).map_err(|_| LoadError::Parse)?
+        }],
+        ..silent
+    };
+    deliver(both(vec![canary], child));
     spin_until_stop(stop);
     Ok(1)
 }
@@ -2164,11 +2193,23 @@ fn each_optional_probe_is_told_under_its_own_name_and_only_the_file_probe_stops_
             ..base
         };
         let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
-        wait_until(|| states(&env).is_ok_and(|rows| rows.len() == file_rows.len()))?;
+        wait_until(|| exec_states(&env).is_ok_and(|rows| rows.len() == FILE_DELIVERIES))?;
         let stopping = tick(started, false, 1, &env, sink.audit.as_ref());
         wait_until(|| finished(&stopping))?;
         assert_eq!(states(&env)?, file_rows, "{name}");
-        assert_eq!(exec_states(&env)?.first(), Some(&attached_row(cgroup)), "{name}");
+        assert_eq!(
+            exec_states(&env)?,
+            vec![
+                thread_row(state_of("unconfirmed", None), cgroup.clone()),
+                thread_row(state_of("attached", None), cgroup),
+            ],
+            "{name}"
+        );
+        let spooled = spooled_datasets(&env)?;
+        let child = spooled.iter().filter(|event| {
+            event.pointer("/event/dataset") == Some(&"ostyr.exec".into()) && event.pointer("/process/pid") == Some(&child_pid().into())
+        });
+        assert_eq!(child.count(), 1, "{name}");
         Ok(())
     })
 }
@@ -2222,10 +2263,10 @@ fn a_switch_turned_off_and_on_is_told_at_once_and_waits_for_the_next_start() -> 
     assert_eq!(
         exec_states(&env)?,
         vec![
-            attached_row(state_of("attached", None)),
+            unjudged_row(state_of("attached", None)),
             controller_row("disabled", None),
             controller_row("unavailable", Some("waiting_retry")),
-            attached_row(state_of("attached", None)),
+            unjudged_row(state_of("attached", None)),
         ]
     );
     assert_eq!(states(&env)?.get(FILE_DELIVERIES), Some(&state_of("unavailable", Some("waiting_retry"))));
@@ -2247,8 +2288,13 @@ fn a_load_past_the_deadline_is_unavailable_and_nothing_is_written_inside_the_win
     let late = tick(inside, true, EXEC_PROBE_LOAD_DEADLINE_SECONDS + 1, &env, sink.audit.as_ref());
     assert_eq!(states(&env)?, vec![state_of("unavailable", Some("LoadDeadline"))]);
     assert_eq!(exec_states(&env)?, vec![controller_row("unavailable", Some("LoadDeadline"))]);
+    let hung = tick(late, true, THREAD_SILENT_SECONDS, &env, sink.audit.as_ref());
+    assert_eq!(
+        exec_states(&env)?,
+        vec![controller_row("unavailable", Some("LoadDeadline")); FILE_DELIVERIES]
+    );
     release_hold("late")?;
-    let stopping = tick(late, false, EXEC_PROBE_LOAD_DEADLINE_SECONDS + TICKS, &env, sink.audit.as_ref());
+    let stopping = tick(hung, false, THREAD_SILENT_SECONDS + 1, &env, sink.audit.as_ref());
     wait_until(|| settled(&stopping))?;
     Ok(())
 }
@@ -2262,10 +2308,10 @@ fn the_controller_is_silent_once_the_probe_attached_and_an_attached_probe_reads_
     let env = fresh_environment(probe_attaching_and_delivering, directory.path());
     let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
     wait_until(|| exec_states(&env).is_ok_and(|rows| rows.len() == 1))?;
-    let later = (1..=DISABLED_TICKS).fold(started, |controller, now| tick(controller, true, now, &env, sink.audit.as_ref()));
+    let later = (1..DISABLED_TICKS).fold(started, |controller, now| tick(controller, true, now, &env, sink.audit.as_ref()));
     assert_eq!(states(&env)?, vec![state_of("unconfirmed", Some("canary_unavailable"))]);
-    assert_eq!(exec_states(&env)?, vec![attached_row(state_of("attached", None))]);
-    let stopping = tick(later, false, DISABLED_TICKS + 1, &env, sink.audit.as_ref());
+    assert_eq!(exec_states(&env)?, vec![unjudged_row(state_of("attached", None))]);
+    let stopping = tick(later, false, DISABLED_TICKS - 1, &env, sink.audit.as_ref());
     assert_eq!(states(&env)?, vec![state_of("unconfirmed", Some("canary_unavailable"))]);
     wait_until(|| finished(&stopping))?;
     Ok(())
@@ -2354,6 +2400,7 @@ fn canary_environment(probe: ProbeFn, directory: &Path) -> ProbeEnv {
                 path: directory.join("file-probe-canary"),
                 inode: FILE_INODE,
             }),
+            fallback: None,
             spawn: spawn_exited_true,
         },
         ..fresh_environment(probe, directory)
@@ -2466,6 +2513,14 @@ fn a_verdict_reaches_the_status_and_is_audited_once() -> TestResult {
     assert!(
         lines.iter().all(|line| line.contains("stalled") && line.contains("canary_unseen")),
         "{lines:?}"
+    );
+    let exec_lines: Vec<&str> = text.lines().filter(|line| line.contains(ACTION_EXEC_STATE)).collect();
+    assert_eq!(exec_lines.len(), 1, "{text}");
+    assert!(
+        exec_lines
+            .iter()
+            .all(|line| line.contains("unconfirmed") && line.contains("\"loss\"") && line.contains(AUDIT_TARGET)),
+        "{exec_lines:?}"
     );
     Ok(())
 }
@@ -3244,4 +3299,171 @@ fn the_probe_thread_labels_an_exec_through_the_mkdir_stream_and_reports_a_blind_
         .max();
     assert_eq!(quiet.unwrap_or(0), 0);
     Ok(())
+}
+
+
+fn silent_clock() -> u64 {
+    read_number("silent-clock")
+}
+
+
+/// Attached, then no poll until the test releases it: one poll, and again none.
+fn probe_silent_until_released(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    attached(&[], true);
+    hold_until_released("silent");
+    deliver(poll_of(lossy(0).map_err(|_| LoadError::Parse)?));
+    spin_until_stop(stop);
+    Ok(1)
+}
+
+
+const STARTED_SECOND: u64 = 150;
+
+
+const ATTACHED_SECOND: u64 = 200;
+
+
+#[test]
+fn a_thread_that_stops_polling_is_told_on_both_lines_until_it_polls_again() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let directory = tempdir()?;
+    let base = fresh_environment(probe_silent_until_released, directory.path());
+    let env = ProbeEnv {
+        sink: ExecSink {
+            monotonic: silent_clock,
+            ..base.sink
+        },
+        ..base
+    };
+    let ticks =
+        |controller: Controller, from: u64, to: u64| (from..=to).fold(controller, |current, now| tick(current, true, now, &env, sink.audit.as_ref()));
+    let told = || -> TestResult {
+        assert_eq!(states(&env)?.last(), Some(&state_of("stalled", Some("thread_silent"))));
+        assert_eq!(exec_states(&env)?.last(), Some(&controller_row("stalled", Some("thread_silent"))));
+        Ok(())
+    };
+    write_number("silent-clock", ATTACHED_SECOND)?;
+    let started = tick(Controller::default(), true, STARTED_SECOND, &env, sink.audit.as_ref());
+    wait_until(|| loaded(&started))?;
+    let first_told = ATTACHED_SECOND + THREAD_SILENT_SECONDS;
+    let quiet = ticks(started, ATTACHED_SECOND, first_told - 1);
+    assert_eq!((states(&env)?.len(), exec_states(&env)?.len()), (0, 0));
+    let silent = ticks(quiet, first_told, first_told + LAST_OF_THE_FIRST_MINUTE);
+    told()?;
+    assert_eq!((states(&env)?.len(), exec_states(&env)?.len()), (1, 1));
+    let again = ticks(silent, first_told + SECOND_MINUTE, first_told + SECOND_MINUTE);
+    told()?;
+    assert_eq!((states(&env)?.len(), exec_states(&env)?.len()), (FILE_DELIVERIES, FILE_DELIVERIES));
+    let back = first_told + SECOND_MINUTE + 1;
+    write_number("silent-clock", back)?;
+    release_hold("silent")?;
+    wait_until(|| exec_states(&env).is_ok_and(|rows| rows.last() == Some(&unjudged_row(state_of("attached", None)))))?;
+    let healthy = ticks(again, back, back + THREAD_SILENT_SECONDS - 1);
+    assert_eq!(exec_states(&env)?.len(), FILE_DELIVERIES + 1);
+    let ended = back + THREAD_SILENT_SECONDS - 1;
+    let stopping = tick(healthy, false, ended, &env, sink.audit.as_ref());
+    wait_until(|| finished(&stopping))?;
+    tick(stopping, false, ended + THREAD_SILENT_SECONDS, &env, sink.audit.as_ref());
+    assert_eq!(exec_states(&env)?.last(), Some(&controller_row("disabled", None)));
+    assert_eq!(states(&env)?.last(), Some(&state_of("disabled", None)));
+    Ok(())
+}
+
+
+#[test]
+fn a_thread_waiting_for_the_spool_file_is_not_called_silent() -> TestResult {
+    use agent_channel::spool::{SPOOL_LOCK_ATTEMPTS, SPOOL_LOCK_PAUSE, SPOOL_REOPEN_ROUNDS};
+    let longest_append = SPOOL_LOCK_PAUSE * SPOOL_LOCK_ATTEMPTS * SPOOL_REOPEN_ROUNDS;
+    assert!(Duration::from_secs(THREAD_SILENT_SECONDS) > longest_append);
+    assert_eq!(THREAD_SILENT_SECONDS, STATUS_INTERVAL_SECONDS + STATUS_INTERVAL_SECONDS);
+    Ok(())
+}
+
+
+fn counted_thread(name: &'static str, job: Job) -> io::Result<()> {
+    assert_eq!(name, STATUS_THREAD);
+    write_number("appends", read_number("appends") + 1)?;
+    spawn_named(name, job)
+}
+
+
+#[test]
+fn a_tick_never_waits_for_the_spool_lock_and_starts_one_append_at_a_time() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let directory = tempdir()?;
+    let env = ProbeEnv {
+        worker: counted_thread,
+        ..fresh_environment(probe_failing, directory.path())
+    };
+    let held = env.sink.lock.lock();
+    let (sender, receiver) = channel();
+    let (worker_env, worker_sink) = (env.clone(), sink.audit);
+    let worker = std::thread::spawn(move || {
+        let ticked = (0..=DISABLED_TICKS).fold(Controller::default(), |controller, now| {
+            tick(controller, false, now, &worker_env, worker_sink.as_ref())
+        });
+        sender.send(ticked).inspect_err(|_| tracing::warn!("receiver gone")).ok();
+        worker_sink
+    });
+    let waiting = receiver.recv_timeout(Duration::from_secs(HUNG_TICK_SECONDS))?;
+    let audit_again = worker.join().map_err(|_| "worker panicked")?;
+    assert_eq!((read_number("appends"), waiting.status), (1, None));
+    assert_eq!(exec_states(&env)?, Vec::new());
+    drop(held);
+    wait_until(|| exec_states(&env).is_ok_and(|rows| rows == [controller_row("disabled", None)]))?;
+    assert_eq!(states(&env)?, vec![state_of("disabled", None)]);
+    let later = tick_until_answered(waiting, &env, audit_again.as_ref())?;
+    assert!(later.status.is_some());
+    Ok(())
+}
+
+
+/// Ticks in one same second until the append in flight has answered.
+fn tick_until_answered(controller: Controller, env: &ProbeEnv, audit: &SharedAuditFn) -> Result<Controller, Box<dyn std::error::Error>> {
+    let mut held = controller;
+    wait_until(|| {
+        held = tick(std::mem::take(&mut held), false, 0, env, audit);
+        held.append.is_none()
+    })?;
+    Ok(held)
+}
+
+
+fn refuse_worker(_name: &'static str, _job: Job) -> io::Result<()> {
+    Err(io::Error::other("no threads"))
+}
+
+
+fn lose_job(_name: &'static str, job: Job) -> io::Result<()> {
+    drop(job);
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_or_lost_append_leaves_both_lines_due() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    [refuse_worker as agent_channel::types::SpawnFn, lose_job]
+        .into_iter()
+        .try_for_each(|worker| -> TestResult {
+            let directory = tempdir()?;
+            let env = fresh_environment(probe_failing, directory.path());
+            let broken = ProbeEnv { worker, ..env.clone() };
+            let refused = tick(Controller::default(), false, 0, &broken, sink.audit.as_ref());
+            assert!(refused.status.is_none() && refused.append.is_none());
+            assert_eq!(exec_states(&env)?, Vec::new());
+            tick(refused, false, 0, &env, sink.audit.as_ref());
+            assert_eq!(exec_states(&env)?, vec![controller_row("disabled", None)]);
+            Ok(())
+        })
 }

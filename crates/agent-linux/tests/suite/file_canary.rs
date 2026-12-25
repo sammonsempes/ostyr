@@ -1,14 +1,15 @@
 use crate::support::scoped_logging;
 use crate::types::TestResult;
 use agent_linux::file_canary::{
-    canary_drain, canary_fault, child_outcome, count_round, kill_and_reap, note_failure, open_canary, publish_transition, spawn_touch, split_canary,
-    start_round, static_health, verdict, window_loss, CanaryEnv, CanaryState, CanaryTarget, ChildOutcome, CANARY_FILE_NAME, FILE_CANARY_DRAINS,
-    FILE_CANARY_SECONDS, REASON_EXIT, REASON_LOSS, REASON_NAMESPACE, REASON_SPAWN, REASON_TIMEOUT, REASON_UNAVAILABLE, REASON_UNSEEN,
+    canary_drain, canary_fault, child_outcome, count_round, exec_verdict, kill_and_reap, note_failure, open_canary, publish_transition, spawn_touch,
+    split_canary, start_round, static_health, verdict, window_loss, CanaryEnv, CanaryPoll, CanaryState, CanaryTarget, ChildOutcome, Evidence,
+    StateChange, CANARY_FILE_NAME, FILE_CANARY_DRAINS, FILE_CANARY_SECONDS, REASON_EXIT, REASON_LOSS, REASON_NAMESPACE, REASON_SPAWN, REASON_TIMEOUT,
+    REASON_UNAVAILABLE, REASON_UNSEEN,
 };
 use agent_linux::file_events::{FileHealth, FileState, OwnProcess};
 use agent_linux::model::StateDir;
 use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, RecursionMisses};
-use ebpf_probes::record::FileRecord;
+use ebpf_probes::record::{decode_exec, ExecRecord, FileRecord, EXEC_RECORD_BYTES};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -97,6 +98,7 @@ fn environment(spawn: agent_linux::types::CanarySpawnFn) -> CanaryEnv {
             path: "/nonexistent/file-probe-canary".into(),
             inode: INODE,
         }),
+        fallback: None,
         spawn,
     }
 }
@@ -171,21 +173,21 @@ fn lossy_report() -> DrainReport {
 
 
 fn start(env: &CanaryEnv) -> Result<CanaryState, Box<dyn std::error::Error>> {
-    let (state, _, seen) = canary_drain(CanaryState::default(), env, &own(), 0, &quiet());
+    let (state, _, seen) = file_only(CanaryState::default(), env, &own(), 0, &quiet());
     assert_eq!(seen, 0);
     Ok(state)
 }
 
 
 fn run_drains(state: CanaryState, env: &CanaryEnv, count: u32) -> CanaryState {
-    (0..count).fold(state, |current, _| canary_drain(current, env, &own(), 0, &quiet()).0)
+    (0..count).fold(state, |current, _| file_only(current, env, &own(), 0, &quiet()).0)
 }
 
 
 fn run_to_the_last_drain(env: &CanaryEnv, last: Drained<FileRecord>) -> Result<(CanaryState, u64), Box<dyn std::error::Error>> {
     let started = start(env)?;
     let waiting = run_drains(started, env, FILE_CANARY_DRAINS - 1);
-    let (settled, _, seen) = canary_drain(waiting, env, &own(), 0, &last);
+    let (settled, _, seen) = file_only(waiting, env, &own(), 0, &last);
     Ok((settled, seen))
 }
 
@@ -196,7 +198,7 @@ fn seen_in_the_last_drain_is_attached() -> TestResult {
     let started = start(&env)?;
     let pid = pid_of(&started)?;
     let waiting = run_drains(started, &env, FILE_CANARY_DRAINS - 1);
-    let (settled, others, seen) = canary_drain(waiting, &env, &own(), 0, &drain(vec![record(pid, INODE)], report()));
+    let (settled, others, seen) = file_only(waiting, &env, &own(), 0, &drain(vec![record(pid, INODE)], report()));
     assert_eq!((seen, others.records.len()), (1, 0));
     assert_eq!(health_of(&settled)?.state, FileState::Attached);
     assert_eq!(health_of(&settled)?.reason, None);
@@ -211,7 +213,7 @@ fn one_drain_late_is_stalled() -> TestResult {
     let started = start(&env)?;
     let pid = pid_of(&started)?;
     let waiting = run_drains(started, &env, FILE_CANARY_DRAINS);
-    let (settled, others, seen) = canary_drain(waiting, &env, &own(), 0, &drain(vec![record(pid, INODE)], report()));
+    let (settled, others, seen) = file_only(waiting, &env, &own(), 0, &drain(vec![record(pid, INODE)], report()));
     assert_eq!(
         health_of(&settled)?,
         FileHealth {
@@ -240,7 +242,7 @@ fn the_child_writing_another_inode_does_not_confirm() -> TestResult {
     let started = start(&env)?;
     let pid = pid_of(&started)?;
     let waiting = run_drains(started, &env, FILE_CANARY_DRAINS - 1);
-    let (settled, others, seen) = canary_drain(waiting, &env, &own(), 0, &drain(vec![record(pid, OTHER_INODE)], report()));
+    let (settled, others, seen) = file_only(waiting, &env, &own(), 0, &drain(vec![record(pid, OTHER_INODE)], report()));
     assert_eq!((seen, others.records.len()), (0, 1));
     assert_eq!(health_of(&settled)?.state, FileState::Stalled);
     Ok(())
@@ -266,7 +268,7 @@ fn a_window_with_kernel_drops_is_unconfirmed_never_stalled() -> TestResult {
 fn a_loss_early_in_the_window_still_counts_at_its_end() -> TestResult {
     let env = environment(spawn_exited_true);
     let started = start(&env)?;
-    let lossy = canary_drain(started, &env, &own(), 0, &drain(Vec::new(), lossy_report())).0;
+    let lossy = file_only(started, &env, &own(), 0, &drain(Vec::new(), lossy_report())).0;
     let settled = run_drains(lossy, &env, FILE_CANARY_DRAINS - 1);
     assert_eq!(health_of(&settled)?.reason, Some(REASON_LOSS));
     Ok(())
@@ -278,7 +280,7 @@ fn a_seen_open_stays_seen_to_the_end_of_the_window() -> TestResult {
     let env = environment(spawn_exited_true);
     let started = start(&env)?;
     let pid = pid_of(&started)?;
-    let seen = canary_drain(started, &env, &own(), 0, &drain(vec![record(pid, INODE)], report())).0;
+    let seen = file_only(started, &env, &own(), 0, &drain(vec![record(pid, INODE)], report())).0;
     let settled = run_drains(seen, &env, FILE_CANARY_DRAINS - 1);
     assert_eq!(health_of(&settled)?.state, FileState::Attached);
     Ok(())
@@ -326,7 +328,7 @@ fn every_kind_of_loss_is_a_loss_and_a_clean_report_is_not() -> TestResult {
 #[test]
 fn a_spawn_error_is_unconfirmed_and_the_next_try_waits_a_full_period() -> TestResult {
     let env = environment(spawn_refused);
-    let (failed, _, _) = canary_drain(CanaryState::default(), &env, &own(), 0, &quiet());
+    let (failed, _, _) = file_only(CanaryState::default(), &env, &own(), 0, &quiet());
     assert_eq!(
         health_of(&failed)?,
         FileHealth {
@@ -335,12 +337,12 @@ fn a_spawn_error_is_unconfirmed_and_the_next_try_waits_a_full_period() -> TestRe
         }
     );
     assert!(failed.round.is_none());
-    let (waiting, _, _) = canary_drain(failed, &env, &own(), FILE_CANARY_SECONDS - 1, &quiet());
+    let (waiting, _, _) = file_only(failed, &env, &own(), FILE_CANARY_SECONDS - 1, &quiet());
     assert_eq!(waiting.next_round, FILE_CANARY_SECONDS);
     let healthy = environment(spawn_exited_true);
-    let (started, _, _) = canary_drain(waiting, &healthy, &own(), FILE_CANARY_SECONDS - 1, &quiet());
+    let (started, _, _) = file_only(waiting, &healthy, &own(), FILE_CANARY_SECONDS - 1, &quiet());
     assert!(started.round.is_none());
-    let (again, _, _) = canary_drain(started, &healthy, &own(), FILE_CANARY_SECONDS, &quiet());
+    let (again, _, _) = file_only(started, &healthy, &own(), FILE_CANARY_SECONDS, &quiet());
     assert!(again.round.is_some());
     assert_eq!(again.next_round, FILE_CANARY_SECONDS * TWO_PERIODS);
     Ok(())
@@ -412,7 +414,7 @@ fn no_round_runs_outside_the_initial_pid_namespace() -> TestResult {
         ..own()
     };
     let batch = drain(vec![record(1, INODE)], report());
-    let (state, others, seen) = canary_drain(CanaryState::default(), &env, &elsewhere, 0, &batch);
+    let (state, others, seen) = file_only(CanaryState::default(), &env, &elsewhere, 0, &batch);
     assert_eq!((seen, others.records.len()), (0, 1));
     assert!(state.round.is_none());
     assert_eq!(
@@ -430,9 +432,10 @@ fn no_round_runs_outside_the_initial_pid_namespace() -> TestResult {
 fn a_missing_canary_file_is_canary_unavailable_and_nothing_is_spawned() -> TestResult {
     let env = CanaryEnv {
         target: None,
+        fallback: None,
         spawn: spawn_exited_true,
     };
-    let (state, _, _) = canary_drain(CanaryState::default(), &env, &own(), 0, &quiet());
+    let (state, _, _) = file_only(CanaryState::default(), &env, &own(), 0, &quiet());
     assert!(state.round.is_none());
     assert_eq!(
         health_of(&state)?,
@@ -515,7 +518,7 @@ fn the_canary_record_is_split_from_the_drain_by_pid_and_inode() -> TestResult {
 
 #[test]
 fn counting_a_drain_with_no_round_changes_nothing() -> TestResult {
-    let state = count_round(CanaryState::default(), 1, &report());
+    let state = count_round(CanaryState::default(), 1, &report(), Evidence::default());
     assert!(state.round.is_none() && state.health.is_none());
     let idle = start_round(
         CanaryState {
@@ -524,6 +527,7 @@ fn counting_a_drain_with_no_round_changes_nothing() -> TestResult {
         },
         &CanaryEnv {
             target: None,
+            fallback: None,
             spawn: spawn_refused,
         },
         0,
@@ -550,7 +554,7 @@ fn a_change_of_verdict_is_sent_once() -> TestResult {
     );
     let second = publish_transition(first, &sender);
     let silent = publish_transition(CanaryState::default(), &sender);
-    assert_eq!(receiver.try_iter().collect::<Vec<_>>(), vec![health]);
+    assert_eq!(receiver.try_iter().collect::<Vec<_>>(), vec![StateChange { probe: "file", health }]);
     assert_eq!(second.published, Some(health));
     assert_eq!(silent.published, None);
     let stalled = FileHealth {
@@ -667,16 +671,16 @@ fn published_round(
     env: &CanaryEnv,
     now: u64,
     seen: bool,
-    states: &std::sync::mpsc::Sender<FileHealth>,
+    states: &std::sync::mpsc::Sender<StateChange>,
 ) -> Result<CanaryState, Box<dyn std::error::Error>> {
-    let (started, _, _) = canary_drain(state, env, &own(), now, &quiet());
+    let (started, _, _) = file_only(state, env, &own(), now, &quiet());
     let pid = pid_of(&started)?;
     let published = publish_transition(started, states);
     let waiting = (1..FILE_CANARY_DRAINS).fold(published, |current, _| {
-        publish_transition(canary_drain(current, env, &own(), now, &quiet()).0, states)
+        publish_transition(file_only(current, env, &own(), now, &quiet()).0, states)
     });
     let last = if seen { drain(vec![record(pid, INODE)], report()) } else { quiet() };
-    let (settled, _, _) = canary_drain(waiting, env, &own(), now, &last);
+    let (settled, _, _) = file_only(waiting, env, &own(), now, &last);
     Ok(publish_transition(settled, states))
 }
 
@@ -689,7 +693,7 @@ fn two_rounds_publish_once(env: &CanaryEnv, seen: bool, expected: FileState) -> 
     assert_eq!(health_of(&second)?.state, expected);
     assert_eq!(second.next_round, FILE_CANARY_SECONDS + FILE_CANARY_SECONDS);
     drop(sender);
-    let messages: Vec<FileHealth> = receiver.try_iter().collect();
+    let messages: Vec<StateChange> = receiver.try_iter().filter(|change| change.probe == "file").collect();
     assert_eq!(messages.len(), 1, "{messages:?}");
     Ok(())
 }
@@ -706,4 +710,281 @@ fn two_stalled_rounds_publish_the_same_verdict_once() -> TestResult {
 fn two_attached_rounds_publish_the_same_verdict_once() -> TestResult {
     let _log = scoped_logging();
     two_rounds_publish_once(&environment(spawn_exited_true), true, FileState::Attached)
+}
+
+
+/// One poll whose exec drain is missing: only the file side is under test.
+fn file_only(
+    state: CanaryState,
+    env: &CanaryEnv,
+    process: &OwnProcess,
+    now: u64,
+    file: &Drained<FileRecord>,
+) -> (CanaryState, Drained<FileRecord>, u64) {
+    canary_drain(
+        state,
+        env,
+        process,
+        now,
+        &CanaryPoll {
+            file,
+            file_available: true,
+            exec: None,
+        },
+    )
+}
+
+
+/// The exec drain of one poll with these pids, all of one program name.
+fn execs(pids: &[u32], report: DrainReport) -> Result<Drained, Box<dyn std::error::Error>> {
+    let blank = decode_exec(&[0; EXEC_RECORD_BYTES])?;
+    Ok(Drained {
+        records: pids
+            .iter()
+            .map(|pid| ExecRecord {
+                pid: *pid,
+                comm: "touch".to_owned(),
+                ..blank.clone()
+            })
+            .collect(),
+        report,
+    })
+}
+
+
+fn both_probes(state: CanaryState, env: &CanaryEnv, exec: &Drained, file_available: bool) -> CanaryState {
+    let file = quiet();
+    let poll = CanaryPoll {
+        file: &file,
+        file_available,
+        exec: Some(exec),
+    };
+    canary_drain(state, env, &own(), 0, &poll).0
+}
+
+
+/// A whole round: the child is started, then the given exec drains follow the quiet ones, the last of them being the last drain of the round.
+fn exec_round(
+    env: &CanaryEnv,
+    file_available: bool,
+    last: &dyn Fn(u32) -> Result<Vec<Drained>, Box<dyn std::error::Error>>,
+) -> Result<CanaryState, Box<dyn std::error::Error>> {
+    let silent = execs(&[], report())?;
+    let started = both_probes(CanaryState::default(), env, &silent, file_available);
+    assert_eq!(started.exec_health, None);
+    let drains = last(pid_of(&started)?)?;
+    let before = FILE_CANARY_DRAINS - u32::try_from(drains.len())?;
+    let waiting = (0..before).fold(started, |state, _| both_probes(state, env, &silent, file_available));
+    assert_eq!(waiting.exec_health, None);
+    Ok(drains.iter().fold(waiting, |state, drain| both_probes(state, env, drain, file_available)))
+}
+
+
+const EXEC_ATTACHED: Option<FileHealth> = Some(FileHealth {
+    state: FileState::Attached,
+    reason: None,
+});
+
+
+const EXEC_STALLED: Option<FileHealth> = Some(FileHealth {
+    state: FileState::Stalled,
+    reason: Some(REASON_UNSEEN),
+});
+
+
+fn doubtful(reason: &'static str) -> Option<FileHealth> {
+    Some(FileHealth {
+        state: FileState::Unconfirmed,
+        reason: Some(reason),
+    })
+}
+
+
+#[test]
+fn the_exec_record_of_the_child_makes_the_exec_probe_attached() -> TestResult {
+    let env = environment(spawn_exited_true);
+    let at_the_end = exec_round(&env, true, &|pid| Ok(vec![execs(&[pid], report())?]))?;
+    assert_eq!(at_the_end.exec_health, EXEC_ATTACHED);
+    let beside_another = exec_round(&env, true, &|pid| Ok(vec![execs(&[OTHER_PID, pid, SPLIT_PID], report())?]))?;
+    assert_eq!(beside_another.exec_health, EXEC_ATTACHED);
+    let early_then_lossy = exec_round(&env, true, &|pid| Ok(vec![execs(&[pid], report())?, execs(&[], lossy_report())?]))?;
+    assert_eq!(early_then_lossy.exec_health, EXEC_ATTACHED);
+    Ok(())
+}
+
+
+#[test]
+fn a_record_one_drain_late_or_of_another_pid_leaves_the_exec_probe_stalled() -> TestResult {
+    let env = environment(spawn_exited_true);
+    let unseen = exec_round(&env, true, &|_| Ok(vec![execs(&[], report())?]))?;
+    assert_eq!(unseen.exec_health, EXEC_STALLED);
+    let same_program = exec_round(&env, true, &|_| Ok(vec![execs(&[u32::MAX], report())?]))?;
+    assert_eq!(same_program.exec_health, EXEC_STALLED);
+    let late = both_probes(same_program, &env, &execs(&[u32::MAX], report())?, true);
+    assert_eq!(late.exec_health, EXEC_STALLED);
+    Ok(())
+}
+
+
+#[test]
+fn an_unseen_child_with_any_loss_leaves_the_exec_probe_unconfirmed() -> TestResult {
+    let env = environment(spawn_exited_true);
+    let losses = [
+        DrainReport { limited: 1, ..report() },
+        DrainReport { refused: 1, ..report() },
+        lossy_report(),
+        DrainReport {
+            recursion_misses: RecursionMisses::Counted(1),
+            ..report()
+        },
+    ];
+    losses.into_iter().try_for_each(|loss| -> TestResult {
+        let settled = exec_round(&env, true, &|_| Ok(vec![execs(&[], loss)?, execs(&[], report())?]))?;
+        assert_eq!(settled.exec_health, doubtful(REASON_LOSS), "{loss:?}");
+        Ok(())
+    })?;
+    let missing = run_drains(start(&env)?, &env, FILE_CANARY_DRAINS);
+    assert_eq!(missing.exec_health, doubtful(REASON_LOSS));
+    Ok(())
+}
+
+
+#[test]
+fn what_became_of_the_child_never_excuses_the_exec_probe() -> TestResult {
+    let _log = scoped_logging();
+    [spawn_exited_false as agent_linux::types::CanarySpawnFn, spawn_hung]
+        .into_iter()
+        .try_for_each(|spawn| -> TestResult {
+            let env = environment(spawn);
+            assert_eq!(exec_round(&env, true, &|_| Ok(vec![execs(&[], report())?]))?.exec_health, EXEC_STALLED);
+            Ok(())
+        })?;
+    let refused = both_probes(CanaryState::default(), &environment(spawn_refused), &execs(&[], report())?, true);
+    assert_eq!(refused.exec_health, doubtful(REASON_SPAWN));
+    Ok(())
+}
+
+
+#[test]
+fn without_the_file_probe_the_round_still_judges_the_exec_probe() -> TestResult {
+    let env = environment(spawn_exited_true);
+    let seen = exec_round(&env, false, &|pid| Ok(vec![execs(&[pid], report())?]))?;
+    assert_eq!((seen.exec_health, seen.health), (EXEC_ATTACHED, None));
+    let blind = exec_round(&env, false, &|_| Ok(vec![execs(&[], report())?]))?;
+    assert_eq!((blind.exec_health, blind.health), (EXEC_STALLED, None));
+    Ok(())
+}
+
+
+#[test]
+fn without_the_canary_file_a_child_is_started_on_the_fallback_for_the_exec_probe() -> TestResult {
+    let env = CanaryEnv {
+        target: None,
+        fallback: Some("/fallback/.".into()),
+        spawn: spawn_on_the_fallback_only,
+    };
+    let seen = exec_round(&env, true, &|pid| Ok(vec![execs(&[pid], report())?]))?;
+    assert_eq!((seen.exec_health, seen.health), (EXEC_ATTACHED, doubtful(REASON_UNAVAILABLE)));
+    let nowhere = CanaryEnv { fallback: None, ..env };
+    let state = both_probes(CanaryState::default(), &nowhere, &execs(&[], report())?, true);
+    assert!(state.round.is_none());
+    assert_eq!(
+        (state.exec_health, state.health),
+        (doubtful(REASON_UNAVAILABLE), doubtful(REASON_UNAVAILABLE))
+    );
+    Ok(())
+}
+
+
+fn spawn_on_the_fallback_only(path: &Path) -> io::Result<Child> {
+    if path == Path::new("/fallback/.") {
+        spawn_exited_true(path)
+    } else {
+        spawn_refused(path)
+    }
+}
+
+
+#[test]
+fn outside_the_initial_pid_namespace_both_probes_say_so() -> TestResult {
+    let elsewhere = OwnProcess {
+        initial_namespace: false,
+        ..own()
+    };
+    let file = quiet();
+    let exec = execs(&[], report())?;
+    let states = [true, false].map(|file_available| {
+        let poll = CanaryPoll {
+            file: &file,
+            file_available,
+            exec: Some(&exec),
+        };
+        let (state, _, _) = canary_drain(CanaryState::default(), &environment(spawn_exited_true), &elsewhere, 0, &poll);
+        (state.exec_health, state.health)
+    });
+    assert_eq!(
+        states,
+        [
+            (doubtful(REASON_NAMESPACE), doubtful(REASON_NAMESPACE)),
+            (doubtful(REASON_NAMESPACE), None)
+        ]
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_exec_verdict_table() -> TestResult {
+    let word = |matched, loss| Some(exec_verdict(Evidence { matched, loss }));
+    assert_eq!((word(true, true), word(true, false)), (EXEC_ATTACHED, EXEC_ATTACHED));
+    assert_eq!((word(false, true), word(false, false)), (doubtful(REASON_LOSS), EXEC_STALLED));
+    Ok(())
+}
+
+
+#[test]
+fn the_real_child_on_the_directory_itself_exits_clean_and_creates_nothing() -> TestResult {
+    let directory = tempdir()?;
+    let mut child = spawn_touch(&directory.path().join("."))?;
+    assert!(child.wait()?.success());
+    assert_eq!(fs::read_dir(directory.path())?.count(), 0);
+    Ok(())
+}
+
+
+/// The drains of one round, 250 ms apart: the time a child has to be seen.
+const ROUND_DRAINS: u32 = 40;
+
+
+#[test]
+fn a_round_ends_well_before_the_next_one_starts() -> TestResult {
+    assert_eq!(FILE_CANARY_DRAINS, ROUND_DRAINS);
+    let round = std::time::Duration::from_millis(ebpf_probes::drain::POLL_INTERVAL_MILLIS) * FILE_CANARY_DRAINS;
+    assert!(round < std::time::Duration::from_secs(FILE_CANARY_SECONDS));
+    Ok(())
+}
+
+
+#[test]
+fn a_round_in_flight_takes_nothing_out_of_a_drain_it_must_not_judge() -> TestResult {
+    let env = environment(spawn_exited_true);
+    let elsewhere = OwnProcess {
+        initial_namespace: false,
+        ..own()
+    };
+    [(own(), false), (elsewhere, true)]
+        .into_iter()
+        .try_for_each(|(process, file_available)| -> TestResult {
+            let started = start(&env)?;
+            let file = drain(vec![record(pid_of(&started)?, INODE)], report());
+            let poll = CanaryPoll {
+                file: &file,
+                file_available,
+                exec: None,
+            };
+            let (state, others, seen) = canary_drain(started, &env, &process, 0, &poll);
+            assert_eq!((others.records.len(), seen), (1, 0));
+            assert_eq!(state.round.is_some(), process.initial_namespace);
+            Ok(())
+        })
 }

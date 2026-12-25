@@ -284,6 +284,7 @@ async fn the_linux_agent_runs_the_source_and_the_agent_side_by_side() -> TestRes
     )
     .await?;
     assert_eq!((totals.polls, totals.spooled, totals.agent_runs), (TWO, TWO, 0));
+    wait_for_text(dir.path().join("spool"), "ostyr.exec_probe.status").await?;
     let spooled = lines(&dir.path().join("spool"))?;
     assert_eq!(spooled.len(), LEN_TWO + 1 + LEN_TWO + 1 + LEN_TWO);
     assert_eq!(
@@ -2126,6 +2127,86 @@ fn probe_delivering_one_exec(
         .take_while(|_| !stop.load(Ordering::Relaxed))
         .for_each(|_| std::thread::sleep(STEP));
     Ok(1)
+}
+
+
+/// Attached, then one drain more than a whole canary round, none of them holding a record.
+fn probe_that_sees_nothing(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[ebpf_probes::error::FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> agent_linux::types::ProbeResult {
+    attached(&[], false);
+    (0..=agent_linux::file_canary::FILE_CANARY_DRAINS).for_each(|_| {
+        deliver(vec![ProbeDrain {
+            name: "exec",
+            drained: ProbeDrained::Exec(Drained {
+                records: Vec::new(),
+                report: DrainReport {
+                    delivered: 0,
+                    refused: 0,
+                    first_refused_len: None,
+                    limited: 0,
+                    kernel_dropped: KernelDropped::Counted(0),
+                    recursion_misses: RecursionMisses::Counted(0),
+                    more_pending: false,
+                },
+            }),
+            own_skipped: None,
+            decoy_hits: None,
+            decoy_drained: None,
+        }]);
+    });
+    (0..HANG_GUARD_STEPS)
+        .take_while(|_| !stop.load(Ordering::Relaxed))
+        .for_each(|_| std::thread::sleep(STEP));
+    Ok(1)
+}
+
+
+#[tokio::test]
+async fn the_running_agent_judges_the_exec_probe_even_without_its_canary_file() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    enable_exec_probe(&config)?;
+    fs::create_dir(dir.path().join(agent_linux::file_canary::CANARY_FILE_NAME))?;
+    let spool = dir.path().join("spool");
+    let watched = spool.clone();
+    let terminate = async move {
+        if let Err(refusal) = wait_for_text(watched, "canary_unseen").await {
+            tracing::error!(%refusal, "no exec verdict spooled");
+        }
+    };
+    run_linux_with(
+        &config,
+        u64::MAX,
+        &joining_pause,
+        no_systemctl,
+        terminate,
+        Injected {
+            probe: probe_that_sees_nothing,
+            ..injected_with(agent_linux::app::production_update())
+        },
+    )
+    .await?;
+    let rows: Vec<serde_json::Value> = lines(&spool)?.iter().map(|line| serde_json::from_str(line)).collect::<Result<_, _>>()?;
+    let word = |dataset: &str, pointer: &str| {
+        rows.iter()
+            .rfind(|event| event.pointer("/event/dataset") == Some(&dataset.into()))
+            .and_then(|event| event.pointer(pointer))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    assert_eq!(word("ostyr.exec_probe.status", "/ostyr/exec_probe/state").as_deref(), Some("stalled"));
+    assert_eq!(
+        word("ostyr.file_probe.status", "/ostyr/file_probe/reason").as_deref(),
+        Some("canary_unavailable")
+    );
+    Ok(())
 }
 
 

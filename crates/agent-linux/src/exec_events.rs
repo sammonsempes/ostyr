@@ -487,6 +487,15 @@ pub fn exec_drain(drains: Vec<ProbeDrain>) -> Drained {
 }
 
 
+/// The exec drain of a poll that is still to be delivered, if there is one.
+pub fn exec_entry(drains: &[ProbeDrain]) -> Option<&Drained> {
+    drains.iter().find_map(|entry| match &entry.drained {
+        ProbeDrained::Exec(drained) => Some(drained),
+        ProbeDrained::File(_) | ProbeDrained::Cgroup(_) => None,
+    })
+}
+
+
 /// The cgroup drain of one poll, if the probe delivered one.
 pub fn cgroup_drain(drains: &[ProbeDrain]) -> Option<&Drained<CgroupRecord>> {
     drains.iter().find_map(|entry| match &entry.drained {
