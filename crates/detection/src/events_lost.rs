@@ -69,6 +69,7 @@ pub fn loss_record(tenant: &str, (count, before, total): (u64, u64, u64), (first
         last_ms,
         event_ids,
         dedupe: None,
+        agent_id: None,
     }
 }
 

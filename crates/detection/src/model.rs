@@ -1,7 +1,7 @@
 use crate::retro::RetroSettings;
 use crate::types::{
     AlertSinkFn, AlertSyncFn, AlertWriter, ClockFn, EngineMap, InstantFn, KindCounts, LossMap, MicrosFn, RetroCommitFn, RetroWindowFn, RotateFn,
-    SharedStopFn, SleepFn, StateDir,
+    SharedStopFn, SleepFn, StateDir, UnopenedTenants,
 };
 use core_config::reload::ReloadEngine;
 use core_pg::settings::PgSettings;
@@ -49,7 +49,20 @@ pub const LOSS_REPORT_SECONDS: u64 = 60;
 pub const EXCEPTIONS_REPORT_SECONDS: u64 = 60;
 
 
+/// The share of one agent in a batch; the alerts that name no agent have one share of the same size.
 pub const MAX_ALERTS_PER_BATCH: usize = 1000;
+
+
+/// A batch stores at most this many shares, whatever the number of agents.
+pub const SHARES_PER_BATCH: usize = 3;
+
+
+/// Agents named in the line of a cut batch; the others are counted.
+pub const MAX_CUT_NAMES: usize = 10;
+
+
+/// Stands for the alerts without an agent in that line; no agent id holds a space or a bracket.
+pub const NO_AGENT: &str = "(no agent)";
 
 
 pub const MAX_TENANTS: usize = 1024;
@@ -93,6 +106,10 @@ pub const LATE_ALERT_MS: i64 = 60_000;
 pub const LATE_KEY_DOMAIN: [u8; 8] = u64::MAX.to_be_bytes();
 
 
+/// Starts the digest of an agent's key: neither a text's length nor `LATE_KEY_DOMAIN`.
+pub const AGENT_KEY_DOMAIN: [u8; 8] = (u64::MAX - 1).to_be_bytes();
+
+
 pub const NANOS_PER_MILLI: i128 = 1_000_000;
 
 
@@ -112,7 +129,7 @@ pub const USER_FIELD: &str = "user.name";
 pub const REPLACEMENT: char = '\u{fffd}';
 
 
-/// One alert as stored: the id is the idempotence key, the tenant is the subject's.
+/// One alert as stored: the id is the idempotence key, the tenant is the subject's, the agent the certificate's, never the payload's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlertRecord {
     pub id: String,
@@ -126,6 +143,26 @@ pub struct AlertRecord {
     pub event_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dedupe: Option<DedupeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+}
+
+
+/// What the limits of a batch refused: past an agent's share, past the total of the batch, and both for each agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchCut {
+    pub over_share: usize,
+    pub over_total: usize,
+    pub agents: BTreeMap<Option<String>, usize>,
+}
+
+
+/// A cut as its line tells it: the agents that lost most, then how many others and their alerts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutNames {
+    pub named: String,
+    pub other_agents: usize,
+    pub other_alerts: usize,
 }
 
 
@@ -334,6 +371,7 @@ pub struct Detector {
     pub loss_timing: LossTiming,
     pub wall: ClockFn,
     pub lost_events: Mutex<LostEvents>,
+    pub unopened: UnopenedTenants,
 }
 
 

@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
 
+pub const CURSOR_FILE: &str = "retro-cursors.json";
+
+
 pub const CURSOR_VERSION: u32 = 1;
 
 

@@ -1,6 +1,6 @@
 //! The liveness file of the service: touched from the bus loop's own cycle boundary, never from a timer thread.
 
-use crate::types::{NowFn, TouchFn};
+use crate::types::{NowFn, TouchFn, UnopenedTenants};
 use core_config::heartbeat::{next_verdict, round_start, round_verdict, HeartbeatState, Verdict, VerdictState, HEARTBEAT_PERIOD_SECONDS};
 use siem_ingest::types::SharedRecord;
 use std::path::PathBuf;
@@ -25,19 +25,26 @@ pub struct Pulse {
 }
 
 
-/// What one cycle boundary needs: the file (none means no heartbeat), the clock, the touch, the round's record and whether the other essential loop still runs.
+/// What one cycle boundary needs: the file (none means no heartbeat), the clock, the touch, the round's record, whether the other essential loop still runs and the tenants whose saved state could not be opened.
 pub struct Beating {
     pub path: Option<PathBuf>,
     pub now: Box<NowFn>,
     pub touch: TouchFn,
     pub record: SharedRecord,
     pub retro_ended: Option<Arc<AtomicBool>>,
+    pub unopened: UnopenedTenants,
 }
 
 
 /// False once the retro thread has ended: the service then reports unhealthy on purpose.
 pub fn retro_alive(beating: &Beating) -> bool {
     beating.retro_ended.as_ref().is_none_or(|ended| !ended.load(Ordering::SeqCst))
+}
+
+
+/// False while one tenant's saved state cannot be opened: no rule judges that tenant's events.
+pub fn states_opened(beating: &Beating) -> bool {
+    beating.unopened.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
 }
 
 
@@ -60,7 +67,7 @@ pub fn pulse_due(pulse: Pulse, now_ms: u64) -> bool {
 }
 
 
-/// One cycle boundary: touches when the verdict is `Reached`, a touch is due and the retro thread has not ended; a failed touch is counted, never returned.
+/// One cycle boundary: touches when the verdict is `Reached`, a touch is due, the retro thread has not ended and every saved state opened; a failed touch is counted, never returned.
 pub fn pulse_once(pulse: Pulse, beating: &Beating, verdict: Verdict) -> Pulse {
     let counted = Pulse {
         calls: pulse.calls.saturating_add(1),
@@ -68,7 +75,7 @@ pub fn pulse_once(pulse: Pulse, beating: &Beating, verdict: Verdict) -> Pulse {
     };
     let (now_ms, wall) = (beating.now)();
     match &beating.path {
-        Some(path) if verdict == Verdict::Reached && pulse_due(counted, now_ms) && retro_alive(beating) => Pulse {
+        Some(path) if verdict == Verdict::Reached && pulse_due(counted, now_ms) && retro_alive(beating) && states_opened(beating) => Pulse {
             state: (beating.touch)(path, wall, counted.state),
             last_ms: Some(now_ms),
             ..counted

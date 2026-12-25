@@ -15,8 +15,8 @@ use detection::model::{AlertRecord, PgStore, RetroAdapters, RetroParts, RetroSer
 use detection::pg::open_pg_store;
 use detection::pg::refuse_reconnect;
 use detection::retro::{RetroEvent, RetroIds, RetroOutcome, RetroQuery, RetroSettings, MAX_EXECUTION_SECONDS};
-use detection::retro_cursor::{CursorEntry, RetroCursors};
-use detection::retro_cursor_file::{load_cursors_at, save_cursors_at, CURSOR_FILE};
+use detection::retro_cursor::{CursorEntry, RetroCursors, CURSOR_FILE};
+use detection::retro_cursor_file::{load_cursors_at, save_cursors_at};
 use detection::retro_round::{RetroState, MAX_RETRO_RULES};
 use detection::retro_start::{finish_retro, read_window, real_adapters, start_retro};
 use detection::retro_thread::{
@@ -56,7 +56,7 @@ const MARGIN_SECONDS: u64 = 5;
 const LONG_STATEMENT: u64 = 7_200;
 
 
-const PINNED_BOUND: u64 = 76_705;
+const PINNED_BOUND: u64 = 83_980;
 
 
 const READ_SECONDS: u64 = 5;
@@ -264,6 +264,7 @@ fn alert(tenant: &str) -> AlertRecord {
         last_ms: 0,
         event_ids: vec!["e".to_owned()],
         dedupe: None,
+        agent_id: None,
     }
 }
 

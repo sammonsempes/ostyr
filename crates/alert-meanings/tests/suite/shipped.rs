@@ -61,12 +61,13 @@ const PRODUCERS: [&str; 17] = [
 
 
 /// The rule ids written in the code, by crate; one that ends with `.` or `:` is the start of ids that the code completes.
-const CODE_RULES: [(&str, &str); 31] = [
+const CODE_RULES: [(&str, &str); 32] = [
     ("ai-gateway", "ai.budget_80"),
     ("ai-gateway", "ai.budget_spent"),
     ("ai-gateway", "ai.budget_instructions_over_cap"),
     ("ai-gateway", "ai.budget_request_too_large"),
     ("alerts", "alerts.cap_reached"),
+    ("alerts", "alerts.share_reached"),
     ("cert-inventory", "cert.expiry"),
     ("cloud-cost", "cost.budget_threshold"),
     ("cloud-cost", "cost.abnormal_day"),
@@ -140,7 +141,8 @@ const SHOWN_WORDS: [&str; 4] = ["whoami", "unavailable", "unhealthy", "restartin
 
 
 /// The pages a text sends the reader to, by their key in the web pages.
-const PAGES: [(&str, &str, &str); 5] = [
+const PAGES: [(&str, &str, &str); 6] = [
+    ("nav_alerts", "Alerts", "Alertes"),
     ("nav_hosts", "Hosts", "Hôtes"),
     ("nav_events", "Events", "Événements"),
     ("nav_certs", "Certificates", "Certificats"),

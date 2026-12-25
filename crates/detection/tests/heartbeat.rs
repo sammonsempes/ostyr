@@ -4,7 +4,7 @@ mod types;
 
 
 use core_config::heartbeat::{beat, record_call, round_start, unreached_only, HeartbeatState, StoreName, Verdict, VerdictState};
-use detection::heartbeat::{boundary, pulse_due, pulse_once, real_now, retro_alive, Beating, Pulse, HEARTBEAT_PERIOD_MS};
+use detection::heartbeat::{boundary, pulse_due, pulse_once, real_now, retro_alive, states_opened, Beating, Pulse, HEARTBEAT_PERIOD_MS};
 use siem_ingest::heartbeat::{note, recording_fetch};
 use siem_ingest::types::FetchFn;
 use std::fs;
@@ -39,6 +39,7 @@ fn beating(path: Option<PathBuf>, clock: &Arc<AtomicU64>, ended: Option<Arc<Atom
         touch: beat,
         record: Arc::new(Mutex::new(round_start())),
         retro_ended: ended,
+        unopened: Arc::default(),
     }
 }
 
@@ -112,6 +113,28 @@ fn an_ended_retro_thread_or_no_file_means_no_touch() -> TestResult {
     let silent = beating(None, &clock, None);
     assert!(retro_alive(&silent));
     assert_eq!(pulse_once(due, &silent, Verdict::Reached).last_ms, None);
+    Ok(())
+}
+
+
+#[test]
+fn one_tenant_whose_state_is_not_opened_means_no_touch_until_it_is() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("beat");
+    let clock = Arc::new(AtomicU64::new(START_MS));
+    let beating = beating(Some(file.clone()), &clock, None);
+    let due = Pulse {
+        calls: SECOND_CALL,
+        ..Pulse::default()
+    };
+    beating.unopened.lock().map_err(|_| "poisoned")?.insert("a".to_owned());
+    assert!(!states_opened(&beating));
+    assert_eq!(pulse_once(due, &beating, Verdict::Reached).last_ms, None);
+    assert!(!file.exists());
+    beating.unopened.lock().map_err(|_| "poisoned")?.clear();
+    assert!(states_opened(&beating));
+    assert_eq!(pulse_once(due, &beating, Verdict::Reached).last_ms, Some(START_MS));
+    assert!(file.exists());
     Ok(())
 }
 

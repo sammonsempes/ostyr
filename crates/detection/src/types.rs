@@ -6,14 +6,15 @@ use core_config::heartbeat::HeartbeatState;
 use core_config::types::LoaderFn;
 use siem_ingest::error::InsertClass;
 use sigma_sql::mapping::FieldMapping;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use stream_correlation::engine::Engine;
 use stream_correlation::ruleset::RuleSet;
+use stream_correlation::window::Alert;
 use time::OffsetDateTime;
 
 
@@ -23,6 +24,10 @@ pub type AlertSinkFn = fn(&AlertStore, &str, &[AlertRecord]) -> Result<usize, Si
 
 /// Builds the loader of a rule pack directory.
 pub type PackLoaderFn = fn(PathBuf) -> Box<LoaderFn<RuleSet>>;
+
+
+/// An alert and the agent it names (`detect::agent_of`).
+pub type SourcedAlert = (Alert, Option<String>);
 
 
 pub type AlertWriter = Box<dyn Write + Send>;
@@ -47,6 +52,10 @@ pub type SuppressedCounts = BTreeMap<String, u64>;
 
 
 pub type EngineMap = BTreeMap<String, Arc<Engine>>;
+
+
+/// The tenants whose saved state could not be opened, shared by the detector and its heartbeat.
+pub type UnopenedTenants = Arc<Mutex<BTreeSet<String>>>;
 
 
 pub type ClockFn = fn() -> OffsetDateTime;
