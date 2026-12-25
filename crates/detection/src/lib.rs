@@ -2,6 +2,7 @@
 
 pub mod detect;
 pub mod error;
+pub mod events_lost;
 pub mod heartbeat;
 pub mod id;
 pub mod logging;

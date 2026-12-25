@@ -28,28 +28,28 @@ use detection::detect::{
     is_permanent, new_detector, received_ms, record_of, restore_state, save_all, sum_losses, valid_tenant, warn_lost,
 };
 use detection::error::{DetectionError, SinkError};
+use detection::events_lost::LOSS_TIMING;
 #[cfg(unix)]
 use detection::heartbeat::Beating;
 use detection::id::{event_identity, payload_hash, set_digest, MAX_EVENT_ID_CHARS};
 #[cfg(unix)]
 use detection::model::RetroService;
 use detection::model::{
-    AlertRecord, AlertStore, CommitPolicy, Detector, FixedPaths, Losses, PgStore, SinkKind, LATE_ALERT_MS, LOSS_REPORT_SECONDS, MAX_ALERTS_PER_BATCH,
-    MAX_ALERT_LINE_BYTES, MAX_GROUP_FIELDS, MAX_STORED_EVENT_IDS,
+    AlertRecord, AlertStore, CommitPolicy, Detector, FixedPaths, LossTiming, Losses, PgStore, SinkKind, LATE_ALERT_MS, LOSS_REPORT_SECONDS,
+    MAX_ALERTS_PER_BATCH, MAX_ALERT_LINE_BYTES, MAX_GROUP_FIELDS, MAX_STORED_EVENT_IDS,
 };
 use detection::pg::{
     alert_of, commit_pg, commit_pg_unless_stopped, commit_with, has_open_link, late_key, open_pg_store, open_pg_store_with, pg_commit,
     screen_records, severity_of, stored_ids, system_micros,
 };
+use detection::reload_signals::RELOAD_SPAWN;
 #[cfg(unix)]
 use detection::retro_start::real_adapters;
 #[cfg(unix)]
 use detection::retro_thread::guarded_insert;
 #[cfg(unix)]
 use detection::run::run_detection_beating;
-#[cfg(unix)]
-use detection::run::run_service_with;
-use detection::run::{detection_pipeline, run_detection, run_service};
+use detection::run::{detection_pipeline, run_detection, run_service, run_service_with};
 #[cfg(unix)]
 use detection::settings::open_retro_engine;
 use detection::settings::{check_backoff, check_fixed, fixed_paths, load_detection_file, open_ingest, open_pg_engine, open_rules_engine};
@@ -64,6 +64,7 @@ use fake::{Fake, Mode, Reply};
 use nats_stub::{kill_connections, lock, start_stub, wait_until, Queued, Stub};
 use rcgen::SanType;
 use serde_json::Value;
+use siem_ingest::losses::count_hole;
 use siem_ingest::model::{Document, Identity, Pipeline, Wiring};
 use siem_ingest::pipeline::run_cycle;
 use siem_ingest::types::SharedRecord;
@@ -107,6 +108,13 @@ const CLOCK_READINGS: usize = 1_000_000;
 
 
 const LONG_NAME: usize = 300;
+
+
+/// The first loss is told at the next cycle.
+const AT_ONCE: LossTiming = LossTiming {
+    hold_seconds: 0,
+    interval_seconds: 3600,
+};
 
 
 const KINDS: usize = 7;
@@ -526,6 +534,7 @@ fn gear(bench: &Bench, limits: (usize, usize)) -> Gear {
         limits,
         bench.dir.path().join("checkpoints"),
         policy,
+        (Default::default(), LOSS_TIMING),
     );
     Gear {
         detector,
@@ -1094,6 +1103,7 @@ fn rig_with(rules: &[&str], extra: &str) -> Result<Rig, Box<dyn Error + Send + S
     } = default_gear(&bench);
     let wiring = siem_ingest::nats::nats_wiring(Arc::clone(&ingest))?;
     bare.retry.progress = Arc::clone(&wiring.progress);
+    bare.loss_timing = AT_ONCE;
     let detector = Arc::new(bare);
     let pipeline = detection_pipeline(ingest, Arc::clone(&detector), wiring, (fixed_clock, no_sleep));
     Ok(Rig {
@@ -1235,6 +1245,75 @@ fn the_loop_saves_the_windows_after_a_committed_batch_and_a_final_save_failure_i
 }
 
 
+#[test]
+fn an_event_is_acknowledged_while_the_store_refuses_the_alert_of_lost_events() -> TestResult {
+    let mut rig = rig(&[WHOAMI, SEEN_TWICE])?;
+    rig.stopping.store(false, Ordering::SeqCst);
+    rig.flakes.store(LARGE_LINE, Ordering::SeqCst);
+    count_hole(&rig.detector.pulls, FIVE as u64, 1);
+    [whoami("e1", 0), event_text("e2", "/usr/bin/id", 1, "")]
+        .iter()
+        .for_each(|payload| lock(&rig.stub.hub).queue.push_back(queued("events.a", payload)));
+    let hub = Arc::clone(&rig.stub.hub);
+    let calls = AtomicUsize::new(0);
+    let stop = Box::new(move || lock(&hub).acks.len() >= TWO || calls.fetch_add(1, Ordering::SeqCst) >= HUNDRED);
+    fs::create_dir_all(rig.bench.dir.path().join("checkpoints"))?;
+    run_detection(&mut rig.pipeline, Arc::clone(&rig.detector), stop)?;
+    assert_eq!(acks(&rig), ["+ACK", "+ACK"]);
+    let tries = LARGE_LINE - rig.flakes.load(Ordering::SeqCst);
+    assert!((1..RETRIES).contains(&tries), "{tries}");
+    assert!(records_of(&rig.output)?.is_empty());
+    Ok(())
+}
+
+
+/// The service over a bus whose sequences jump from 1 to 7, stopped once an alert is stored or after `cycles`: how many were stored before the stop, then all of them.
+fn service_over_a_hole(cycles: usize, timing: Option<LossTiming>) -> Result<(usize, Vec<AlertRecord>), Box<dyn Error + Send + Sync>> {
+    let (dir, stub, path) = service_files("")?;
+    let alerts_file = dir.path().join("alerts.jsonl");
+    ["1", "7"].iter().enumerate().for_each(|(i, sequence)| {
+        let mut state = lock(&stub.hub);
+        state.sequences.push_back((*sequence).to_owned());
+        state
+            .queue
+            .push_back(queued("events.a", &event_text(&format!("e{i}"), "/usr/bin/id", i, "")));
+    });
+    let (watched, calls) = (alerts_file.clone(), AtomicUsize::new(0));
+    let before = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&before);
+    let stop = Box::new(move || {
+        let found = fs::read_to_string(&watched).map_or(0, |text| text.lines().count());
+        counted.store(found, Ordering::SeqCst);
+        found > 0 || calls.fetch_add(1, Ordering::SeqCst) >= cycles
+    });
+    match timing {
+        Some(given) => run_service_with(&path, stop, file_commit, RELOAD_SPAWN, given)?,
+        None => run_service(&path, stop, file_commit)?,
+    };
+    Ok((before.load(Ordering::SeqCst), parse_records(&fs::read_to_string(&alerts_file)?)?))
+}
+
+
+#[test]
+fn the_service_tells_the_events_its_own_bus_reader_counted_lost() -> TestResult {
+    let (before, stored) = service_over_a_hole(HUNDRED, Some(AT_ONCE))?;
+    assert_eq!((before, stored.len()), (1, 1));
+    let alert = stored.first().ok_or("no alert")?;
+    assert_eq!((alert.rule_id.as_str(), alert.tenant.as_str()), ("detection.events-lost", "a"));
+    assert_eq!(alert.group.get("lost_events").map(String::as_str), Some("5"));
+    assert!((CLOCK_MS..END_OF_TIME_MS).contains(&alert.last_ms), "{}", alert.last_ms);
+    Ok(())
+}
+
+
+#[test]
+fn the_production_service_holds_a_first_loss_back_until_its_stop() -> TestResult {
+    let (before, stored) = service_over_a_hole(TWO * FIVE, None)?;
+    assert_eq!((before, stored.len()), (0, 1));
+    Ok(())
+}
+
+
 fn service_files(extra: &str) -> Result<(TempDir, Stub, PathBuf), Box<dyn Error + Send + Sync>> {
     let stub = start_stub(None, |_| ())?;
     let (dir, path) = write_bench(&[WHOAMI, SEEN_TWICE], stub.port, extra)?;
@@ -1278,7 +1357,7 @@ fn refusing_spawn(_body: core_config::types::ReloadBody) -> io::Result<std::thre
 #[test]
 fn a_refused_reload_thread_ends_the_service_start_with_the_named_error() -> TestResult {
     let (dir, _stub, path) = service_files("")?;
-    let refused = run_service_with(&path, Box::new(|| true), file_commit, refusing_spawn)
+    let refused = run_service_with(&path, Box::new(|| true), file_commit, refusing_spawn, LOSS_TIMING)
         .err()
         .ok_or("the start went on")?;
     assert!(
@@ -3305,6 +3384,7 @@ fn a_failed_store_leaves_the_batch_unacknowledged_and_the_redelivery_stores_the_
         (MAX_ALERTS_PER_BATCH, THREE),
         bench.dir.path().join("checkpoints"),
         policy,
+        (Default::default(), LOSS_TIMING),
     );
     let batch = documents(&[whoami("e1", 0)]);
     database.failing.store(true, Ordering::SeqCst);
@@ -3662,6 +3742,7 @@ fn an_event_in_year_10000_or_before_year_0_never_stalls_detection_and_is_stored_
         (MAX_ALERTS_PER_BATCH, THREE),
         bench.dir.path().join("checkpoints"),
         policy,
+        (Default::default(), LOSS_TIMING),
     );
     let late = whoami("e1", 0).replace("2026-11-10T10:00:00Z", "9999-12-31T23:59:59-01:00");
     let early = whoami("e2", 0).replace("2026-11-10T10:00:00Z", "0000-01-01T00:00:00+01:00");
@@ -3703,6 +3784,7 @@ fn a_too_long_entity_is_counted_per_field_and_its_flag_survives_a_full_group() -
         (MAX_ALERTS_PER_BATCH, THREE),
         bench.dir.path().join("checkpoints"),
         policy,
+        (Default::default(), LOSS_TIMING),
     );
     let long = "\u{1F600}".repeat(OVER_SOURCE_CHARS);
     let mut record = alert_record("a", &["e1"]);
@@ -3753,6 +3835,7 @@ fn six_hundred_matching_events_in_one_batch_are_all_stored() -> TestResult {
         (MAX_ALERTS_PER_BATCH, THREE),
         bench.dir.path().join("checkpoints"),
         policy,
+        (Default::default(), LOSS_TIMING),
     );
     let payloads: Vec<String> = (0..MANY_ALERTS)
         .map(|number| whoami(&format!("e{number}"), number % SECONDS_PER_MINUTE))
@@ -3810,6 +3893,7 @@ fn pg_detector(bench: &Bench) -> Result<Detector, Box<dyn Error + Send + Sync>> 
         (MAX_ALERTS_PER_BATCH, THREE),
         bench.dir.path().join("checkpoints"),
         policy,
+        (Default::default(), LOSS_TIMING),
     ))
 }
 
@@ -4216,6 +4300,7 @@ fn pg_detector_recording(bench: &Bench, record: &SharedRecord, commit: AlertSink
         (MAX_ALERTS_PER_BATCH, THREE),
         bench.dir.path().join("checkpoints"),
         policy,
+        (Default::default(), LOSS_TIMING),
     ))
 }
 

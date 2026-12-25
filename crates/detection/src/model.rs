@@ -1,11 +1,12 @@
 use crate::retro::RetroSettings;
 use crate::types::{
-    AlertSinkFn, AlertSyncFn, AlertWriter, EngineMap, InstantFn, KindCounts, LossMap, MicrosFn, RetroCommitFn, RetroWindowFn, RotateFn, SharedStopFn,
-    SleepFn, StateDir,
+    AlertSinkFn, AlertSyncFn, AlertWriter, ClockFn, EngineMap, InstantFn, KindCounts, LossMap, MicrosFn, RetroCommitFn, RetroWindowFn, RotateFn,
+    SharedStopFn, SleepFn, StateDir,
 };
 use core_config::reload::ReloadEngine;
 use core_pg::settings::PgSettings;
 use serde::{Deserialize, Serialize};
+use siem_ingest::model::PullCounts;
 use siem_ingest::settings::IngestSettings;
 use siem_ingest::types::{ProgressFn, SharedRecord};
 use sigma_sql::mapping::FieldMapping;
@@ -277,6 +278,36 @@ pub struct LossReport {
 }
 
 
+/// How long a first loss of events is added up before it is told, and the time between two of its alerts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LossTiming {
+    pub hold_seconds: u64,
+    pub interval_seconds: u64,
+}
+
+
+/// The alert of lost events that waits for the store: its number, its id and its times no longer change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingLoss {
+    pub total: u64,
+    pub count: u64,
+    pub record: AlertRecord,
+}
+
+
+/// What was told of the events the bus dropped, in memory only; `since` is when the loss not told yet was first seen, on both clocks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LostEvents {
+    pub told_total: u64,
+    pub told_count: u64,
+    pub told_at: Option<Instant>,
+    pub tried_at: Option<Instant>,
+    pub since: Option<(Instant, i64)>,
+    pub pending: Option<PendingLoss>,
+    pub last_tenant: Option<String>,
+}
+
+
 /// One engine per tenant over the shared rule set, so windows never mix tenants; `commit` stores the alerts of a batch.
 pub struct Detector {
     pub rules: Arc<ReloadEngine<RuleSet>>,
@@ -299,6 +330,10 @@ pub struct Detector {
     pub budget: WindowBudget,
     pub now: Box<InstantFn>,
     pub losses_told: Mutex<LossMap>,
+    pub pulls: Arc<PullCounts>,
+    pub loss_timing: LossTiming,
+    pub wall: ClockFn,
+    pub lost_events: Mutex<LostEvents>,
 }
 
 

@@ -1,8 +1,9 @@
 use crate::error::{DetectionError, SinkError};
+use crate::events_lost::note_tenant;
 use crate::id::event_identity;
 use crate::model::{
-    AlertRecord, AlertStore, CommitPolicy, Detector, LossReport, Losses, ACK_WAIT_DIVISOR, DEDUPE_REFUSED_KIND, EXCEPTIONS_REPORT_SECONDS,
-    HOST_FIELD, LOSS_REPORT_SECONDS, NANOS_PER_MILLI, USER_FIELD,
+    AlertRecord, AlertStore, CommitPolicy, Detector, LossReport, LossTiming, Losses, LostEvents, ACK_WAIT_DIVISOR, DEDUPE_REFUSED_KIND,
+    EXCEPTIONS_REPORT_SECONDS, HOST_FIELD, LOSS_REPORT_SECONDS, NANOS_PER_MILLI, USER_FIELD,
 };
 use crate::pg::{dedupe_input, entity_refused, screen_records};
 use crate::retro_step::MILLIS_PER_SECOND;
@@ -17,7 +18,7 @@ use core_pg::scope::tenant_scope;
 use serde_json::Value;
 use siem_ingest::batcher::{backoff_delay, system_clock};
 use siem_ingest::heartbeat::note;
-use siem_ingest::model::Document;
+use siem_ingest::model::{Document, PullCounts};
 use siem_ingest::types::SinkFn;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -46,6 +47,7 @@ pub fn new_detector(
     limits: (usize, usize),
     checkpoint_dir: PathBuf,
     retry: CommitPolicy,
+    (pulls, loss_timing): (Arc<PullCounts>, LossTiming),
 ) -> Detector {
     Detector {
         retry,
@@ -68,6 +70,10 @@ pub fn new_detector(
         budget: WINDOW_BUDGET,
         now: Box::new(Instant::now),
         losses_told: Mutex::new(LossMap::new()),
+        pulls,
+        loss_timing,
+        wall: system_clock,
+        lost_events: Mutex::new(LostEvents::default()),
     }
 }
 
@@ -376,6 +382,7 @@ pub fn retry_in_place(detector: &Detector, tenant: &str, records: &[AlertRecord]
 /// One batch of one tenant: the engine runs, the alerts (at most `max_alerts`, the excess counted and logged) are committed, and a commit failure restores the windows.
 pub fn detect_batch(detector: &Detector, tenant: &str, documents: &[Document]) -> Result<(), BoxError> {
     if valid_tenant(tenant) {
+        note_tenant(detector, tenant);
         detect_valid_batch(detector, tenant, documents)
     } else {
         refuse_tenant(detector, documents.len());

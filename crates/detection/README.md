@@ -8,6 +8,8 @@ A host that was cut off, or held back by the rate limit, sends its events late. 
 
 With the PostgreSQL sink, an alert stored more than 60 s after its event never folds into an alert raised on time: it opens its own, which shows the event's time, and later late repeats of the same `dedupe` key fold into that one. Its summary holds `delay_seconds`, the whole seconds between the event and the storage: `null` within a minute, negative when the event is dated after the storage (only when the clocks of the platform's own hosts disagree). The event's time is the sender's own unless it is in the future, so a slow clock shows there too.
 
+When the bus dropped events before detection read them (it was stopped for a long time, or too many came at once), the service raises one alert, `detection.events-lost` (high), titled with their number. The first comes 5 minutes after the first loss was seen, so that it holds the whole number of a short flood; the next ones an hour apart, or sooner when the loss is at least ten times the last number told. A clean stop tells at once what was not told yet. A correlation rule may not take this id: the file is refused.
+
 ## Retro settings
 
 ```yaml
