@@ -530,7 +530,8 @@ prepare_fetch() {
     (umask 077 && tar -cf "$FETCH_INPUT" -C "$input" --mode=u+rwX .) && rm -rf -- "$input"
 }
 
-# write_set: $new from the download, only the lines that are surely understood; the others are left out. First line printed: lines on, lines left out. Then the first of these: number and reason, never the text.
+# write_set: $new from the download, only the lines that are surely understood; the others are left out. Every rule placed is an alert: one drop with noalert ends the look at each connection it matches,
+# also in a Suricata that only listens, and silenced all the other rules. First line printed: lines on, lines left out, drop rules written as alert. Then the first of these: number and reason, never the text.
 write_set() {
     : >"$new"
     tr '\000' '\001' <"$work/fetched" | awk -v new="$new" -v most="$LINE_BYTES" -v shown="$SHOWN_LEFT_OUT" -v forbidden="$FORBIDDEN" '
@@ -544,10 +545,10 @@ write_set() {
             return depth == 0
         }
         /^#/ || /^$/ { next }
-        { on++ }
+        { on++; turned = sub(/^drop /, "alert ") }
         /[^\t -~]/ { leave("a character that is not printable ASCII"); next }
         length($0) > most { leave("longer than " most " bytes"); next }
-        !/^(alert|drop) / { leave("does not start with alert or drop"); next }
+        !/^alert / { leave("does not start with alert or drop"); next }
         !/^[a-z]+ +[a-z0-9_.-]+ +[][A-Za-z0-9_$!,.:\/-]+ +[][A-Za-z0-9_$!,.:\/-]+ +(->|<>) +[][A-Za-z0-9_$!,.:\/-]+ +[][A-Za-z0-9_$!,.:\/-]+ +[(]/ { leave("the part before the parenthesis is not understood"); next }
         !/[)]$/ { leave("does not end with a parenthesis"); next }
         {
@@ -555,8 +556,9 @@ write_set() {
             if (!(balanced(part[3]) && balanced(part[4]) && balanced(part[6]) && balanced(part[7]))) { leave("a bracket is not closed"); next }
             if (tolower($0) ~ forbidden) { leave("an option that no rule may use"); next }
             print >new
+            drops += turned
         }
-        END { print on + 0, left + 0 told }'
+        END { print on + 0, left + 0, drops + 0 told }'
 }
 
 # too_many <lines left out>: the bound, unless the owner lifted it for this run.
@@ -634,9 +636,10 @@ head -c "$((FETCHED_BYTES + 1))" -- "$FETCHED" >"$work/fetched" || keep_old "the
 clear_fetch
 [ "$(stat -c %s "$work/fetched")" -le "$FETCHED_BYTES" ] || keep_old "the new set is larger than $FETCHED_BYTES bytes"
 told="$(write_set)" || keep_old "the new set cannot be read"
-read -r on left <<<"$told"
+read -r on left drops <<<"$told"
 written=$((on - left))
 if [ "$left" -gt 0 ]; then echo "suricata rules: $left of $on lines are left out, the first: $(tail -n +2 <<<"$told" | paste -sd ';' | sed 's/;/; /g')"; fi
+if [ "$drops" -gt 0 ]; then echo "suricata rules: $drops drop rules are written as alert"; fi
 if too_many "$left"; then keep_old "$left of the $on lines that are on would be left out, more than one in $LEFT_OUT_SHARE; $lift"; fi
 if ! test_set; then
     show_output "$work/output"

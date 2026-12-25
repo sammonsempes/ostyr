@@ -1768,7 +1768,28 @@ job_lines_left_out() {
     for action in pass reject rejectsrc rejectdst rejectboth log config activate sdrop Alert ' alert' alertx ''; do left_out 'does not start with alert or drop' "$action $text" || return 1; done
     left_out 'does not start with alert or drop' "alert\\t$text" && left_out 'does not end with a parenthesis' "alert $text " "alert $text \\\\" || return 1
     for byte in 000 001 010 013 014 015 033 037 177 200 303 377; do left_out 'a character that is not printable ASCII' "alert tcp any any -> any any (msg:\"ET MARK\"; metadata:x\\0$byte; sid:3;)" || return 1; done
-    left_out 'longer than 8000 bytes' "alert tcp any any -> any any (metadata:$(printf '%07953d' 0); sid:3;)"
+    left_out 'longer than 8000 bytes' "alert tcp any any -> any any (metadata:$(printf '%07953d' 0); sid:3;)" "drop tcp any any -> any any (metadata:$(printf '%07953d' 0); sid:3;)"
+}
+
+# drop_set <action>: the lines that the job must turn, or as it must place them. The word elsewhere in a rule stays.
+drop_set() {
+    printf "$1 %s\\n" 'ip any any -> any any (msg:"ET INFO q"; noalert; sid:4;)' 'tcp any any -> any any (msg:"ET drop tcp any"; content:"drop "; sid:5;)' " udp any  any <> any any (metadata:$(printf '%07950d' 0); sid:6;)"
+    echo 'alert tcp any any -> any any (msg:"ET drop ip any any"; sid:7;)'
+}
+
+# A drop, with noalert above all, silenced every other rule. It is placed as an alert and told; one that is left out for another reason, or is off, is not counted.
+job_drop_is_alert() {
+    local bad='drop tcp any any -> any any (msg:"ET MARK"; bypass; sid:8;)\n# drop tcp any any -> any any (msg:"ET MARK"; sid:9;)\n'
+    job_ready 20 && { rule_set 20 && drop_set alert; } | sed '/SURICATA STREAM/d' >"$HARNESS/wanted" || return 1
+    { rule_set 20; drop_set drop; printf '%b' "$bad"; } >"$HARNESS/new-set"
+    run_job && cmp -s "$HARNESS/wanted" "$RULES" && ! grep -q '^drop' "$RULES" && grep -qx 'suricata rules: 3 drop rules are written as alert' "$HARNESS/last.out" &&
+        grep -q '^suricata rules: 1 of 26 lines are left out, the first: line 27: an option that no rule may use$' "$HARNESS/last.out" && ! grep -q MARK "$HARNESS/last.out" || return 1
+    rule_set 20 >"$HARNESS/new-set"
+    run_job && ! grep -q 'written as alert' "$HARNESS/last.out"
+}
+
+first_drop_is_alert() {
+    first_ready && drop_set drop >>"$HARNESS/new-set" && run_script --interface eth0 && { rule_set 10 && drop_set alert; } | sed '/SURICATA STREAM/d' | cmp -s - "$RULES"
 }
 
 job_heads_left_out() {
@@ -1779,10 +1800,10 @@ job_heads_left_out() {
         left_out 'a bracket is not closed' "alert tcp [any any -> any any $options" "alert tcp any [80 -> any any $options" "alert tcp any any -> 1.1.1.1] any $options" "alert tcp any any -> any [[80,81] $options" "alert tcp ]any[ any -> any any $options"
 }
 
-# What is placed is written by the job: 8 000 bytes, a tab, accents and the three actions pass; rules that are off and empty lines are not kept.
+# What is placed is written by the job: 8 000 bytes, a tab and every head that Suricata knows pass; rules that are off and empty lines are not kept.
 job_lines_taken() {
     job_ready 10 || return 1
-    { rule_set 10; printf 'alert tcp any any -> any any (metadata:%07952d; sid:3;)\n' 0; printf 'drop tcp any any -> any any (msg:"ET\tdrop"; sid:4;)\nalert http2 [1.1.1.0/24,!$HOME_NET,[::1]] any  <>   any [80,!90:91]  (sid:5;)\n'; } >"$HARNESS/wanted"
+    { rule_set 10; printf 'alert tcp any any -> any any (metadata:%07952d; sid:3;)\n' 0; printf 'alert tcp any any -> any any (msg:"ET\ttab"; sid:4;)\nalert http2 [1.1.1.0/24,!$HOME_NET,[::1]] any  <>   any [80,!90:91]  (sid:5;)\n'; } >"$HARNESS/wanted"
     { cat "$HARNESS/wanted"; printf '\n# reject tcp any any -> any any (msg:"ET off"; sid:6;)\n#\0\001 %09000d lua:x;\n' 0; } >"$HARNESS/new-set"
     [ "$(awk '{ if (length($0) > most) most = length($0) } END { print most }' "$HARNESS/wanted")" -eq 8000 ] && run_job && ! grep -q 'left out' "$HARNESS/last.out" && grep -v 'SURICATA STREAM' "$HARNESS/wanted" | cmp -s - "$RULES"
 }
@@ -2211,6 +2232,8 @@ run_checks() {
     expect "job_file_swapped: what stands in place of the file of the download once it is stopped, and one that does not stop" job_file_swapped
     expect "job_large_file: more than 256 MiB is refused, the bound itself is taken" job_large_file
     expect "job_lines_left_out: another action, a character that is not ASCII, a long or cut line is left out, by number" job_lines_left_out
+    expect "job_drop_is_alert: a drop is placed as an alert and told, the rest of the line unchanged" job_drop_is_alert
+    expect "first_drop_is_alert: the same at a first installation" first_drop_is_alert
     expect "job_heads_left_out: a head that is not understood, or with open brackets, is left out" job_heads_left_out
     expect "job_lines_taken: the placed file holds the rules that are on and nothing else" job_lines_taken
     expect "job_reads_the_sources: the owner's sources, index and lists are given to the download, also those only root may read" job_reads_the_sources
@@ -2536,8 +2559,8 @@ if [ "${1:-}" = mutants ]; then
     expect_rule_mutant place-before-the-look job_cut_in_the_fetch 's/^told="/cp "$work\/fetched" "$RULES"\n&/'
     expect_rule_mutant output-not-looked-for job_no_file_fetched '/|| fail "suricata-update wrote no file of rules"$/d'
     expect_rule_mutant output-link-followed job_no_file_fetched 's/ \&\& \[ ! -L "\$1.rules.suricata.rules" \]; }/; }/'
-    expect_rule_mutant reject-taken job_lines_left_out 's/\^(alert|drop) /^(alert|drop|reject) /'
-    expect_rule_mutant pass-taken job_lines_left_out 's/\^(alert|drop) /^(alert|drop|pass) /'
+    expect_rule_mutant reject-taken job_lines_left_out 's/!.\^alert /!\/^(alert|reject) /'
+    expect_rule_mutant pass-taken job_lines_left_out 's/!.\^alert /!\/^(alert|pass) /'
     expect_rule_mutant text-told job_lines_left_out 's/"line " NR ": " reason/"line " NR ": " reason $0/'
     expect_rule_mutant all-told job_left_out_bound 's/^readonly SHOWN_LEFT_OUT=5/readonly SHOWN_LEFT_OUT=50/'
     expect_rule_mutant left-not-told job_lines_left_out '/^if \[ "\$left" -gt 0 \]; then echo/d'
@@ -2552,8 +2575,17 @@ if [ "${1:-}" = mutants ]; then
     done
     expect_rule_mutant bracket-closed-first job_heads_left_out 's/if (c == "\]" \&\& --depth < 0) return 0/if (c == "]") depth--/'
     expect_rule_mutant action-not-looked-at job_lines_left_out '/leave("does not start with/d'
-    expect_rule_mutant action-any-end job_lines_left_out 's/\^(alert|drop) \//^(alert|drop)\//'
-    expect_rule_mutant action-any-start job_lines_left_out 's/\^(alert|drop) /(alert|drop) /'
+    expect_rule_mutant action-any-end job_lines_left_out 's/!.\^alert \//!\/^alert\//'
+    expect_rule_mutant action-any-start job_lines_left_out 's/!.\^alert /!\/alert /'
+    expect_rule_mutant drop-placed job_drop_is_alert 's/turned = sub(.*"alert ") }$/turned = 0 }/; s/!.^alert /!\/^(alert|drop) /'
+    expect_rule_mutant drop-placed-first first_drop_is_alert 's/turned = sub(.*"alert ") }$/turned = 0 }/; s/!.^alert /!\/^(alert|drop) /'
+    expect_rule_mutant drop-left-out job_drop_is_alert 's/turned = sub(.*"alert ") }$/turned = 0 }/'
+    expect_rule_mutant drop-turned-anywhere job_drop_is_alert 's/sub(.^drop /sub(\/drop /'
+    expect_rule_mutant drop-turned-everywhere job_drop_is_alert 's/turned = sub(.^drop /turned = gsub(\/drop /'
+    expect_rule_mutant drop-left-out-counted job_drop_is_alert '/^            drops += turned$/d; s/turned = sub(.*"alert ") }$/drops += sub(\/^drop \/, "alert ") }/'
+    expect_rule_mutant drop-not-told job_drop_is_alert '/^if \[ "\$drops" -gt 0 \]/d'
+    expect_rule_mutant drop-always-told job_drop_is_alert 's/^if \[ "\$drops" -gt 0 \]/if true/'
+    expect_rule_mutant drop-length-before job_lines_left_out '/^        length(.*longer than/d; s/^        { on++; turned/        length($0) > most { on++; leave("longer than " most " bytes"); next }\n&/'
     expect_rule_mutant end-not-looked-at job_lines_left_out '/leave("does not end with/d'
     expect_rule_mutant ascii-not-looked-at job_lines_left_out '/leave("a character that is not/d'
     expect_rule_mutant nul-lost job_lines_left_out "s/^    tr '.000' '.001' /    tr -d '\\\\000' /"
