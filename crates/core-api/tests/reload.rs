@@ -1668,6 +1668,74 @@ fn a_switch_without_a_matching_prepared_log_changes_nothing_and_a_failing_new_lo
 }
 
 
+async fn audit_health(router: &axum::Router) -> Result<StatusCode, TestError> {
+    let mut request = Request::builder().uri("/health/audit").body(Body::empty())?;
+    request.extensions_mut().insert(ConnectInfo(SocketAddr::new(peer()?, 1)));
+    Ok(router.clone().oneshot(request).await?.status())
+}
+
+
+async fn refused_request(router: &axum::Router) -> Result<StatusCode, TestError> {
+    anonymous_statuses(router, 1).await?.pop().ok_or_else(|| "no status".into())
+}
+
+
+fn prepared_log(settings: &ApiSettings, writer: fs::File) -> Mutex<Option<PreparedAudit>> {
+    Mutex::new(Some(PreparedAudit {
+        path: settings.config.audit_log.clone(),
+        state: LogState {
+            writer,
+            head: GENESIS_HASH.to_owned(),
+            poisoned: false,
+        },
+    }))
+}
+
+
+#[test]
+fn the_audit_health_follows_the_log_in_use_across_switches() -> TestResult {
+    let running = live("")?;
+    let (directory, router) = (running.dir.path(), &running.setup.router);
+    let runtime = tokio::runtime::Runtime::new()?;
+    let settings = build_settings(load_module(&running.module_file)?)?;
+    let context = ReloadContext {
+        actor_id: "test".to_owned(),
+        tenant: "default".to_owned(),
+        module: "example".to_owned(),
+        target: "module.yaml".to_owned(),
+        origin: "test".to_owned(),
+    };
+    assert_eq!(runtime.block_on(audit_health(router))?, StatusCode::OK);
+    running.state.audit.state.lock().map_err(|_| "poisoned")?.writer = fs::File::open(directory.join("compromised.txt"))?;
+    assert_eq!(runtime.block_on(refused_request(router))?, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(runtime.block_on(audit_health(router))?, StatusCode::SERVICE_UNAVAILABLE);
+    let current = Mutex::new(directory.join("audit.log"));
+    let sound = prepared_log(&settings, fs::File::create(directory.join("sound.log"))?);
+    switch_audit(&running.state, &context, &current, &sound, &settings);
+    assert_eq!(runtime.block_on(audit_health(router))?, StatusCode::OK);
+    assert_eq!(runtime.block_on(refused_request(router))?, StatusCode::UNAUTHORIZED);
+    let failing = prepared_log(&settings, fs::File::open(directory.join("compromised.txt"))?);
+    switch_audit(&running.state, &context, &current, &failing, &settings);
+    assert_eq!(runtime.block_on(audit_health(router))?, StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+
+#[test]
+fn a_reload_cannot_leave_a_log_that_refuses_its_own_record_so_the_health_stays_503() -> TestResult {
+    let running = live("")?;
+    let (directory, router) = (running.dir.path(), &running.setup.router);
+    let runtime = tokio::runtime::Runtime::new()?;
+    running.state.audit.state.lock().map_err(|_| "poisoned")?.writer = fs::File::open(directory.join("compromised.txt"))?;
+    assert_eq!(runtime.block_on(refused_request(router))?, StatusCode::INTERNAL_SERVER_ERROR);
+    let text = fs::read_to_string(&running.module_file)?;
+    fs::write(&running.module_file, text.replace("audit.log", "sound.log"))?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Refused { .. }));
+    assert_eq!(runtime.block_on(audit_health(router))?, StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+
 #[test]
 fn a_writer_panic_then_a_reload_swap_leaves_a_log_that_appends() -> TestResult {
     let running = live("")?;
