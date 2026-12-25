@@ -780,6 +780,10 @@ pub struct EventRowView {
     pub destination_port: u16,
     pub process: String,
     pub process_omitted: u64,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub message_omitted: u64,
 }
 
 

@@ -2,6 +2,8 @@
 mod desktop_flows;
 #[path = "../support/dhcp_flows.rs"]
 mod dhcp_flows;
+#[path = "../support/event_text_flows.rs"]
+mod event_text_flows;
 #[path = "../support/events_flows.rs"]
 mod events_flows;
 #[path = "../support/forwarding_flows.rs"]
