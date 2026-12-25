@@ -31,6 +31,8 @@ readonly STAMP_FILE="$STATE_DIR/last-success"
 readonly ERRORS_FILE="$STATE_DIR/errors"
 readonly RUN_DIR=/run/ostyr-backup
 readonly UPTIME_FILE=/proc/uptime
+readonly PROC_DIR=/proc
+readonly CGROUP_DIR=/sys/fs/cgroup
 readonly GROUP_OTHER_WRITE=$((8#022))
 readonly PATH_RE='^/[A-Za-z0-9._/-]+$'
 readonly SETTING_RE='^directory=(.*)$'
@@ -50,6 +52,8 @@ readonly SECRETS_LOCK_SECONDS=30
 readonly UNPAUSE_ROUNDS=60
 readonly SETTLED_ANSWERS=11
 readonly PAUSE_RETURNED=returned
+readonly GONE_RE='^Error( response from daemon)?: No such container: [^ ]+$'
+readonly GONE_OR_AWAKE_RE="$GONE_RE|^Error response from daemon: Container [^ ]+ is not paused\$"
 readonly KILL_AFTER_SECONDS=10
 readonly PREPARE_SECONDS=600
 readonly DUMP_SECONDS=3600
@@ -229,8 +233,48 @@ empty_work() {
     fi
 }
 
+# only_says <regex>: every line the last command wrote as its error has this form, and there is one.
+only_says() {
+    [ -s "$ERRORS_FILE" ] && ! grep -qvE "$1" "$ERRORS_FILE"
+}
+
+# wake_after_a_cut <id>...: Docker holds a container while it pauses it, so this call waits behind a pause under way and undoes it. A container that is gone or was not paused is no failure.
+wake_after_a_cut() {
+    local status=0
+    bounded docker unpause "$@" >/dev/null || status=$?
+    [ "$status" -eq 0 ] || { [ "$status" -eq 1 ] && only_says "$GONE_OR_AWAKE_RE"; }
+}
+
+# refuse_frozen <id>...: after a pause that failed because a process waited for a disk, the kernel can keep a container frozen that Docker calls running. Only its restart ends that, and this script restarts nothing.
+# A freeze above the group of the container holds it too: each group on its path is read.
+refuse_frozen() {
+    local facts pid name group frozen status=0 result=0
+    facts="$(bounded docker inspect --type container --format '{{.State.Pid}} {{.Name}}' "$@")" || status=$?
+    if [ "$status" -ne 0 ] && { [ "$status" -ne 1 ] || ! only_says "$GONE_RE"; }; then
+        say "Docker does not tell the processes of the containers of the list: one may still be frozen"
+        return 1
+    fi
+    while read -r pid name; do
+        [ "${pid:-0}" != 0 ] || continue
+        name="${name#/}"
+        group="$(sed -n 's/^0:://p' "$PROC_DIR/$pid/cgroup" 2>/dev/null)" || group=""
+        frozen=""
+        while [ -n "$group" ] && [ "$frozen" != 1 ]; do
+            frozen="$(cat "$CGROUP_DIR$group/cgroup.freeze" 2>/dev/null)" || { frozen=""; break; }
+            group="${group%/*}"
+        done
+        case "$frozen" in
+        0) continue ;;
+        1) say "the kernel keeps $name frozen, though Docker calls it running: run docker restart $name" ;;
+        *) say "the cgroup of $name cannot be read: it may still be frozen" ;;
+        esac
+        result=1
+    done <<<"$facts"
+    return "$result"
+}
+
 # end_pause: wakes exactly the containers the list names, and removes the list once none of them is paused. One that is gone or already awake is said and skipped.
-# Docker still carries out the pauses of a client that was killed. The list ends with PAUSE_RETURNED once the client has come back; without that line, "not paused" must be the answer SETTLED_ANSWERS times in a row, one second apart: each counts once, however long Docker took over it.
+# Docker still carries out the pauses of a client that was killed. The list ends with PAUSE_RETURNED once the client has come back; without that line every container of the list is woken first, then "not paused" must be the answer SETTLED_ANSWERS times in a row, one second apart: each counts once, however long Docker took over it.
 end_pause() {
     local round id state states quiet=0 needed=1
     local -a ids paused still=()
@@ -239,6 +283,10 @@ end_pause() {
     if [ "$(tail -n 1 "$PAUSED_FILE")" != "$PAUSE_RETURNED" ]; then
         needed=$SETTLED_ANSWERS
         say "the pause was cut: Docker may still carry it out, so the containers are watched for $((SETTLED_ANSWERS - 1)) s"
+        if [ "${#ids[@]}" -gt 0 ] && ! wake_after_a_cut "${ids[@]}"; then
+            say "Docker does not end the pause: containers may still be paused, run backup.sh $UNPAUSE_FLAG: ${ids[*]:0:5}"
+            return 1
+        fi
     fi
     for ((round = 1; round <= UNPAUSE_ROUNDS; round++)); do
         states="$(bounded docker ps -a --no-trunc --format '{{.ID}} {{.State}}')" || { say "Docker gave no answer: containers may still be paused, run backup.sh $UNPAUSE_FLAG: ${ids[*]:0:5}"; return 1; }
@@ -259,6 +307,7 @@ end_pause() {
         fi
         quiet=$((quiet + 1))
         if [ "$quiet" -ge "$needed" ]; then
+            [ "${#ids[@]}" -eq 0 ] || refuse_frozen "${ids[@]}" || return 1
             rm -f -- "$PAUSED_FILE"
             return
         fi
@@ -382,22 +431,26 @@ left_out() {
 # compose_config <argument>...: the error of Compose quotes the line of .env it could not read, and that line may hold a secret: it is never shown.
 compose_config() {
     local status=0
-    bounded docker compose --profile '*' config "$@" || status=$?
+    bounded docker compose --profile '*' "$@" || status=$?
     : >"$ERRORS_FILE"
     return "$status"
 }
 
-# check_mounts <names of the volumes known or said>: every place a container of the project writes to is one of them, or in config/ or secrets/. A volume that an override gave another name, or a directory of the host in its place, would be lost without a word.
+# check_mounts <names of the known volumes>: every place a container of the project writes to is one of them, or in config/ or secrets/, and a container has each saved volume where compose.yaml puts it.
+# A volume that an override gave another name, or replaced by a directory of the host, by memory or by a volume that is left out, would be lost without a word.
 check_mounts() {
-    local ids mounts service type name destination source
+    local ids mounts product service type name writable destination source services=" " found=$'\n'
     ids="$(bounded docker ps -a -q --no-trunc --filter label=com.docker.compose.project=ostyr)" || failed $? "Docker gave no answer"
-    mounts="$(bounded docker inspect --type container --format '{{$service := index .Config.Labels "com.docker.compose.service"}}{{range .Mounts}}{{if .RW}}{{printf "%s\t%s\t%s\t%q\t%q\n" $service .Type (or .Name "-") .Destination .Source}}{{end}}{{end}}' $ids)" \
+    mounts="$(bounded docker inspect --type container --format '{{$service := index .Config.Labels "com.docker.compose.service"}}{{printf "%s\tservice\t-\tfalse\t-\t-\n" $service}}{{range .Mounts}}{{printf "%s\t%s\t%s\t%t\t%q\t%q\n" $service .Type (or .Name "-") .RW .Destination .Source}}{{end}}' $ids)" \
         || failed $? "the mounts of the containers cannot be read"
-    while IFS=$'\t' read -r service type name destination source; do
+    while IFS=$'\t' read -r service type name writable destination source; do
         destination="${destination//\"/}"
         source="${source//\"/}"
+        services+="$service "
+        found+="$service $name $destination"$'\n'
+        [ "$writable" = true ] || continue
         case "$type" in
-        "" | tmpfs) continue ;;
+        tmpfs) continue ;;
         volume)
             [[ $name != ostyr_* || $1 != *" ${name#ostyr_} "* ]] || continue
             [[ ! $name =~ $DIGEST_RE || $IMAGE_VOLUMES != *" $destination "* ]] || continue
@@ -409,6 +462,13 @@ check_mounts() {
         esac
         fail "$service writes to $destination in the $type $name ($source), which this script does not save: give it back the volume of compose.yaml"
     done <<<"$mounts"
+    product="$(compose_config -f "$COMPOSE_DIR/compose.yaml" config)" || failed $? "$COMPOSE_REFUSED"
+    product="$(awk '/^[^ ]/ {inside = ($0 == "services:")} inside && /^  [^ ].*:$/ {service = $1; sub(/:$/, "", service)} inside && /^      - / {type = $2 == "type:" ? $3 : ""} inside && /^        source: / {source = $2}
+        inside && /^        target: / && type == "volume" {print service, source, $2}' <<<"$product")"
+    while read -r service name destination; do
+        [[ " ${SAVED_VOLUMES[*]} " == *" $name "* && $services == *" $service "* ]] || continue
+        [[ $found == *$'\n'"$service ostyr_$name $destination"$'\n'* ]] || fail "$service has not the volume $name at $destination, and what it keeps there instead is not saved: give it back the volume of compose.yaml"
+    done <<<"$product"
 }
 
 # check_volumes: where each saved volume is, and how much it holds. A file that goes away while it is measured is no error: the archives are made later, in the pause.
@@ -426,11 +486,11 @@ check_volumes() {
         volume_paths[$name]="$path"
     done
     known=" ${SAVED_VOLUMES[*]} $(printf '%s\n' "${LEFT_OUT_VOLUMES[@]}" | cut -d' ' -f1 | tr '\n' ' ')"
-    listed="$(compose_config --volumes)" || failed $? "$COMPOSE_REFUSED"
+    listed="$(compose_config config --volumes)" || failed $? "$COMPOSE_REFUSED"
     for name in $listed; do
-        [[ $known == *" $name "* ]] || left_out "the volume $name: this script does not know it"
+        [[ $known == *" $name "* ]] || fail "this script does not know the volume $name, so it would not be saved: keep its data in a volume of compose.yaml"
     done
-    check_mounts "$known $(tr '\n' ' ' <<<"$listed") "
+    check_mounts "$known"
 }
 
 require_space() {
@@ -472,7 +532,7 @@ check_images() {
     if [ -f "$COMPOSE_DIR/.env" ] && grep -qE '^[[:space:]]*(export[[:space:]]+)?COMPOSE_(FILE|PROJECT_NAME)' "$COMPOSE_DIR/.env"; then
         fail ".env names other compose files or another project: this script does not save them"
     fi
-    config="$(compose_config)" || failed $? "$COMPOSE_REFUSED"
+    config="$(compose_config config)" || failed $? "$COMPOSE_REFUSED"
     config="$(awk '/^[^ ]/ {inside = ($0 == "services:")} inside && /^  [^ ].*:$/ {name = $1; sub(/:$/, "", name)} inside && /^    image: / {print name, $2}' <<<"$config")"
     while read -r service image reference; do
         printf 'image %s %s %s\n' "$service" "$image" "$reference" >>"$WORK_DIR/facts"
