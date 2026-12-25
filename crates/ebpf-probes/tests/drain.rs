@@ -1,10 +1,13 @@
 use ebpf_probes::drain::{
     decode_batch, finish_drain, kernel_dropped, may_proceed, own_skipped, poll_loop, report_of, run_steps, sum_per_cpu, wait_after, warning_text,
-    with_exec, Batch, Decoder, DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses, EXEC_DECODER, FILE_DECODER,
-    MAX_DRAIN_PER_POLL, POLL_INTERVAL_MILLIS, REASON_UNKNOWN, REASON_WENT_DOWN,
+    with_exec, Batch, Decoder, DrainReport, Drained, KernelDropped, LimitedUid, ProbeDrain, ProbeDrained, RecursionMisses, CGROUP_DECODER,
+    DECOY_DECODER, EXEC_DECODER, FILE_DECODER, MAX_DRAIN_PER_POLL, POLL_INTERVAL_MILLIS, REASON_UNKNOWN, REASON_WENT_DOWN,
 };
 use ebpf_probes::fdinfo::FdinfoRead;
-use ebpf_probes::limiter::{Limiter, MAX_EXEC_EVENTS_PER_SECOND, NANOS_PER_SECOND};
+use ebpf_probes::limiter::{
+    Limiter, MAX_EXEC_EVENTS_PER_SECOND, MAX_FILE_EVENTS_PER_SECOND, MAX_NON_ROOT_EXEC_EVENTS_PER_SECOND, MAX_USER_EXEC_EVENTS_PER_SECOND,
+    NANOS_PER_SECOND, ROOT_UID,
+};
 use ebpf_probes::record::{ExecRecord, EXEC_RECORD_BYTES, FILE_PATH_BYTES, FILE_RECORD_BYTES, FILE_RECORD_KIND};
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,8 +105,13 @@ const SECOND_PID: u32 = 2;
 
 
 fn raw(pid: u32, monotonic_ns: u64) -> Vec<u8> {
+    raw_by(ROOT_UID, pid, monotonic_ns)
+}
+
+
+fn raw_by(uid: u32, pid: u32, monotonic_ns: u64) -> Vec<u8> {
     let mut bytes = Vec::new();
-    [pid, 1, 0, 0].iter().for_each(|word| bytes.extend_from_slice(&word.to_le_bytes()));
+    [pid, 1, uid, 0].iter().for_each(|word| bytes.extend_from_slice(&word.to_le_bytes()));
     bytes.extend_from_slice(&monotonic_ns.to_le_bytes());
     bytes.extend_from_slice(b"true\0\0\0\0\0\0\0\0\0\0\0\0");
     [0u32, 1, 0, 0].iter().for_each(|word| bytes.extend_from_slice(&word.to_le_bytes()));
@@ -196,7 +204,7 @@ fn an_unreadable_counter_is_unknown_and_never_zero() -> Result<(), Box<dyn Error
     let mut baseline = UNKNOWN_BASELINE;
     assert_eq!(kernel_dropped(&mut baseline, None), KernelDropped::Unknown);
     assert_eq!(baseline, UNKNOWN_BASELINE);
-    assert!(warning_text(EXEC_NAME, EXEC_EVENTS, &report(KernelDropped::Unknown)).is_some());
+    assert!(warning_text(EXEC_NAME, EXEC_EVENTS, &report(KernelDropped::Unknown), None).is_some());
     Ok(())
 }
 
@@ -210,21 +218,21 @@ fn a_counter_that_went_down_is_named_and_becomes_the_baseline() -> Result<(), Bo
         kernel_dropped(&mut baseline, Some(AFTER_RESET_COUNT)),
         KernelDropped::Counted(AFTER_RESET_GROWTH)
     );
-    assert!(warning_text(EXEC_NAME, EXEC_EVENTS, &report(KernelDropped::CounterWentDown)).is_some());
+    assert!(warning_text(EXEC_NAME, EXEC_EVENTS, &report(KernelDropped::CounterWentDown), None).is_some());
     Ok(())
 }
 
 
 #[test]
 fn a_quiet_drain_has_no_warning() -> Result<(), Box<dyn Error>> {
-    assert_eq!(warning_text(EXEC_NAME, EXEC_EVENTS, &report(KernelDropped::Counted(0))), None);
+    assert_eq!(warning_text(EXEC_NAME, EXEC_EVENTS, &report(KernelDropped::Counted(0)), None), None);
     Ok(())
 }
 
 
 #[test]
 fn every_loss_makes_one_line_of_counts() -> Result<(), Box<dyn Error>> {
-    let kernel = warning_text(EXEC_NAME, EXEC_EVENTS, &report(KernelDropped::Counted(LOST_BY_KERNEL)));
+    let kernel = warning_text(EXEC_NAME, EXEC_EVENTS, &report(KernelDropped::Counted(LOST_BY_KERNEL)), None);
     assert!(
         kernel
             .as_deref()
@@ -238,6 +246,7 @@ fn every_loss_makes_one_line_of_counts() -> Result<(), Box<dyn Error>> {
             limited: LOST_BY_LIMIT,
             ..report(KernelDropped::Counted(0))
         },
+        None,
     );
     assert!(
         limited.as_deref().is_some_and(|text| text.contains(&format!("limited={LOST_BY_LIMIT}"))),
@@ -251,17 +260,18 @@ fn every_loss_makes_one_line_of_counts() -> Result<(), Box<dyn Error>> {
             first_refused_len: Some(FIRST_REFUSED),
             ..report(KernelDropped::Counted(0))
         },
+        None,
     );
     let refused_text = format!("refused={REFUSED_RECORDS} first_refused_len={FIRST_REFUSED}");
     assert!(refused.as_deref().is_some_and(|text| text.contains(&refused_text)), "{refused:?}");
-    let unknown = warning_text(EXEC_NAME, EXEC_EVENTS, &report(KernelDropped::Unknown));
+    let unknown = warning_text(EXEC_NAME, EXEC_EVENTS, &report(KernelDropped::Unknown), None);
     assert!(
         unknown
             .as_deref()
             .is_some_and(|text| text.contains(REASON_UNKNOWN) && !text.contains('\n')),
         "{unknown:?}"
     );
-    let down = warning_text(EXEC_NAME, EXEC_EVENTS, &report(KernelDropped::CounterWentDown));
+    let down = warning_text(EXEC_NAME, EXEC_EVENTS, &report(KernelDropped::CounterWentDown), None);
     assert!(down.as_deref().is_some_and(|text| text.contains(REASON_WENT_DOWN)), "{down:?}");
     Ok(())
 }
@@ -468,8 +478,13 @@ const FILE_TAIL_WORDS: usize = 4;
 
 
 fn raw_file(pid: u32, monotonic_ns: u64, path: &[u8]) -> Vec<u8> {
+    raw_file_by(ROOT_UID, pid, monotonic_ns, path)
+}
+
+
+fn raw_file_by(uid: u32, pid: u32, monotonic_ns: u64, path: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::new();
-    [FILE_RECORD_KIND, pid, 0, 1, 0, 0]
+    [FILE_RECORD_KIND, pid, uid, 1, 0, 0]
         .iter()
         .for_each(|word| bytes.extend_from_slice(&word.to_le_bytes()));
     bytes.extend_from_slice(&monotonic_ns.to_le_bytes());
@@ -688,5 +703,223 @@ fn the_missing_exec_drain_carries_no_own_skip_count() -> Result<(), Box<dyn Erro
     let filled = with_exec(file_only());
     assert_eq!(filled.first().map(|entry| entry.own_skipped), Some(None));
     assert_eq!(filled.get(1).map(|entry| entry.own_skipped), Some(Some(KernelDropped::Counted(0))));
+    Ok(())
+}
+
+
+const FLOODER: u32 = 1000;
+
+
+const NEIGHBOUR: u32 = 1001;
+
+
+const FLOOD: u32 = 2000;
+
+
+const ROOT_PART: u32 = 250;
+
+
+const USERS_PART: u32 = 750;
+
+
+const USER_PART: u32 = 700;
+
+
+const START_NS: u64 = 5 * NANOS_PER_SECOND;
+
+
+const EARLIER_NS: u64 = 2 * NANOS_PER_SECOND;
+
+
+const MANY_UIDS: u32 = 1000;
+
+
+const RECORDS_EACH: u32 = 2;
+
+
+const DRAIN_UIDS: u32 = 2047;
+
+
+const LATE_UID: u32 = 1500;
+
+
+const DRAINS: u32 = 4;
+
+
+fn burst(uid: u32, count: u32, monotonic_ns: u64) -> Vec<Vec<u8>> {
+    (0..count).map(|pid| raw_by(uid, pid, monotonic_ns)).collect()
+}
+
+
+fn drain_all(limiter: &mut Limiter, records: Vec<Vec<u8>>) -> Batch {
+    let every = records.len();
+    decode_batch(&mut records.into_iter(), limiter, every, &EXEC_DECODER)
+}
+
+
+fn kept_of(batch: &Batch, uid: u32) -> u32 {
+    batch.records.iter().filter(|record| record.uid == uid).map(|_| 1).sum()
+}
+
+
+#[test]
+fn one_user_who_floods_is_held_to_his_share_and_root_keeps_its_part() -> Result<(), Box<dyn Error>> {
+    let mut limiter = Limiter::default();
+    let records = [burst(FLOODER, FLOOD, START_NS), burst(ROOT_UID, ROOT_PART, START_NS)].concat();
+    let batch = drain_all(&mut limiter, records);
+    assert_eq!(kept_of(&batch, FLOODER), USER_PART);
+    assert_eq!(kept_of(&batch, ROOT_UID), ROOT_PART);
+    let lost = u64::from(FLOOD - USER_PART);
+    assert_eq!(batch.limited, lost);
+    assert_eq!(batch.limited_uid, Some(LimitedUid { uid: FLOODER, count: lost }));
+    Ok(())
+}
+
+
+#[test]
+fn many_users_together_never_take_the_part_of_root() -> Result<(), Box<dyn Error>> {
+    let mut limiter = Limiter::default();
+    let users = (FLOODER..FLOODER + MANY_UIDS)
+        .flat_map(|uid| burst(uid, RECORDS_EACH, START_NS))
+        .collect::<Vec<_>>();
+    let batch = drain_all(&mut limiter, [users, burst(ROOT_UID, ROOT_PART, START_NS)].concat());
+    assert_eq!(kept_of(&batch, ROOT_UID), ROOT_PART);
+    assert_eq!(batch.records.len(), usize::try_from(USERS_PART + ROOT_PART)?);
+    assert_eq!(limiter.by_uid.values().sum::<u32>(), USERS_PART);
+    assert_eq!(batch.limited, u64::from(MANY_UIDS * RECORDS_EACH - USERS_PART));
+    Ok(())
+}
+
+
+#[test]
+fn a_user_at_his_limit_leaves_the_rest_of_the_users_part_to_another() -> Result<(), Box<dyn Error>> {
+    let mut limiter = Limiter::default();
+    let rest = USERS_PART - USER_PART;
+    let batch = drain_all(&mut limiter, [burst(FLOODER, FLOOD, START_NS), burst(NEIGHBOUR, rest, START_NS)].concat());
+    assert_eq!(kept_of(&batch, FLOODER), USER_PART);
+    assert_eq!(kept_of(&batch, NEIGHBOUR), rest);
+    Ok(())
+}
+
+
+#[test]
+fn root_alone_takes_the_whole_budget_and_no_more() -> Result<(), Box<dyn Error>> {
+    let mut limiter = Limiter::default();
+    let batch = drain_all(&mut limiter, burst(ROOT_UID, MAX_EXEC_EVENTS_PER_SECOND + 1, START_NS));
+    assert_eq!(kept_of(&batch, ROOT_UID), MAX_EXEC_EVENTS_PER_SECOND);
+    assert_eq!((batch.limited, batch.limited_uid), (1, Some(LimitedUid { uid: ROOT_UID, count: 1 })));
+    assert!(limiter.by_uid.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn the_shares_last_across_the_drains_of_one_window_and_start_again_in_the_next() -> Result<(), Box<dyn Error>> {
+    let mut limiter = Limiter::default();
+    let kept: u32 = (0..DRAINS)
+        .map(|_| kept_of(&drain_all(&mut limiter, burst(FLOODER, FLOOD, START_NS)), FLOODER))
+        .sum();
+    assert_eq!(kept, USER_PART);
+    let last = drain_all(&mut limiter, burst(FLOODER, FLOOD, START_NS + NANOS_PER_SECOND - 1));
+    assert_eq!(kept_of(&last, FLOODER), 0);
+    let users = [
+        burst(FLOODER, FLOOD, START_NS + NANOS_PER_SECOND),
+        burst(NEIGHBOUR, FLOOD, START_NS + NANOS_PER_SECOND),
+    ]
+    .concat();
+    let next = drain_all(&mut limiter, users);
+    assert_eq!(kept_of(&next, FLOODER), USER_PART);
+    assert_eq!(kept_of(&next, NEIGHBOUR), USERS_PART - USER_PART);
+    let quiet = drain_all(&mut limiter, burst(FLOODER, 1, START_NS + EARLIER_NS));
+    assert_eq!((quiet.records.len(), quiet.limited, quiet.limited_uid), (1, 0, None));
+    assert_eq!(limiter.by_uid.into_iter().collect::<Vec<_>>(), [(FLOODER, 1)]);
+    Ok(())
+}
+
+
+#[test]
+fn a_record_whose_time_goes_back_opens_no_window_and_is_counted() -> Result<(), Box<dyn Error>> {
+    let mut limiter = Limiter::default();
+    let records = [
+        burst(FLOODER, FLOOD, START_NS),
+        burst(FLOODER, FLOOD, START_NS - EARLIER_NS),
+        burst(FLOODER, FLOOD, 0),
+        vec![vec![FILL; SHORT_LENGTH]],
+        burst(ROOT_UID, FLOOD, START_NS - EARLIER_NS),
+    ]
+    .concat();
+    let batch = drain_all(&mut limiter, records);
+    assert_eq!(kept_of(&batch, FLOODER), USER_PART);
+    assert_eq!(kept_of(&batch, ROOT_UID), MAX_EXEC_EVENTS_PER_SECOND - USER_PART);
+    assert_eq!(limiter.window_start_ns, START_NS);
+    assert_eq!(
+        u64::try_from(batch.records.len())? + batch.limited + batch.refused,
+        u64::try_from(batch.read)?
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_shipped_shares_are_for_exec_only_and_a_file_flood_names_no_uid() -> Result<(), Box<dyn Error>> {
+    let shares = EXEC_DECODER.shares.ok_or("the exec decoder has no shares")?;
+    assert_eq!((shares.all_users, shares.one_user), (USERS_PART, USER_PART));
+    assert_eq!(
+        (MAX_NON_ROOT_EXEC_EVENTS_PER_SECOND, MAX_USER_EXEC_EVENTS_PER_SECOND),
+        (USERS_PART, USER_PART)
+    );
+    assert_eq!(EXEC_DECODER.per_second, USERS_PART + ROOT_PART);
+    assert!(CGROUP_DECODER.shares.is_none() && DECOY_DECODER.shares.is_none());
+    let mut writes = (0..FLOOD).map(|pid| raw_file_by(FLOODER, pid, START_NS, b"/tmp/a"));
+    let files = decode_batch(&mut writes, &mut Limiter::default(), usize::try_from(FLOOD)?, &FILE_DECODER);
+    assert_eq!(files.records.len(), usize::try_from(MAX_FILE_EVENTS_PER_SECOND)?);
+    assert_eq!((files.limited, files.limited_uid), (u64::from(FLOOD - MAX_FILE_EVENTS_PER_SECOND), None));
+    Ok(())
+}
+
+
+#[test]
+fn the_uid_named_is_the_one_refused_the_most_and_a_tie_gives_the_lowest() -> Result<(), Box<dyn Error>> {
+    let mut limiter = Limiter::default();
+    drain_all(&mut limiter, burst(ROOT_UID, MAX_EXEC_EVENTS_PER_SECOND, START_NS));
+    let once_each = (1..=DRAIN_UIDS).rev().flat_map(|uid| burst(uid, 1, START_NS)).collect::<Vec<_>>();
+    let tied = drain_all(&mut limiter, once_each.clone());
+    assert_eq!(tied.limited_uid, Some(LimitedUid { uid: 1, count: 1 }));
+    let named = drain_all(&mut limiter, [once_each, burst(LATE_UID, 1, START_NS)].concat());
+    assert_eq!(named.read, MAX_DRAIN_PER_POLL);
+    assert_eq!(
+        named.limited_uid,
+        Some(LimitedUid {
+            uid: LATE_UID,
+            count: u64::from(RECORDS_EACH)
+        })
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_warning_names_the_uid_most_limited() -> Result<(), Box<dyn Error>> {
+    let mut limiter = Limiter::default();
+    let batch = drain_all(&mut limiter, burst(FLOODER, FLOOD, START_NS));
+    let lost = FLOOD - USER_PART;
+    let recursion = (&mut 0, FdinfoRead::Counted(0));
+    let (_, warning) = finish_drain(EXEC_NAME, batch, MAX_DRAIN_PER_POLL, &mut 0, Some(0), EXEC_EVENTS, recursion);
+    let expected = format!(" limited={lost} limited_uid={FLOODER} limited_uid_count={lost} kernel_dropped=0 ");
+    assert!(warning.as_deref().is_some_and(|text| text.contains(&expected)), "{warning:?}");
+    Ok(())
+}
+
+
+#[test]
+fn a_decoder_without_shares_gives_one_user_the_whole_budget() -> Result<(), Box<dyn Error>> {
+    let open = Decoder {
+        shares: None,
+        ..EXEC_DECODER
+    };
+    let mut records = burst(FLOODER, FLOOD, START_NS).into_iter();
+    let batch = decode_batch(&mut records, &mut Limiter::default(), usize::try_from(FLOOD)?, &open);
+    assert_eq!(kept_of(&batch, FLOODER), MAX_EXEC_EVENTS_PER_SECOND);
+    assert_eq!(batch.limited_uid, None);
     Ok(())
 }

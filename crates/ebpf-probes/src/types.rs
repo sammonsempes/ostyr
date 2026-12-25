@@ -32,6 +32,9 @@ pub type DecodeFn<Item> = fn(&[u8]) -> Result<Item, DecodeError>;
 pub type TimeFn<Item> = fn(&Item) -> u64;
 
 
+pub type UidFn<Item> = fn(&Item) -> u32;
+
+
 pub type Walked = (usize, Option<(usize, TaskStruct)>);
 
 

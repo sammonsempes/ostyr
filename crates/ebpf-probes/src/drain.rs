@@ -2,9 +2,14 @@
 
 use crate::decoy::DecoyHit;
 use crate::fdinfo::FdinfoRead;
-use crate::limiter::{admit, take_dropped, Limiter, MAX_EXEC_EVENTS_PER_SECOND, MAX_FILE_EVENTS_PER_SECOND, NANOS_PER_SECOND};
-use crate::record::{cgroup_time, decode_cgroup, decode_exec, decode_file, exec_time, file_time, CgroupRecord, ExecRecord, FileRecord};
+use crate::limiter::{
+    admit, admit_user, take_dropped, Limiter, UserShares, MAX_EXEC_EVENTS_PER_SECOND, MAX_FILE_EVENTS_PER_SECOND,
+    MAX_NON_ROOT_EXEC_EVENTS_PER_SECOND, MAX_USER_EXEC_EVENTS_PER_SECOND, NANOS_PER_SECOND,
+};
+use crate::record::{cgroup_time, decode_cgroup, decode_exec, decode_file, exec_time, exec_uid, file_time, CgroupRecord, ExecRecord, FileRecord};
 use crate::types::{DecodeFn, TimeFn};
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +39,7 @@ pub struct Decoder<Item> {
     pub decode: DecodeFn<Item>,
     pub time_of: TimeFn<Item>,
     pub per_second: u32,
+    pub shares: Option<UserShares<Item>>,
 }
 
 
@@ -41,6 +47,11 @@ pub const EXEC_DECODER: Decoder<ExecRecord> = Decoder {
     decode: decode_exec,
     time_of: exec_time,
     per_second: MAX_EXEC_EVENTS_PER_SECOND,
+    shares: Some(UserShares {
+        uid_of: exec_uid,
+        all_users: MAX_NON_ROOT_EXEC_EVENTS_PER_SECOND,
+        one_user: MAX_USER_EXEC_EVENTS_PER_SECOND,
+    }),
 };
 
 
@@ -48,6 +59,7 @@ pub const FILE_DECODER: Decoder<FileRecord> = Decoder {
     decode: decode_file,
     time_of: file_time,
     per_second: MAX_FILE_EVENTS_PER_SECOND,
+    shares: None,
 };
 
 
@@ -55,6 +67,7 @@ pub const CGROUP_DECODER: Decoder<CgroupRecord> = Decoder {
     decode: decode_cgroup,
     time_of: cgroup_time,
     per_second: u32::MAX,
+    shares: None,
 };
 
 
@@ -62,6 +75,7 @@ pub const DECOY_DECODER: Decoder<FileRecord> = Decoder {
     decode: decode_file,
     time_of: file_time,
     per_second: u32::MAX,
+    shares: None,
 };
 
 
@@ -87,6 +101,14 @@ pub const DECOY_EVENTS_TEXT: &str = "decoy opens";
 pub const MAX_CGROUP_DRAIN_PER_POLL: usize = 256;
 
 
+/// The uid one drain refused the most records of, and how many.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LimitedUid {
+    pub uid: u32,
+    pub count: u64,
+}
+
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Batch<Item = ExecRecord> {
     pub records: Vec<Item>,
@@ -94,6 +116,7 @@ pub struct Batch<Item = ExecRecord> {
     pub refused: u64,
     pub first_refused_len: Option<usize>,
     pub limited: u64,
+    pub limited_uid: Option<LimitedUid>,
 }
 
 
@@ -105,6 +128,7 @@ impl<Item> Default for Batch<Item> {
             refused: 0,
             first_refused_len: None,
             limited: 0,
+            limited_uid: None,
         }
     }
 }
@@ -192,8 +216,36 @@ pub fn may_proceed(stop: &AtomicBool) -> bool {
 }
 
 
-/// Reads at most `max_records` raw records, decodes each with `decoder` (a refused one is counted with its length only) and rate limits by the record's own kernel time and the decoder's own budget.
+/// Admits one decoded record by its own kernel time, within the shares by user when the decoder has some; a refusal under shares is counted by uid in `refused_by_uid`.
+fn admit_record<Item>(limiter: &mut Limiter, decoder: &Decoder<Item>, record: &Item, refused_by_uid: &mut BTreeMap<u32, u64>) -> bool {
+    let now_ns = (decoder.time_of)(record);
+    match &decoder.shares {
+        None => admit(limiter, now_ns, decoder.per_second),
+        Some(shares) => {
+            let uid = (shares.uid_of)(record);
+            let allowed = admit_user(limiter, now_ns, uid, decoder.per_second, shares);
+            if !allowed {
+                let count = refused_by_uid.entry(uid).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+            allowed
+        }
+    }
+}
+
+
+/// The uid with the most refusals; a tie gives the lowest uid.
+fn most_refused(refused_by_uid: &BTreeMap<u32, u64>) -> Option<LimitedUid> {
+    refused_by_uid
+        .iter()
+        .max_by_key(|(uid, count)| (**count, Reverse(**uid)))
+        .map(|(uid, count)| LimitedUid { uid: *uid, count: *count })
+}
+
+
+/// Reads at most `max_records` raw records, decodes each with `decoder` (a refused one is counted with its length only) and rate limits by the record's own kernel time, the decoder's own budget and its shares; the table of refusals by uid lives for this drain, so it holds at most `max_records` entries.
 pub fn decode_batch<Item>(raw: &mut dyn Iterator<Item = Vec<u8>>, limiter: &mut Limiter, max_records: usize, decoder: &Decoder<Item>) -> Batch<Item> {
+    let mut refused_by_uid = BTreeMap::new();
     let mut batch = raw.take(max_records).fold(Batch::default(), |mut batch, bytes| {
         batch.read = batch.read.saturating_add(1);
         match (decoder.decode)(&bytes) {
@@ -202,7 +254,7 @@ pub fn decode_batch<Item>(raw: &mut dyn Iterator<Item = Vec<u8>>, limiter: &mut 
                 batch.first_refused_len = batch.first_refused_len.or(Some(bytes.len()));
             }
             Ok(record) => {
-                if admit(limiter, (decoder.time_of)(&record), decoder.per_second) {
+                if admit_record(limiter, decoder, &record, &mut refused_by_uid) {
                     batch.records.push(record);
                 }
             }
@@ -210,6 +262,7 @@ pub fn decode_batch<Item>(raw: &mut dyn Iterator<Item = Vec<u8>>, limiter: &mut 
         batch
     });
     batch.limited = take_dropped(limiter);
+    batch.limited_uid = most_refused(&refused_by_uid);
     batch
 }
 
@@ -269,8 +322,8 @@ pub fn report_of<Item>(batch: &Batch<Item>, max_records: usize, kernel: KernelDr
 }
 
 
-/// One line of counts for the probe `name` (its own events named `events`) when anything was lost or refused; an unreadable or unsupported recursion counter alone never makes it.
-pub fn warning_text(name: &str, events: &str, report: &DrainReport) -> Option<String> {
+/// One line of counts for the probe `name` (its own events named `events`) when anything was lost or refused, with the uid most limited when there is one; an unreadable or unsupported recursion counter alone never makes it.
+pub fn warning_text(name: &str, events: &str, report: &DrainReport, limited_uid: Option<LimitedUid>) -> Option<String> {
     let kernel_lost = report.kernel_dropped != KernelDropped::Counted(0);
     let recursion_lost = !matches!(
         report.recursion_misses,
@@ -278,14 +331,16 @@ pub fn warning_text(name: &str, events: &str, report: &DrainReport) -> Option<St
     );
     let lossy = report.limited > 0 || report.refused > 0 || kernel_lost || recursion_lost;
     let first_refused = report.first_refused_len.map_or_else(|| "none".to_string(), |length| length.to_string());
+    let most_limited = limited_uid.map_or_else(String::new, |most| format!(" limited_uid={} limited_uid_count={}", most.uid, most.count));
     lossy.then(|| {
         format!(
-            "{} drain lost events: delivered={} refused={} first_refused_len={} limited={} kernel_dropped={} {} {}={} more_pending={}",
+            "{} drain lost events: delivered={} refused={} first_refused_len={} limited={}{} kernel_dropped={} {} {}={} more_pending={}",
             name,
             report.delivered,
             report.refused,
             first_refused,
             report.limited,
+            most_limited,
             report.kernel_dropped,
             events,
             RECURSION_LOSS_SUFFIX,
@@ -322,7 +377,7 @@ pub fn finish_drain<Item>(
     let kernel = kernel_dropped(baseline, current);
     let missed = recursion_delta(recursion.0, recursion.1);
     let report = report_of(&batch, max_records, kernel, missed);
-    let warning = warning_text(name, events, &report);
+    let warning = warning_text(name, events, &report, batch.limited_uid);
     (
         Drained {
             records: batch.records,
