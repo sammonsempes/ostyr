@@ -1,6 +1,6 @@
 #!/bin/bash -p
 # Usage: sudo deploy/compose/fetch-feeds.sh      (root, on the compose host; once a day by cron or a systemd timer, see README.md)
-# Fetches the OSV Debian and Ubuntu archives, the CISA KEV catalogue and the EPSS scores into feeds/, writes one pin file per archive and tells `vuln` to reload.
+# Fetches the OSV Debian and Ubuntu archives, the CISA KEV catalogue and the EPSS scores into feeds/, writes one pin file per archive and tells `vuln` to reload (reload.sh).
 # curl, gzip and the header copy run as an unprivileged uid (setsid, no terminal, timeout -s KILL); their output flows through pipes into files ROOT created; root never opens a path in the
 # staging directory, kills every process of the child through a per-run cgroup v2 cgroup.kill written by root (a stopper of uid 61199 cannot stop it), hashes ITS OWN file and renames it.
 # An archive is accepted only if its x-goog-hash md5 (same response) matches. No feed publishes a SHA-256: the pin proves the file is the one this script fetched, not that the source is honest.
@@ -39,7 +39,7 @@ readonly CURL=/usr/bin/curl
 readonly SETPRIV=/usr/bin/setpriv
 readonly GZIP=/usr/bin/gzip
 readonly OPENSSL=/usr/bin/openssl
-readonly DOCKER=/usr/bin/docker
+readonly RELOAD="$COMPOSE_DIR/reload.sh"
 readonly TIMEOUT=/usr/bin/timeout
 readonly SETSID=/usr/bin/setsid
 readonly PGREP=/usr/bin/pgrep
@@ -144,7 +144,7 @@ readonly WATCHDOG_GRACE_SECONDS=30
 readonly CGROUP_WAIT_ATTEMPTS=50
 readonly PGREP_SECONDS=5
 readonly READER_GRACE_SECONDS=15
-readonly DOCKER_RELOAD_SECONDS=60
+readonly RELOAD_SECONDS=60
 readonly CGROUP_WAIT_PAUSE_SECONDS=0.2
 readonly GROUP_OTHER_WRITE=$((8#022))
 readonly MD5_TOKEN_RE='^md5=([A-Za-z0-9+/]{22}==)$'
@@ -844,7 +844,7 @@ run_feed() {
 }
 
 reload_vuln() {
-    (exec {lock_descriptor}>&-; cd "$COMPOSE_DIR" && clean "$TIMEOUT" -s KILL "$DOCKER_RELOAD_SECONDS" "$DOCKER" compose kill -s HUP vuln) || { complain "docker compose kill -s HUP vuln failed"; return 1; }
+    (exec {lock_descriptor}>&-; clean "$TIMEOUT" -s KILL "$RELOAD_SECONDS" "$RELOAD" vuln <"$DEV_NULL") || { complain "reload.sh vuln failed: vuln reads the new files at its next round, or when it starts"; return 1; }
     say "sent SIGHUP to vuln: it reads the new pins and files at its next round (at most round_seconds later, 3600 by default), or restart it to start at once"
 }
 

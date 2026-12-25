@@ -721,7 +721,7 @@ printf '%s\n' "$clickhouse_proofs"
 clickhouse_value() {
     printf '%s\n' "$clickhouse_proofs" | sed -n "s/^$1 //p"
 }
-expect "the schema holds 9 objects (6 tables, 3 views)" test "$(clickhouse_value objects)" = 9
+expect "the schema holds 9 objects (6 tables, 3 views) beside the indicator table and dictionary of intel" test "$(clickhouse_value objects)" = 9
 expect "the reader reads events (0 rows)" test "$(clickhouse_value reader_select)" = 0
 expect "the reader INSERT is refused (497: no grant, and readonly=2 besides)" test "$(clickhouse_value reader_insert_code)" = 497
 expect "the reader cannot lift readonly=2 (164)" test "$(clickhouse_value reader_lift_readonly_code)" = 164
@@ -932,6 +932,65 @@ for check in readonly cap no-new publish; do
     publish) expect "sla publishes no port" test -z "$(published_ports sla)" ;;
     esac
 done
+intel_proofs="$(remote "cd compose && sudo INTEL_PROOF_WATCH=${INTEL_PROOF_WATCH:-1} bash tests/intel-proof.sh secrets/ca.crt $NATS_BOX_IMAGE $VM_WORK_DIR/intel-work")"
+printf '%s\n' "$intel_proofs"
+intel_lines() {
+    grep -c -x -E "$@" <<<"$intel_proofs"
+}
+expect "the intel proof ran to its end" test "$(intel_lines 'proof_end 1')" = 1
+expect "with no feed file intel runs, names each of the two feeds and has no heartbeat" test "$(intel_lines -e 'cold_running true' -e 'cold_missing_(threatfox|feodo) 1' -e 'cold_probe missing')" = 4
+expect "intel runs as 61170 with 1 GiB, a 1500 second grace and a 1800 second start period, and its feeds mount is read-only" \
+    test "$(intel_lines -e 'limits 61170:61170 1073741824 1500 30m0s' -e 'feeds_mount_rw false' -e 'feeds_dir 755 0:0')" = 3
+expect "intel mounts exactly its settings, its state, the feeds, the CA and its three passwords" test "$(intel_lines \
+    'intel_mounts /etc/ostyr /run/secrets/clickhouse_intelload_password /run/secrets/clickhouse_intelread_password /run/secrets/intel_pg_password /run/secrets/pg_ca /var/lib/ostyr-intel /var/lib/ostyr-intel-feeds')" = 1
+expect "an owner without a key: both feeds listed are unhealthy, feodo alone is healthy" \
+    test "$(intel_lines -e 'keyless_fetch_exit 0' -e 'keyless_files feodo.csv feodo.pin' -e 'keyless_health_with_both unhealthy' -e 'feodo_alone_health healthy' -e 'feodo_alone_reload_audited [1-9][0-9]*')" = 5
+expect "from its first healthy on, intel is not started again for two minutes, and the measure sees a killed one" \
+    test "$(intel_lines -e 'steady_first_health healthy' -e 'restarts_after_first_healthy 0' -e 'health_after_steady healthy' -e 'restarts_control 1')" = 4
+expect "with test keys the script fetches the archive and both OTX pages, and the cold service loads ThreatFox and Feodo and no OTX row" \
+    test "$(intel_lines -e 'keyed_fetch_exit 0' -e 'keyed_rows 194265' -e 'keyed_pin equal' -e 'full_round_done 1' -e 'full_health healthy' -e 'keyed_files feodo.csv feodo.pin otx.json otx.pin threatfox.csv threatfox.pin' -e 'full_stored feodo=3 threatfox=[1-9][0-9]*' -e 'full_otx 0' -e 'full_oom false 0')" = 9
+expect "a stop during a round and an idle one exit 0, never killed" test "$(intel_lines -e 'stop_busy_round_was_running 1' -e 'stop_busy_round_ended 1' -e 'stop_(busy|idle)_state 0 false')" = 4
+expect "a changed line of a feed file is in the next round" test "$(intel_lines -e 'local_rows 10.0.0.0/8 198.51.100.201 198.51.100.210' -e 'refreshed_rows 10.0.0.0/8 198.51.100.201 198.51.100.210 198.51.100.211')" = 2
+expect "a past event to a listed address raises one alert, none for an unlisted or private address or another tenant" \
+    test "$(intel_lines -e 'alerts_before 0' -e 'events_stored default=3 other=1 ?' -e 'alert_rows default intel.retro_match.ip medium listed-host' -e 'alerts_status 200' -e 'alerts_api intel.retro_match.ip 198.51.100.201 local ::ffff:198.51.100.201 green')" = 5
+expect "two more rounds and a restart write no second alert" test "$(intel_lines -e 'alerts_after_two_rounds 1' -e 'resumed 1' -e 'alerts_after_restart 1')" = 3
+expect "a stopped PostgreSQL and a stopped ClickHouse make intel unhealthy, and it recovers" \
+    test "$(intel_lines -e '(postgres|clickhouse)_stopped_health unhealthy' -e '(postgres|clickhouse)_back_health healthy' -e 'after_both_health healthy')" = 5
+expect "with a feed missing, a stopped ClickHouse changes the class from feed_failed to stored_unreadable" \
+    test "$(intel_lines -e 'missing_feed_class 1' -e 'missing_feed_then_clickhouse_class 1')" = 2
+expect "a hostile feed file is named, feodo loads beside it and the container is not killed" \
+    test "$(intel_lines -e 'hostile_(too_broad|one_gib|x_lines|fifo|symlink) feodo_read=[1-9][0-9]* state=true/false/0 .+' -e 'hostile_[a-z_]+_secret_hits 0' -e 'too_broad_not_stored 0' -e 'x_lines_bytes 268435456')" = 12
+expect "256 MiB of two-byte lines are refused whole and by name" test "$(intel_lines 'hostile_x_lines feodo_read=[1-9][0-9]* .* reason=.*too_many_lines.*')" = 1
+expect "a feeds file that names another tenant or the loader as the reader is refused and audited" \
+    test "$(intel_lines -e 'refused_(both_tenants|reader_tenant|reader_is_loader) audited=1 running=true' -e 'reload_after_refusals 0' -e 'health_after_refusals healthy')" = 5
+expect "no secret text is in a log, an inspect, the configuration, the journal, the audit, ps, the fetch, a feed or the image, and the scan finds a planted one" \
+    test "$(intel_lines -e 'positive_control 2' -e 'sampled_rounds_saw_keyed_curl 1' -e 'secret_(logs|inspect|config|journal|audit|ps|fetch_log|feeds) 0' -e 'secret_image 0 control 1 members [0-9]+')" = 11
+if [[ "${INTEL_PROOF_WATCH:-1}" == 1 ]]; then
+    expect "the stack watch names intel only once it is stopped" test "$(intel_lines -e 'watch_posts_before [0-9]+ intel=0' -e 'watch_told .+')" = 2
+fi
+for check in readonly cap no-new publish; do
+    case "$check" in
+    readonly) expect "the intel root filesystem is read-only" test "$(inspect_service intel '{{.HostConfig.ReadonlyRootfs}}')" = true ;;
+    cap) expect "the intel service drops every capability" test "$(inspect_service intel '{{.HostConfig.CapDrop}}')" = "[ALL]" ;;
+    no-new) expect "the intel service has no-new-privileges" test "$(inspect_service intel '{{.HostConfig.SecurityOpt}}')" = "[no-new-privileges:true]" ;;
+    publish) expect "intel publishes no port" test -z "$(published_ports intel)" ;;
+    esac
+done
+expect "the intel password files are 400 for 61170 and its PostgreSQL copy equals its source" remote "cd compose && sudo stat -c '%n %a %u:%g' secrets/intel_pg_password secrets/clickhouse_intelload_password secrets/clickhouse_intelread_password | xargs \
+    | grep -qx 'secrets/intel_pg_password 400 61170:61170 secrets/clickhouse_intelload_password 400 61170:61170 secrets/clickhouse_intelread_password 400 61170:61170' && sudo cmp secrets/intel_pg_password secrets/pg_service_password"
+reload_proofs="$(remote "cd compose && sudo bash tests/reload-proof.sh $NATS_BOX_IMAGE")"
+printf '%s\n' "$reload_proofs"
+reload_lines() {
+    grep -c -x -E "$@" <<<"$reload_proofs"
+}
+expect "the reload proof ran to its end" test "$(reload_lines -e 'start running running' -e '(reload|control)_docker active reference running' -e 'reload_proof_end 1')" = 4
+expect "reload.sh applies an edit with one audit record, without a new start of the service" \
+    test "$(reload_lines -e 'edited_lines 2' -e 'audits_without_a_signal 0' -e 'reload_exit 0' -e 'reload_audits 1' -e 'reload_same_run yes')" = 5
+expect "a service reloaded by reload.sh comes back after a crash and after a restart of Docker" test "$(reload_lines -e 'reload_then_(crash|docker_restart) running')" = 2
+expect "control: a service that got the signal through Docker stays down both times" \
+    test "$(reload_lines -e 'control_then_(crash|docker_restart) exited' -e 'control_started running')" = 3
+expect "a restart of the service repairs that, and reload.sh refuses a stopped service and postgres" \
+    test "$(reload_lines -e 'repaired_then_crash running' -e 'reload_of_(a_stopped_service|postgres)_exit 1')" = 3
 if [[ "$failures" -ne 0 ]]; then
     printf '%s check(s) failed\n' "$failures" >&2
     exit 1

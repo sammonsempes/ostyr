@@ -16,12 +16,18 @@ COMPOSE_DIR="$(dirname "$TESTS_DIR")"
 readonly TESTS_DIR COMPOSE_DIR
 readonly GRAMMAR="compose.yaml uses only the allowed YAML shapes"
 readonly WATCH_LIST="the stack watch expects exactly the services of compose.yaml that restart unless stopped"
+readonly RELOAD_PINNED="reload.sh is executable, starts with bash -p and keeps its paths and its time limits"
+readonly RELOAD_LIST="reload.sh knows exactly the long-running services whose code takes a SIGHUP, and every other one is named as not reloaded"
+readonly RELOAD_TEXTS="no text sends the SIGHUP of a reload through Docker, but for the listed tests"
 readonly WATCH_POLICY="every service of compose.yaml restarts unless stopped, but for the seven one-shots"
 readonly WATCH_TIMES="the four times of the stack watch are 600, 2100, 1800 and 86400, and a service gets more than the start period and its failed checks"
 readonly WATCH_KEYS="the stack watch settings ignore nothing and name no CA file and no other key"
 readonly WATCH_ORDER="the stack watch units order themselves after nothing and never name Docker"
 readonly WATCH_RUNS="the stack watch runs every minute for at most 90 seconds and keeps its state between two runs"
 readonly WATCH_COPIES="stack-watch.sh judges directories and files with the same text as install.sh"
+readonly BACKUP_PINNED="backup.sh is executable, starts with bash -p, and keeps its paths, its limits and its settings"
+readonly BACKUP_VOLUMES="every volume of compose.yaml is saved by backup.sh or left out by name"
+readonly BACKUP_COPIES="backup.sh judges directories, files and the clone with the same text as stack-watch.sh"
 readonly WATCH_BUILT="build.sh builds the stack watch for the host and never into an image"
 readonly WATCH_PROJECT="the compose project is named ostyr, the name the stack watch asks Docker for"
 readonly WATCH_SOCKET="no service gets the Docker socket"
@@ -200,8 +206,8 @@ readonly CROWDSEC_UID_DESC="the CrowdSec uid 61182 joins the 60706 to 61183 rang
 readonly WAF_BUILD_DESC="build.sh makes the WAF state directories 0700 and bootstrap.json 0644 under umask 022 and 077 (the real staging function run in scratch)"
 readonly WAF_FILES_DESC="the real init.sh writes secrets/waf with the golden routes and settings, a P-256 front certificate for the host alone, exact owners, modes and links, and refuses each deviation"
 readonly PARSED="the parsed configuration equals the committed projection"
-readonly HB_PINNED="the eleven round services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age no lower than the shipped-settings bound and the exact tail, and the heartbeat setting"
-readonly ONE_START="each of the thirteen services that wait for a migration at start has the one start period, and no start period is longer"
+readonly HB_PINNED="the twelve round services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age no lower than the shipped-settings bound and the exact tail, and the heartbeat setting"
+readonly ONE_START="each of the fourteen services that wait at start for a migration or a first feed round has the one start period, and no start period is longer"
 readonly HB_DIRECTORY="the heartbeat directory is named by exactly one tmpfs and one healthcheck of each round, bus and gateway service, in no secret, bind, volume or other tmpfs"
 readonly HB_DEPENDENCY="no service depends on a round service with a heartbeat healthcheck"
 readonly HB_BUS="the five bus and gateway services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age and start period no lower than the shipped-settings bounds, and the heartbeat setting in the right file or argument"
@@ -237,6 +243,14 @@ readonly VULN_FILES="the vuln service files are exactly the shipped ones: module
 readonly VULN_ASCII="the vuln files hold no byte outside printable ASCII, no comment and no YAML tag, anchor, alias or block scalar character"
 readonly VULN_INIT="init.sh hands the vuln secrets to 61178, mode 0400, and makes the feeds directory root 0755 and refuses a symlink there"
 readonly VULN_BUILD="build.sh, the Dockerfile and .dockerignore ship the vuln binary and its private state directory"
+readonly INTEL_HARD="the intel service is hardened, runs as 61170, joins no network but default, waits for postgres, clickhouse and chschema, holds only the CA and its three passwords and mounts the intel feeds directory read-only"
+readonly INTEL_GRACE="the intel stop grace period is 1500 seconds and covers a feed round and a retro round of the shipped settings"
+readonly INTEL_MEMORY="the intel service is capped at 1 GiB of memory and no other service has a memory limit"
+readonly INTEL_FILES="the intel service files are exactly the shipped ones: threatfox then feodo, seven days of life for both, the loader and the reader of the module tenant, the day-long window, heartbeat on its own tmpfs"
+readonly INTEL_NO_OTX="the shipped intel feeds never name otx, by name, format or file: it is fetched, not loaded, until the program caps the stored rows of one feed"
+readonly INTEL_ASCII="the intel files hold no byte outside printable ASCII, no comment and no YAML tag, anchor, alias or block scalar character"
+readonly INTEL_INIT="init.sh hands the three intel secrets to 61170, mode 0400, the PostgreSQL one a copy of the service password"
+readonly INTEL_BUILD="build.sh, the Dockerfile and .dockerignore ship the intel binary and its private state directory"
 readonly STATUS_BUILD="build.sh, the Dockerfile and .dockerignore ship the two binaries and their private state directories"
 readonly HB_IMAGE="the platform image copies ostyr-healthcheck on its own root-owned COPY line, build.sh builds it and the build context admits it, and the image runs nothing"
 readonly HB_PRLIMIT="the platform image copies /usr/bin/prlimit and libsmartcols.so.1 from that stage and nothing else"
@@ -345,6 +359,13 @@ declare -A STATIC_REFUSAL=(
     [vuln_chschema_wait_dropped]="$VULN_HARD" [vuln_on_relay_edge]="$VULN_HARD" [vuln_secret_reader_copy]="$VULN_HARD" [vuln_secret_events_source]="$VULN_HARD" [vuln_secret_sla_copy]="$VULN_HARD"
     [vuln_feeds_writable]="$VULN_HARD" [vuln_feeds_is_secrets]="$VULN_HARD" [vuln_feeds_is_project]="$VULN_HARD" [vuln_feeds_dropped]="$VULN_HARD" [vuln_command_other_settings]="$VULN_HARD"
     [sla_gets_vuln_feeds]="$BINDS" [sla_gets_vuln_state]="$BINDS"
+    [intel_key_secret]="$INTEL_HARD" [intel_secret_other]="$INTEL_HARD" [intel_root]="$INTEL_HARD" [intel_publish]="$INTEL_HARD" [intel_user_dropped]="$UIDS" [intel_writable]="$HARDENED"
+    [intel_cap_add]="$CAPS" [intel_bind_secrets]="$BINDS" [intel_state_shared]="$BINDS" [intel_uid_shared]="$UIDS" [intel_uid_neighbour_unlisted]="$UIDS" [intel_feeds_writable]="$INTEL_HARD"
+    [intel_feeds_is_secrets]="$INTEL_HARD" [intel_feeds_dropped]="$INTEL_HARD" [intel_memory_dropped]="$INTEL_MEMORY" [intel_memory_half]="$INTEL_MEMORY" [intel_memory_thousandfold]="$INTEL_MEMORY"
+    [vuln_memory_limited]="$INTEL_MEMORY" [intel_stop_grace_under_the_rounds]="$INTEL_GRACE" [intel_stop_grace_thousandfold]="$INTEL_GRACE" [intel_stop_grace_dropped]="$INTEL_GRACE"
+    [intel_max_age_thousandfold]="$HB_PINNED" [intel_max_age_raised]="$HB_PINNED" [intel_loader_secret_dropped]="$INTEL_HARD" [intel_secret_service_password]="$INTEL_HARD"
+    [intel_heartbeat_under_state]="$HB_DIRECTORY" [intel_postgres_wait_dropped]="$INTEL_HARD" [intel_clickhouse_wait_dropped]="$INTEL_HARD" [intel_chschema_wait_dropped]="$INTEL_HARD"
+    [intel_on_relay_edge]="$INTEL_HARD" [intel_command_other_settings]="$INTEL_HARD" [intel_removed]="$INTEL_HARD" [vuln_gets_intel_feeds]="$BINDS"
     [oncall_stop_grace_dropped]="$ONCALL_GRACE" [oncall_postgres_wait_dropped]="$ONCALL_HARD"
     [detection_stop_grace_dropped]="$DETECTION_GRACE" [detection_stop_grace_too_small]="$DETECTION_GRACE"
     [detection_cap_add]="$CAPS" [detection_publish]="$DETECTION_HARD" [detection_secret_pg]="$DETECTION_HARD" [detection_secret_nats]="$DETECTION_HARD"
@@ -389,7 +410,7 @@ declare -A STATIC_REFUSAL=(
     [own_key_as_subpath]="$CROWDSECINIT_HARD" [own_key_volume_dropped]="$CROWDSECINIT_HARD"
     [chschema_image_other]="$CH_ONE_IMAGE" [chschema_anonymous_volume]="the chschema service keeps its data and log directories on tmpfs"
 )
-for heartbeat_service in playbooks certs grc attackpaths hunt oncall metricalerts synthetic statuspage sla vuln; do
+for heartbeat_service in playbooks certs grc attackpaths hunt oncall metricalerts synthetic statuspage sla vuln intel; do
     STATIC_REFUSAL[${heartbeat_service}_max_age_too_small]="$HB_PINNED"
     STATIC_REFUSAL[${heartbeat_service}_max_age_over_ceiling]="$HB_PINNED"
     STATIC_REFUSAL[${heartbeat_service}_start_period_too_small]="$ONE_START"
@@ -593,6 +614,20 @@ stray_parsed_run() {
     report "parsed $name" "$output" "${PARSED_REFUSAL[$name]}"
 }
 
+crates_static_run() {
+    local name="$1" file="$2" expression="$3" expected="$4" output
+    selected "$1" || return 0
+    cp -r "$COMPOSE_DIR/../../crates" "$scratch/$name.crates"
+    sed -i "$expression" "$scratch/$name.crates/$file"
+    if cmp -s "$COMPOSE_DIR/../../crates/$file" "$scratch/$name.crates/$file"; then
+        printf 'FAIL file %s: the mutation changed nothing\n' "$name"
+        failures=$((failures + 1))
+    else
+        output="$(run_guarded env "STATIC_TEST_CRATES_DIR=$scratch/$name.crates" STATIC_TEST_SKIP_PLANTED=1 "$TESTS_DIR/static-test.sh" 2>&1)"
+        report "static $name" "$output" "$expected"
+    fi
+    rm -rf -- "${scratch:?}/$name.crates"
+}
 file_static_run() {
     local name="$1" variable="$2" source="$3" expression="$4" expected="$5" extra_keys="${6:-}" output skip_planted=1
     selected "$1" || return 0
@@ -680,8 +715,52 @@ stack_watch_runs() {
     launch file_static_run watch_built_into_the_image STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" 's|^HOST_DIR=.*|HOST_DIR="$OUT_DIR"|' "$WATCH_BUILT"
 }
 
+backup_runs() {
+    local script="$COMPOSE_DIR/backup.sh" name
+    launch file_static_run backup_volume_added STATIC_TEST_COMPOSE_FILE "$COMPOSE_DIR/compose.yaml" 's/^  webstate:.*/&\n  anotherstate: {}/' "$BACKUP_VOLUMES" anotherstate
+    launch file_static_run backup_volume_forgotten STATIC_TEST_BACKUP_SCRIPT "$script" '/^    intelstate$/d' "$BACKUP_VOLUMES"
+    launch file_static_run backup_left_out_unnamed STATIC_TEST_BACKUP_SCRIPT "$script" '/^    "natsdata /d' "$BACKUP_VOLUMES"
+    launch file_static_run backup_volume_twice STATIC_TEST_BACKUP_SCRIPT "$script" 's/^    webstate$/&\n    pgdata/' "$BACKUP_VOLUMES"
+    launch file_static_run backup_directory_check_drifted STATIC_TEST_BACKUP_SCRIPT "$script" '/^refuse_unsafe_directory() {$/,/^}$/s/!= 0 \] ||/!= 0 ] \&\&/' "$BACKUP_COPIES"
+    launch file_static_run backup_destination_check_drifted STATIC_TEST_BACKUP_SCRIPT "$script" 's/ || \[ "$file_links" != 1 \]//' "$BACKUP_COPIES"
+    launch file_static_run backup_clone_check_drifted STATIC_TEST_BACKUP_SCRIPT "$script" 's/ && refuse_unsafe_directory "$path" || return 1$/ || return 1/' "$BACKUP_COPIES"
+    launch file_static_run backup_root_check_dropped STATIC_TEST_BACKUP_SCRIPT "$script" 's/^    refuse_unsafe_directory \/ || return 1$/    true/' "$BACKUP_COPIES"
+    launch file_static_run backup_mode_mask_narrowed STATIC_TEST_BACKUP_SCRIPT "$script" 's/8#022/8#002/' "$BACKUP_COPIES"
+    launch file_static_run backup_plain_bash STATIC_TEST_BACKUP_SCRIPT "$script" '1s/ -p$//' "$BACKUP_PINNED"
+    launch config_static_run backup_setting_changed backup.conf 's/^keep=7$/keep=6/' "$BACKUP_PINNED"
+    for name in PREPARE_SECONDS DUMP_SECONDS PAUSE_SECONDS UNPAUSE_SECONDS COPY_SECONDS CHECK_SECONDS ENCRYPT_SECONDS FINISH_SECONDS SECRETS_LOCK_SECONDS KILL_AFTER_SECONDS SPARE_BYTES PATCH_BYTES MANIFEST_BYTES SETTINGS_BYTES UNPAUSE_ROUNDS SETTLED_ANSWERS PRUNE_SECONDS KEEP_LEAST KEEP_MOST REMOVED_AT_ONCE REGISTER_LINES REGISTER_BYTES; do
+        launch file_static_run "backup_long_$name" STATIC_TEST_BACKUP_SCRIPT "$script" "s/^readonly $name=[0-9]*\$/&000/" "$BACKUP_PINNED"
+    done
+}
+
+reload_runs() {
+    local script="$COMPOSE_DIR/reload.sh" readme="$COMPOSE_DIR/README.md" compose="$COMPOSE_DIR/compose.yaml"
+    launch file_static_run reload_docker_seconds_long STATIC_TEST_RELOAD_SCRIPT "$script" 's/^readonly DOCKER_SECONDS=15$/&000/' "$RELOAD_PINNED"
+    launch file_static_run reload_settle_dropped STATIC_TEST_RELOAD_SCRIPT "$script" '/^    sleep "$SETTLE_SECONDS"$/d' "$RELOAD_PINNED"
+    launch file_static_run reload_settle_short STATIC_TEST_RELOAD_SCRIPT "$script" 's/^readonly SETTLE_SECONDS=2$/readonly SETTLE_SECONDS=0/' "$RELOAD_PINNED"
+    launch file_static_run reload_docker_from_path STATIC_TEST_RELOAD_SCRIPT "$script" 's|^readonly DOCKER=/usr/bin/docker$|readonly DOCKER=docker|' "$RELOAD_PINNED"
+    launch file_static_run reload_plain_bash STATIC_TEST_RELOAD_SCRIPT "$script" '1s/ -p$//' "$RELOAD_PINNED"
+    launch file_static_run reload_docker_term_only STATIC_TEST_RELOAD_SCRIPT "$script" 's/"$TIMEOUT" -s KILL/"$TIMEOUT" -s TERM/' "$RELOAD_PINNED"
+    launch file_static_run reload_cgroup_lines_cut STATIC_TEST_RELOAD_SCRIPT "$script" 's/^readonly CGROUP_LINES=64$/readonly CGROUP_LINES=1/' "$RELOAD_PINNED"
+    launch file_static_run reload_home_dropped STATIC_TEST_RELOAD_SCRIPT "$script" 's| HOME=/root||' "$RELOAD_PINNED"
+    launch file_static_run reload_fetch_other_program STATIC_TEST_FETCH_FEEDS_FILE "$COMPOSE_DIR/fetch-feeds.sh" 's|^readonly RELOAD=.*|readonly RELOAD=/usr/bin/true|' "$RELOAD_PINNED"
+    launch crates_static_run reload_vuln_other_signal vuln-match/src/serve.rs 's/signal_hook::consts::SIGHUP/signal_hook::consts::SIGUSR1/' "$RELOAD_LIST"
+    launch crates_static_run reload_early_other_signal core-config/src/signal.rs 's/Signals::new(\[SIGHUP\])/Signals::new([SIGUSR1])/' "$RELOAD_LIST"
+    launch crates_static_run reload_channel_other_signal agent-channel/src/app.rs 's/signal_hook::consts::SIGHUP/signal_hook::consts::SIGUSR1/' "$RELOAD_LIST"
+    launch file_static_run reload_service_dropped STATIC_TEST_RELOAD_SCRIPT "$script" '/^    detection$/d' "$RELOAD_LIST"
+    launch file_static_run reload_postgres_listed STATIC_TEST_RELOAD_SCRIPT "$script" 's/^    platform$/&\n    postgres/' "$RELOAD_LIST"
+    launch file_static_run reload_new_service_unclassified STATIC_TEST_COMPOSE_FILE "$compose" 's|^  sla:$|  another:\n    image: ostyr-platform:local\n    restart: unless-stopped\n&|' "$RELOAD_LIST" another
+    launch file_static_run reload_binary_without_handler STATIC_TEST_COMPOSE_FILE "$compose" 's|"/usr/local/bin/ostyr-sla-report"|"/usr/local/bin/ostyr-healthcheck"|' "$RELOAD_LIST"
+    launch file_static_run reload_text_old_command STATIC_TEST_PLANTED_FILE "$readme" '$a Then run `docker compose kill -s HUP intel`.' "$RELOAD_TEXTS"
+    launch file_static_run reload_text_container STATIC_TEST_PLANTED_FILE "$readme" '$a sudo docker kill --signal=SIGHUP ostyr-intel-1' "$RELOAD_TEXTS"
+    launch file_static_run reload_text_quoted STATIC_TEST_PLANTED_FILE "$readme" "\$a docker compose kill --signal 'HUP' web" "$RELOAD_TEXTS"
+    launch file_static_run reload_text_number STATIC_TEST_PLANTED_FILE "$readme" '$a docker compose --profile passkey kill -s 1 web' "$RELOAD_TEXTS"
+}
+
 file_static_runs() {
     stack_watch_runs
+    backup_runs
+    reload_runs
     local init="$COMPOSE_DIR/init.sh" compose="$COMPOSE_DIR/compose.yaml" config="$COMPOSE_DIR/config/clickhouse-config.xml" schema="$COMPOSE_DIR/config/clickhouse-schema.sql"
     launch file_static_run metrics_select_granted STATIC_TEST_INIT_FILE "$init" 's|GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples|GRANT INSERT, SELECT ON $CLICKHOUSE_DATABASE.metric_samples|' "$CH_USERS"
     launch file_static_run events_filter_removed STATIC_TEST_INIT_FILE "$init" '/<filter>tenant = /d' "$CH_USERS"
@@ -709,7 +788,7 @@ file_static_runs() {
     launch file_static_run dict_second_open_user STATIC_TEST_INIT_FILE "$init" '/^        <ostyr_dict>$/,/^        <\/ostyr_dict>$/{H;/^        <\/ostyr_dict>$/{x;s/^\n//;s/ostyr_dict/ostyr_other/g;s/^/        <\/ostyr_dict>\n/}}' "$CH_TWELVE"
     launch file_static_run intelload_no_password STATIC_TEST_INIT_FILE "$init" '/^        <intelload>$/,/^        <\/intelload>$/s|<password_sha256_hex>.*|<no_password/>|' "$DICT_EXACT"
     launch file_static_run intel_passwords_one_copy STATIC_TEST_INIT_FILE "$init" 's|^make_clickhouse_users$|cat "$SECRETS_DIR/clickhouse_intelload_password" >"$SECRETS_DIR/clickhouse_intelread_password"; secret_text[clickhouse_intelread_password]="${secret_text[clickhouse_intelload_password]}"\n&|' "$INTEL_PASSWORDS"
-    launch file_static_run intel_password_mode_widened STATIC_TEST_INIT_FILE "$init" 's/^    clickhouse_intelload_password | clickhouse_intelread_password) printf .400. ;;$/    clickhouse_intelload_password | clickhouse_intelread_password) printf 644 ;;/' "$INTEL_PASSWORDS"
+    launch file_static_run intel_password_mode_widened STATIC_TEST_INIT_FILE "$init" 's/^    intel_pg_password | clickhouse_intelload_password | clickhouse_intelread_password) printf .400. ;;$/    intel_pg_password | clickhouse_intelload_password | clickhouse_intelread_password) printf 644 ;;/' "$INTEL_PASSWORDS"
     launch file_static_run intel_uid_neighbour STATIC_TEST_INIT_FILE "$init" 's|^readonly INTEL_UID=61170$|readonly INTEL_UID=61171|' "$INTEL_PASSWORDS"
     launch file_static_run users_old_file_accepted STATIC_TEST_INIT_FILE "$init" '/^make_clickhouse_users() {$/,/^}/s|if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then|if false; then|' "$USERS_RERUN"
     launch file_static_run dict_listener_every_address STATIC_TEST_CH_CONFIG_FILE "$config" 's|<host>127.0.0.1</host>|<host>0.0.0.0</host>|' "$CH_LISTENER"
@@ -785,7 +864,7 @@ file_static_runs() {
     launch file_static_run natsinit_uid_moved STATIC_TEST_INIT_FILE "$init" 's|^readonly NATSINIT_UID=65525$|readonly NATSINIT_UID=65526|' "$NATSINIT_INIT"
     launch file_static_run natsinit_copy_source_moved STATIC_TEST_INIT_FILE "$init" 's|^make_copy_file nats_init_password nats_admin_password$|make_copy_file nats_init_password nats_gateway_password|' "$NATSINIT_INIT"
     launch file_static_run gateway_san_widened STATIC_TEST_INIT_FILE "$init" 's|DNS:gateway "$scratch"|DNS:gateway,DNS:platform "$scratch"|' "$GATEWAY_SAN"
-    launch file_static_run service_name_dropped STATIC_TEST_INIT_FILE "$init" '/^readonly SERVICE_NAMES=/s| passkeyenrol waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)| waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)|' "$INIT_SERVICES"
+    launch file_static_run service_name_dropped STATIC_TEST_INIT_FILE "$init" '/^readonly SERVICE_NAMES=/s| passkeyenrol waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln intel)| waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln intel)|' "$INIT_SERVICES"
     launch file_static_run compose_service_added STATIC_TEST_COMPOSE_FILE "$compose" 's|^  chschema:$|  state:\n    image: x\n&|' "$INIT_SERVICES"
     launch file_static_run compose_digit_service_added STATIC_TEST_COMPOSE_FILE "$compose" 's|^  chschema:$|  redis2:\n    image: x\n&|' "$INIT_SERVICES" redis2
     launch file_static_run gateway_condition_disabled STATIC_TEST_INIT_FILE "$init" 's|if \[\[ "$actual" != "$expected" \]\]; then|if false; then|' "$INIT_BEHAVES"
@@ -879,8 +958,20 @@ file_static_runs() {
     launch file_static_run feeds_dir_symlink_allowed STATIC_TEST_INIT_FILE "$init" 's#^if \[\[ -L "$FEEDS_DIR" || (-e "$FEEDS_DIR" \&\& ! -d "$FEEDS_DIR") \]\]; then$#if false; then#' "$VULN_INIT"
     launch file_static_run vuln_state_mode_removed STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" '/^chmod 0700 "$OUT_DIR\/vuln-state"/d' "$VULN_BUILD"
     launch file_static_run vuln_state_owner_moved STATIC_TEST_DOCKERFILE "$COMPOSE_DIR/image/Dockerfile" 's|COPY --chown=61178:61178 vuln-state|COPY --chown=65532:65532 vuln-state|' "$VULN_BUILD"
-    launch file_static_run vuln_image_binary_missing STATIC_TEST_DOCKERFILE "$COMPOSE_DIR/image/Dockerfile" 's| ostyr-vuln /| /|' "$IMAGE_BINARIES"
+    launch file_static_run vuln_image_binary_missing STATIC_TEST_DOCKERFILE "$COMPOSE_DIR/image/Dockerfile" 's| ostyr-vuln ostyr-intel /| ostyr-intel /|' "$IMAGE_BINARIES"
     launch file_static_run vuln_build_bin_missing STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" 's| -p vuln-match --bin ostyr-vuln||' "$IMAGE_BINARIES"
+    launch file_static_run intel_uid_neighbour_owner STATIC_TEST_INIT_FILE "$init" 's|^readonly INTEL_UID=61170$|readonly INTEL_UID=61171|' "$INTEL_INIT"
+    launch file_static_run intel_owner_moved STATIC_TEST_INIT_FILE "$init" 's#^    intel_pg_password | clickhouse_intelload_password | clickhouse_intelread_password) printf .%s.*$#    intel_pg_password | clickhouse_intelload_password | clickhouse_intelread_password) printf "0:0" ;;#' "$INTEL_INIT"
+    launch file_static_run intel_pg_copy_source_moved STATIC_TEST_INIT_FILE "$init" 's|^make_copy_file intel_pg_password pg_service_password$|make_copy_file intel_pg_password pg_password|' "$INTEL_INIT"
+    launch file_static_run intel_pg_copy_dropped STATIC_TEST_INIT_FILE "$init" '/^make_copy_file intel_pg_password /d' "$INTEL_INIT"
+    launch file_static_run intel_mode_widened STATIC_TEST_INIT_FILE "$init" 's#^\(    intel_pg_password | clickhouse_intelload_password | clickhouse_intelread_password) printf \).400. ;;$#\1'"'"'440'"'"' ;;#' "$INTEL_INIT"
+    launch file_static_run intel_service_name_dropped STATIC_TEST_INIT_FILE "$init" '/^readonly SERVICE_NAMES=/s| vuln intel)| vuln)|' "$INIT_SERVICES"
+    launch file_static_run intel_state_mode_removed STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" '/^chmod 0700 "$OUT_DIR\/intel-state"/d' "$INTEL_BUILD"
+    launch file_static_run intel_state_owner_moved STATIC_TEST_DOCKERFILE "$COMPOSE_DIR/image/Dockerfile" 's|COPY --chown=61170:61170 intel-state|COPY --chown=61171:61171 intel-state|' "$INTEL_BUILD"
+    launch file_static_run intel_state_ignored STATIC_TEST_DOCKERIGNORE_FILE "$COMPOSE_DIR/image/.dockerignore" '/^!intel-state$/d' "$INTEL_BUILD"
+    launch file_static_run intel_image_binary_missing STATIC_TEST_DOCKERFILE "$COMPOSE_DIR/image/Dockerfile" 's| ostyr-intel /usr| /usr|' "$IMAGE_BINARIES"
+    launch file_static_run intel_build_bin_missing STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" 's| -p intel-feeds --bin ostyr-intel||' "$IMAGE_BINARIES"
+    launch file_static_run intel_build_copy_missing STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" 's| target/release/ostyr-intel||' "$IMAGE_BINARIES"
     launch file_static_run synthetic_image_binary_missing STATIC_TEST_DOCKERFILE "$COMPOSE_DIR/image/Dockerfile" 's| ostyr-synthetic | |' "$IMAGE_BINARIES"
     launch file_static_run status_build_bin_missing STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" 's| -p status-page --bin ostyr-status-page||' "$IMAGE_BINARIES"
     launch file_static_run hunt_owner_moved STATIC_TEST_INIT_FILE "$init" 's#^    hunt_pg_password | hunt_clickhouse_password) printf .*$#    hunt_pg_password | hunt_clickhouse_password) printf "0:0" ;;#' "$HUNT_INIT"
@@ -974,7 +1065,7 @@ file_static_runs() {
     launch file_static_run zitadelinit_enrol_before_decoy STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^ensure_decoy$|ensure_enrol|' "$ZITADEL_ENROL_INIT"
     launch file_static_run zitadelinit_enrol_response_unbounded STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's| --max-filesize "\$MAX_RESPONSE_BYTES"||' "$ZITADEL_ENROL_INIT"
     launch file_static_run zitadelinit_enrol_kept_with_extra_token STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's#(\$found | length) == 1 and \$found\[0\].id#($found | length) >= 1 and $found[0].id#' "$ZITADEL_ENROL_INIT"
-    launch file_static_run passkey_service_name_zitadeladmin_dropped STATIC_TEST_INIT_FILE "$init" '/^readonly SERVICE_NAMES=/s| zitadeladmin passkeyenrol waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)| passkeyenrol waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)|' "$INIT_SERVICES"
+    launch file_static_run passkey_service_name_zitadeladmin_dropped STATIC_TEST_INIT_FILE "$init" '/^readonly SERVICE_NAMES=/s| zitadeladmin passkeyenrol waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln intel)| passkeyenrol waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln intel)|' "$INIT_SERVICES"
     launch config_static_run forwarder_address_changed module.yaml 's|trusted_forwarders: 172.29.63.10, 172.29.71.10|trusted_forwarders: 172.29.63.10, 172.29.71.12|' "$FORWARDERS"
     launch config_static_run web_forwarder_dropped web-ui.yaml '/^trusted_forwarders:/d' "$FORWARDERS"
     launch config_static_run passkey_forwarder_added passkey-enrol-module.yaml 's|^  trusted_forwarders: 172.29.73.10$|  trusted_forwarders: 172.29.73.10, 172.29.63.10|' "$PASSKEY_HARD"
@@ -1180,6 +1271,31 @@ file_static_runs() {
     launch config_static_run vuln_inline_pin_back vuln.yaml 's|^    sha256_file: /var/lib/ostyr-vuln-feeds/osv-debian.sha256$|    sha256: "0000000000000000000000000000000000000000000000000000000000000000"|' "$VULN_PINS"
     launch config_static_run vuln_round_raised_age_kept vuln.yaml 's|^round_seconds: 3600$|round_seconds: 7200|' "$HB_PINNED"
     launch config_static_run vuln_anchor_added vuln.yaml 's|^tenant: default$|tenant: \&a default|' "$VULN_ASCII"
+    launch config_static_run intel_urlhaus_added intel-feeds.yaml 's|^clickhouse:$|  - name: urlhaus\n    format: abuse_ch_urlhaus\n    path: /var/lib/ostyr-intel-feeds/urlhaus.csv\n    tlp: green\n    ttl_seconds: 604800\n&|' "$INTEL_FILES"
+    launch config_static_run intel_threatfox_last intel-feeds.yaml '/^  - name: threatfox$/,/^    ttl_seconds: /{H;d};/^clickhouse:$/{x;s/^\n//;G}' "$INTEL_FILES"
+    launch config_static_run intel_ttl_dropped intel-feeds.yaml '/^  - name: feodo$/,/^    ttl_seconds: /{/^    ttl_seconds: /d}' "$INTEL_FILES"
+    launch config_static_run intel_ttl_thousandfold intel-feeds.yaml '/^  - name: feodo$/,/^    ttl_seconds: /s/604800/604800000/' "$INTEL_FILES"
+    launch config_static_run intel_otx_added intel-feeds.yaml 's|^clickhouse:$|  - name: otx\n    format: otx_pulses\n    path: /var/lib/ostyr-intel-feeds/otx.json\n    tlp: green\n    ttl_seconds: 604800\n&|' "$INTEL_NO_OTX"
+    launch config_static_run intel_otx_renamed intel-feeds.yaml 's|^clickhouse:$|  - name: pulses\n    format: csv\n    path: /var/lib/ostyr-intel-feeds/OTX.csv\n    default_confidence: 90\n    tlp: green\n    ttl_seconds: 604800\n&|' "$INTEL_NO_OTX"
+    launch config_static_run intel_threatfox_a_month intel-feeds.yaml '/^  - name: threatfox$/,/^    ttl_seconds: /s/604800/2592000/' "$INTEL_FILES"
+    launch config_static_run intel_window_shorter intel-feeds.yaml 's/^  window_seconds: 86400$/  window_seconds: 3900/' "$INTEL_FILES"
+    launch config_static_run intel_reader_is_loader intel-feeds.yaml 's/^    user: intelread$/    user: intelload/' "$INTEL_FILES"
+    launch config_static_run intel_reader_password_of_loader intel-feeds.yaml 's/clickhouse_intelread_password/clickhouse_intelload_password/' "$INTEL_FILES"
+    launch config_static_run intel_retro_removed intel-feeds.yaml '/^retro:$/,$d' "$INTEL_FILES"
+    launch config_static_run intel_reader_tenant_other intel-feeds.yaml 's/^    tenant: default$/    tenant: other/' "$INTEL_FILES"
+    launch config_static_run intel_loader_tenant_other intel-feeds.yaml 's/^  tenant: default$/  tenant: other/' "$INTEL_FILES"
+    launch config_static_run intel_ignored_network_shipped intel-feeds.yaml '$a \  ignore_networks: ["0.0.0.0/0"]' "$INTEL_FILES"
+    launch config_static_run intel_load_timeout_over_grace intel-feeds.yaml 's/^  timeout_ms: 120000$/  timeout_ms: 600000/' "$INTEL_GRACE"
+    launch config_static_run intel_read_timeout_over_grace intel-feeds.yaml 's/^    timeout_ms: 60000$/    timeout_ms: 600000/' "$INTEL_GRACE"
+    launch config_static_run intel_load_timeout_over_round intel-feeds.yaml 's/^  timeout_ms: 120000$/  timeout_ms: 150000/' "$HB_PINNED"
+    launch config_static_run intel_comment_added intel-feeds.yaml '1i # feeds' "$INTEL_ASCII"
+    launch config_static_run intel_anchor_added intel-feeds.yaml 's|^  tenant: default$|  tenant: \&a default|' "$INTEL_ASCII"
+    launch config_static_run intel_interval_raised_age_kept intel.yaml 's/^interval_seconds: 3600$/interval_seconds: 7200/' "$HB_PINNED"
+    launch config_static_run intel_state_file_on_tmpfs intel.yaml 's|^retro_state_file: .*$|retro_state_file: /run/ostyr-heartbeat/retro.state|' "$INTEL_FILES"
+    launch config_static_run intel_retro_state_dropped intel.yaml '/^retro_state_file: /d' "$INTEL_FILES"
+    launch config_static_run intel_foreign_pg_secret intel-pg.yaml 's|/run/secrets/intel_pg_password|/run/secrets/vuln_pg_password|' "$INTEL_FILES"
+    launch config_static_run intel_unwatched stack-watch.yaml '/^  - intel$/d' "$WATCH_LIST"
+    launch config_static_run intel_watch_ignored stack-watch.yaml 's/^ignored: .*/ignored: [intel]/' "$WATCH_KEYS"
     launch config_static_run statuspage_component_shows_address status-page.yaml 's|^  - name: Platform$|  - name: Platform 172.29.63.12|' "$STATUS_FILES"
     launch config_static_run statuspage_component_shows_port status-page.yaml 's|^  - name: Agent gateway$|  - name: Agent gateway 7443|' "$STATUS_FILES"
     launch config_static_run statuspage_tenant_other status-page.yaml 's|^tenant: default$|tenant: other|' "$STATUS_FILES"

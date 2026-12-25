@@ -1,4 +1,4 @@
-use crate::config::{api_config, forwarders, roles_file, webauthn_file};
+use crate::config::{anonymous_limit, api_config, forwarders, roles_file, webauthn_file};
 use crate::error::StartupError;
 use crate::model::{ApiConfig, ApiIdentity, ApiSettings, ApiState, Bound, ListenerSetup, PreparedAudit, PreparedKey, Rewatch, Sockets, Watching};
 use crate::oidc::{fingerprint_salt, load_oidc};
@@ -94,6 +94,7 @@ pub fn key_fingerprint(key: &StoreKey) -> Result<String, StartupError> {
 pub fn build_settings(module: ModuleConfig) -> Result<ApiSettings, StartupError> {
     let config = api_config(&module)?;
     let trusted = forwarders(&module)?;
+    let anonymous = anonymous_limit(&module)?;
     check_transport(config.address, config.tls.as_ref())?;
     let loaded_tls = config.tls.as_ref().map(load_tls).transpose()?;
     let (catalog, roles_digest) = read_catalog_digested(roles_file(&module).as_deref())?;
@@ -134,6 +135,7 @@ pub fn build_settings(module: ModuleConfig) -> Result<ApiSettings, StartupError>
         key,
         fingerprints,
         forwarders: Arc::new(trusted),
+        anonymous_limit: anonymous,
         rotation_failed: AtomicBool::new(false),
     })
 }
@@ -835,7 +837,10 @@ pub fn subscribers(
             validate: Box::new(accept),
             apply: Box::new(move |settings| switch_identity(&identity_state, &identity_context, settings)),
         },
-        section("limits", move |settings| for_limits.limits.store(Arc::new(settings.config.limits))),
+        section("limits", move |settings| {
+            for_limits.limits.store(Arc::new(settings.config.limits));
+            for_limits.anonymous_limit.store(settings.anonymous_limit.map(Arc::new));
+        }),
         section("tls", move |settings| {
             tls_setup
                 .listener

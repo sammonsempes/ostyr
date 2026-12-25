@@ -431,6 +431,38 @@ fn fixture_over(runtime: OidcRuntime) -> Result<Fixture, TestError> {
 }
 
 
+const ANONYMOUS_LIMIT: usize = 30;
+
+
+const GENERAL_LIMIT: u32 = 600;
+
+
+#[tokio::test]
+async fn a_start_past_the_anonymous_limit_never_reaches_the_provider_or_the_audit() -> TestResult {
+    let zit = new_zit();
+    let fx = passkey_fixture(&zit)?;
+    let mut limits = *fx.state.limits.load_full();
+    limits.rate_max_requests = GENERAL_LIMIT;
+    limits.rate_window_seconds = core_api::config::MAX_WINDOW_SECONDS;
+    fx.state.limits.store(Arc::new(limits));
+    fx.state.anonymous_limit.store(Some(Arc::new(u32::try_from(ANONYMOUS_LIMIT)?)));
+    for _ in 0..ANONYMOUS_LIMIT {
+        start_user(&fx.router, 1, "alice").await?;
+    }
+    let (calls, records) = (calls_of(&zit).len(), audit_lines(&fx)?.len());
+    let handled = fx.state.ceremony_source_refused.load(Ordering::SeqCst);
+    assert!(handled > 0);
+    assert!(zit.authorizes.load(Ordering::SeqCst) <= u64::try_from(ANONYMOUS_LIMIT)?);
+    let refused = start_user(&fx.router, 1, "alice").await?;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!((calls_of(&zit).len(), audit_lines(&fx)?.len()), (calls, records));
+    assert_eq!(fx.state.ceremony_source_refused.load(Ordering::SeqCst), handled);
+    let started = start_user(&fx.router, SECOND_SOURCE, "alice").await?;
+    assert_eq!(started.status(), StatusCode::OK);
+    Ok(())
+}
+
+
 fn calls_of(zit: &Zit) -> Vec<String> {
     lock(&zit.calls).clone()
 }

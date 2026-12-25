@@ -9,7 +9,7 @@ import sys
 import yaml
 
 LABEL_SERVICES = {"attack": "attackpaths"}
-DESTINATION_SERVICES = {"attackpaths", "grc", "hunt", "oncall", "sla", "vuln"}
+DESTINATION_SERVICES = {"attackpaths", "grc", "hunt", "intel", "oncall", "sla", "vuln"}
 SECRET_FILE_SERVICES = {"detection", "gateway", "metricalerts", "metrics", "nats", "playbooks", "relay", "siem", "web"}
 INLINE = r'^expect "the (web|playbooks) service mounts exactly [^"]*" test "\$\(remote [^\n]*?grep \'/secrets\'[^\n]*?\)" = "([^"]*)"$'
 

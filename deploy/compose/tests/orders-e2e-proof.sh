@@ -360,8 +360,7 @@ section_reload() {
     printf '== reload: SIGHUP of the gateway and the platform during traffic\n'
     local before reply
     before="$(now_stamp)"
-    compose_server kill -s HUP gateway
-    compose_server kill -s HUP platform
+    server "cd $COMPOSE_DIR && sudo ./reload.sh gateway platform"
     sleep 5
     reply="$(api_client ping "$AGENT")"
     printf '%s\n' "$reply" | cut -c1-120
@@ -375,7 +374,7 @@ section_busy() {
     local before after
     before="$(gateway_counts)"
     server "cd $COMPOSE_DIR && sudo cp config/gateway-settings.yaml /root/gateway-settings.orig && printf 'max_orders_fetches: 1\n' | sudo tee -a config/gateway-settings.yaml >/dev/null"
-    compose_server kill -s HUP gateway
+    server "cd $COMPOSE_DIR && sudo ./reload.sh gateway"
     sleep 5
     compose_server pause nats
     sleep 30
@@ -383,7 +382,7 @@ section_busy() {
     sleep 10
     after="$(compose_server logs --no-color --since 2m gateway 2>&1 | grep -c 'orders not relayed' || true)"
     server "cd $COMPOSE_DIR && sudo cp /root/gateway-settings.orig config/gateway-settings.yaml"
-    compose_server kill -s HUP gateway
+    server "cd $COMPOSE_DIR && sudo ./reload.sh gateway"
     sleep 40
     printf 'counters before: %s\ncounters after:  %s\nrefused-orders log lines: %s\n' "$before" "$(gateway_counts)" "$after"
     expect "orders_busy rose above its earlier value" test "$(gateway_counts | grep -o 'orders_busy: [0-9]*' | grep -o '[0-9]*$')" -gt "$(grep -o 'orders_busy: [0-9]*' <<<"$before" | grep -o '[0-9]*$')"

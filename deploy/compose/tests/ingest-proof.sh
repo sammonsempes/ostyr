@@ -82,11 +82,11 @@ cp -p "$CONFIG/siem-ingest.yaml" "$CONFIG/metrics-ingest.yaml" "$CONFIG/metric-a
 sed -i 's|^nats_consumer: siem-ingest$|nats_consumer: siem-ingest\nmax_batch_age_seconds: 7|' "$CONFIG/siem-ingest.yaml"
 sed -i 's|^ingest:$|ingest:\n  max_batch_age_seconds: 7|' "$CONFIG/metrics-ingest.yaml"
 sed -i 's|^round_seconds: 30$|round_seconds: 31|' "$CONFIG/metric-alerts.yaml"
-docker compose kill -s HUP siem metrics metricalerts >/dev/null 2>&1
+./reload.sh siem metrics metricalerts >/dev/null 2>&1 </dev/null
 sleep "$RELOAD_PAUSE_SECONDS"
 cp -p "$BACKUP/siem-ingest.yaml" "$BACKUP/metrics-ingest.yaml" "$BACKUP/metric-alerts.yaml" "$CONFIG/"
 rm -rf "$BACKUP"
-docker compose kill -s HUP siem metrics metricalerts >/dev/null 2>&1
+./reload.sh siem metrics metricalerts >/dev/null 2>&1 </dev/null
 sleep "$RELOAD_PAUSE_SECONDS"
 for volume in siemstate metricsstate alertsstate; do
     audit="$(audit_of "$volume")"

@@ -21,7 +21,7 @@ readonly MAPPING_SOURCE="${STATIC_TEST_MAPPING_SOURCE:-$COMPOSE_DIR/../../crates
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
 readonly INSTALL_FILE="${STATIC_TEST_INSTALL_FILE:-$COMPOSE_DIR/install.sh}"
 readonly PROJECT_DIR="${STATIC_TEST_PROJECT_DIR:-$COMPOSE_DIR}"
-readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate relayspool gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password nats_platform_password command_routine_seed command_keys RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password clickhouse_metricsread_password synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password oncall_discord_webhook stop_grace_period start_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafownlogkeep wafadmin wafstate waflog wafownlog crowdsecownkey group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs waf_status synthetic statuspage syntheticstate statusstate synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password sla slastate sla_pg_password sla_clickhouse_password vuln vulnstate vuln_pg_password vuln_clickhouse_password network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
+readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate relayspool gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password nats_platform_password command_routine_seed command_keys RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password clickhouse_metricsread_password synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password oncall_discord_webhook stop_grace_period start_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafownlogkeep wafadmin wafstate waflog wafownlog crowdsecownkey group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs waf_status synthetic statuspage syntheticstate statusstate synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password sla slastate sla_pg_password sla_clickhouse_password vuln vulnstate vuln_pg_password vuln_clickhouse_password mem_limit intel intelstate intel_pg_password clickhouse_intelload_password clickhouse_intelread_password network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
 readonly DOCKERIGNORE_FILE="${STATIC_TEST_DOCKERIGNORE_FILE:-$COMPOSE_DIR/image/.dockerignore}"
 readonly CRATES_DIR="${STATIC_TEST_CRATES_DIR:-$COMPOSE_DIR/../../crates}"
 readonly FLOW_KEYS="cap_drop cap_add security_opt secrets command test profiles group_add"
@@ -299,7 +299,7 @@ readonly CROWDSEC_UID=61182
 readonly WAF_UID=61183
 readonly NEW_BLOCK_FLOOR=61150
 readonly NEW_BLOCK_CEILING=61181
-readonly NEW_BLOCK_UIDS="sla=61179 statuspage=61180 synthetic=61181 vuln=61178"
+readonly NEW_BLOCK_UIDS="sla=61179 statuspage=61180 synthetic=61181 vuln=61178 intel=61170"
 
 uid_lines_are_valid() {
     local table="${1-$NEW_BLOCK_UIDS}"
@@ -1030,7 +1030,7 @@ zitadel_networks_are_isolated() {
         '  waf_web:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.72.0/24' \
         '  waf_passkey:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.73.0/24' '  waf_ctl:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.74.0/24' \
         '  waf_cs:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.75.0/24' '  waf_status:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.76.0/24')" ]] \
-        && [[ "$(grep -c 'net.ipv4.ip_forward=0' "$COMPOSE_FILE")" -eq 18 ]] && [[ "$(named_service postgres | grep -c 'net.ipv4.ip_forward=0')" -eq 1 ]] \
+        && [[ "$(grep -c 'net.ipv4.ip_forward=0' "$COMPOSE_FILE")" -eq 19 ]] && [[ "$(named_service postgres | grep -c 'net.ipv4.ip_forward=0')" -eq 1 ]] \
         && [[ "$(named_service platform | grep -c 'net.ipv4.ip_forward=0')" -eq 1 ]]
 }
 
@@ -1750,6 +1750,7 @@ synthetic 2 crates/synthetic-checks/src/serve.rs:518,935 one session, one spare
 statuspage 2 crates/status-page/src/service.rs:34 one read per publisher tick, one spare
 sla 2 crates/sla-report/src/session.rs:51 one session, one spare
 vuln 2 crates/vuln-match/src/serve.rs:219,292 one per step, one spare
+intel 2 crates/intel-feeds/src/retro_store.rs:60 one per step of the one retro thread, one spare
 zitadelschema 1 the postgres admin user, one connection
 zitadelsetup 0 runs as the zitadel role, inside its connection limit'
     platform_budget="$(sed -n 's/^pub const PLATFORM_PG_BUDGET: usize = \([0-9]*\);$/\1/p' "$permits")"
@@ -1832,7 +1833,7 @@ build_makes_the_binaries_executable() {
 }
 
 readonly HEARTBEAT_DIR=/run/ostyr-heartbeat
-readonly HEARTBEAT_SERVICES="playbooks certs grc attackpaths hunt oncall metricalerts synthetic statuspage sla vuln"
+readonly HEARTBEAT_SERVICES="playbooks certs grc attackpaths hunt oncall metricalerts synthetic statuspage sla vuln intel"
 readonly HEARTBEAT_PERIOD_SECONDS=60
 readonly HEARTBEAT_MARGIN_SECONDS=60
 readonly HEARTBEAT_AGE_CEILING=86400
@@ -1843,6 +1844,15 @@ readonly FAILED_CHECKS_SECONDS=90
 readonly WATCH_TICK_SECONDS=60
 readonly WATCH_FILE="$CONFIG_DIR/stack-watch.yaml"
 readonly WATCH_SCRIPT="${STATIC_TEST_WATCH_SCRIPT:-$COMPOSE_DIR/stack-watch.sh}"
+readonly RELOAD_SCRIPT="${STATIC_TEST_RELOAD_SCRIPT:-$COMPOSE_DIR/reload.sh}"
+readonly FETCH_FEEDS_FILE="${STATIC_TEST_FETCH_FEEDS_FILE:-$COMPOSE_DIR/fetch-feeds.sh}"
+readonly NOT_RELOADED_SERVICES="clickhouse nats postgres waf waflogkeep wafownlogkeep zitadel"
+REPO_ROOT="$(cd "$COMPOSE_DIR/../.." && pwd)"
+readonly REPO_ROOT
+readonly PLANTED_FILE="${STATIC_TEST_PLANTED_FILE:-/dev/null}"
+readonly DOCKER_HUP_RE='(docker|compose)[^|;&]*[[:space:]"]kill[[:space:]][^|;&]*(-s|--signal)[ =]*["'"'"']?(sig)?(hup|1)([^0-9a-z]|$)'
+readonly DOCKER_HUP_FILES="crates/detection/tests/heartbeat-live.sh deploy/compose/tests/fetch-feeds-static-mutants.sh deploy/compose/tests/mutation-test.sh deploy/compose/tests/reload-proof.sh deploy/compose/tests/reload-test.sh"
+readonly BACKUP_SCRIPT="${STATIC_TEST_BACKUP_SCRIPT:-$COMPOSE_DIR/backup.sh}"
 readonly WATCH_SERVICE_FILE="${STATIC_TEST_WATCH_SERVICE_FILE:-$TESTS_DIR/expected/ostyr-stack-watch.service}"
 readonly WATCH_TIMER_FILE="${STATIC_TEST_WATCH_TIMER_FILE:-$TESTS_DIR/expected/ostyr-stack-watch.timer}"
 readonly ONE_SHOT_SERVICES="chschema crowdsecinit natsinit zitadeladmin zitadelinit zitadelschema zitadelsetup"
@@ -1871,6 +1881,104 @@ watch_expects_every_service() {
 
 long_running_services_restart() {
     [[ "$(services_with_policy 0 | tr '\n' ' ')" == "$ONE_SHOT_SERVICES " ]]
+}
+
+service_binary() {
+    awk -v wanted="  $1:" '/^  [a-z]/ { inside = ($0 == wanted) } inside && /^    command: \["\/usr\/local\/bin\/ostyr-/ { split($0, part, "\""); sub(/.*\//, "", part[2]); print part[2]; exit }' "$COMPOSE_FILE"
+}
+
+backup_script_is_pinned() {
+    local limit
+    [[ -x "$COMPOSE_DIR/backup.sh" && "$(head -n 1 "$BACKUP_SCRIPT")" == '#!/bin/bash -p' && "$(cat "$CONFIG_DIR/backup.conf")" == $'directory=/var/backups/ostyr\nkeep=7\nmount_point=' ]] || return 1
+    for limit in PREPARE_SECONDS=600 DUMP_SECONDS=3600 PAUSE_SECONDS=300 UNPAUSE_SECONDS=120 COPY_SECONDS=300 CHECK_SECONDS=3600 ENCRYPT_SECONDS=7200 FINISH_SECONDS=600 SECRETS_LOCK_SECONDS=30 \
+        KILL_AFTER_SECONDS=10 SPARE_BYTES=5368709120 PATCH_BYTES=16777216 MANIFEST_BYTES=65536 SETTINGS_BYTES=4096 RECIPIENT_FILE=/etc/ostyr-backup/recipient STATE_DIR=/var/lib/ostyr-backup \
+        RUN_DIR=/run/ostyr-backup UPTIME_FILE=/proc/uptime PROC_DIR=/proc CGROUP_DIR=/sys/fs/cgroup UNPAUSE_ROUNDS=60 SETTLED_ANSWERS=11 \
+        PRUNE_SECONDS=300 KEEP_LEAST=2 KEEP_MOST=60 REMOVED_AT_ONCE=2 REGISTER_LINES=1000 REGISTER_BYTES=200000; do
+        grep -qxF "readonly $limit" "$BACKUP_SCRIPT" || return 1
+    done
+}
+
+# Every volume of compose.yaml is in exactly one of the two lists of backup.sh: a new one is saved, or left out with a reason, never forgotten.
+backup_knows_every_volume() {
+    local declared listed
+    declared="$(sed -n '/^volumes:$/,/^[^ ]/p' "$COMPOSE_FILE" | sed -n 's/^  \([A-Za-z0-9_]*\):.*/\1/p' | sort)"
+    listed="$({ sed -n '/^readonly SAVED_VOLUMES=($/,/^)$/p' "$BACKUP_SCRIPT" | sed -n 's/^    \([a-z]*\)$/\1/p'
+        sed -n '/^readonly LEFT_OUT_VOLUMES=($/,/^)$/p' "$BACKUP_SCRIPT" | sed -n 's/^    "\([a-z]*\) [a-z].*"$/\1/p'; } | sort)"
+    [[ -n "$declared" && "$declared" == "$listed" ]] || { diff <(printf '%s\n' "$declared") <(printf '%s\n' "$listed") >&2; return 1; }
+}
+
+backup_judges_files_like_the_watch() {
+    local name text
+    for name in refuse_unsafe_directory refuse_unsafe_destination require_present check_clone; do
+        text="$(shared_function "$WATCH_SCRIPT" "$name" stack-watch)"
+        [[ -n "$text" && "$text" == "$(shared_function "$BACKUP_SCRIPT" "$name" backup)" ]] || return 1
+    done
+    [[ "$(grep -c '^readonly GROUP_OTHER_WRITE=\$((8#022))$' "$BACKUP_SCRIPT")" -eq 1 && "$(grep '^readonly PATH_RE=' "$BACKUP_SCRIPT")" == "$(grep '^readonly PATH_RE=' "$WATCH_SCRIPT")" ]]
+}
+
+reload_script_is_pinned() {
+    [[ -x "$COMPOSE_DIR/reload.sh" && "$(head -n 1 "$RELOAD_SCRIPT")" == '#!/bin/bash -p' ]] \
+        && grep -qxF 'readonly DOCKER=/usr/bin/docker' "$RELOAD_SCRIPT" && grep -qxF 'readonly TIMEOUT=/usr/bin/timeout' "$RELOAD_SCRIPT" && grep -qxF 'readonly PROC_DIR=/proc' "$RELOAD_SCRIPT" \
+        && grep -qxF 'readonly DOCKER_SECONDS=15' "$RELOAD_SCRIPT" && grep -qxF 'readonly SETTLE_SECONDS=2' "$RELOAD_SCRIPT" && grep -qxF 'readonly RELOAD_SECONDS=60' "$FETCH_FEEDS_FILE" \
+        && grep -qxF 'readonly RELOAD="$COMPOSE_DIR/reload.sh"' "$FETCH_FEEDS_FILE" && grep -qxF 'readonly CGROUP_LINES=64' "$RELOAD_SCRIPT" \
+        && grep -qxF '    "$TIMEOUT" -s KILL "$DOCKER_SECONDS" "$DOCKER" "$@" </dev/null' "$RELOAD_SCRIPT" \
+        && grep -qxF '    exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root LC_ALL=C OSTYR_RELOAD_CLEAN=1 /bin/bash -p "$SELF" "$@"' "$RELOAD_SCRIPT" \
+        && [[ "$(grep -A1 -F '    kill -HUP "$pid" ||' "$RELOAD_SCRIPT" | tail -n 1)" == '    sleep "$SETTLE_SECONDS"' ]]
+}
+
+registers_sighup() {
+    local text
+    text="$(grep -rhv --include='*.rs' '^[[:space:]]*//' "$1" | tr '\n' ' ')"
+    grep -qE 'Signals::new\(\[[^]]*\bSIGHUP\b|signal\(SignalKind::hangup\(\)\)|(reload_on_signals(_with)?|spawn_signal_worker)\([^;]*&\[[^]]*\bSIGHUP\b' <<<"$text"
+}
+calls_a_crate_that_registers() {
+    local text call module function crate
+    text="$(grep -rhv --include='*.rs' '^[[:space:]]*//' "$1" | tr '\n' ' ')"
+    for call in 'core_config::signal early_signals core-config' 'agent_channel::app keep_signals agent-channel'; do
+        read -r module function crate <<<"$call"
+        if grep -qE "$module::($function\\(|\\{[^}]*\\b$function\\b)" <<<"$text" && registers_sighup "$CRATES_DIR/$crate/src"; then
+            return 0
+        fi
+    done
+    return 1
+}
+reload_list_is_what_the_code_reloads() {
+    local listed expected name binary source
+    listed="$(sed -n '/^readonly RELOADABLE=($/,/^)$/p' "$RELOAD_SCRIPT" | sed -n 's/^    //p')"
+    expected="$(services_with_policy 1 | grep -vxF -e "$(tr ' ' '\n' <<<"$NOT_RELOADED_SERVICES")")"
+    [[ -n "$listed" && "$listed" == "$expected" ]] || return 1
+    for name in $listed; do
+        [[ "$name" != crowdsec ]] || continue
+        binary="$(service_binary "$name")"
+        source="$(compgen -G "$CRATES_DIR/*/src/bin/${binary:-none}.rs" || true)"
+        [[ -n "$source" ]] && { registers_sighup "${source%/bin/*}" || calls_a_crate_that_registers "${source%/bin/*}"; } || { printf '%s: no SIGHUP handler found in the code of %s\n' "$name" "${binary:-no binary}" >&2; return 1; }
+    done
+}
+
+# No text tells Docker to send the SIGHUP; the files listed do it to prove the fault, to plant this very text, or to a container started by hand.
+docker_hup_files() {
+    { grep -rlIiE --include='*.md' --include='*.sh' --include='*.py' --include='*.yaml' --include='*.yml' --include='*.service' --include='*.timer' --include='*.conf' --include='*.rs' \
+        --exclude-dir=secrets --exclude-dir=target -e "$DOCKER_HUP_RE" "$1/deploy" "$1/docs" "$1/lab" "$1/tools" "$1/crates" "$1/README.md" || true; } | sed "s|^$1/||" | LC_ALL=C sort | tr '\n' ' '
+}
+no_reload_goes_through_docker() {
+    local found
+    found="$(docker_hup_files "$REPO_ROOT")$(grep -lIiE -e "$DOCKER_HUP_RE" "$PLANTED_FILE" || true)"
+    [[ "$found" == "$DOCKER_HUP_FILES " ]] || { printf 'a SIGHUP through Docker is named in: %s\n' "$found" >&2; return 1; }
+}
+reload_scan_reads_every_text() {
+    local tree file expected found kill_word=kill
+    local -a planted=(README.md crates/x/src/a.rs deploy/a.conf deploy/a.md deploy/a.py deploy/a.service deploy/a.sh deploy/a.timer deploy/a.yaml deploy/a.yml docs/a.md lab/a.sh tools/a.sh)
+    mkdir -p "$COMPOSE_DIR/../../target"
+    tree="$(mktemp -d "$(cd "$COMPOSE_DIR/../../target" && pwd -P)/reload-scan.XXXXXX")"
+    for file in "${planted[@]}"; do
+        mkdir -p "$(dirname "$tree/$file")"
+        printf 'docker compose %s -s HUP vuln\n' "$kill_word" >"$tree/$file"
+    done
+    printf "docker compose %s --signal 'HUP' web\n" "$kill_word" >"$tree/deploy/quoted.md"
+    expected="$(printf '%s\n' "${planted[@]}" deploy/quoted.md | LC_ALL=C sort | tr '\n' ' ')"
+    found="$(docker_hup_files "$tree")"
+    rm -rf -- "${tree:?}"
+    [[ "$found" == "$expected" ]] || { printf 'the scan found only: %s\n' "$found" >&2; return 1; }
 }
 
 watch_number() {
@@ -1945,6 +2053,7 @@ heartbeat_pg_name() {
     statuspage) printf '%s' status-page-pg ;;
     sla) printf '%s' sla-pg ;;
     vuln) printf '%s' vuln-pg ;;
+    intel) printf '%s' intel-pg ;;
     playbooks | certs | grc | hunt | oncall) printf '%s-pg' "$1" ;;
     *) return 1 ;;
     esac
@@ -1958,6 +2067,7 @@ heartbeat_settings_name() {
     statuspage) printf '%s' status-page-server ;;
     sla) printf '%s' sla ;;
     vuln) printf '%s' vuln ;;
+    intel) printf '%s' intel ;;
     playbooks | certs | grc | hunt | oncall) printf '%s' "$1" ;;
     *) return 1 ;;
     esac
@@ -2017,6 +2127,7 @@ heartbeat_round_bound() {
     statuspage) printf '%s' $((STATUSPAGE_COMPOSE_AGE - HEARTBEAT_PERIOD_SECONDS - HEARTBEAT_MARGIN_SECONDS)) ;;
     sla) sla_round_bound ;;
     vuln) vuln_round_bound ;;
+    intel) intel_round_bound ;;
     *) return 1 ;;
     esac
 }
@@ -2036,7 +2147,8 @@ heartbeat_service_is_pinned() {
     round="$(heartbeat_round_bound "$service")" || return 1
     floor_age=$((HEARTBEAT_PERIOD_SECONDS + round + HEARTBEAT_MARGIN_SECONDS))
     [[ "$age" -ge "$floor_age" && "$age" -le "$HEARTBEAT_AGE_CEILING" ]] && ! grep -q 'CMD-SHELL' <<<"$block" \
-        && { [[ "$service" != sla ]] || sla_max_age_follows_the_crate_rule "$age"; } && { [[ "$service" != vuln ]] || vuln_max_age_follows_the_crate_rule "$age"; }
+        && { [[ "$service" != sla ]] || sla_max_age_follows_the_crate_rule "$age"; } && { [[ "$service" != vuln ]] || vuln_max_age_follows_the_crate_rule "$age"; } \
+        && { [[ "$service" != intel ]] || intel_max_age_is_the_round_rule "$age"; }
 }
 
 heartbeat_services_are_pinned() {
@@ -3388,6 +3500,7 @@ every_service_mounts_only_its_volumes() {
         && [[ "$(service_items statuspage volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - statusstate:/var/lib/ostyr-status-page' ]] \
         && [[ "$(service_items sla volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - slastate:/var/lib/ostyr-sla' ]] \
         && [[ "$(service_items vuln volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - vulnstate:/var/lib/ostyr-vuln'$'\n''      - ./feeds:/var/lib/ostyr-vuln-feeds:ro' ]] \
+        && [[ "$(service_items intel volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - intelstate:/var/lib/ostyr-intel'$'\n''      - ./intel-feeds:/var/lib/ostyr-intel-feeds:ro' ]] \
         && [[ "$(service_items natsinit volumes)" == '      - ./config/nats-init.sh:/etc/ostyr-nats/init.sh:ro' ]]
 }
 
@@ -3404,12 +3517,12 @@ only_postgres_adds_capabilities() {
 only_postgres_adds_capabilities_listed() {
     [[ "$(count_lines 'cap_add')" -eq 1 ]] && service_has_key postgres cap_add && ! service_has_key platform cap_add && ! service_has_key web cap_add && ! service_has_key playbooks cap_add \
         && ! service_has_key nats cap_add && ! service_has_key gateway cap_add && ! service_has_key relay cap_add \
-        && ! service_has_key clickhouse cap_add && ! service_has_key chschema cap_add && ! service_has_key synthetic cap_add && ! service_has_key statuspage cap_add && ! service_has_key sla cap_add && ! service_has_key vuln cap_add && ! service_has_key vuln ports
+        && ! service_has_key clickhouse cap_add && ! service_has_key chschema cap_add && ! service_has_key synthetic cap_add && ! service_has_key statuspage cap_add && ! service_has_key sla cap_add && ! service_has_key vuln cap_add && ! service_has_key vuln ports && ! service_has_key intel cap_add && ! service_has_key intel ports
 }
 
 definitions_are_pinned() {
     local expected
-    expected="$(printf '%s\n' 'volumes:' '  pgdata: {}' '  state: {}' '  webstate: {}' '  playbooksstate: {}' '  natsdata: {}' '  gatewaystate: {}' '  relaystate: {}' '  relayspool:' '    driver: local' '    driver_opts:' '      type: tmpfs' '      device: tmpfs' '      o: size=1m,uid=65531,mode=0755,nosuid,nodev,noexec' '  chdata: {}' '  siemstate: {}' '  metricsstate: {}' '  alertsstate: {}' '  detectionstate: {}' '  certsstate: {}' '  grcstate: {}' '  attackpathsstate: {}' '  huntstate: {}' '  oncallstate: {}' '  syntheticstate: {}' '  statusstate: {}' '  slastate: {}' '  vulnstate: {}' '  passkeystate: {}' '  wafadmin: {}' '  wafstate: {}' '  crowdsecstate: {}' '  crowdsecownkey: {}' '  waflog:' '    driver: local' '    driver_opts:' '      type: tmpfs' '      device: tmpfs' '      o: size=40m,uid=61183,gid=61183,mode=0750' '  wafownlog:' '    driver: local' '    driver_opts:' '      type: tmpfs' '      device: tmpfs' '      o: size=40m,uid=61183,gid=61183,mode=0750' 'secrets:' \
+    expected="$(printf '%s\n' 'volumes:' '  pgdata: {}' '  state: {}' '  webstate: {}' '  playbooksstate: {}' '  natsdata: {}' '  gatewaystate: {}' '  relaystate: {}' '  relayspool:' '    driver: local' '    driver_opts:' '      type: tmpfs' '      device: tmpfs' '      o: size=1m,uid=65531,mode=0755,nosuid,nodev,noexec' '  chdata: {}' '  siemstate: {}' '  metricsstate: {}' '  alertsstate: {}' '  detectionstate: {}' '  certsstate: {}' '  grcstate: {}' '  attackpathsstate: {}' '  huntstate: {}' '  oncallstate: {}' '  syntheticstate: {}' '  statusstate: {}' '  slastate: {}' '  vulnstate: {}' '  intelstate: {}' '  passkeystate: {}' '  wafadmin: {}' '  wafstate: {}' '  crowdsecstate: {}' '  crowdsecownkey: {}' '  waflog:' '    driver: local' '    driver_opts:' '      type: tmpfs' '      device: tmpfs' '      o: size=40m,uid=61183,gid=61183,mode=0750' '  wafownlog:' '    driver: local' '    driver_opts:' '      type: tmpfs' '      device: tmpfs' '      o: size=40m,uid=61183,gid=61183,mode=0750' 'secrets:' \
         '  pg_password:' '    file: ./secrets/pg_password' '  pg_service_password:' '    file: ./secrets/pg_service_password' \
         '  pg_server_key:' '    file: ./secrets/pg_server.key' '  pg_server_cert:' '    file: ./secrets/pg_server.crt' \
         '  pg_ca:' '    file: ./secrets/ca.crt' '  playbooks_pg_password:' '    file: ./secrets/playbooks_pg_password' '  api_tls_key:' '    file: ./secrets/api_tls.key' '  api_tls_cert:' '    file: ./secrets/api_tls.crt' \
@@ -3422,7 +3535,7 @@ definitions_are_pinned() {
         '  nats_siem_password:' '    file: ./secrets/nats_siem_password' '  nats_metrics_password:' '    file: ./secrets/nats_metrics_password' '  metrics_pg_password:' '    file: ./secrets/metrics_pg_password' \
         '  metricalerts_pg_password:' '    file: ./secrets/metricalerts_pg_password' '  metricalerts_clickhouse_password:' '    file: ./secrets/metricalerts_clickhouse_password' \
         '  detection_pg_password:' '    file: ./secrets/detection_pg_password' '  nats_detection_password:' '    file: ./secrets/nats_detection_password' '  nats_init_password:' '    file: ./secrets/nats_init_password' '  certs_pg_password:' '    file: ./secrets/certs_pg_password' '  grc_pg_password:' '    file: ./secrets/grc_pg_password' '  attack_paths_pg_password:' '    file: ./secrets/attack_paths_pg_password' '  hunt_pg_password:' '    file: ./secrets/hunt_pg_password' '  hunt_clickhouse_password:' '    file: ./secrets/hunt_clickhouse_password' '  oncall_pg_password:' '    file: ./secrets/oncall_pg_password' '  oncall_discord_webhook:' '    file: ./secrets/oncall_discord_webhook' '  synthetic_pg_password:' '    file: ./secrets/synthetic_pg_password' '  statuspage_pg_password:' '    file: ./secrets/statuspage_pg_password' \
-        '  clickhouse_synthetic_password:' '    file: ./secrets/clickhouse_synthetic_password' '  clickhouse_statuspage_password:' '    file: ./secrets/clickhouse_statuspage_password' '  sla_pg_password:' '    file: ./secrets/sla_pg_password' '  sla_clickhouse_password:' '    file: ./secrets/sla_clickhouse_password' '  vuln_pg_password:' '    file: ./secrets/vuln_pg_password' '  vuln_clickhouse_password:' '    file: ./secrets/vuln_clickhouse_password' \
+        '  clickhouse_synthetic_password:' '    file: ./secrets/clickhouse_synthetic_password' '  clickhouse_statuspage_password:' '    file: ./secrets/clickhouse_statuspage_password' '  sla_pg_password:' '    file: ./secrets/sla_pg_password' '  sla_clickhouse_password:' '    file: ./secrets/sla_clickhouse_password' '  vuln_pg_password:' '    file: ./secrets/vuln_pg_password' '  vuln_clickhouse_password:' '    file: ./secrets/vuln_clickhouse_password' '  intel_pg_password:' '    file: ./secrets/intel_pg_password' '  clickhouse_intelload_password:' '    file: ./secrets/clickhouse_intelload_password' '  clickhouse_intelread_password:' '    file: ./secrets/clickhouse_intelread_password' \
         '  zitadel_db_password:' '    file: ./secrets/zitadel_db_password' '  zitadel_db:' '    file: ./secrets/zitadel_db.yaml' '  zitadel_masterkey:' '    file: ./secrets/zitadel_masterkey' \
         '  zitadel_tls_key:' '    file: ./secrets/zitadel_server.key' '  zitadel_tls_cert:' '    file: ./secrets/zitadel_server.crt' '  zitadel_login_token:' '    file: ./secrets/zitadel-out/login-client.pat' \
         '  enrol_store_key:' '    file: ./secrets/enrol_store.key')"
@@ -3761,7 +3874,7 @@ init_makes_the_sla_secrets() {
         && grep -qF '| statuspage_pg_password | sla_pg_password | sla_clickhouse_password | vuln_pg_password | vuln_clickhouse_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
         && grep -qx 'make_copy_file sla_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_copy_file sla_clickhouse_password clickhouse_slametrics_password' "$CH_INIT_FILE" \
         && grep -qx 'readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics metricsread intelload intelread)' "$CH_INIT_FILE" \
-        && grep -qF 'crowdsec synthetic statuspage sla vuln)' "$CH_INIT_FILE"
+        && grep -qF 'crowdsec synthetic statuspage sla vuln intel)' "$CH_INIT_FILE"
 }
 
 clickhouse_slametrics_user_is_least_privilege() {
@@ -4050,7 +4163,7 @@ fetch_feeds_is_pinned() {
         && [[ "$(grep -c -F -e '"$TIMEOUT" -s KILL "$reader_seconds" "$HEAD" -c' "$file")" -eq 2 ]] \
         && grep -qF -e '3>&- | "$TIMEOUT" -s KILL "$reader_seconds" "$TEE" -p "$DEV_NULL" | "$TIMEOUT" -s KILL "$reader_seconds" "$HEAD" -c "$ERROR_CAP_BYTES" >"$ERROR_FILE"; } 3>&1' "$file" \
         && grep -qxF 'readonly ERROR_CAP_BYTES=4096' "$file" && grep -qF -e '    [[ "${statuses[0]}" -eq 0 && "${statuses[1]}" -eq 0 ]] || { failed=1;' "$file" && grep -qF -e 'reader_seconds=$((seconds + READER_GRACE_SECONDS))' "$file" \
-        && grep -qF -e '"$TIMEOUT" -s KILL "$PGREP_SECONDS" "$PGREP" -U' "$file" && grep -qF -e 'clean "$TIMEOUT" -s KILL "$DOCKER_RELOAD_SECONDS" "$DOCKER"' "$file" \
+        && grep -qF -e '"$TIMEOUT" -s KILL "$PGREP_SECONDS" "$PGREP" -U' "$file" && grep -qF -e 'clean "$TIMEOUT" -s KILL "$RELOAD_SECONDS" "$RELOAD" vuln <"$DEV_NULL")' "$file" \
         && grep -qxF '        cgroup_kill || true' "$file" \
         && grep -qF -e 'run_capped "$HEADER_TIMEOUT_SECONDS" "$DEV_NULL" "$HEADERS_FILE" "$HEADER_CAP_BYTES" "$HEAD" -c' "$file" \
         && ! grep -qE -e '(^|[^$A-Za-z_-])(cat|head|tail|grep|sed|awk|cmp|od)[^|;&]*\$\{?STAGE_DIR' "$file" && grep -qF -e 'exec {lock_descriptor}>&-' "$file" && grep -qF -e 'refuse_shared_uid || exit 1' "$file" \
@@ -4085,6 +4198,96 @@ build_makes_the_vuln_state_private() {
         && grep -qx 'chmod 0600 "\$OUT_DIR/vuln-state/.keep" "\$OUT_DIR/vuln-state/inventory/.keep"' "$BUILD_FILE" \
         && grep -qx 'COPY --chown=61178:61178 vuln-state/ /var/lib/ostyr-vuln/' "$DOCKERFILE" \
         && grep -qF -- '-p vuln-match --bin ostyr-vuln' "$BUILD_FILE" && grep -qx '!ostyr-vuln' "$DOCKERIGNORE_FILE" && grep -qx '!vuln-state' "$DOCKERIGNORE_FILE"
+}
+
+readonly INTEL_UID=61170
+readonly INTEL_ROUND_BOUND_SECONDS=1200
+readonly INTEL_CRATE_MARGIN_SECONDS=300
+readonly INTEL_FEED_WORK_SECONDS=960
+readonly INTEL_STOP_GRACE=1500
+readonly INTEL_FEEDS_MOUNT='./intel-feeds:/var/lib/ostyr-intel-feeds:ro'
+readonly INTEL_FEEDS_FILE="$CONFIG_DIR/intel-feeds.yaml"
+
+intel_load_seconds() {
+    local timeout_ms
+    timeout_ms="$(sed -n 's/^  timeout_ms: \([0-9]*\)$/\1/p' "$INTEL_FEEDS_FILE")" && [[ "$timeout_ms" =~ ^[0-9]+$ ]] || return 1
+    printf '%s' $((INTEL_FEED_WORK_SECONDS + 2 * timeout_ms / MILLIS_PER_SECOND))
+}
+
+intel_round_bound() {
+    local load_seconds
+    load_seconds="$(intel_load_seconds)" || return 1
+    [[ "$INTEL_ROUND_BOUND_SECONDS" -ge "$load_seconds" ]] && printf '%s' "$INTEL_ROUND_BOUND_SECONDS"
+}
+
+intel_max_age_is_the_round_rule() {
+    local interval_seconds round
+    interval_seconds="$(setting_number "$CONFIG_DIR/intel.yaml" interval_seconds)" && round="$(intel_round_bound)" || return 1
+    [[ "$1" -eq $((interval_seconds + round + INTEL_CRATE_MARGIN_SECONDS)) ]]
+}
+
+intel_stop_grace_covers_the_rounds() {
+    local grace load_seconds reader_ms store_seconds
+    grace="$(stop_grace_seconds intel)" && load_seconds="$(intel_load_seconds)" && store_seconds="$(crate_number intel-feeds/src/limits.rs RETRO_STORE_SECONDS)" || return 1
+    reader_ms="$(sed -n 's/^    timeout_ms: \([0-9]*\)$/\1/p' "$INTEL_FEEDS_FILE")"
+    [[ "$reader_ms" =~ ^[0-9]+$ && "$grace" == "$INTEL_STOP_GRACE" && "$grace" -ge $((load_seconds + reader_ms / MILLIS_PER_SECOND + store_seconds)) ]]
+}
+
+intel_is_hardened() {
+    local block
+    block="$(named_service intel)"
+    consumer_is_hardened intel "$INTEL_UID" 'pg_ca, intel_pg_password, clickhouse_intelload_password, clickhouse_intelread_password' '"/usr/local/bin/ostyr-intel", "/etc/ostyr/intel.yaml"' \
+        intelstate:/var/lib/ostyr-intel "$INTEL_FEEDS_MOUNT" \
+        && ! service_has_key intel networks && [[ "$(service_items intel sysctls)" == '      - net.ipv4.ip_forward=0' ]] \
+        && [[ "$(grep -A1 -x '      postgres:' <<<"$block" | tail -n 1)" == '        condition: service_healthy' ]] \
+        && [[ "$(grep -A1 -x '      clickhouse:' <<<"$block" | tail -n 1)" == '        condition: service_healthy' ]] \
+        && [[ "$(grep -A1 -x '      chschema:' <<<"$block" | tail -n 1)" == '        condition: service_completed_successfully' ]]
+}
+
+intel_memory_is_1g() {
+    [[ "$(count_lines 'mem_limit')" -eq 1 && "$(grep -cx '    mem_limit: 1g' <<<"$(named_service intel)")" -eq 1 ]]
+}
+
+intel_files_are_pinned() {
+    local module_tenant
+    module_tenant="$(sed -n 's/^tenant: //p' "$CONFIG_DIR/module.yaml")"
+    [[ -n "$module_tenant" && "$module_tenant" == "$(sed -n 's/^readonly EVENTS_TENANT=//p' "$CH_INIT_FILE")" ]] \
+        && [[ "$(cat "$CONFIG_DIR/intel.yaml")" == "$(printf '%s\n' 'feeds_file: /etc/ostyr/intel-feeds.yaml' 'audit_file: /var/lib/ostyr-intel/audit.log' 'interval_seconds: 3600' \
+            'heartbeat_file: /run/ostyr-heartbeat/intel' 'retro_state_file: /var/lib/ostyr-intel/retro.state')" ]] \
+        && [[ "$(cat "$INTEL_FEEDS_FILE")" == "$(printf '%s\n' 'feeds:' \
+            '  - name: threatfox' '    format: abuse_ch_threatfox' '    path: /var/lib/ostyr-intel-feeds/threatfox.csv' '    tlp: green' '    ttl_seconds: 604800' \
+            '  - name: feodo' '    format: abuse_ch_feodo' '    path: /var/lib/ostyr-intel-feeds/feodo.csv' '    default_confidence: 90' '    tlp: green' '    ttl_seconds: 604800' \
+            'clickhouse:' '  url: "https://clickhouse:8443"' '  user: intelload' '  password_file: /run/secrets/clickhouse_intelload_password' '  ca_file: /run/secrets/pg_ca' \
+            '  database: ostyr' '  table: iocs' '  dictionary: ioc_trie' '  timeout_ms: 120000' "  tenant: $module_tenant" \
+            'retro:' '  reader:' '    url: "https://clickhouse:8443"' '    user: intelread' '    password_file: /run/secrets/clickhouse_intelread_password' '    ca_file: /run/secrets/pg_ca' \
+            '    database: ostyr' '    table: iocs' '    dictionary: ioc_trie' '    timeout_ms: 60000' "    tenant: $module_tenant" \
+            '  events_database: ostyr' '  events_table: events' '  interval_seconds: 3600' '  window_seconds: 86400' '  pg_settings: /etc/ostyr/intel-pg.yaml')" ]] \
+        && [[ "$(cat "$CONFIG_DIR/intel-pg.yaml")" == "$(printf '%s\n' 'host: postgres' 'database: ostyr' 'user: ostyr_service' 'password_file: /run/secrets/intel_pg_password' \
+            'ca_file: /run/secrets/pg_ca' 'connect_timeout_secs: 5' 'statement_timeout_secs: 60')" ]]
+}
+
+intel_leaves_otx_out() {
+    [[ "$(grep -c '^  - name: ' "$INTEL_FEEDS_FILE")" -ge 1 ]] && ! grep -qiE 'otx|alienvault' "$INTEL_FEEDS_FILE"
+}
+
+intel_files_are_plain_ascii() {
+    local name
+    for name in intel.yaml intel-feeds.yaml intel-pg.yaml; do
+        [[ -f "$CONFIG_DIR/$name" ]] && ! LC_ALL=C grep -q -e '[^ -~]' -e '[!&*|>%@`#]' "$CONFIG_DIR/$name" || return 1
+    done
+}
+
+init_makes_the_intel_secrets() {
+    local names='    intel_pg_password | clickhouse_intelload_password | clickhouse_intelread_password) printf '
+    grep -qx 'readonly INTEL_UID=61170' "$CH_INIT_FILE" && grep -qxF "$names'%s:%s' \"\$INTEL_UID\" \"\$INTEL_UID\" ;;" "$CH_INIT_FILE" \
+        && grep -qxF "$names'400' ;;" "$CH_INIT_FILE" && grep -qx 'make_copy_file intel_pg_password pg_service_password' "$CH_INIT_FILE" \
+        && [[ "$(grep -c 'intel_pg_password' "$CH_INIT_FILE")" -eq 3 ]]
+}
+
+build_makes_the_intel_state_private() {
+    grep -qx 'mkdir -p "\$OUT_DIR/intel-state"' "$BUILD_FILE" && grep -qx 'chmod 0700 "\$OUT_DIR/intel-state"' "$BUILD_FILE" \
+        && grep -qx 'chmod 0600 "\$OUT_DIR/intel-state/.keep"' "$BUILD_FILE" && grep -qx 'COPY --chown=61170:61170 intel-state/ /var/lib/ostyr-intel/' "$DOCKERFILE" \
+        && grep -qF -- '-p intel-feeds --bin ostyr-intel' "$BUILD_FILE" && grep -qx '!ostyr-intel' "$DOCKERIGNORE_FILE" && grep -qx '!intel-state' "$DOCKERIGNORE_FILE"
 }
 
 expect "compose.yaml uses only the allowed YAML shapes" shapes_are_allowed
@@ -4128,7 +4331,19 @@ expect "fetch-feeds.sh checks the md5, follows no redirect, takes no -k and no s
 expect "the vuln files hold no byte outside printable ASCII, no comment and no YAML tag, anchor, alias or block scalar character" vuln_files_are_plain_ascii
 expect "init.sh hands the vuln secrets to 61178, mode 0400, and makes the feeds directory root 0755 and refuses a symlink there" init_makes_the_vuln_secrets_and_feeds_directory
 expect "build.sh, the Dockerfile and .dockerignore ship the vuln binary and its private state directory" build_makes_the_vuln_state_private
+expect "the intel service is hardened, runs as 61170, joins no network but default, waits for postgres, clickhouse and chschema, holds only the CA and its three passwords and mounts the intel feeds directory read-only" intel_is_hardened
+expect "the intel stop grace period is 1500 seconds and covers a feed round and a retro round of the shipped settings" intel_stop_grace_covers_the_rounds
+expect "the intel service is capped at 1 GiB of memory and no other service has a memory limit" intel_memory_is_1g
+expect "the intel service files are exactly the shipped ones: threatfox then feodo, seven days of life for both, the loader and the reader of the module tenant, the day-long window, heartbeat on its own tmpfs" intel_files_are_pinned
+expect "the shipped intel feeds never name otx, by name, format or file: it is fetched, not loaded, until the program caps the stored rows of one feed" intel_leaves_otx_out
+expect "the intel files hold no byte outside printable ASCII, no comment and no YAML tag, anchor, alias or block scalar character" intel_files_are_plain_ascii
+expect "init.sh hands the three intel secrets to 61170, mode 0400, the PostgreSQL one a copy of the service password" init_makes_the_intel_secrets
+expect "build.sh, the Dockerfile and .dockerignore ship the intel binary and its private state directory" build_makes_the_intel_state_private
 
+expect "reload.sh is executable, starts with bash -p and keeps its paths and its time limits" reload_script_is_pinned
+expect "reload.sh knows exactly the long-running services whose code takes a SIGHUP, and every other one is named as not reloaded" reload_list_is_what_the_code_reloads
+expect "no text sends the SIGHUP of a reload through Docker, but for the listed tests" no_reload_goes_through_docker
+expect "the search for a SIGHUP through Docker reads every kind of product text and every quoting" reload_scan_reads_every_text
 expect "the stack watch expects exactly the services of compose.yaml that restart unless stopped" watch_expects_every_service
 expect "every service of compose.yaml restarts unless stopped, but for the seven one-shots" long_running_services_restart
 expect "the four times of the stack watch are 600, 2100, 1800 and 86400, and a service gets more than the start period and its failed checks" watch_times_are_pinned
@@ -4136,6 +4351,9 @@ expect "the stack watch settings ignore nothing and name no CA file and no other
 expect "the stack watch units order themselves after nothing and never name Docker" watch_units_wait_for_nothing
 expect "the stack watch runs every minute for at most 90 seconds and keeps its state between two runs" watch_runs_every_minute_and_keeps_its_state
 expect "stack-watch.sh judges directories and files with the same text as install.sh" watch_judges_files_like_the_installer
+expect "backup.sh is executable, starts with bash -p, and keeps its paths, its limits and its settings" backup_script_is_pinned
+expect "every volume of compose.yaml is saved by backup.sh or left out by name" backup_knows_every_volume
+expect "backup.sh judges directories, files and the clone with the same text as stack-watch.sh" backup_judges_files_like_the_watch
 expect "build.sh builds the stack watch for the host and never into an image" build_makes_the_watch
 expect "the compose project is named ostyr, the name the stack watch asks Docker for" test "$(grep -n '^name:' "$COMPOSE_FILE")" = "1:name: ostyr"
 expect "no service gets the Docker socket" absent grep -niE 'docker\.sock|/run/docker|/var/run' "$COMPOSE_FILE"
@@ -4148,7 +4366,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/stack-watch.sh" "$TESTS_DIR/stack-watch-test.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/intel-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/stack-watch.sh" "$TESTS_DIR/stack-watch-test.sh" "$COMPOSE_DIR/reload.sh" "$TESTS_DIR/reload-test.sh" "$TESTS_DIR/reload-proof.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh" "$COMPOSE_DIR/backup.sh" "$TESTS_DIR/backup-test.sh" "$TESTS_DIR/backup-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -4195,7 +4413,7 @@ expect "the NATS user gateway publishes events.* only and subscribes to its own 
     grep -qF 'permissions: { publish: { allow: ["events.*", "$NATS_JS_PREFIX.DIRECT.GET.orders", "$NATS_CLAIM_SUBJECT"] }, subscribe: { allow: ["_INBOX_gateway.>"] } }' "$COMPOSE_DIR/init.sh"
 expect "the gateway certificate names DNS:gateway only" grep -qF 'make_leaf gateway_tls ostyr-gateway DNS:gateway "$scratch"' "$CH_INIT_FILE"
 expect "init.sh refuses every compose service name as the public host name" \
-    grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)' "$CH_INIT_FILE"
+    grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln intel)' "$CH_INIT_FILE"
 expect "init.sh lists exactly the services of compose.yaml" init_lists_compose_services
 expect "init.sh warns by name about a gateway certificate with more names, and changes no file" init_warnings_behave
 expect "init.sh warns by name about a gateway certificate with more names" init_warns_on_old_files
@@ -4250,8 +4468,8 @@ expect "the detection rules hold the V0 whoami base rule on process.name and its
 expect "init.sh hands the detection secrets to 65526 and copies the service password" init_makes_the_detection_secrets
 expect "every binary a compose command starts is in the image COPY line and both build lists" every_command_binary_is_in_the_image
 expect "the platform image copies ostyr-healthcheck on its own root-owned COPY line, build.sh builds it and the build context admits it, and the image runs nothing" platform_image_ships_the_healthcheck
-expect "the eleven round services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age no lower than the shipped-settings bound and the exact tail, and the heartbeat setting" heartbeat_services_are_pinned
-expect "each of the thirteen services that wait for a migration at start has the one start period, and no start period is longer" migrating_services_share_one_start_period
+expect "the twelve round services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age no lower than the shipped-settings bound and the exact tail, and the heartbeat setting" heartbeat_services_are_pinned
+expect "each of the fourteen services that wait at start for a migration or a first feed round has the one start period, and no start period is longer" migrating_services_share_one_start_period
 expect "the heartbeat directory is named by exactly one tmpfs and one healthcheck of each round, bus and gateway service, in no secret, bind, volume or other tmpfs" heartbeat_directory_is_named_only_there
 expect "no service depends on a round service with a heartbeat healthcheck" nobody_depends_on_a_heartbeat_service
 expect "the five bus and gateway services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age and start period no lower than the shipped-settings bounds, and the heartbeat setting in the right file or argument" bus_services_are_pinned
@@ -4314,11 +4532,17 @@ expect "the ClickHouse certificate names DNS:clickhouse only" grep -qF 'make_lea
 expect "compose.yaml never names the agent CA key" absent grep -F 'agent_ca.key' "$COMPOSE_FILE"
 expect "init.sh keeps the agent CA key in the TLS set, root 0600, with pathlen 0 on the CA" grep -qF 'stage_file agent_ca.key 0600 root:root' "$CH_INIT_FILE"
 if [[ "${STATIC_TEST_SKIP_PLANTED:-0}" == 1 ]]; then
-    printf 'skipped issue-agent.sh, stack-watch.sh and install.sh behaviour checks (STATIC_TEST_SKIP_PLANTED=1)\n'
+    printf 'skipped issue-agent.sh, stack-watch.sh, reload.sh and install.sh behaviour checks (STATIC_TEST_SKIP_PLANTED=1)\n'
 else
     expect "issue-agent.sh and init.sh pass their behaviour checks (bundle, refusals, old stack)" "$TESTS_DIR/issue-agent-test.sh"
     expect "stack-watch.sh passes its behaviour checks (units, refusals, results, rerun)" "$TESTS_DIR/stack-watch-test.sh"
+    expect "reload.sh passes its behaviour checks (names, states, process id, cgroup, silent Docker, changed state)" "$TESTS_DIR/reload-test.sh"
     expect "install.sh passes its behaviour checks (host grammar, steps, bootstrap, rerun, failures)" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh"
+    if [[ "$(id -u)" -eq 0 ]] && command -v age >/dev/null && systemd-detect-virt --quiet --vm; then
+        expect "backup.sh passes its behaviour checks (order, failures, pause, signals, space, refusals)" "$TESTS_DIR/backup-test.sh"
+    else
+        printf 'skipped backup.sh behaviour checks: tests/backup-test.sh runs as root in a lab VM with age only\n'
+    fi
 fi
 expect "install-proof.sh reads the administrator back before and after the enrolment, in that order, and exits non-zero unless it is active with no method, then exactly one passkey" proof_reads_the_administrator_back
 expect "install-proof.sh exits non-zero unless a used, a superseded and a wrong-tenant link are refused and the newest link starts" proof_asserts_statuses
