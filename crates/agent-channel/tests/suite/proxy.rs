@@ -22,6 +22,7 @@ use agent_channel::settings::{
 };
 use agent_channel::tls::{client_config, server_config};
 use agent_channel::types::SharedState;
+use futures_util::StreamExt;
 use std::error::Error;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -910,12 +911,18 @@ fn an_empty_relay_source_list_warns_at_a_reload_and_a_listed_one_does_not() -> T
 
 #[tokio::test]
 async fn the_relay_stream_is_empty_without_a_listener_and_warns_once_without_sources() -> TestResult {
-    let _logging = scoped_logging();
+    init_logging()?;
+    let (captured, _guard) = captured_log();
     let state = default_state();
-    let _none = relay_incoming(None, &state);
+    let mut none = relay_incoming(None, &state);
+    assert!(none.next().await.is_none());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let _listed = relay_incoming(Some(listener), &state_listing(&[host(RELAY_BYTE)]));
     let unlisted = TcpListener::bind("127.0.0.1:0").await?;
+    assert!(captured.lock().map_err(|_| "poisoned")?.is_empty());
     let _empty = relay_incoming(Some(unlisted), &state_listing(&[]));
+    let log = String::from_utf8(captured.lock().map_err(|_| "poisoned")?.clone())?;
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains("relay listener without relay_sources"), "{log}");
     Ok(())
 }

@@ -8,7 +8,7 @@ use agent_channel::server::{run_tick, serve_with_relay, tick_parts, tick_stream}
 use agent_channel::server_app::{bind_server, file_sources, run_server_ticking};
 use agent_channel::services::channel_router;
 use agent_channel::tls::server_config;
-use futures_util::{FutureExt, StreamExt};
+use futures_util::{stream, FutureExt, StreamExt};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -147,6 +147,74 @@ async fn the_accept_loop_ticks_while_a_flood_of_silent_connections_arrives() -> 
     stop.send(()).map_err(|()| "server already stopped")?;
     bounded(handle).await??;
     drop(held);
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn ticks_keep_coming_while_connections_are_still_arriving() -> TestResult {
+    init_logging()?;
+    let dir = long_tempdir()?;
+    let platform = make_platform()?;
+    let paths = server_paths(dir.path(), &platform)?;
+    let state = make_audited_state(
+        settings(|_| {}),
+        recording_sink(new_stored()),
+        envelope_source(Vec::new()),
+        discarding_audit(),
+    );
+    let revocation = empty_revocation(&paths)?;
+    let arrivals = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&arrivals);
+    let flood = stream::unfold(0, move |sent| {
+        let counter = Arc::clone(&counted);
+        async move {
+            if sent < FLOOD {
+                tokio::time::advance(PERIOD).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                Some((Err(std::io::Error::other("one more arrival")), sent + 1))
+            } else {
+                None
+            }
+        }
+    })
+    .chain(stream::pending());
+    let (sender, mut received) = mpsc::unbounded_channel::<usize>();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(serve_with_relay(
+        Box::pin(flood),
+        RelayListener {
+            incoming: Box::pin(tokio_stream::pending()),
+            header_limit: PERIOD,
+        },
+        server_config(&paths)?,
+        channel_router(Arc::clone(&state)),
+        Arc::clone(&state),
+        revocation.watcher,
+        (
+            Box::pin(async move {
+                if let Err(error) = stopped.await {
+                    tracing::warn!(%error, "shutdown sender dropped");
+                }
+            }),
+            Some(ServerTick {
+                period: PERIOD,
+                on_tick: Box::new(move || {
+                    if let Err(error) = sender.send(arrivals.load(Ordering::SeqCst)) {
+                        tracing::warn!(%error, "tick receiver dropped");
+                    }
+                }),
+            }),
+        ),
+    ));
+    let mut ticked_at = Vec::new();
+    for _ in 0..=TICKS_WANTED {
+        ticked_at.push(bounded(received.recv()).await?.ok_or("the tick channel closed")?);
+    }
+    let during = ticked_at.iter().filter(|&&at| at > 0 && at < FLOOD).count();
+    assert!(during >= TICKS_WANTED, "{ticked_at:?}");
+    stop.send(()).map_err(|()| "server already stopped")?;
+    bounded(handle).await??;
     Ok(())
 }
 
