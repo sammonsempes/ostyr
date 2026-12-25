@@ -123,6 +123,7 @@ STUB
 # The state of the units behind the stub systemctl: <unit>.active, <unit>.pid (one more at each start of a process) and <unit>.running, the digest of the files the
 # process was started from. Exit 9: not a verb of this stub. stub/cut (<before|after> <signal> <number of the call>) ends the installer at that call, done or not;
 # stub/<unit>.dies: never up; stub/<unit>.flaps: active at each reading with another process; stub/<unit>.refuses: the start or restart fails.
+# stub/<unit>.no-start: only the start fails; stub/<unit>.slow: up from the second reading on; stub/<unit>.reads: the reading, as it is; stub/<unit>.unreadable: no reading.
 make_unit_state_stub() {
     mkdir -p "$ROOT/units"
     cat >"$ROOT/usr/bin/unit-state" <<'STUB'
@@ -166,7 +167,7 @@ act() {
     for unit in "$@"; do
         [ ! -f "$ROOT/stub/$unit.refuses" ] || return 1
         case "$verb" in
-            start) [ -f "$UNITS/$unit.active" ] || spawn "$unit" ;;
+            start) [ ! -f "$ROOT/stub/$unit.no-start" ] || return 1; [ -f "$UNITS/$unit.active" ] || spawn "$unit" ;;
             restart) spawn "$unit" ;;
             try-restart) [ ! -f "$UNITS/$unit.active" ] || spawn "$unit" ;;
             stop) rm -f "$UNITS/$unit.active" ;;
@@ -176,12 +177,18 @@ act() {
 
 reading() {
     local state=inactive pid=0 restarts=0
+    [ ! -f "$ROOT/stub/$1.unreadable" ] || return 1
+    if [ -f "$ROOT/stub/$1.reads" ]; then
+        cat "$ROOT/stub/$1.reads"
+        return 0
+    fi
     if [ -f "$UNITS/$1.active" ]; then
         state=active
         [ ! -f "$ROOT/stub/$1.flaps" ] || spawn "$1"
         [ ! -f "$ROOT/stub/$1.dies" ] || state=activating
         pid="$(cat "$UNITS/$1.pid")"
         [ ! -f "$ROOT/stub/$1.dies" ] || pid=0
+        [ ! -f "$ROOT/stub/$1.slow" ] || { rm "$ROOT/stub/$1.slow"; state=activating; pid=0; }
     fi
     printf 'MainPID=%s\nNRestarts=%s\nActiveState=%s\n' "$pid" "$restarts" "$state"
 }
@@ -192,8 +199,8 @@ status=9
 case "$*" in
     start\ * | restart\ * | try-restart\ * | stop\ *) shift; act "$@"; status=$? ;;
     "is-active --quiet "*) [ -f "$UNITS/$3.active" ]; status=$? ;;
-    "show -p MainPID,ActiveState,NRestarts "*) reading "$4"; status=0 ;;
-    "show -p ActiveState --value "*) reading "$5" | sed -n 's/^ActiveState=//p'; status=0 ;;
+    "show -p MainPID,ActiveState,NRestarts "*) reading "$4"; status=$? ;;
+    "show -p ActiveState --value "*) set -o pipefail; reading "$5" | sed -n 's/^ActiveState=//p'; status=$? ;;
     "snapshot "*) cat $(files_of "$2") | sha256sum; status=0 ;;
 esac
 [ "$verb" = snapshot ] || cut_here after
@@ -1979,7 +1986,7 @@ update_refuses_a_hostile_record() {
     local kind other shape file before why
     for kind in syslog netflow snmp-trap kea canary opencanary; do
         for other in "$kind" snmp-trap; do
-            for shape in link directory writable owner second-name; do
+            for shape in link directory writable writable-by-others owner second-name; do
                 [ "$other" = "$kind" ] || [[ " syslog netflow " == *" $kind "* ]] || continue
                 kind_new_root "$kind"
                 mkdir -p "$ROOT/etc/ostyr-site" "$ROOT/usr/local"
@@ -1991,6 +1998,7 @@ update_refuses_a_hostile_record() {
                     link) why="not a regular file"; ln -s "$ROOT/elsewhere" "$file" ;;
                     directory) why="not a regular file"; mkdir "$file" ;;
                     writable) why="group- or other-writable"; printf 'x\n' >"$file"; chmod 0664 "$file" ;;
+                    writable-by-others) why="group- or other-writable"; printf 'x\n' >"$file"; chmod 0646 "$file" ;;
                     owner) why="not a root-owned file with one link"; printf 'x\n' >"$file"; chown 65534 "$file" ;;
                     second-name) why="not a root-owned file with one link"; printf 'x\n' >"$file"; ln "$file" "$ROOT/second" ;;
                 esac
@@ -2052,6 +2060,122 @@ update_starts_the_health_timer_again_at_every_end() {
                 { echo "after $signal at call $call"; return 1; }
         done
     done
+}
+
+update_of_each_listener_restarts_an_old_syslog() {
+    local kind
+    make_new_stage
+    for kind in netflow snmp-trap; do
+        new_root
+        kind_install "$kind" && kind_install syslog || return 1
+        env_install stage "$kind" && runs_the_installed_files "$SYSLOG_UNIT_NAME" "$(kind_unit "$kind")" && record_is_exact syslog &&
+            grep -Fxq "restarted: $SYSLOG_UNIT_NAME (it shares the program)" "$HARNESS/last.out" || { echo "$kind"; return 1; }
+    done
+}
+
+update_names_a_timer_that_does_not_start() {
+    local asked timer
+    make_new_stage
+    for asked in syslog netflow; do
+        timer="ostyr-site-collector-health@$asked.timer"
+        new_root
+        kind_install netflow && kind_install syslog || return 1
+        : >"$ROOT/stub/$timer.no-start"
+        refused_naming "site-install: $timer could not be started again" env_install stage syslog && runs_the_installed_files "$SYSLOG_UNIT_NAME" "$NETFLOW_UNIT_NAME" ||
+            { echo "$asked: first run"; return 1; }
+        [ ! -e "$ROOT/units/$timer.active" ] && refused_naming "site-install: $timer could not be started again" env_install stage syslog || { echo "$asked: second run"; return 1; }
+        rm "$ROOT/stub/$timer.no-start"
+        env_install stage syslog && [ -e "$ROOT/units/$timer.active" ] && record_is_exact syslog && record_is_exact netflow || { echo "$asked: mended"; return 1; }
+    done
+    new_root
+    kind_install netflow && kind_install syslog || return 1
+    : >"$ROOT/stub/$NETFLOW_TIMER_NAME.no-start"
+    : >"$ROOT/stub/$NETFLOW_UNIT_NAME.dies"
+    ! env_install stage syslog || return 1
+    rm "$ROOT/stub/$NETFLOW_TIMER_NAME.no-start" "$ROOT/stub/$NETFLOW_UNIT_NAME.dies"
+    env_install stage syslog && [ -e "$ROOT/units/$NETFLOW_TIMER_NAME.active" ] && record_is_exact netflow || { echo "the service and its timer"; return 1; }
+    new_root
+    : >"$ROOT/stub/$SYSLOG_TIMER_NAME.no-start"
+    refused_naming "site-install: $SYSLOG_TIMER_NAME could not be started again" kind_install syslog || { echo "first install"; return 1; }
+    rm "$ROOT/stub/$SYSLOG_TIMER_NAME.no-start"
+    kind_install syslog && [ -e "$ROOT/units/$SYSLOG_TIMER_NAME.active" ] || { echo "first install mended"; return 1; }
+}
+
+update_timer_failure_stays_with_its_listener() {
+    make_new_stage
+    new_root
+    kind_install netflow && kind_install snmp-trap && kind_install syslog || return 1
+    "$ROOT/usr/bin/systemctl" stop ostyr-site-collector-health@snmp-trap.timer
+    : >"$ROOT/stub/$NETFLOW_TIMER_NAME.no-start"
+    ! env_install stage syslog && record_is_exact snmp-trap && [ "$(cat "$ROOT/etc/ostyr-site/netflow.applied")" = 'restarting, the health timer was active' ]
+}
+
+update_timer_of_a_cut_run_is_started_for_a_stopped_listener() {
+    local base number
+    make_new_stage
+    new_root
+    kind_install netflow && kind_install syslog || return 1
+    base="$ROOT"
+    copy_root "$base"
+    env_install stage syslog || return 1
+    number="$(call_number "try-restart $NETFLOW_UNIT_NAME")"
+    copy_root "$base"
+    printf 'after KILL %s\n' "$number" >"$ROOT/stub/cut"
+    env_install stage syslog 2>/dev/null
+    [ ! -e "$ROOT/units/$NETFLOW_TIMER_NAME.active" ] || { echo "not cut"; return 1; }
+    "$ROOT/usr/bin/systemctl" stop "$NETFLOW_UNIT_NAME"
+    : >"$ROOT/stub/$NETFLOW_TIMER_NAME.no-start"
+    refused_naming "site-install: $NETFLOW_TIMER_NAME could not be started again" env_install stage syslog || { echo "the timer does not start"; return 1; }
+    rm "$ROOT/stub/$NETFLOW_TIMER_NAME.no-start"
+    env_install stage syslog && [ -e "$ROOT/units/$NETFLOW_TIMER_NAME.active" ] && [ ! -e "$ROOT/units/$NETFLOW_UNIT_NAME.active" ] &&
+        [ ! -e "$ROOT/etc/ostyr-site/netflow.applied" ] || { echo "the timer stays stopped"; return 1; }
+    "$ROOT/usr/bin/systemctl" start "$NETFLOW_UNIT_NAME"
+    env_install stage syslog && [ -e "$ROOT/units/$NETFLOW_TIMER_NAME.active" ] && record_is_exact netflow || { echo "started later"; return 1; }
+}
+
+update_reads_each_part_of_the_state() {
+    local fault
+    for fault in 'MainPID=101\nNRestarts=0\nActiveState=deactivating\n' 'MainPID=0\nNRestarts=0\nActiveState=active\n' 'MainPID=101\nActiveState=active\n'; do
+        new_root
+        printf "$fault" >"$ROOT/stub/$SYSLOG_UNIT_NAME.reads"
+        refused_naming "but $SYSLOG_UNIT_NAME does not stay up" kind_install syslog && [ ! -e "$ROOT/etc/ostyr-site/syslog.applied" ] || { echo "accepted: $fault"; return 1; }
+    done
+    new_root
+    printf 'MainPID=101\nNRestarts=0\nActiveState=active\n' >"$ROOT/stub/$SYSLOG_UNIT_NAME.reads"
+    kind_install syslog || { echo "the good reading"; return 1; }
+}
+
+update_waits_for_a_unit_up_at_the_second_reading() {
+    new_root
+    : >"$ROOT/stub/$SYSLOG_UNIT_NAME.slow"
+    kind_install syslog && record_is_exact syslog && [ "$(wc -l <"$ROOT/sleep.log")" -eq 2 ]
+}
+
+update_ends_when_a_state_cannot_be_read() {
+    make_new_stage
+    new_root
+    kind_install netflow && kind_install syslog || return 1
+    : >"$ROOT/stub/$NETFLOW_UNIT_NAME.unreadable"
+    refused_naming "ActiveState of $NETFLOW_UNIT_NAME unknown" env_install stage syslog && ! grep -q 'not running' "$HARNESS/last.out" || { echo exit; return 1; }
+    rm "$ROOT/stub/$NETFLOW_UNIT_NAME.unreadable"
+    env_install stage syslog && runs_the_installed_files "$SYSLOG_UNIT_NAME" "$NETFLOW_UNIT_NAME" || { echo "next run"; return 1; }
+}
+
+work_directories() {
+    find /run -maxdepth 1 -name 'ostyr-site-install.*' | sort
+}
+
+update_leaves_no_work_directory() {
+    local before call
+    before="$(work_directories)"
+    make_new_stage
+    installs && [ "$(work_directories)" = "$before" ] || { echo "after a good run"; return 1; }
+    : >"$ROOT/stub/$SYSLOG_UNIT_NAME.dies"
+    ! env_install stage syslog && [ "$(work_directories)" = "$before" ] || { echo "after a failure"; return 1; }
+    rm "$ROOT/stub/$SYSLOG_UNIT_NAME.dies"
+    call=$(($(wc -l <"$ROOT/systemctl.log") + 1))
+    printf 'after TERM %s\n' "$call" >"$ROOT/stub/cut"
+    ! env_install stage syslog 2>/dev/null && [ ! -e "$ROOT/stub/cut" ] && [ "$(work_directories)" = "$before" ] || { echo "after a signal"; return 1; }
 }
 
 build_stages_the_expected_files() {
@@ -2165,6 +2289,14 @@ run_checks() {
     expect update_without_systemd_writes_no_record update_without_systemd_writes_no_record
     expect update_stops_the_health_timer_for_the_restart update_stops_the_health_timer_for_the_restart
     expect update_starts_the_health_timer_again_at_every_end update_starts_the_health_timer_again_at_every_end
+    expect update_of_each_listener_restarts_an_old_syslog update_of_each_listener_restarts_an_old_syslog
+    expect update_names_a_timer_that_does_not_start update_names_a_timer_that_does_not_start
+    expect update_timer_failure_stays_with_its_listener update_timer_failure_stays_with_its_listener
+    expect update_timer_of_a_cut_run_is_started_for_a_stopped_listener update_timer_of_a_cut_run_is_started_for_a_stopped_listener
+    expect update_reads_each_part_of_the_state update_reads_each_part_of_the_state
+    expect update_waits_for_a_unit_up_at_the_second_reading update_waits_for_a_unit_up_at_the_second_reading
+    expect update_ends_when_a_state_cannot_be_read update_ends_when_a_state_cannot_be_read
+    expect update_leaves_no_work_directory update_leaves_no_work_directory
     expect build_stages_the_expected_files build_stages_the_expected_files
     printf 'static-test: %d failure(s)\n' "$failures"
     [ "$failures" -eq 0 ]
@@ -2305,7 +2437,8 @@ run_update_mutants() {
     local parts=update_restarts_for_each_changed_part cut=update_cut_anywhere_is_finished_by_the_next_run again=update_cut_then_the_old_version_again
     local others=update_restarts_the_other_listeners stopped=update_leaves_a_stopped_listener_stopped judged=update_judges_each_listener_by_its_record
     local up=update_that_does_not_stay_up_is_refused timer=update_stops_the_health_timer_for_the_restart ends=update_starts_the_health_timer_again_at_every_end
-    local record=update_refuses_a_hostile_record
+    local record=update_refuses_a_hostile_record refused=update_names_a_timer_that_does_not_start read=update_reads_each_part_of_the_state
+    local marked=update_timer_of_a_cut_run_is_started_for_a_stopped_listener
     canarymutant update_always_start "$parts" 's/ restart "\$expected" "\$timer"$/ start "$expected" "$timer"/'
     canarymutant update_always_restart "$parts" '/^apply_unit()/,/^}/s/^    if record_holds .*/    if false; then/'
     canarymutant update_program_not_digested "$parts" 's/^    program_digest="\$(digest_of "\$program")"$/    program_digest=""/'
@@ -2323,16 +2456,16 @@ run_update_mutants() {
     canarymutant update_changed_by_hand_not_restarted update_restarts_after_a_change_by_hand 's/^for_each_record forget_changed_files$/true/'
     canarymutant update_timer_mark_forgotten "$cut" 's/ \&\& ! record_holds "\$instance" "\$WORK\/timer-mark"; then$/; then/'
     canarymutant update_sibling_timer_forgotten_after_a_cut "$cut" 's/ || record_holds "\$instance" "\$WORK\/timer-mark"; }/; }/'
-    canarymutant update_timer_after_the_record "$cut" '/^settle_unit()/,/^}/{0,/^        start_stopped_timer$/{/^        start_stopped_timer$/d};s/^        write_record "\$instance" "\$expected"$/&\n        start_stopped_timer/}'
+    canarymutant update_timer_after_the_record "$cut" '/^settle_unit()/,/^}/{0,/^        start_stopped_timer$/{/^        start_stopped_timer$/d};s/^        \[ -n "\$STOPPED_TIMER" \] || write_record "\$instance" "\$expected"$/        write_record "$instance" "$expected"\n        start_stopped_timer/}'
     canarymutant update_others_forgotten "$others" 's/^            apply_other_listener "\$instance"$/            true/'
     canarymutant update_others_only_when_changed_in_this_run "$cut" -e 's/^    place_file "\$WORK\/stage\$BIN_DIR\/\$COLLECTOR_BINARY" .*/    CHANGED=0; cmp -s "$WORK\/stage$BIN_DIR\/$COLLECTOR_BINARY" "$DEST$BIN_DIR\/$COLLECTOR_BINARY" || CHANGED=1\n&/' \
         -e 's/^        if \[ "\$instance" != "\$INSTANCE" \] \&\&/& [ "$CHANGED" -eq 1 ] \&\&/'
-    canarymutant update_stopped_one_restarted "$stopped" -e 's/^            active | activating | reloading)$/            *)/' -e 's/ try-restart "\$expected"/ restart "$expected"/'
-    canarymutant update_stopped_one_keeps_its_record "$stopped" '/^apply_other_listener()/,/^}/{/^                remove_record "\$instance"$/d}'
+    canarymutant update_stopped_one_restarted "$stopped" -e 's/^            active | activating)$/            *)/' -e 's/ try-restart "\$expected"/ restart "$expected"/'
+    canarymutant update_stopped_one_keeps_its_record "$stopped" '/^apply_other_listener()/,/^}/{/^                \[ -n "\$STOPPED_TIMER" \] || remove_record "\$instance"$/d}'
     canarymutant update_other_listener_not_named "$others" 's/ || echo "restarted: .*/ || true/'
     canarymutant update_failure_ends_before_the_others "$judged" '/^settle_unit()/,/^}/s/^        FAILED=1$/        fail "the files are in place, but $unit does not stay up: see journalctl -u $unit"/'
     canarymutant update_failure_exits_zero "$up" '/^settle_unit()/,/^}/{/^        FAILED=1$/d}'
-    canarymutant update_failure_keeps_a_record "$up" '/^settle_unit()/,/^}/s/^        remove_record "\$instance"$/        write_record "$instance" "$expected"/'
+    canarymutant update_failure_keeps_a_record "$up" '/^settle_unit()/,/^}/s/^        \[ -n "\$STOPPED_TIMER" \] || remove_record "\$instance"$/        write_record "$instance" "$expected"/'
     canarymutant update_failure_of_opencanary_exits_zero "$up" 's/^    exit "\$FAILED"$/    exit 0/'
     canarymutant update_reading_dropped "$up" 's/ \&\& wait_until_stable "\$unit"$//'
     canarymutant update_one_reading_only "$up" 's/^        if \[ "\$current" = "\$previous" \] \&\& reading_is_up/        if reading_is_up/'
@@ -2356,6 +2489,23 @@ run_update_mutants() {
     canarymutant update_timer_left_stopped_on_failure "$ends" '/^settle_unit()/,/^}/{/^    else$/,/^    fi$/{/^        start_stopped_timer$/d}};/^finish()/,/^}/{/^    start_stopped_timer$/d}'
     canarymutant update_timer_left_stopped_on_a_signal "$ends" '/^finish()/,/^}/{/^    start_stopped_timer$/d}'
     canarymutant update_timer_noted_after_the_stop "$ends" -e '/^restart_unit()/,/^}/{/^        STOPPED_TIMER="\$timer"$/d;s/^        "\$SYSTEMCTL" stop "\$timer"$/&\n        "$SYSTEMCTL" is-active --quiet "$timer" || true\n        STOPPED_TIMER="$timer"/}'
+    canarymutant update_syslog_skipped update_of_each_listener_restarts_an_old_syslog '/^apply_listeners()/,/^}/s/^        if \[ "\$instance" != "\$INSTANCE" \]/        if [ "$instance" != syslog ] \&\& [ "$instance" != "$INSTANCE" ]/'
+    canarymutant update_timer_failure_exits_zero "$refused" '/^start_stopped_timer()/,/^}/{/^            FAILED=1$/d}'
+    canarymutant update_timer_failure_silent "$refused" '/^start_stopped_timer()/,/^}/{/could not be started again/d}'
+    canarymutant update_failed_timer_forgotten "$refused" '/^start_stopped_timer()/,/^}/s/^    if \[ -n "\$timer" \]; then$/    STOPPED_TIMER=""\n&/'
+    canarymutant update_failed_timer_loses_its_mark "$refused" '/^settle_unit()/,/^}/s/^        \[ -n "\$STOPPED_TIMER" \] || write_record /        write_record /'
+    canarymutant update_failed_timer_and_unit_lose_the_mark "$refused" '/^settle_unit()/,/^}/s/^        \[ -n "\$STOPPED_TIMER" \] || remove_record /        remove_record /'
+    canarymutant update_timer_failure_kept_for_the_next_listener update_timer_failure_stays_with_its_listener '/^restart_unit()/,/^}/s/^        STOPPED_TIMER=""$/        true/'
+    canarymutant update_marked_timer_of_a_stopped_one_forgotten "$marked" '/^                start_marked_timer /d'
+    canarymutant update_marked_timer_failure_forgotten "$marked" '/^apply_other_listener()/,/^}/s/^                \[ -n "\$STOPPED_TIMER" \] || remove_record /                remove_record /'
+    canarymutant update_unmarked_timer_of_a_stopped_one_started "$stopped" '/^start_marked_timer()/,/^}/s/^    if record_holds .*/    if true; then/'
+    canarymutant update_active_unread "$read" '/^reading_is_up()/,/^}/s/\[\[ \$reading == [^]]* \]\] && //'
+    canarymutant update_pid_unread "$read" '/^reading_is_up()/,/^}/s/ && \[\[ \$reading =~ [^ ]*MainPID=[^ ]* \]\]//'
+    canarymutant update_nrestarts_unread "$read" '/^reading_is_up()/,/^}/s/ && \[\[ \$reading =~ [^ ]*NRestarts=.*$//'
+    canarymutant update_one_attempt update_waits_for_a_unit_up_at_the_second_reading 's/^readonly STABLE_ATTEMPTS=3$/readonly STABLE_ATTEMPTS=1/'
+    canarymutant update_other_state_unread update_ends_when_a_state_cannot_be_read 's/^        state="\$(unit_property "\$unit" ActiveState)"$/        state="$("$SYSTEMCTL" show -p ActiveState --value "$unit")" || state=inactive/'
+    canarymutant update_record_writable_by_others_accepted "$record" '/^refuse_unsafe_record()/,/^}/s/8#022/8#020/'
+    canarymutant update_work_left_behind update_leaves_no_work_directory '/^finish()/,/^}/{/^    rm -rf /d}'
 }
 
 

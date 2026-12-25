@@ -1231,6 +1231,14 @@ start_stopped_timer() {
     fi
 }
 
+start_marked_timer() {
+    STOPPED_TIMER=""
+    if record_holds "$1" "$WORK/timer-mark"; then
+        STOPPED_TIMER="$2"
+        start_stopped_timer
+    fi
+}
+
 finish() {
     start_stopped_timer
     rm -rf "$WORK"
@@ -1242,6 +1250,8 @@ restart_unit() {
         write_record "$instance" "$WORK/timer-mark"
         STOPPED_TIMER="$timer"
         "$SYSTEMCTL" stop "$timer"
+    else
+        STOPPED_TIMER=""
     fi
     settle_unit "$instance" "$unit" "$action" "$expected"
 }
@@ -1250,10 +1260,10 @@ settle_unit() {
     local instance="$1" unit="$2" action="$3" expected="$4"
     if bring_up "$unit" "$action"; then
         start_stopped_timer
-        write_record "$instance" "$expected"
+        [ -n "$STOPPED_TIMER" ] || write_record "$instance" "$expected"
     else
         start_stopped_timer
-        remove_record "$instance"
+        [ -n "$STOPPED_TIMER" ] || remove_record "$instance"
         FAILED=1
         echo "site-install: the files are in place, but $unit does not stay up: see journalctl -u $unit" >&2
     fi
@@ -1272,18 +1282,19 @@ apply_unit() {
 
 apply_other_listener() {
     local instance="$1"
-    local unit="ostyr-site-collector@$1.service" expected="$WORK/$1$RECORD_SUFFIX"
+    local unit="ostyr-site-collector@$1.service" timer="ostyr-site-collector-health@$1.timer" expected="$WORK/$1$RECORD_SUFFIX"
     local state
     instance_digests "$instance" >"$expected"
     if ! record_holds "$instance" "$expected"; then
         state="$(unit_property "$unit" ActiveState)"
         case "$state" in
-            active | activating | reloading)
-                restart_unit "$instance" "$unit" try-restart "$expected" "ostyr-site-collector-health@$instance.timer"
+            active | activating)
+                restart_unit "$instance" "$unit" try-restart "$expected" "$timer"
                 ! record_holds "$instance" "$expected" || echo "restarted: $unit (it shares the program)"
                 ;;
             *)
-                remove_record "$instance"
+                start_marked_timer "$instance" "$timer"
+                [ -n "$STOPPED_TIMER" ] || remove_record "$instance"
                 echo "$unit: not running, left as it is"
                 ;;
         esac
