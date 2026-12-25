@@ -1,18 +1,19 @@
 use crate::batcher::{backoff_delay, flush, flush_with, push, stage, tick};
-use crate::dead::{class_of_reason, log_dead_groups, log_summary, record_dead_letter, summary_due};
+use crate::dead::{class_of_reason, log_cut_senders, log_dead_groups, log_summary, record_cut, record_dead_letter, summary_due};
 use crate::error::{InsertClass, InsertError, PipelineError, PushError};
 use crate::heartbeat::{hold_after_loss, pause_steps, pulse_once, real_now, BeatReport, Beating, Pulse};
 use crate::identity::{add_counts, agent_from_ids, count_refusal, log_identity_counts, MAX_AGENT_ID_BYTES};
 use crate::model::{
-    AckAction, Batcher, CycleReport, Delivery, FlushReport, Identity, LoopReport, Message, Pipeline, RangeVerdict, SplitBudget, Wiring,
+    AckAction, Batcher, CycleReport, Delivery, FlushReport, Identity, LoopReport, Message, Pipeline, RangeVerdict, SenderGroup, SplitBudget,
+    SplitRules, Wiring,
 };
 use crate::parse::truncate_reason;
 use crate::settings::IngestSettings;
 use crate::tenant::{tenant_from_subject, EVENTS_SUBJECT_PREFIX};
-use crate::types::{AckToken, SharedRecord, StopFn};
+use crate::types::{AckToken, SenderKey, SharedRecord, StopFn};
 use core_config::heartbeat::{beat_if_reached, next_verdict, next_wait, round_start, round_verdict, Verdict, VerdictState};
 use core_config::reload::current_config;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -25,8 +26,16 @@ pub const MAX_LOOP_CYCLES: u64 = 100_000;
 pub const PARTITION_CHUNK: usize = 100;
 
 
-/// Inserts one `settle` may spend bisecting; a leaf is at most 18 inserts deep at `LIMIT_MAX_BATCH_MESSAGES`, so every pass settles a row.
+/// Inserts one `settle` may spend on a refused batch, all senders together; what is left is handed back.
 pub const SPLIT_INSERTS: usize = 64;
+
+
+/// Senders' groups one `settle` tries whole; the largest allowance (34) fits behind them, so one refused sender can always be finished.
+pub const GROUP_INSERTS: usize = 30;
+
+
+/// Chunks one `settle` sends once one is refused as unparsable; the groups and the allowance of a chunk (14) fit behind them.
+pub const CHUNK_INSERTS: usize = 20;
 
 
 const HALVES: usize = 2;
@@ -38,6 +47,9 @@ const HALVES_U64: u64 = 2;
 pub const POISON_REASON: &str = "ClickHouse refused the rows of this batch as unparsable";
 
 
+pub const POISON_GROUP_REASON: &str = "given up: ClickHouse kept refusing rows of this sender as unparsable";
+
+
 pub fn new_pipeline(batcher: Batcher, wiring: Wiring) -> Pipeline {
     Pipeline {
         batcher,
@@ -45,6 +57,7 @@ pub fn new_pipeline(batcher: Batcher, wiring: Wiring) -> Pipeline {
         pending: Default::default(),
         carry: Vec::new(),
         dead_groups: Default::default(),
+        cut_senders: Default::default(),
     }
 }
 
@@ -139,7 +152,7 @@ pub fn progress_interval(settings: &IngestSettings) -> Duration {
 }
 
 
-/// What a range's flush decides: a ParseError (or a 252 over `PARTITION_CHUNK` messages) on several rows halves it, any other refusal ends the split.
+/// What a range's flush decides: a ParseError on several rows or a 252 over `PARTITION_CHUNK` rows halves it, any other refusal ends the split.
 pub fn range_verdict(flushed: &FlushReport) -> RangeVerdict {
     let sent = flushed.unacknowledged.len();
     match flushed.sink_error.as_deref() {
@@ -151,9 +164,14 @@ pub fn range_verdict(flushed: &FlushReport) -> RangeVerdict {
                 RangeVerdict::Settled
             }
         }
-        Some(text) if text == too_many_parts_text() && sent > PARTITION_CHUNK => RangeVerdict::Halve,
+        Some(text) if text == too_many_parts_text() && sent > PARTITION_CHUNK => RangeVerdict::HalveDays,
         Some(_) => RangeVerdict::Stop,
     }
+}
+
+
+pub fn is_halved(verdict: RangeVerdict) -> bool {
+    matches!(verdict, RangeVerdict::Halve | RangeVerdict::HalveDays)
 }
 
 
@@ -170,7 +188,7 @@ pub fn run_range(pipeline: &mut Pipeline, tokens: &[AckToken], single: &IngestSe
     });
     let flushed = flush_with(&mut pipeline.batcher, single);
     let verdict = range_verdict(&flushed);
-    let settled = if verdict == RangeVerdict::Halve { apart(flushed).0 } else { flushed };
+    let settled = if is_halved(verdict) { apart(flushed).0 } else { flushed };
     settle_flat(pipeline, settled, report);
     verdict
 }
@@ -183,29 +201,167 @@ pub fn halves(tokens: &[AckToken]) -> Vec<Vec<AckToken>> {
 }
 
 
-/// Settles ranges of one batch, the last of `ranges` first: single-attempt inserts, a progress ack before each, at most `SPLIT_INSERTS` per `settle`.
-pub fn isolate(pipeline: &mut Pipeline, ranges: Vec<Vec<AckToken>>, budget: &mut SplitBudget, report: &mut CycleReport) {
+/// Inserts a sender's refused rows may take: two for each halving down to one row, so one bad row is always found.
+pub fn allowance(rows: usize) -> usize {
+    HALVES * rows.next_power_of_two().ilog2() as usize
+}
+
+
+/// A 252 says nothing about the rows, so the two inserts of its halves are added to what the sender may spend.
+pub fn added_allowance(verdict: RangeVerdict) -> usize {
+    if verdict == RangeVerdict::HalveDays {
+        HALVES
+    } else {
+        0
+    }
+}
+
+
+/// One settings snapshot for the whole split, its inserts single attempts.
+pub fn split_rules(pipeline: &Pipeline) -> SplitRules {
     let settings = current_config(&pipeline.batcher.settings);
-    let single = IngestSettings {
-        retry_attempts: 1,
-        ..IngestSettings::clone(&settings)
+    SplitRules {
+        single: IngestSettings {
+            retry_attempts: 1,
+            ..IngestSettings::clone(&settings)
+        },
+        interval: progress_interval(&settings),
+    }
+}
+
+
+/// One insert of the split, after its progress; a refused progress hands the range back unsent and ends the split.
+pub fn split_insert(
+    pipeline: &mut Pipeline,
+    range: &[AckToken],
+    rules: &SplitRules,
+    budget: &mut SplitBudget,
+    report: &mut CycleReport,
+) -> RangeVerdict {
+    let verdict = if keep_alive(pipeline, budget, rules.interval) {
+        budget.inserts += 1;
+        run_range(pipeline, range, &rules.single, report)
+    } else {
+        hand_back_all(pipeline, range, report);
+        RangeVerdict::Stop
     };
-    let interval = progress_interval(&settings);
-    let mut stack = ranges;
-    let mut alive = true;
-    while alive && !stack.is_empty() && budget.inserts < SPLIT_INSERTS {
-        alive = keep_alive(pipeline, budget, interval);
-        let next = if alive { stack.pop() } else { None };
-        next.into_iter().for_each(|range| {
-            budget.inserts += 1;
-            match run_range(pipeline, &range, &single, report) {
-                RangeVerdict::Halve => stack.extend(halves(&range)),
-                RangeVerdict::Settled => {}
-                RangeVerdict::Stop => alive = false,
+    budget.stopped = verdict == RangeVerdict::Stop;
+    verdict
+}
+
+
+/// The rows still pending by sender, each sender's in the order of the stream; the rows without an id are a group of their own.
+pub fn groups_by_sender(pipeline: &Pipeline, tokens: &[AckToken]) -> BTreeMap<SenderKey, Vec<AckToken>> {
+    let mut groups: BTreeMap<SenderKey, Vec<AckToken>> = BTreeMap::new();
+    for message in tokens.iter().filter_map(|token| pipeline.pending.get(token)) {
+        let sender = (message.tenant.clone(), message.agent_id.clone());
+        groups.entry(sender).or_default().push(message.token);
+    }
+    groups
+}
+
+
+/// Sends the chunks of a 252 batch in order and returns the ones refused as unparsable; the unsent ones are handed back.
+pub fn insert_chunks(
+    pipeline: &mut Pipeline,
+    chunks: Vec<Vec<AckToken>>,
+    rules: &SplitRules,
+    budget: &mut SplitBudget,
+    report: &mut CycleReport,
+) -> Vec<Vec<AckToken>> {
+    let mut refused = Vec::new();
+    for chunk in chunks {
+        let ceiling = if refused.is_empty() { SPLIT_INSERTS } else { CHUNK_INSERTS };
+        if budget.stopped || budget.inserts >= ceiling {
+            hand_back_all(pipeline, &chunk, report);
+        } else if is_halved(split_insert(pipeline, &chunk, rules, budget, report)) {
+            refused.push(chunk);
+        }
+    }
+    refused
+}
+
+
+/// Tries each sender's group once, whole, the one with the oldest row first, before any is halved; a range of one sender is not sent again.
+pub fn insert_groups(
+    pipeline: &mut Pipeline,
+    ranges: &[Vec<AckToken>],
+    rules: &SplitRules,
+    budget: &mut SplitBudget,
+    report: &mut CycleReport,
+) -> Vec<SenderGroup> {
+    let mut refused = Vec::new();
+    for range in ranges {
+        let groups = groups_by_sender(pipeline, range);
+        let alone = groups.len() == 1;
+        let mut oldest: Vec<(SenderKey, Vec<AckToken>)> = groups.into_iter().collect();
+        oldest.sort_by_cached_key(|(_, rows)| range.iter().position(|token| rows.first() == Some(token)));
+        for (sender, rows) in oldest {
+            let least = allowance(rows.len());
+            if alone {
+                refused.push(SenderGroup {
+                    sender,
+                    rows,
+                    allowance: least,
+                });
+            } else if budget.stopped || budget.groups >= GROUP_INSERTS || budget.inserts >= SPLIT_INSERTS {
+                hand_back_all(pipeline, &rows, report);
+            } else {
+                budget.groups += 1;
+                let verdict = split_insert(pipeline, &rows, rules, budget, report);
+                if is_halved(verdict) {
+                    let allowance = least + added_allowance(verdict);
+                    refused.push(SenderGroup { sender, rows, allowance });
+                }
+            }
+        }
+    }
+    refused
+}
+
+
+/// Halves one sender's refused group within its allowance; once that is spent the rest is given up, at any other end it is handed back.
+pub fn isolate(pipeline: &mut Pipeline, group: &SenderGroup, rules: &SplitRules, budget: &mut SplitBudget, report: &mut CycleReport) {
+    let mut stack = halves(&group.rows);
+    let mut left = group.allowance;
+    while !stack.is_empty() && left > 0 && !budget.stopped && budget.inserts < SPLIT_INSERTS {
+        stack.pop().into_iter().for_each(|range| {
+            let verdict = split_insert(pipeline, &range, rules, budget, report);
+            left = left - 1 + added_allowance(verdict);
+            if is_halved(verdict) {
+                stack.extend(halves(&range));
             }
         });
     }
-    stack.iter().flatten().for_each(|token| hand_back(pipeline, *token, report));
+    let rest: Vec<AckToken> = stack.into_iter().rev().flatten().collect();
+    if left == 0 {
+        give_up(pipeline, &group.sender, &rest, rules, budget, report);
+    } else {
+        hand_back_all(pipeline, &rest, report);
+    }
+}
+
+
+/// Dead-letters the rest of a sender with a progress between the letters; a split already ended or a first failed publication hands back what is left.
+pub fn give_up(
+    pipeline: &mut Pipeline,
+    sender: &SenderKey,
+    rest: &[AckToken],
+    rules: &SplitRules,
+    budget: &mut SplitBudget,
+    report: &mut CycleReport,
+) {
+    let (confirmed, failed) = (report.dead_lettered, report.dead_letter_failed);
+    for token in rest {
+        let published = !budget.stopped && report.dead_letter_failed == failed;
+        if published && keep_alive(pipeline, budget, rules.interval) {
+            dead_letter(pipeline, *token, POISON_GROUP_REASON, report);
+        } else {
+            budget.stopped = budget.stopped || published;
+            hand_back(pipeline, *token, report);
+        }
+    }
+    record_cut(&mut pipeline.cut_senders, sender, report.dead_lettered - confirmed);
 }
 
 
@@ -234,28 +390,31 @@ pub fn hand_back(pipeline: &mut Pipeline, token: AckToken, report: &mut CycleRep
 }
 
 
-/// A batch refused as unparsable is bisected; any other flush is acted on as it is.
-pub fn settle_parse(pipeline: &mut Pipeline, flushed: FlushReport, budget: &mut SplitBudget, report: &mut CycleReport) {
-    let split = flushed.sink_error.as_deref() == Some(poison_text().as_str()) && flushed.unacknowledged.len() > 1;
-    let (rest, tokens) = if split { apart(flushed) } else { (flushed, Vec::new()) };
-    settle_flat(pipeline, rest, report);
-    if split {
-        isolate(pipeline, halves(&tokens), budget, report);
-    }
+pub fn hand_back_all(pipeline: &mut Pipeline, tokens: &[AckToken], report: &mut CycleReport) {
+    tokens.iter().for_each(|token| hand_back(pipeline, *token, report));
 }
 
 
-/// A TOO_MANY_PARTS batch of more than `PARTITION_CHUNK` messages is re-sent in chunks through `isolate`; one that is not larger is handed back whole.
+/// A batch refused as unparsable is split by sender, one refused with 252 over `PARTITION_CHUNK` messages by chunks first; any other flush stands.
 pub fn settle(pipeline: &mut Pipeline, flushed: FlushReport, report: &mut CycleReport) {
-    let chunked = flushed.sink_error.as_deref() == Some(too_many_parts_text().as_str()) && flushed.unacknowledged.len() > PARTITION_CHUNK;
-    let mut budget = SplitBudget::default();
-    if chunked {
+    let refused = flushed.unacknowledged.len();
+    let chunked = flushed.sink_error.as_deref() == Some(too_many_parts_text().as_str()) && refused > PARTITION_CHUNK;
+    let unparsable = flushed.sink_error.as_deref() == Some(poison_text().as_str()) && refused > 1;
+    if chunked || unparsable {
         let (rest, tokens) = apart(flushed);
         settle_flat(pipeline, rest, report);
-        let chunks: Vec<Vec<AckToken>> = tokens.chunks(PARTITION_CHUNK).rev().map(<[AckToken]>::to_vec).collect();
-        isolate(pipeline, chunks, &mut budget, report);
+        let rules = split_rules(pipeline);
+        let mut budget = SplitBudget::default();
+        let ranges = if chunked {
+            let chunks = tokens.chunks(PARTITION_CHUNK).map(<[AckToken]>::to_vec).collect();
+            insert_chunks(pipeline, chunks, &rules, &mut budget, report)
+        } else {
+            vec![tokens]
+        };
+        let groups = insert_groups(pipeline, &ranges, &rules, &mut budget, report);
+        groups.iter().for_each(|group| isolate(pipeline, group, &rules, &mut budget, report));
     } else {
-        settle_parse(pipeline, flushed, &mut budget, report);
+        settle_flat(pipeline, flushed, report);
     }
 }
 
@@ -353,6 +512,7 @@ pub fn run_cycle_parts(pipeline: &mut Pipeline) -> (CycleReport, Result<(), Pipe
     let aged = tick(&mut pipeline.batcher);
     aged.into_iter().for_each(|done| settle(pipeline, done, &mut report));
     log_dead_groups(&mut pipeline.dead_groups);
+    log_cut_senders(&mut pipeline.cut_senders);
     (report, outcome)
 }
 

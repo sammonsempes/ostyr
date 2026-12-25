@@ -20,6 +20,7 @@ mod pipeline;
 mod private;
 mod range;
 mod repair;
+mod senders;
 mod split;
 mod tenant;
 mod tls;
