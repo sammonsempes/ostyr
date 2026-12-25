@@ -26,7 +26,7 @@ use oncall::alert_source::{SourceSettings, LEASE_SQL};
 use oncall::dispatch::read_channel;
 use oncall::dispatch::{
     attempt, cause_of, counts_line, dispatch_round, due_of_row, gave_up_entry, is_one_name, load_channels, validate_notify, Attempt, Cause,
-    DispatchContext, DispatchCounts, NotifySettings, DUE_SQL, GAVE_UP_ACTION,
+    DispatchContext, DispatchCounts, NotifySettings, DUE_NEWEST_SQL, DUE_SQL, GAVE_UP_ACTION,
 };
 use oncall::error::{StoreError, TransportError, TransportKind};
 use oncall::limits::{MAX_ATTEMPTS_CAP, MAX_NOTIFY_CHANNELS, MAX_PER_ROUND_CAP, MAX_SEND_NAMES};
@@ -187,8 +187,14 @@ fn due_rows(db: &Db, scope: &TenantScope, statement: &Statement) -> Vec<Row> {
     let limit = usize::try_from(int_param(statement, 0)).unwrap_or(0);
     let picked: Vec<i64> = serde_json::from_str(&text_param(statement, P_PICKED)).unwrap_or_else(|_bad| Vec::new());
     let only = int_param(statement, P_ONLY) == 1;
-    db.alerts
-        .iter()
+    let ids = int_param(statement, P_AFTER).saturating_add(1)..=int_param(statement, P_UP_TO);
+    let mut ordered: Vec<&StoredAlert> = db.alerts.iter().collect();
+    if statement.sql == DUE_NEWEST_SQL {
+        ordered.reverse();
+    }
+    ordered
+        .into_iter()
+        .filter(|stored| ids.contains(&stored.id))
         .filter(|stored| picked.contains(&stored.id) == only)
         .filter(|stored| stored.tenant == tenant_of(scope) && !stored.resolved && names.iter().any(|name| name == stored.severity))
         .filter(|stored| count_notes(db, stored.id, &channel, "sent") == 0 && count_notes(db, stored.id, &channel, "failed") < attempts)
@@ -234,6 +240,12 @@ const P_PICKED: usize = 4;
 const P_ONLY: usize = 5;
 
 
+const P_AFTER: usize = 6;
+
+
+const P_UP_TO: usize = 7;
+
+
 const P_OUTCOME: usize = 2;
 
 
@@ -241,7 +253,7 @@ fn answer(db: &mut Db, scope: &TenantScope, statement: &Statement) -> Result<Vec
     if statement.sql == LEASE_SQL {
         db.events.push("lease");
         Ok(if db.lease_lost { Vec::new() } else { vec![vec![Cell::Bool(true)]] })
-    } else if statement.sql == DUE_SQL {
+    } else if statement.sql == DUE_SQL || statement.sql == DUE_NEWEST_SQL {
         db.events.push("due");
         if db.fail_due {
             Err(StoreError::NotFound)
@@ -553,7 +565,7 @@ async fn a_switch_turned_off_during_the_round_starts_no_new_send() -> TestResult
 
 
 #[tokio::test]
-async fn a_failed_ledger_write_stops_the_round_and_a_failed_read_too() -> TestResult {
+async fn a_failed_ledger_write_leaves_the_others_and_a_failed_read_stops_the_round() -> TestResult {
     LazyLock::force(&SUBSCRIBER);
     let dir = tempdir()?;
     write_channel(dir.path(), "a.yaml", "first", "acme", "webhook", 1)?;
@@ -566,11 +578,29 @@ async fn a_failed_ledger_write_stops_the_round_and_a_failed_read_too() -> TestRe
     db.borrow_mut().fail_notify = true;
     let counts = round(&db, &run).await;
     assert_eq!(counts.sent, 0);
-    assert_eq!(db.borrow().events.iter().filter(|event| **event == "notify").count(), 1);
+    assert_eq!(db.borrow().events.iter().filter(|event| **event == "notify").count(), FOUR);
     let unread = db_with(vec![alert(1, "page", "a")]);
     unread.borrow_mut().fail_due = true;
     assert_eq!(round(&unread, &run).await, DispatchCounts::default());
     assert_eq!(unread.borrow().events.iter().filter(|event| **event == "due").count(), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_lost_lease_is_asked_for_once_and_no_channel_sends() -> TestResult {
+    LazyLock::force(&SUBSCRIBER);
+    let dir = tempdir()?;
+    write_channel(dir.path(), "a.yaml", "first", "acme", "webhook", 1)?;
+    write_channel(dir.path(), "b.yaml", "second", "acme", "webhook", 1)?;
+    let run = Run {
+        notify: settings(dir.path(), &["a.yaml", "b.yaml"]),
+        send: ok_send,
+    };
+    let db = db_with(vec![alert(1, "page", "a")]);
+    db.borrow_mut().lease_lost = true;
+    assert_eq!(round(&db, &run).await, DispatchCounts::default());
+    assert_eq!(db.borrow().events, ["due", "due", "lease"]);
     Ok(())
 }
 
@@ -743,7 +773,9 @@ fn the_due_statement_is_tenant_scoped_filters_severity_before_the_limit_and_uses
     assert!(severity < limit);
     assert!(!DUE_SQL.contains("UPDATE") && !DUE_SQL.contains("DELETE"));
     assert!(DUE_SQL.contains("AND (a.id = ANY(ARRAY(SELECT jsonb_array_elements_text($6::text::jsonb)::bigint))) = ($7::bigint = 1)"));
-    assert!(DUE_SQL.ends_with("AND l.sent = 0 AND l.failed < $4::bigint ORDER BY a.id LIMIT $2::bigint"));
+    assert!(DUE_SQL.contains("AND l.sent = 0 AND l.failed < $4::bigint"));
+    assert!(DUE_SQL.ends_with("AND a.id > $8::bigint AND a.id <= $9::bigint ORDER BY a.id LIMIT $2::bigint"));
+    assert_eq!(DUE_NEWEST_SQL, DUE_SQL.replace("ORDER BY a.id", "ORDER BY a.id DESC"));
     Ok(())
 }
 

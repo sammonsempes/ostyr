@@ -317,12 +317,24 @@ pub const WAIT_FACTOR: i64 = 2;
 pub const MAX_WAIT_SECONDS: i64 = 900;
 
 
-/// Alerts of one channel whose delivery is not known; at this number the lane sends no other alert.
+/// Alerts of one channel whose delivery is not known; at this number a new one that fails takes no place.
 pub const MAX_HELD_ALERTS: usize = 32;
 
 
 /// Seconds between two lines that say a channel stopped taking messages.
 pub const AWAY_LINE_SECONDS: i64 = 600;
+
+
+/// With a full list, seconds without a try of an alert that is not held after one that failed.
+pub const NEWCOMER_PAUSE_SECONDS: i64 = 60;
+
+
+/// With a full list, seconds at least between two starts at the oldest alert that is not held.
+pub const SWEEP_SECONDS: i64 = 900;
+
+
+/// Seconds between two lines that say the list of a channel is full.
+pub const FULL_LINE_SECONDS: i64 = 3_600;
 
 
 /// Seconds between two lines about a certificate that stays refused.

@@ -1,14 +1,14 @@
 //! What the dispatch remembers between two rounds, in the memory of the process only: the alerts whose delivery is not known, and since when a channel is away.
 
 use crate::dispatch::NamedChannel;
-use crate::limits::{AWAY_LINE_SECONDS, CERTIFICATE_LINE_SECONDS, FIRST_WAIT_SECONDS, MAX_HELD_ALERTS, MAX_WAIT_SECONDS, WAIT_FACTOR};
+use crate::limits::{
+    AWAY_LINE_SECONDS, CERTIFICATE_LINE_SECONDS, FIRST_WAIT_SECONDS, FULL_LINE_SECONDS, MAX_HELD_ALERTS, MAX_WAIT_SECONDS, NEWCOMER_PAUSE_SECONDS,
+    SWEEP_SECONDS, WAIT_FACTOR,
+};
 use crate::model::Channel;
 use crate::types::DispatchMemory;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeSet;
-
-
-pub const FULL_LINE: &str = "has the most alerts of unknown delivery: no other alert is sent before one of them ends";
 
 
 /// Why no answer came: nothing was sent (no connection, or a refused certificate), or the message may have been delivered.
@@ -29,31 +29,54 @@ pub struct Held {
 }
 
 
-/// `told` is true once the log said that the channel is away.
+/// `told` is the class that the log named, once it said that the channel is away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Away {
     pub since: DateTime<Utc>,
-    pub told: bool,
+    pub told: Option<Absence>,
 }
 
 
-/// The channel as it was read: `held` belongs to that content.
+/// Where the lane is among the alerts that are not held while the list is full: `highest` is the highest id ever tried, `cursor` the last older one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Newcomers {
+    pub highest: i64,
+    pub cursor: i64,
+    pub swept: Option<DateTime<Utc>>,
+    pub paused: Option<DateTime<Utc>>,
+    pub older_first: bool,
+}
+
+
+/// The channel as it was read: `held` and `newcomers` belong to that content.
 #[derive(Clone)]
 pub struct ChannelMemory {
     pub channel: Channel,
     pub held: Vec<Held>,
+    pub newcomers: Newcomers,
     pub away: Option<Away>,
     pub last_told: Option<DateTime<Utc>>,
     pub last_full: Option<DateTime<Utc>>,
 }
 
 
-/// The ids a due read leaves out or, when `only` is set, the only ones it reads; `ripe` are the held alerts it can return.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Which due alerts one read returns: every one that is not held, the newest never tried, the older ones after the cursor, or the held ones alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickKind {
+    Free,
+    Newest,
+    Older,
+    Held,
+}
+
+
+/// `alerts` are the held ids a read leaves out, or the only ones it returns (`Held`); ids are above `after` and at most `up_to`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pick {
+    pub kind: PickKind,
     pub alerts: Vec<i64>,
-    pub only: bool,
-    pub ripe: Vec<i64>,
+    pub after: i64,
+    pub up_to: i64,
 }
 
 
@@ -61,6 +84,7 @@ pub fn new_memory(channel: &Channel) -> ChannelMemory {
     ChannelMemory {
         channel: channel.clone(),
         held: Vec::new(),
+        newcomers: Newcomers::default(),
         away: None,
         last_told: None,
         last_full: None,
@@ -74,6 +98,7 @@ pub fn memory_of<'memory>(memory: &'memory mut DispatchMemory, item: &NamedChann
     if kept.channel != item.channel {
         kept.channel = item.channel.clone();
         kept.held.clear();
+        kept.newcomers = Newcomers::default();
     }
     kept
 }
@@ -99,25 +124,80 @@ pub fn is_ripe(held: &Held, now: DateTime<Utc>) -> bool {
 }
 
 
-/// `None`: the list is full and none of it is due again, so the lane neither reads nor sends.
-pub fn pick(kept: &[Held], now: DateTime<Utc>) -> Option<Pick> {
-    let (ripe, waiting): (Vec<&Held>, Vec<&Held>) = kept.iter().partition(|held| is_ripe(held, now));
-    let ids = |list: &[&Held]| list.iter().map(|held| held.alert).collect::<Vec<i64>>();
-    let only = kept.len() >= MAX_HELD_ALERTS;
-    (!only || !ripe.is_empty()).then(|| Pick {
-        alerts: if only { ids(&ripe) } else { ids(&waiting) },
-        only,
-        ripe: ids(&ripe),
-    })
+pub fn is_full(kept: &ChannelMemory) -> bool {
+    kept.held.len() >= MAX_HELD_ALERTS
+}
+
+
+/// The held alerts whose wait is over.
+pub fn ripe_pick(kept: &ChannelMemory, now: DateTime<Utc>) -> Pick {
+    Pick {
+        kind: PickKind::Held,
+        alerts: kept.held.iter().filter(|held| is_ripe(held, now)).map(|held| held.alert).collect(),
+        after: 0,
+        up_to: i64::MAX,
+    }
+}
+
+
+/// The reads of the alerts that are not held, in the order they are tried: all of them or, with a full list, none during the pause, then the newest and the older ones in turn.
+pub fn newcomer_picks(kept: &mut ChannelMemory, now: DateTime<Utc>) -> Vec<Pick> {
+    let alerts: Vec<i64> = kept.held.iter().map(|held| held.alert).collect();
+    let pick = |kind: PickKind, after: i64, up_to: i64| Pick {
+        kind,
+        alerts: alerts.clone(),
+        after,
+        up_to,
+    };
+    if !is_full(kept) {
+        vec![pick(PickKind::Free, 0, i64::MAX)]
+    } else if line_due(kept.newcomers.paused, now, NEWCOMER_PAUSE_SECONDS) {
+        kept.newcomers.swept.get_or_insert(now);
+        let newest = pick(PickKind::Newest, kept.newcomers.highest, i64::MAX);
+        let older = pick(PickKind::Older, kept.newcomers.cursor, kept.newcomers.highest);
+        let older_first = kept.newcomers.older_first;
+        kept.newcomers.older_first = !older_first;
+        if older_first {
+            vec![older, newest]
+        } else {
+            vec![newest, older]
+        }
+    } else {
+        Vec::new()
+    }
+}
+
+
+/// No older alert is left after the cursor: it goes back to the first one, at most every `SWEEP_SECONDS`.
+pub fn end_sweep(kept: &mut ChannelMemory, now: DateTime<Utc>) {
+    if line_due(kept.newcomers.swept, now, SWEEP_SECONDS) {
+        kept.newcomers.swept = Some(now);
+        kept.newcomers.cursor = 0;
+    }
+}
+
+
+/// Moves the marks of the alerts that are not held past one that was tried.
+pub fn note_try(kept: &mut ChannelMemory, alert: i64) {
+    if alert > kept.newcomers.highest {
+        kept.newcomers.highest = alert;
+    } else if is_full(kept) && !is_held(kept, alert) {
+        kept.newcomers.cursor = alert;
+    }
 }
 
 
 /// A ripe alert that the read could have returned and did not is no longer due: resolved, or its rows changed. `rows` is the length of the page.
-pub fn forget_gone(kept: &mut ChannelMemory, picked: &Pick, page: &[i64], rows: usize, limit: usize) {
+pub fn forget_gone(kept: &mut ChannelMemory, ripe: &[i64], page: &[i64], rows: usize, limit: usize) {
     let seen: BTreeSet<i64> = page.iter().copied().collect();
     let covered = |alert: i64| rows < limit || seen.last().is_some_and(|last| alert < *last);
     kept.held
-        .retain(|held| !picked.ripe.contains(&held.alert) || seen.contains(&held.alert) || !covered(held.alert));
+        .retain(|held| !ripe.contains(&held.alert) || seen.contains(&held.alert) || !covered(held.alert));
+}
+
+
+pub fn is_held(kept: &ChannelMemory, alert: i64) -> bool {
+    kept.held.iter().any(|held| held.alert == alert)
 }
 
 
@@ -126,20 +206,32 @@ pub fn forget_alert(kept: &mut ChannelMemory, alert: i64) {
 }
 
 
-/// Counts one more try of the alert. True when this made the list full and no line said so in the last `AWAY_LINE_SECONDS`.
+/// Counts one more try of the alert, true when it has a place in the list; with a full list a new one takes none and starts the pause of such tries.
 pub fn hold_alert(kept: &mut ChannelMemory, alert: i64, now: DateTime<Utc>) -> bool {
     let tries = kept.held.iter().find(|held| held.alert == alert).map_or(0, |held| held.tries);
-    forget_alert(kept, alert);
-    kept.held.push(Held {
-        alert,
-        tries: tries.saturating_add(1),
-        last_try: now,
-    });
-    let full = tries == 0 && kept.held.len() >= MAX_HELD_ALERTS && line_due(kept.last_full, now, AWAY_LINE_SECONDS);
-    if full {
-        kept.last_full = Some(now);
+    let placed = tries > 0 || !is_full(kept);
+    if placed {
+        forget_alert(kept, alert);
+        kept.held.push(Held {
+            alert,
+            tries: tries.saturating_add(1),
+            last_try: now,
+        });
+    } else {
+        kept.newcomers.paused = Some(now);
     }
-    full
+    placed
+}
+
+
+/// The line to log while the list is full: when it becomes full, then every hour.
+pub fn full_line(kept: &mut ChannelMemory, now: DateTime<Utc>) -> Option<String> {
+    let due = is_full(kept) && line_due(kept.last_full, now, FULL_LINE_SECONDS);
+    due.then(|| {
+        kept.last_full = Some(now);
+        let held = kept.held.len();
+        format!("holds {held} alerts of unknown delivery, its most: after one that fails, the others wait {NEWCOMER_PAUSE_SECONDS} s")
+    })
 }
 
 
@@ -158,28 +250,32 @@ pub fn absence_text(absence: Absence) -> &'static str {
 }
 
 
-/// The line to log, if one is due: the start of an absence once, and a certificate that stays refused every hour.
+/// The line to log, if one is due: the start of an absence, once more if a message may then have been delivered, and a certificate that stays refused every hour.
 pub fn note_away(kept: &mut ChannelMemory, absence: Absence, now: DateTime<Utc>) -> Option<&'static str> {
-    let away = kept.away.unwrap_or(Away { since: now, told: false });
-    let due = if away.told {
-        absence == Absence::Untrusted && line_due(kept.last_told, now, CERTIFICATE_LINE_SECONDS)
-    } else {
-        line_due(kept.last_told, now, AWAY_LINE_SECONDS)
+    let away = kept.away.unwrap_or(Away { since: now, told: None });
+    let due = match away.told {
+        None => line_due(kept.last_told, now, AWAY_LINE_SECONDS),
+        Some(told) => {
+            (absence == Absence::Unanswered && told != Absence::Unanswered)
+                || (absence == Absence::Untrusted && line_due(kept.last_told, now, CERTIFICATE_LINE_SECONDS))
+        }
     };
-    kept.away = Some(Away {
-        since: away.since,
-        told: away.told || due,
-    });
     if due {
         kept.last_told = Some(now);
     }
+    let told = if due && away.told != Some(Absence::Unanswered) {
+        Some(absence)
+    } else {
+        away.told
+    };
+    kept.away = Some(Away { since: away.since, told });
     due.then(|| absence_text(absence))
 }
 
 
 /// The channel answered: the line to log when its absence was told.
 pub fn back_line(kept: &mut ChannelMemory, now: DateTime<Utc>) -> Option<String> {
-    kept.away.take().filter(|away| away.told).map(|away| {
+    kept.away.take().filter(|away| away.told.is_some()).map(|away| {
         let seconds = elapsed(away.since, now).unwrap_or(0);
         format!("takes messages again after {seconds} s")
     })

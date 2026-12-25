@@ -8,7 +8,7 @@ mod private;
 mod types;
 
 
-use mailsink::{spawn_drip, spawn_flood, spawn_relay, Delivered, Mode};
+use mailsink::{spawn_cut_relay, spawn_drip, spawn_flood, spawn_relay, Delivered, Mode};
 use oncall::channel::validate_channel;
 use oncall::dispatch::{cause_of, Cause};
 use oncall::error::TransportError;
@@ -17,10 +17,10 @@ use oncall::model::{AlertNotice, Channel, ChannelKind, Message};
 use oncall::notify::notify;
 use oncall::outage::Absence;
 use oncall::settings::{parse_settings, validate_smtp, SmtpSettings, SmtpTls, TransportSettings};
-use oncall::smtp::{data_block, offers_plain, offers_starttls, parse_address, resolve, send_mail, send_mail_with};
+use oncall::smtp::{converse, data_block, offers_plain, offers_starttls, parse_address, resolve, send_mail, send_mail_with, tls_plan, Envelope};
 use oncall::store::reason_text;
 use oncall::transport::{send_one, FORBIDDEN_CHARS};
-use oncall::wire::Reply;
+use oncall::wire::{Link, Reply};
 use pki::{release_silent, spawn_silent, test_pki};
 use private::write_private;
 use std::collections::BTreeMap;
@@ -519,6 +519,32 @@ fn a_close_before_the_text_sent_nothing_and_a_close_after_it_may_have_delivered(
     assert!(text.contains("label host: web-1"));
     let (garbled, _data) = cause_with(Mode::ImplicitTextReply("nonsense\r\n"))?;
     assert_eq!(garbled, Cause::Away(Absence::Unanswered));
+    Ok(())
+}
+
+
+#[test]
+fn a_connection_cut_while_the_text_is_written_may_have_delivered() -> TestResult {
+    let pki = test_pki()?;
+    let (tcp, relay) = spawn_cut_relay(pki.server_config.clone())?;
+    let smtp = smtp_settings(tcp.peer_addr()?.port(), SmtpTls::Implicit, None);
+    let fixture = make_fixture(Some(&pki.ca_pem), Some(smtp.clone()), LONG_TIMEOUT_MILLIS)?;
+    let plan = tls_plan(&fixture.settings, &smtp)?;
+    let mut link = Link {
+        tcp,
+        tls: None,
+        deadline: Instant::now() + Duration::from_millis(LONG_TIMEOUT_MILLIS),
+        clock: &Instant::now,
+    };
+    let envelope = Envelope {
+        sender: SENDER.to_string(),
+        recipient: RECIPIENT.to_string(),
+        data: data_block(b"label host: web-1"),
+    };
+    let error = converse(&mut link, &plan, None, &envelope).err().ok_or("the mail was accepted")?;
+    drop(link);
+    assert!(has_command(&relay.join().map_err(|_panic| "relay panicked")??, "DATA"));
+    assert_eq!(cause_of(&error), Cause::Away(Absence::Unanswered), "{error:?}");
     Ok(())
 }
 

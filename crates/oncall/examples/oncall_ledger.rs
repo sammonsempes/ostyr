@@ -226,27 +226,46 @@ async fn outage(path: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 
-async fn full(path: &Path) -> Result<(), Box<dyn Error>> {
-    let lab = open_lab(path, "full").await?;
-    let first = seed_alert(&lab, 0).await?;
-    let last = seed_alert(&lab, 1).await?;
-    round(&lab, mute_send).await;
-    let past = Utc::now() - chrono::Duration::days(1);
+/// A list of held alerts at its limit whose first id is `from`, last tried at `last_try`.
+fn fill(lab: &Lab, from: i64, last_try: chrono::DateTime<Utc>) {
     lab.memory.borrow_mut().values_mut().for_each(|kept| {
         kept.held = (0..MAX_HELD_ALERTS as i64)
             .map(|index| Held {
-                alert: last + index,
+                alert: from + index,
                 tries: 1,
-                last_try: past,
+                last_try,
             })
             .collect();
     });
-    check(round(&lab, ok_send).await.sent == 1, "with a full list only the held alerts are read")?;
+}
+
+
+async fn full(path: &Path) -> Result<(), Box<dyn Error>> {
+    let lab = open_lab(path, "full").await?;
+    let first = seed_alert(&lab, 0).await?;
+    round(&lab, mute_send).await;
+    let middle = seed_alert(&lab, 1).await?;
+    let newest = seed_alert(&lab, ATTEMPTS).await?;
+    fill(&lab, newest + 1, Utc::now());
     check(
-        (count(&lab, first, "sent").await?, count(&lab, last, "sent").await?) == (0, 1),
-        "the older alert waits",
+        round(&lab, ok_send).await.sent == ATTEMPTS,
+        "with a full list the newest alert and an older one are sent",
     )?;
-    check(round(&lab, ok_send).await.sent == 1, "the older alert is sent once the list has room")
+    check(
+        (
+            count(&lab, first, "sent").await?,
+            count(&lab, middle, "sent").await?,
+            count(&lab, newest, "sent").await?,
+        ) == (1, 0, 1),
+        "the one between waits",
+    )?;
+    check(round(&lab, ok_send).await.sent == 1, "it is sent at the next round")?;
+    let held = seed_alert(&lab, PAGE).await?;
+    fill(&lab, held, Utc::now());
+    check(round(&lab, ok_send).await.sent == 0, "a held alert waits")?;
+    fill(&lab, held, Utc::now() - chrono::Duration::days(1));
+    check(round(&lab, ok_send).await.sent == 1, "a held alert is sent when its wait is over")?;
+    check(count(&lab, held, "sent").await? == 1, "one sent row")
 }
 
 

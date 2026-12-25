@@ -1,6 +1,6 @@
 use super::{
     alert, count_notes, db_with, exec_for, named_send, one_channel, sent_by, settings, source, write_channel, Db, Run, StoredAlert, TestResult,
-    ANCHOR, HOLDER, SECOND, SUBSCRIBER, THREE, TWO,
+    ANCHOR, FIVE, FOUR, HOLDER, SECOND, SIX, SUBSCRIBER, THREE, TWO,
 };
 use crate::capture::Capture;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -9,11 +9,13 @@ use oncall::dispatch::{cause_of, dispatch_round, Cause, DispatchContext, Dispatc
 use oncall::error::{TransportError, TransportKind};
 use oncall::limits::MAX_HELD_ALERTS;
 use oncall::model::{Channel, Message};
-use oncall::outage::{forget_alert, forget_gone, hold_alert, is_ripe, new_memory, Absence, Held, Pick, FULL_LINE};
+use oncall::outage::{forget_alert, forget_gone, full_line, hold_alert, is_ripe, new_memory, Absence, Held};
 use oncall::settings::TransportSettings;
 use oncall::types::{DispatchMemory, SendFn};
 use std::cell::{Cell, RefCell};
-use std::io::ErrorKind;
+use std::collections::BTreeMap;
+use std::fs::{read_to_string, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::sync::{Arc, LazyLock};
 use tempfile::TempDir;
 use tracing::instrument::WithSubscriber;
@@ -57,6 +59,47 @@ const MANY_ALERTS: i64 = 40;
 
 
 const LIST_LIMIT: usize = 32;
+
+
+const FULL_TEXT: &str = "holds 32 alerts of unknown delivery";
+
+
+const PAUSE: i64 = 60;
+
+
+/// More pauses of 60 s than the 900 s before the older ones may start again.
+const PAUSES_IN_A_SWEEP: usize = 16;
+
+
+const LATER: i64 = 1_000;
+
+
+const WARM_SECONDS: i64 = 2_000;
+
+
+const INTERVALS: [i64; 3] = [INTERVAL, 30, 60];
+
+
+const REFUSED_ALERTS: [i64; 3] = [32, 33, 100];
+
+
+const EIGHTEEN: usize = 18;
+
+
+const FIRST_HOUR_BOUND: usize = 271;
+
+
+const HOUR_BOUND: usize = 188;
+
+
+/// 32 held alerts tried 7 times, and one more try a minute.
+const UNRECORDED_FIRST_HOUR_BOUND: usize = 284;
+
+
+const NOTHING_SENT: &str = "nothing was sent";
+
+
+const CAN_COME_TWICE: &str = "can come twice";
 
 
 const AWAY_START: &str = "channel file discord.yaml takes no message";
@@ -173,6 +216,49 @@ fn ok(_transport: &TransportSettings, _channel: &Channel, _message: &Message) ->
 }
 
 
+/// Appends the subject of the message to the file that the settings name, then answers.
+fn noted(transport: &TransportSettings, message: &Message, answer: Result<(), TransportError>) -> Result<(), TransportError> {
+    let path = transport.ca_file.as_ref().ok_or(TransportError::Target)?;
+    let mut file = OpenOptions::new().append(true).create(true).open(path).map_err(TransportError::Io)?;
+    writeln!(file, "{}", message.subject).map_err(TransportError::Io)?;
+    answer
+}
+
+
+fn noted_ok(transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
+    noted(transport, message, Ok(()))
+}
+
+
+fn noted_fault(transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
+    noted(transport, message, Err(TransportError::ServerFault))
+}
+
+
+fn noting(send: SendFn, count: i64) -> Result<Bench, Box<dyn std::error::Error>> {
+    let mut noting = bench(send, (1..=count).map(|id| alert(id, "page", &format!("disk-{id}"))).collect())?;
+    noting.run.notify.transport.ca_file = Some(noting.dir.path().join("copies").display().to_string());
+    Ok(noting)
+}
+
+
+/// The subjects sent so far, in order.
+fn copies(bench: &Bench) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    Ok(read_to_string(bench.dir.path().join("copies"))?.lines().map(str::to_owned).collect())
+}
+
+
+fn held_tries(bench: &Bench) -> Vec<(i64, u32)> {
+    let memory = bench.memory.borrow();
+    let mut held: Vec<(i64, u32)> = memory
+        .values()
+        .flat_map(|kept| kept.held.iter().map(|entry| (entry.alert, entry.tries)))
+        .collect();
+    held.sort_unstable();
+    held
+}
+
+
 fn refused(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
     Err(TransportError::Request(TransportKind::Io {
         kind: ErrorKind::ConnectionRefused,
@@ -284,52 +370,306 @@ async fn an_alert_the_receiver_never_takes_does_not_hold_the_others() -> TestRes
 }
 
 
+/// Seconds of the moved clock until a new alert that is accepted leaves, behind `poison` alerts always answered 503.
+async fn delay_behind(poison: i64, interval: i64) -> Result<i64, Box<dyn std::error::Error>> {
+    let bench = bench(poisoned, (1..=poison).map(|id| alert(id, "page", "poison")).collect())?;
+    steps(&bench, (WARM_SECONDS / interval) as usize, interval).await;
+    bench.db.borrow_mut().alerts.push(alert(LATER, "page", "ransom"));
+    let start = bench.clock.get();
+    let mut waited = None;
+    for _round in 0..ROUNDS {
+        let now = (bench.clock.get() - start).num_seconds();
+        step(&bench, interval).await;
+        if waited.is_none() && sent_ids(&bench) == [LATER] {
+            waited = Some(now);
+        }
+    }
+    waited.ok_or_else(|| format!("never sent behind {poison} at {interval} s").into())
+}
+
+
 #[tokio::test]
-async fn a_full_list_stops_the_lane_until_one_of_its_alerts_is_due_and_says_so_once() -> TestResult {
-    let mut bench = bench(mute, pages(MANY_ALERTS))?;
-    let seconds = FIRST_WAIT as usize;
-    let (total, text) = captured(steps(&bench, seconds, 1)).await?;
-    assert_eq!(total.unanswered, LIST_LIMIT);
-    assert_eq!(bench.db.borrow().events.iter().filter(|event| **event == "due").count(), LIST_LIMIT);
-    assert_eq!(text.matches(FULL_LINE).count(), 1, "{text}");
-    assert_eq!(step(&bench, 1).await.unanswered, 1);
-    let held = |alert: i64| {
-        bench
-            .memory
-            .borrow()
-            .values()
-            .any(|kept| kept.held.iter().any(|entry| entry.alert == alert && entry.tries == TWO as u32))
-    };
-    assert!(held(1) && !held(SECOND));
-    bench.run.send = ok;
-    steps(&bench, DAY as usize / HOUR as usize * INTERVAL as usize, INTERVAL).await;
-    let mut ids = sent_ids(&bench);
-    assert_eq!(ids.first(), Some(&SECOND));
-    ids.sort_unstable();
-    assert_eq!(ids, (1..=MANY_ALERTS).collect::<Vec<_>>());
-    assert!(bench.memory.borrow().values().all(|kept| kept.held.is_empty()));
+async fn a_new_alert_leaves_at_the_next_try_whatever_the_number_the_receiver_refuses() -> TestResult {
+    for interval in INTERVALS {
+        for poison in REFUSED_ALERTS {
+            let waited = delay_behind(poison, interval).await?;
+            let longest = if poison == LIST_LIMIT as i64 { 0 } else { SECOND * PAUSE };
+            assert!(waited <= longest, "{poison} refused, {interval} s: {waited} s");
+        }
+    }
     Ok(())
 }
 
 
 #[tokio::test]
-async fn with_a_full_list_a_due_alert_is_read_past_a_page_of_other_alerts() -> TestResult {
-    let bench = bench(ok, pages(MANY_ALERTS))?;
+async fn a_day_without_an_answer_tries_every_alert_and_bounds_the_copies() -> TestResult {
+    let bench = noting(noted_fault, LATER)?;
+    let mut before = 0;
+    let mut first_tries = BTreeMap::new();
+    for hour in 0..DAY / HOUR {
+        let counts = steps(&bench, (HOUR / INTERVAL) as usize, INTERVAL).await;
+        let all = copies(&bench)?;
+        assert_eq!(all.len() - before, counts.unanswered);
+        assert!(
+            counts.unanswered <= if hour == 0 { FIRST_HOUR_BOUND } else { HOUR_BOUND },
+            "{hour}: {}",
+            counts.unanswered
+        );
+        let mut each: BTreeMap<String, usize> = BTreeMap::new();
+        all.iter().skip(before).for_each(|subject| *each.entry(subject.clone()).or_insert(0) += 1);
+        assert!(hour == 0 || each.values().all(|count| *count <= COPIES_NEXT_HOUR), "{each:?}");
+        before = all.len();
+        first_tries.append(&mut each);
+    }
+    assert_eq!(first_tries.len(), LATER as usize);
+    assert_eq!(
+        held_tries(&bench).iter().map(|(id, _tries)| *id).collect::<Vec<_>>(),
+        (1..=LIST_LIMIT as i64).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+
+/// No held alert is due in the next round.
+fn held_just_tried(bench: &Bench) {
+    let now = bench.clock.get();
+    bench
+        .memory
+        .borrow_mut()
+        .values_mut()
+        .for_each(|kept| kept.held.iter_mut().for_each(|held| held.last_try = now));
+}
+
+
+#[tokio::test]
+async fn after_a_pause_the_newest_and_the_older_ones_are_tried_in_turn_and_the_older_ones_start_again() -> TestResult {
+    let bench = noting(noted_fault, LIST_LIMIT as i64 + THREE as i64)?;
+    steps(&bench, LIST_LIMIT, 1).await;
+    pass(&bench, -DAY);
+    let mut tried = Vec::new();
+    for _round in 0..EIGHTEEN {
+        held_just_tried(&bench);
+        let before = copies(&bench)?.len();
+        step(&bench, PAUSE).await;
+        tried.push(
+            copies(&bench)?
+                .iter()
+                .skip(before)
+                .map(|subject| subject.replace("[acme] disk-", ""))
+                .collect::<Vec<_>>()
+                .join("+"),
+        );
+    }
+    let expected = ["35", "33", "34", "35", "", "", "", "", "", "", "", "", "", "", "", "", "33", "34"];
+    assert_eq!(tried, expected);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_unreachable_receiver_never_sends_the_older_ones_back_to_the_first() -> TestResult {
+    let mut bench = noting(noted_fault, LIST_LIMIT as i64 + SIX as i64)?;
+    steps(&bench, LIST_LIMIT, 1).await;
+    let before = copies(&bench)?.len();
+    for (send, pauses) in [(noted_fault as SendFn, THREE), (refused, PAUSES_IN_A_SWEEP), (noted_fault, 1)] {
+        bench.run.send = send;
+        for _pause in 0..pauses {
+            held_just_tried(&bench);
+            step(&bench, PAUSE).await;
+        }
+    }
+    let tried: Vec<String> = copies(&bench)?.split_off(before);
+    assert_eq!(tried, ["[acme] disk-38", "[acme] disk-33", "[acme] disk-34", "[acme] disk-35"]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_new_refused_alert_at_each_try_never_hides_the_older_ones() -> TestResult {
+    let bench = noting(noted_fault, LIST_LIMIT as i64 + SECOND)?;
+    steps(&bench, LIST_LIMIT, 1).await;
+    let before = copies(&bench)?.len();
+    for id in FIRST_NEW..FIRST_NEW + SIX as i64 {
+        bench.db.borrow_mut().alerts.push(alert(id, "page", &format!("disk-{id}")));
+        held_just_tried(&bench);
+        step(&bench, PAUSE).await;
+    }
+    let tried: Vec<String> = copies(&bench)?
+        .iter()
+        .skip(before)
+        .map(|subject| subject.replace("[acme] disk-", ""))
+        .collect();
+    assert_eq!(tried, ["100", "33", "102", "34", "104", "100"]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_clock_that_goes_back_never_makes_a_pause_longer() -> TestResult {
+    let bench = noting(noted_fault, MANY_ALERTS)?;
+    steps(&bench, LIST_LIMIT + 1, 1).await;
+    let before = copies(&bench)?.len();
+    pass(&bench, -DAY);
     round_of(&bench).await;
-    bench.db.borrow_mut().notes.clear();
-    let old = bench.clock.get() - TimeDelta::seconds(FIRST_WAIT);
-    let last = MANY_ALERTS;
-    bench.memory.borrow_mut().values_mut().for_each(|kept| {
-        kept.held = (0..MAX_HELD_ALERTS as i64)
-            .map(|index| Held {
-                alert: last + index,
-                tries: 1,
-                last_try: old,
-            })
-            .collect();
-    });
-    assert_eq!(round_of(&bench).await.sent, 1);
-    assert_eq!(sent_ids(&bench), [last]);
+    assert!(copies(&bench)?.iter().skip(before).any(|subject| subject == "[acme] disk-33"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn with_a_full_list_the_round_goes_on_while_tries_succeed_and_a_failure_leaves_the_held_ones() -> TestResult {
+    let mut bench = bench(mute, pages(MANY_ALERTS))?;
+    steps(&bench, LIST_LIMIT, 1).await;
+    pass(&bench, HOUR);
+    let counts = round_of(&bench).await;
+    assert_eq!((counts.unanswered, held_tries(&bench).first()), (TWO, Some(&(1, TWO as u32))));
+    pass(&bench, PAUSE);
+    bench.run.send = ok;
+    assert_eq!(round_of(&bench).await.sent, FIVE);
+    let first_free = LIST_LIMIT as i64 + 1;
+    assert_eq!(sent_ids(&bench), (first_free..first_free + FIVE as i64).collect::<Vec<_>>());
+    steps(&bench, ROUNDS * TWO, INTERVAL).await;
+    let mut ids = sent_ids(&bench);
+    ids.sort_unstable();
+    assert_eq!(ids, (1..=MANY_ALERTS).collect::<Vec<_>>());
+    assert!(held_tries(&bench).is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_alerts_that_are_not_held_go_before_the_held_ones_that_are_due() -> TestResult {
+    let mut bench = bench(mute, pages(1))?;
+    step(&bench, FIRST_WAIT).await;
+    bench.db.borrow_mut().alerts.push(alert(SECOND, "page", "new"));
+    bench.run.send = ok;
+    assert_eq!(round_of(&bench).await.sent, TWO);
+    assert_eq!(sent_ids(&bench), [SECOND, 1]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_full_list_is_told_when_it_becomes_full_then_every_hour() -> TestResult {
+    let bench = bench(mute, pages(MANY_ALERTS))?;
+    let (_first, during) = captured(steps(&bench, (HOUR / INTERVAL) as usize, INTERVAL)).await?;
+    assert_eq!(during.matches(FULL_TEXT).count(), 1, "{during}");
+    let (_later, text) = captured(steps(&bench, THREE * (HOUR / INTERVAL) as usize, INTERVAL)).await?;
+    assert_eq!(text.matches(FULL_TEXT).count(), THREE, "{text}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_message_accepted_without_its_row_waits_and_the_others_go_on() -> TestResult {
+    let bench = noting(noted_ok, 1)?;
+    bench.db.borrow_mut().fail_notify = true;
+    let (_counts, text) = captured(steps(&bench, (HOUR / INTERVAL) as usize, INTERVAL)).await?;
+    assert_eq!(copies(&bench)?.len(), COPIES_FIRST_HOUR);
+    assert_eq!(text.matches("the outcome could not be recorded").count(), COPIES_FIRST_HOUR, "{text}");
+    steps(&bench, (HOUR / INTERVAL) as usize, INTERVAL).await;
+    assert_eq!(copies(&bench)?.len(), COPIES_FIRST_HOUR + COPIES_NEXT_HOUR);
+    step(&bench, INTERVAL).await;
+    bench
+        .db
+        .borrow_mut()
+        .alerts
+        .extend((SECOND..=FIVE as i64).map(|id| alert(id, "page", "new")));
+    let before = copies(&bench)?.len();
+    step(&bench, INTERVAL).await;
+    assert_eq!(copies(&bench)?.len(), before + FOUR);
+    bench.db.borrow_mut().fail_notify = false;
+    steps(&bench, (LONGEST_WAIT / INTERVAL) as usize, INTERVAL).await;
+    let mut ids = sent_ids(&bench);
+    ids.sort_unstable();
+    assert_eq!(ids, (1..=FIVE as i64).collect::<Vec<_>>());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_ledger_that_refuses_every_row_keeps_a_bound_of_copies() -> TestResult {
+    let bench = noting(noted_ok, LATER)?;
+    bench.db.borrow_mut().fail_notify = true;
+    steps(&bench, (HOUR / INTERVAL) as usize, INTERVAL).await;
+    let first = copies(&bench)?.len();
+    steps(&bench, (HOUR / INTERVAL) as usize, INTERVAL).await;
+    let second = copies(&bench)?.len() - first;
+    assert!(first <= UNRECORDED_FIRST_HOUR_BOUND && second <= HOUR_BOUND, "{first} then {second}");
+    assert_eq!(held_tries(&bench).len(), LIST_LIMIT);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_rate_limit_or_a_refusal_between_two_silences_keeps_the_growth_of_the_wait() -> TestResult {
+    let between: [&[SendFn]; TWO] = [&[limited], &[limited, rejected]];
+    for answers in between {
+        let mut bench = bench(mute, pages(1))?;
+        step(&bench, FIRST_WAIT).await;
+        for answer in answers {
+            bench.run.send = *answer;
+            step(&bench, INTERVAL).await;
+        }
+        assert_eq!(held_tries(&bench), [(1, 1)]);
+        bench.run.send = mute;
+        assert_eq!(step(&bench, SECOND * FIRST_WAIT - 1).await.unanswered, 1);
+        assert_eq!(step(&bench, 1).await.unanswered, 0);
+        assert_eq!(step(&bench, 1).await.unanswered, 1);
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_channel_file_refused_for_one_round_keeps_its_waits() -> TestResult {
+    let bench = bench(mute, pages(1))?;
+    step(&bench, INTERVAL).await;
+    let file = bench.dir.path().join("discord.yaml");
+    let text = read_to_string(&file)?;
+    std::fs::write(&file, "name: [")?;
+    assert_eq!(step(&bench, INTERVAL).await.channel_refused, 1);
+    std::fs::write(&file, text)?;
+    assert_eq!(step(&bench, INTERVAL).await, DispatchCounts::default());
+    assert_eq!(held_tries(&bench), [(1, 1)]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_unreadable_row_counts_in_the_page_so_a_held_alert_past_its_end_keeps_its_tries() -> TestResult {
+    let mut bench = bench(mute, pages(THREE as i64))?;
+    steps(&bench, THREE, 1).await;
+    pass(&bench, FIRST_WAIT);
+    bench.run.notify.max_per_round = TWO;
+    bench
+        .db
+        .borrow_mut()
+        .alerts
+        .iter_mut()
+        .take(1)
+        .for_each(|stored| stored.unreadable = true);
+    let counts = round_of(&bench).await;
+    assert_eq!((counts.unreadable, counts.unanswered), (1, 1));
+    assert_eq!(held_tries(&bench), [(SECOND, TWO as u32), (THREE as i64, 1)]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_failed_read_of_the_due_alerts_stops_the_round_and_keeps_the_held_ones() -> TestResult {
+    let mut bench = bench(mute, pages(1))?;
+    round_of(&bench).await;
+    pass(&bench, FIRST_WAIT);
+    bench.run.send = ok;
+    bench.db.borrow_mut().fail_due = true;
+    bench.db.borrow_mut().events.clear();
+    assert_eq!(round_of(&bench).await, DispatchCounts::default());
+    assert_eq!(bench.db.borrow().events, ["due"]);
+    assert_eq!(held_tries(&bench), [(1, 1)]);
+    bench.db.borrow_mut().fail_due = false;
+    round_of(&bench).await;
+    assert_eq!(sent_ids(&bench), [1]);
     Ok(())
 }
 
@@ -512,6 +852,54 @@ async fn a_refused_certificate_is_told_every_hour_and_never_given_up() -> TestRe
 
 
 #[tokio::test]
+async fn an_absence_that_is_not_a_refused_certificate_is_told_once_however_long() -> TestResult {
+    let bench = bench(refused, pages(1))?;
+    let (_counts, text) = captured(steps(&bench, THREE * (HOUR / INTERVAL) as usize, INTERVAL)).await?;
+    assert_eq!(text.matches(NOTHING_SENT).count(), 1, "{text}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_absence_that_may_have_delivered_after_all_is_told_once_more() -> TestResult {
+    let mut bench = bench(refused, pages(MANY_ALERTS))?;
+    let (_first, start) = captured(steps(&bench, TWO, INTERVAL)).await?;
+    assert_eq!(
+        (start.matches(NOTHING_SENT).count(), start.matches(CAN_COME_TWICE).count()),
+        (1, 0),
+        "{start}"
+    );
+    bench.run.send = mute;
+    let (_second, changed) = captured(steps(&bench, TWO, INTERVAL)).await?;
+    assert_eq!(changed.matches(CAN_COME_TWICE).count(), 1, "{changed}");
+    let (_third, after) = captured(async {
+        for send in [refused as SendFn, mute, untrusted, mute] {
+            bench.run.send = send;
+            steps(&bench, (HOUR / INTERVAL) as usize, INTERVAL).await;
+        }
+    })
+    .await?;
+    assert_eq!(
+        (after.matches(CAN_COME_TWICE).count(), after.matches("its certificate is refused").count()),
+        (0, 1),
+        "{after}"
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_rate_limit_ends_an_absence_in_the_log() -> TestResult {
+    let mut bench = bench(refused, pages(1))?;
+    step(&bench, INTERVAL).await;
+    bench.run.send = limited;
+    let (_counts, text) = captured(step(&bench, INTERVAL)).await?;
+    assert_eq!(text.matches(AWAY_END).count(), 1, "{text}");
+    Ok(())
+}
+
+
+#[tokio::test]
 async fn a_clock_that_goes_back_never_makes_a_wait_longer() -> TestResult {
     let bench = bench(mute, pages(1))?;
     steps(&bench, (HOUR / INTERVAL) as usize, INTERVAL).await;
@@ -539,19 +927,22 @@ fn a_wait_ends_at_its_second_and_not_at_the_instant_of_the_try() -> TestResult {
 
 
 #[test]
-fn a_list_that_becomes_full_is_told_once_in_ten_minutes_and_never_by_a_later_try() -> TestResult {
+fn a_full_list_gives_no_place_to_a_new_alert_and_has_one_line_an_hour() -> TestResult {
     let start = DateTime::from_timestamp(DAY, 0).ok_or("no time")?;
     let at = |seconds: i64| start + TimeDelta::seconds(seconds);
     let channel = oncall::channel::parse_channel("name: a\ntenant: b\nkind: webhook\ntarget: https://localhost/\n", "a.yaml")?;
     let mut kept = new_memory(&channel);
     let last = LIST_LIMIT as i64;
-    assert!((1..last).all(|id| !hold_alert(&mut kept, id, start)));
+    assert!((1..last).all(|id| hold_alert(&mut kept, id, start)));
+    assert!(full_line(&mut kept, start).is_none());
     assert!(hold_alert(&mut kept, last, start));
-    assert!(!hold_alert(&mut kept, last, at(HOUR)));
+    assert_eq!(MAX_HELD_ALERTS, LIST_LIMIT);
+    assert!(full_line(&mut kept, start).is_some_and(|line| line.contains(FULL_TEXT)));
+    assert!(!hold_alert(&mut kept, last + 1, at(1)) && hold_alert(&mut kept, last, at(1)));
+    assert_eq!((kept.held.len(), kept.newcomers.paused), (LIST_LIMIT, Some(at(1))));
+    assert!(full_line(&mut kept, at(HOUR - 1)).is_none() && full_line(&mut kept, at(HOUR)).is_some());
     forget_alert(&mut kept, last);
-    assert!(!hold_alert(&mut kept, last + 1, at(LINE_GAP - 1)));
-    forget_alert(&mut kept, last + 1);
-    assert!(hold_alert(&mut kept, last + SECOND, at(LINE_GAP)));
+    assert!(full_line(&mut kept, at(DAY)).is_none());
     Ok(())
 }
 
@@ -565,12 +956,7 @@ fn only_an_alert_the_read_could_have_returned_is_forgotten() -> TestResult {
         (1..=THREE as i64).for_each(|id| {
             hold_alert(&mut kept, id, start);
         });
-        let picked = Pick {
-            alerts: vec![THREE as i64],
-            only: false,
-            ripe: vec![1, SECOND],
-        };
-        forget_gone(&mut kept, &picked, page, rows, TWO);
+        forget_gone(&mut kept, &[1, SECOND], page, rows, TWO);
         kept.held.iter().map(|held| held.alert).collect::<Vec<_>>()
     };
     assert_eq!(left(&[], 0), [THREE as i64]);
@@ -609,6 +995,9 @@ fn each_failure_has_its_class_and_an_unknown_one_may_have_been_delivered() -> Te
         request(TransportKind::Protocol),
         io(ErrorKind::UnexpectedEof),
         io(ErrorKind::ConnectionReset),
+        io(ErrorKind::BrokenPipe),
+        io(ErrorKind::ConnectionAborted),
+        io(ErrorKind::TimedOut),
         io(ErrorKind::Other),
         cause_of(&TransportError::ServerFault),
         cause_of(&TransportError::Unconfirmed(Box::new(TransportError::Deadline))),

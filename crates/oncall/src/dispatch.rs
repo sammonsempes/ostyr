@@ -8,7 +8,10 @@ use crate::limits::{MAX_ATTEMPTS_CAP, MAX_NOTIFY_CHANNELS, MAX_PER_ROUND_CAP, MA
 use crate::load::read_limited;
 use crate::model::{AlertNotice, Channel, Message};
 use crate::notify::notify_one;
-use crate::outage::{back_line, forget_alert, forget_gone, hold_alert, memory_of, note_away, pick, Absence, Pick, FULL_LINE};
+use crate::outage::{
+    back_line, end_sweep, forget_alert, forget_gone, full_line, hold_alert, memory_of, newcomer_picks, note_away, note_try, ripe_pick, Absence, Pick,
+    PickKind,
+};
 use crate::rows::{cell_int, cell_text};
 use crate::secret::open_last_component;
 use crate::serve::{MILLIS_PER_SECOND, MODULE};
@@ -69,14 +72,35 @@ pub const GAVE_UP_REQUEST: &str = "dispatch";
 pub const NOTIFY_KEYS: [&str; 2] = ["channel", "alert"];
 
 
-/// Params: `$2` limit, `$3` channel name, `$4` max failed attempts, `$5` JSON array of the sendable severity names. Oldest unresolved alerts with details, no `sent` row and fewer failed rows than `$4` for the channel; the last column is the failed count. `$6` is a JSON array of alert ids, left out when `$7` is 0 and the only ones read when it is 1.
-pub const DUE_SQL: &str = "SELECT a.id, d.severity, d.title, COALESCE(d.host, ''), COALESCE(d.username, ''), l.failed \
-    FROM oncall_alerts a JOIN oncall_alert_details d ON d.tenant = a.tenant AND d.alert = a.id \
+/// Params: `$3` channel name, `$4` max failed attempts, `$5` JSON array of the sendable severity names. The unresolved alerts with details, no `sent` row and fewer failed rows than `$4` for the channel.
+macro_rules! due_alerts_text {
+    () => {
+        "FROM oncall_alerts a JOIN oncall_alert_details d ON d.tenant = a.tenant AND d.alert = a.id \
     CROSS JOIN LATERAL (SELECT count(*) FILTER (WHERE n.outcome = 'failed') AS failed, count(*) FILTER (WHERE n.outcome = 'sent') AS sent \
     FROM oncall_notifications n WHERE n.tenant = a.tenant AND n.alert = a.id AND n.channel = $3::text) l \
     WHERE a.tenant = $1 AND a.state <> 'resolved' AND d.severity = ANY(ARRAY(SELECT jsonb_array_elements_text($5::text::jsonb))) \
-    AND (a.id = ANY(ARRAY(SELECT jsonb_array_elements_text($6::text::jsonb)::bigint))) = ($7::bigint = 1) \
-    AND l.sent = 0 AND l.failed < $4::bigint ORDER BY a.id LIMIT $2::bigint";
+    AND l.sent = 0 AND l.failed < $4::bigint"
+    };
+}
+
+
+/// `$2` limit; the last column is the failed count. `$6` is a JSON array of alert ids, left out when `$7` is 0 and the only ones read when it is 1; the ids are above `$8` and at most `$9`.
+macro_rules! due_page_text {
+    () => {
+        concat!(
+            "SELECT a.id, d.severity, d.title, COALESCE(d.host, ''), COALESCE(d.username, ''), l.failed ",
+            due_alerts_text!(),
+            " AND (a.id = ANY(ARRAY(SELECT jsonb_array_elements_text($6::text::jsonb)::bigint))) = ($7::bigint = 1)",
+            " AND a.id > $8::bigint AND a.id <= $9::bigint"
+        )
+    };
+}
+
+
+pub const DUE_SQL: &str = concat!(due_page_text!(), " ORDER BY a.id LIMIT $2::bigint");
+
+
+pub const DUE_NEWEST_SQL: &str = concat!(due_page_text!(), " ORDER BY a.id DESC LIMIT $2::bigint");
 
 
 /// `channels` are file names inside `channels_dir`; `send_names` are the mapped severity names that are sent; the transport settings are the ones of the send.
@@ -150,13 +174,22 @@ pub enum Cause {
 }
 
 
-/// The remaining sends, whether the whole dispatch stopped, and whether the current channel stopped.
+/// What the last send leaves to its lane for this round: every alert, the held ones only, or nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneRest {
+    All,
+    HeldOnly,
+    Nothing,
+}
+
+
+/// The remaining sends, whether the whole dispatch stopped, and what the last send left to its lane.
 #[derive(Debug, Clone, Copy)]
 pub struct RoundState {
     pub counts: DispatchCounts,
     pub budget: usize,
     pub stopped: bool,
-    pub halted: bool,
+    pub rest: LaneRest,
 }
 
 
@@ -317,7 +350,7 @@ pub fn due_of_row(row: &Row) -> Result<Due, StoreError> {
 }
 
 
-/// The due alerts of the channel's tenant that `pick` admits, oldest first, at most `limit`; a row that cannot be decoded is skipped and counted.
+/// The due alerts of the channel's tenant that `pick` admits, at most `limit`; a row that cannot be decoded is skipped and counted.
 pub async fn due_alerts<Executor, Pending>(
     exec: &mut Executor,
     scope: &TenantScope,
@@ -337,9 +370,12 @@ where
         Param::Int(i64::try_from(settings.max_attempts).unwrap_or(i64::MAX)),
         Param::Text(names),
         Param::Text(serde_json::Value::from(picked.alerts.clone()).to_string()),
-        Param::Int(i64::from(picked.only)),
+        Param::Int(i64::from(picked.kind == PickKind::Held)),
+        Param::Int(picked.after),
+        Param::Int(picked.up_to),
     ];
-    let rows = exec(scope, Statement { sql: DUE_SQL, params }).await?;
+    let sql = if picked.kind == PickKind::Newest { DUE_NEWEST_SQL } else { DUE_SQL };
+    let rows = exec(scope, Statement { sql, params }).await?;
     let (shown, refused): (Vec<_>, Vec<_>) = rows.iter().map(due_of_row).partition(Result::is_ok);
     Ok((shown.into_iter().flatten().collect(), refused.len()))
 }
@@ -490,26 +526,46 @@ where
 }
 
 
-/// What the attempt says of the channel goes to the memory and, on a change, to the log: file name and fixed words only.
-pub fn remember(context: &DispatchContext<'_>, item: &NamedChannel, due: &Due, attempted: Attempt) {
+/// What the attempt says of the channel goes to the memory and, on a change, to the log: file name and fixed words only. The answer is what is left to the lane.
+pub fn remember(context: &DispatchContext<'_>, item: &NamedChannel, due: &Due, attempted: Attempt) -> LaneRest {
     let now = (context.now)();
     let mut memory = context.memory.borrow_mut();
     let kept = memory_of(&mut memory, item);
+    if matches!(attempted, Attempt::Sent | Attempt::Failed(_) | Attempt::Away(Absence::Unanswered)) {
+        note_try(kept, due.alert);
+    }
     match attempted {
-        Attempt::Failed(_) => {}
+        Attempt::Failed(_) => LaneRest::All,
         Attempt::Sent | Attempt::RateLimited => {
             if let Some(line) = back_line(kept, now) {
                 info!("channel file {} {line}", item.file);
+            }
+            if attempted == Attempt::Sent {
+                LaneRest::All
+            } else {
+                LaneRest::Nothing
             }
         }
         Attempt::Away(absence) => {
             if let Some(line) = note_away(kept, absence, now) {
                 warn!("channel file {} {line}", item.file);
             }
-            if absence == Absence::Unanswered && hold_alert(kept, due.alert, now) {
-                warn!("channel file {} {FULL_LINE}", item.file);
+            if absence != Absence::Unanswered || hold_alert(kept, due.alert, now) {
+                LaneRest::Nothing
+            } else {
+                LaneRest::HeldOnly
             }
         }
+    }
+}
+
+
+/// A send without its row is due again at once, and the receiver may have the message: the alert waits like one of unknown delivery, the others go on.
+pub fn hold_unrecorded(context: &DispatchContext<'_>, item: &NamedChannel, alert: i64) -> LaneRest {
+    if hold_alert(memory_of(&mut context.memory.borrow_mut(), item), alert, (context.now)()) {
+        LaneRest::All
+    } else {
+        LaneRest::HeldOnly
     }
 }
 
@@ -519,7 +575,7 @@ pub fn forget(context: &DispatchContext<'_>, item: &NamedChannel, alert: i64) {
 }
 
 
-/// The outcome of one attempt becomes its ledger row when the receiver took or refused the message; a failed write stops the dispatch for the round.
+/// The outcome of one attempt becomes its ledger row when the receiver took or refused the message; without its row the alert waits.
 pub async fn settle<Executor, Pending>(
     exec: &mut Executor,
     context: &DispatchContext<'_>,
@@ -531,7 +587,7 @@ pub async fn settle<Executor, Pending>(
     Executor: FnMut(&TenantScope, Statement) -> Pending,
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
-    remember(context, item, due, attempted);
+    state.rest = remember(context, item, due, attempted);
     let outcome = match attempted {
         Attempt::Sent => Ok(Outcome::Sent),
         Attempt::Failed(reason) => Ok(Outcome::Failed { reason }),
@@ -539,7 +595,6 @@ pub async fn settle<Executor, Pending>(
         Attempt::Away(Absence::Unreachable | Absence::Untrusted) => Err(&mut state.counts.unreachable),
         Attempt::Away(Absence::Unanswered) => Err(&mut state.counts.unanswered),
     };
-    state.halted = outcome.is_err();
     match outcome {
         Err(count) => *count += 1,
         Ok(written) => match record_notification(exec, &item.scope, due.alert, &item.channel.name, &written, (context.now)()).await {
@@ -556,15 +611,15 @@ pub async fn settle<Executor, Pending>(
                 }
             }
             Err(failure) => {
-                warn!("the outcome could not be recorded, the dispatch stops for this round: {failure}");
-                state.stopped = true;
+                warn!("the outcome could not be recorded, the alert waits before its next try: {failure}");
+                state.rest = hold_unrecorded(context, item, due.alert);
             }
         },
     }
 }
 
 
-/// Whether another send may start: the dispatch is not stopped, budget is left and the service is still enabled (a halted channel is skipped by `serve_pass`).
+/// Whether another send may start: the dispatch is not stopped, budget is left and the service is still enabled (a channel with nothing left is skipped by `serve_pass`).
 pub fn may_send(context: &DispatchContext<'_>, state: &RoundState) -> bool {
     !state.stopped && state.budget > 0 && (context.still_enabled)()
 }
@@ -585,58 +640,114 @@ where
 }
 
 
-/// One listed channel with the page of due alerts read for it at the start of the round; a halted lane sends no more this round.
+/// One listed channel with the due alerts read for it at the start of the round: those that are not held go first.
 #[derive(Clone)]
 pub struct Lane {
     pub item: NamedChannel,
-    pub queue: VecDeque<Due>,
-    pub halted: bool,
+    pub newcomers: VecDeque<Due>,
+    pub held: VecDeque<Due>,
 }
 
 
-/// What the lane may read now, from its held alerts and one reading of the clock.
-pub fn pick_lane(context: &DispatchContext<'_>, item: &NamedChannel) -> Option<Pick> {
-    pick(&memory_of(&mut context.memory.borrow_mut(), item).held, (context.now)())
+/// One page of the lane with its length, unreadable rows included, or `None` when nothing was read; a failed read stops the dispatch for the round.
+pub async fn read_page<Executor, Pending>(
+    exec: &mut Executor,
+    context: &DispatchContext<'_>,
+    item: &NamedChannel,
+    picked: &Pick,
+    state: &mut RoundState,
+) -> Option<(Vec<Due>, usize)>
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    let limit = if picked.kind == PickKind::Newest { 1 } else { state.budget };
+    if state.stopped {
+        None
+    } else {
+        match due_alerts(exec, &item.scope, context.notify, &item.channel.name, limit, picked).await {
+            Ok((due, unreadable)) => {
+                state.counts.unreadable += unreadable;
+                let rows = due.len() + unreadable;
+                Some((due, rows))
+            }
+            Err(failure) => {
+                warn!("the due alerts cannot be read, the dispatch stops for this round: {failure}");
+                state.stopped = true;
+                None
+            }
+        }
+    }
 }
 
 
-/// The page is read once per round, so an alert that failed this round is never retried in the same round.
+/// The held alerts whose wait is over and that are still due; the others of them leave the list.
+pub async fn read_held<Executor, Pending>(
+    exec: &mut Executor,
+    context: &DispatchContext<'_>,
+    item: &NamedChannel,
+    state: &mut RoundState,
+) -> VecDeque<Due>
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    let picked = ripe_pick(memory_of(&mut context.memory.borrow_mut(), item), (context.now)());
+    let mut queue = VecDeque::new();
+    if !picked.alerts.is_empty() {
+        if let Some((due, rows)) = read_page(exec, context, item, &picked, state).await {
+            let page: Vec<i64> = due.iter().map(|shown| shown.alert).collect();
+            let mut memory = context.memory.borrow_mut();
+            forget_gone(memory_of(&mut memory, item), &picked.alerts, &page, rows, state.budget);
+            queue.extend(due);
+        }
+    }
+    queue
+}
+
+
+/// Read once per round, so an alert that failed this round is never retried in the same round.
 pub async fn read_lane<Executor, Pending>(exec: &mut Executor, context: &DispatchContext<'_>, item: NamedChannel, state: &mut RoundState) -> Lane
 where
     Executor: FnMut(&TenantScope, Statement) -> Pending,
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
-    let mut queue = VecDeque::new();
-    if let Some(picked) = pick_lane(context, &item).filter(|_picked| !state.stopped) {
-        match due_alerts(exec, &item.scope, context.notify, &item.channel.name, state.budget, &picked).await {
-            Ok((due, unreadable)) => {
-                state.counts.unreadable += unreadable;
-                let page: Vec<i64> = due.iter().map(|shown| shown.alert).collect();
-                let rows = page.len() + unreadable;
-                forget_gone(memory_of(&mut context.memory.borrow_mut(), &item), &picked, &page, rows, state.budget);
-                queue.extend(due);
+    let now = (context.now)();
+    let line = full_line(memory_of(&mut context.memory.borrow_mut(), &item), now);
+    if let Some(text) = line {
+        warn!("channel file {} {text}", item.file);
+    }
+    let picks = newcomer_picks(memory_of(&mut context.memory.borrow_mut(), &item), now);
+    let mut newcomers = VecDeque::new();
+    for picked in picks {
+        if let Some((due, rows)) = read_page(exec, context, &item, &picked, state).await {
+            if picked.kind == PickKind::Older && rows == 0 {
+                end_sweep(memory_of(&mut context.memory.borrow_mut(), &item), now);
             }
-            Err(failure) => {
-                warn!("the due alerts cannot be read, the dispatch stops for this round: {failure}");
-                state.stopped = true;
-            }
+            newcomers.extend(due);
         }
     }
-    Lane { item, queue, halted: false }
+    let held = read_held(exec, context, &item, state).await;
+    Lane { item, newcomers, held }
 }
 
 
-/// One pass: at most one due alert per lane that still has one.
+/// One pass: at most one due alert per lane that still has one, a held one only after the others.
 pub async fn serve_pass<Executor, Pending>(exec: &mut Executor, context: &DispatchContext<'_>, lanes: &mut [Lane], state: &mut RoundState)
 where
     Executor: FnMut(&TenantScope, Statement) -> Pending,
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
-    for lane in lanes.iter_mut().filter(|lane| !lane.halted) {
-        if let Some(due) = lane.queue.pop_front() {
-            state.halted = false;
+    for lane in lanes {
+        if let Some(due) = lane.newcomers.pop_front().or_else(|| lane.held.pop_front()) {
+            state.rest = LaneRest::All;
             send_due(exec, context, &lane.item, &due, state).await;
-            lane.halted = state.halted;
+            if state.rest != LaneRest::All {
+                lane.newcomers.clear();
+            }
+            if state.rest == LaneRest::Nothing {
+                lane.held.clear();
+            }
         }
     }
 }
@@ -680,7 +791,7 @@ where
         },
         budget: context.notify.max_per_round,
         stopped: false,
-        halted: false,
+        rest: LaneRest::All,
     };
     let mut listed = loaded.channels;
     let first = first_lane(context.rounds, listed.len());

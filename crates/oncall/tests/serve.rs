@@ -1362,7 +1362,7 @@ fn notifying(lease: bool, seen: &Arc<Mutex<Vec<String>>>) -> Handler {
         if sql.starts_with("SELECT a.id, d.severity") {
             record.lock().unwrap_or_else(PoisonError::into_inner).push("due".to_owned());
             Reply::Typed {
-                parameters: vec![TEXT_OID, INT8_OID, TEXT_OID, INT8_OID, TEXT_OID, TEXT_OID, INT8_OID],
+                parameters: vec![TEXT_OID, INT8_OID, TEXT_OID, INT8_OID, TEXT_OID, TEXT_OID, INT8_OID, INT8_OID, INT8_OID],
                 columns: vec![INT8_OID, TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, INT8_OID],
                 rows: vec![vec![
                     int8_cell(1),
