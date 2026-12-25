@@ -746,6 +746,32 @@ fn two_test_cgroups_never_touch_each_other() -> TestResult {
 }
 
 
+const EMPTIED_POLLS: u32 = 500;
+
+
+const EMPTIED_POLL_MILLIS: u64 = 20;
+
+
+/// Waits for `populated 0`: a reaped process can leave its cgroup after `wait` has returned.
+fn wait_emptied(cgroup: &Path) -> TestResult {
+    let emptied = (0..EMPTIED_POLLS).try_fold(false, |done, _poll| {
+        if done {
+            Ok::<bool, io::Error>(true)
+        } else {
+            let empty = std::fs::read_to_string(cgroup.join("cgroup.events"))?
+                .lines()
+                .any(|line| line == "populated 0");
+            if !empty {
+                std::thread::sleep(Duration::from_millis(EMPTIED_POLL_MILLIS));
+            }
+            Ok(empty)
+        }
+    })?;
+    assert!(emptied, "cgroup still populated");
+    Ok(())
+}
+
+
 #[test]
 fn the_stale_sweep_removes_only_dead_empty_test_cgroups() -> TestResult {
     if rustix::process::getuid().is_root() {
@@ -772,6 +798,7 @@ fn the_stale_sweep_removes_only_dead_empty_test_cgroups() -> TestResult {
         assert!(other.exists());
         sleeper.kill()?;
         sleeper.wait()?;
+        wait_emptied(&busy)?;
         assert!(sweep_stale(&own)? >= 1);
         assert!(!busy.exists());
         std::fs::remove_dir(&other)?;
