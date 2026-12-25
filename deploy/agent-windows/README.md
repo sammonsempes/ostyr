@@ -1,8 +1,15 @@
 # Windows agent: install on a plain host
 
-Three steps: build the stage on the Linux build host, issue an enrolment bundle on the platform host, install on the endpoint with `install.ps1`, and remove it again with `install.ps1 -Uninstall`. The agent is never signed (V2): the digests below are the only proof of what runs.
+Four steps: build the stage on the Linux build host, issue an enrolment bundle on the platform host, install on the endpoint with `install.ps1`, and remove it again with `install.ps1 -Uninstall`. The agent is never signed (V2): the digests below are the only proof of what runs.
 
 ## 1. Build the stage (Linux build host)
+
+The build host needs `jq`, the MinGW compiler, `rustup` and the Windows target. In a root shell, from the checkout:
+
+    apt-get install -y build-essential jq gcc-mingw-w64-x86-64
+    rustup toolchain install 1.99.1 --profile minimal --component clippy --component rustfmt --component llvm-tools-preview --target x86_64-pc-windows-gnu
+
+The first install of `rustup` is in "Build host" of [the quickstart](../../docs/quickstart.md). Then:
 
     deploy/agent-windows/build.sh /srv/ostyr-win-stage
 
@@ -95,7 +102,7 @@ The agent lists the installed programs with winget at its first round, then ever
     SELECT DISTINCT "package.name", "package.version" FROM ostyr.events WHERE tenant = 'default' AND "agent.id" = 'win01' AND "event.dataset" = 'ostyr.software' AND "ostyr.software.run_id" = (SELECT max("ostyr.software.run_id") FROM ostyr.events WHERE tenant = 'default' AND "agent.id" = 'win01' AND "event.dataset" = 'ostyr.software.summary' AND "ostyr.software.outcome" = 'ok' AND "@timestamp" <= now() + INTERVAL 10 MINUTE) ORDER BY 1
     SQL
     ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$(docker compose ps -q clickhouse)" | cut -d' ' -f1)"
-    curl -sS --noproxy '*' --cacert secrets/ca.crt --resolve "clickhouse:8443:$ip" -u "events:$(cat secrets/clickhouse_events_password)" --data-binary @/root/software.sql https://clickhouse:8443/
+    printf 'user = "events:%s"\n' "$(cat secrets/clickhouse_events_password)" | curl -sS --config - --noproxy '*' --cacert secrets/ca.crt --resolve "clickhouse:8443:$ip" --data-binary @/root/software.sql https://clickhouse:8443/
 
 It gives the list of the last good run. The number of rows equals that summary's `count`; fewer means the run is still arriving. A failed run keeps the last good list; read the newest summary for its reason:
 
@@ -111,7 +118,7 @@ A signed deployment order installs one package at one version with winget, as SY
 
 **`interrupted`.** The agent ended (a kill, a crash, a restart of the PC or of the service) before the deployment did, or the outcome line could not be written. The next start of the agent says it, changes nothing on the PC, and the next order starts from what is installed then. The audit record `command.deploy.interrupted` holds the package, the ordered version and the previous one. Its reason `state_corrupt` means that the file `C:\ProgramData\Ostyr\state\deploy-state` was not one the agent wrote whole: the file is kept as `deploy-state.bad`. If every deployment then ends `state_unwritable`, the name `deploy-state` is still taken. Restart the agent; if the name is still there, look at what holds it (a folder or a link is never moved) and remove it as an administrator.
 
-**`install_deadline`.** The install step did not end within 900 s, and the agent then did not find the ordered version installed with its service running. The installer may still finish later, or may never have started. The program can be left incomplete while the list shows the old version: repair it. Read the software list (section 4), then look on the PC for:
+**`install_deadline`.** The install step did not end within 900 s, and the agent then did not find the ordered version installed with its service running. The installer may still finish later, or may never have started. The program can be left incomplete while the list shows the old version: repair it. Read the software list (section 5), then look on the PC for:
 
 - a process that holds winget's machine-wide mutex `WinGetCrossProcessInstallLock`: any user can, while logged on or through a task of his. Look for a winget or an installer in another user's session. Until it ends, every deployment ends the same way;
 - an installer that asks a question and waits for an answer nobody can give.

@@ -1,6 +1,6 @@
 # Quickstart: one server, one Linux endpoint, first alert
 
-Every command below ran on two cold Ubuntu 24.04 VMs (2 vCPU, 4 GB, 20 GB disk): `server` (192.168.102.157 in the run, written `<server-ip>` here, named `<server-name>` in DNS or `/etc/hosts`) and `endpoint` (`<endpoint-ip>`). Replace the names, never the order.
+The server and endpoint commands of sections 1 to 6 ran on two cold Ubuntu 24.04 VMs (2 vCPU, 4 GB, 20 GB disk): `server` (192.168.102.157 in the run, written `<server-ip>` here, named `<server-name>` in DNS or `/etc/hosts`) and `endpoint` (`<endpoint-ip>`). Replace the names, never the order. The build host preparation, the passkey advice, and sections 7 and 8 come from the scripts and the code and have not been run on a clean machine.
 
 ## Requirements
 
@@ -8,7 +8,7 @@ Server (Ubuntu 24.04, root, 4 GB RAM, 15 GB of free disk, internet access to Doc
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y docker.io docker-compose-v2 curl build-essential protobuf-compiler cmake pkg-config git
+sudo apt-get install -y docker.io docker-compose-v2 curl build-essential protobuf-compiler cmake pkg-config git nftables jq
 ```
 
 - A Rust toolchain for root (`rustup`, the channel named in `rust-toolchain.toml`, with `cargo` on root's `~/.cargo/bin`): `install.sh` builds the images from source. Behind a proxy, root's `~/.cargo/config.toml` must carry it, because `install.sh` runs its children with an empty environment:
@@ -21,14 +21,47 @@ sudo apt-get install -y docker.io docker-compose-v2 curl build-essential protobu
 - Behind a proxy, the image builds (`apt` inside the `zitadel-init` image) need root's `~/.docker/config.json` to carry it too, with the compose service names in `noProxy` (Docker injects these variables into every container, and the services reach each other by name):
 
   ```json
-  {"proxies":{"default":{"httpProxy":"http://<proxy>:3128","httpsProxy":"http://<proxy>:3128","noProxy":"localhost,127.0.0.1,postgres,platform,web,playbooks,nats,natsinit,gateway,relay,clickhouse,chschema,siem,metrics,metricalerts,detection,certs,passkeyenrol,zitadelschema,zitadelsetup,zitadel,zitadelinit,zitadeladmin"}}}
+  {"proxies":{"default":{"httpProxy":"http://<proxy>:3128","httpsProxy":"http://<proxy>:3128","noProxy":"localhost,127.0.0.1,172.29.0.0/16,postgres,platform,web,waf,wafapply,waflogkeep,wafownlogkeep,crowdsecinit,crowdsec,playbooks,nats,natsinit,gateway,relay,clickhouse,chschema,siem,metrics,metricalerts,detection,certs,grc,attackpaths,hunt,oncall,synthetic,statuspage,sla,vuln,passkeyenrol,zitadelschema,zitadelsetup,zitadel,zitadelinit,zitadeladmin"}}}
   ```
 
-  Without it `install.sh` stops at `install: step build failed` on that `apt-get`; after writing the file, rerun it.
+  `172.29.0.0/16` covers the networks of the compose file: the services also call each other by address. Without the file `install.sh` stops at `install: step build failed` on that `apt-get`.
+
+  Containers keep the proxy variables they were created with. When a first install failed and you then change this file, remove the containers before you run `install.sh` again:
+
+  ```sh
+  cd /srv/ostyr/deploy/compose
+  sudo docker compose --profile passkey down
+  sudo ./install.sh <server-name>
+  ```
+
+  `down` keeps the data volumes. Never add `-v` here: it deletes them.
 - The free disk asked above covers a first install. A reinstall over the old `target/` needs more: it failed on a 20 GB disk and passed on a 45 GB one.
 - The checkout must be owned by root and not group- or other-writable, along its whole path (`init.sh` refuses it otherwise): `sudo git clone <repository> /srv/ostyr`, or `sudo chmod -R go-w /srv/ostyr` on a copy.
 
-Build host (any machine with Rust and the eBPF toolchain): builds the agent stage, copied to each endpoint. `deploy/agent-linux/build.sh` refuses any cargo config file by name, so it cannot run as root on a server whose `~/.cargo/config.toml` carries the proxy above: build the stage on a machine without that file (or build it before writing the file, on a network that reaches crates.io directly). Endpoint: Ubuntu 24.04 or another systemd Linux with eBPF, root, no other software. No Tetragon.
+Endpoint: Ubuntu 24.04 or another systemd Linux with eBPF, root, no other software. No Tetragon.
+
+### Build host
+
+The build host makes the agent stage, which you then copy to each endpoint. Use an Ubuntu 24.04 machine that reaches crates.io and the Rust download servers directly. `deploy/agent-linux/build.sh` refuses any cargo config file, so it cannot run on a server whose `~/.cargo/config.toml` carries the proxy above.
+
+```sh
+sudo apt-get update
+sudo apt-get install -y git curl build-essential musl-tools jq python3
+sudo -i
+```
+
+The next commands run in that root shell. They install `rustup`, the Rust version of the tree with its musl target, then the eBPF tools: a pinned nightly with `rust-src`, and `bpf-linker` 0.13.0.
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+. "$HOME/.cargo/env"
+git clone <repository> /srv/ostyr
+cd /srv/ostyr
+rustup toolchain install 1.99.1 --profile minimal --component clippy --component rustfmt --component llvm-tools-preview --target x86_64-unknown-linux-musl
+lab/ebpf-toolchain.sh 2026-11-08
+```
+
+`lab/ebpf-toolchain.sh` installs `nightly-2026-11-08` and builds `bpf-linker`, which takes a few minutes. Skip the `git clone` line when the checkout is already there.
 
 ## 1. Install the server
 
@@ -39,24 +72,29 @@ cd /srv/ostyr/deploy/compose
 sudo ./install.sh <server-name>
 ```
 
-The first run took about 30 minutes cold (a release build of the whole platform, the image builds and pulls, the Zitadel start); every step is idempotent, so after a failure fix the cause and rerun. It ends with:
+The first run took about 30 minutes cold (a release build of the whole platform, the image builds and pulls, the Zitadel start); every step is idempotent, so after a failure fix the cause and rerun. The end of its output holds these lines, among others:
 
 ```
+install: conncap loaded (table inet ostyr_waf_conncap, 8 connections per source to the WAF ports; /etc/systemd/system/docker.service.d/ostyr-waf-conncap.conf reloads it before every Docker start)
 install: step init
 install: step build
 install: step up
 install: step wait-healthy
+install: step stack-watch
 install: step decoy
 install: step bootstrap-admin
 install: step admin-link
 admin_enrolment_link: https://<server-name>:9445/enrol#default.<code>
 admin_enrolment_link_note: single use, expires in 60 minutes, open it in a browser that trusts /srv/ostyr/deploy/compose/secrets/ca.crt
 install: done
+install: run fetch-feeds.sh, or vuln is reported
 web: https://<server-name>:9443/login
 ca_file_to_trust: /srv/ostyr/deploy/compose/secrets/ca.crt
 admin_user: admin
 admin_user_file: /srv/ostyr/deploy/compose/secrets/admin-user (root 0600: the user id, no secret)
 ```
+
+When a step fails, the installer names it (`install: step wait-healthy failed`, for example). For `wait-healthy` it prints the table of the services above that line: read the log of the service that is not running with `sudo docker compose --profile passkey logs --tail 50 <service>`, in `deploy/compose`.
 
 The installer created the first administrator, `admin`, in Zitadel, with the `administrator` role and no password and no second factor: the only way in is a passkey. Every person signs in through Zitadel; there is no local account.
 
@@ -66,7 +104,9 @@ Enrol the administrator's passkey:
 2. Open the `admin_enrolment_link` in that browser and register a passkey (a platform authenticator or a security key). The link is single use and expires after 60 minutes. It is printed once, to the terminal only: never to a file.
 3. Sign in at `https://<server-name>:9443/login` with that passkey.
 
-Link lost, expired or not shown (and no passkey registered yet)? Issue a new one; each new link cancels the earlier ones:
+**Register a second passkey now, on another device** (a second phone, another computer, a security key). Run the command below, then open the new link on that other device, which must trust `secrets/ca.crt` and resolve `<server-name>` too. Do not use the first device again: a second enrolment on the same device can replace the first passkey.
+
+The same command issues a new link when one is lost, expired or not shown. It adds a passkey to the administrator account that exists and removes none. Each new link cancels the earlier ones:
 
 ```sh
 cd /srv/ostyr/deploy/compose
@@ -75,7 +115,44 @@ sudo ./install.sh <server-name> --new-admin-link
 
 A plain rerun of `install.sh <server-name>` on an installed stack prints no link: it checks the login decoy passkey, shows the web URL and names the flag above. Another host name is refused.
 
-Recovery: a lost passkey, or a link that may have been seen by someone else and used, means deleting the administrator through the machine key and rerunning `install.sh`; the commands are under "Administrator recovery" in `deploy/compose/README.md`, which also covers an install that stopped on an administrator that cannot be completed.
+**A lost phone that nobody else has**: run the same command and register the new phone. There is nothing to delete.
+
+**A stolen phone, or a link that someone else may have used**: no command removes one passkey yet. Delete the administrator and run the installer again:
+
+```sh
+cd /srv/ostyr/deploy/compose
+sudo env -i PATH=/usr/bin:/bin HOME=/root docker compose --profile passkey run --rm -T --no-deps zitadeladmin /bin/sh /etc/ostyr-zitadel-init/admin.sh delete </dev/null
+sudo rm -rf secrets/admin-work secrets/admin-user secrets/admin-credentials secrets/install-done
+sudo env -i PATH=/usr/bin:/bin HOME=/root ./install.sh <server-name>
+```
+
+What it costs: every passkey of the administrator is gone, the spare one included, and you enrol again. The installer runs all its steps again, the build included, and creates the new administrator only when every service is healthy: until then you have no account. The other data stays. The same recovery is described under "Administrator recovery" in `deploy/compose/README.md`, which also covers an install that stopped on an administrator that cannot be completed.
+
+**The server's name cannot be changed today.** Passkeys are bound to it, and `install.sh` refuses another name. A new name means removing the server (section 6), then `secrets/`, and installing again: alerts, events and accounts are lost, and every endpoint needs a new bundle.
+
+**The ports `127.0.0.1:18443` (API) and `127.0.0.1:19443` (web interface)** answer on the server only and do not go through the WAF. They do not let you sign in: a passkey is accepted only at `https://<server-name>:9443`. They show whether the service behind the WAF answers:
+
+```sh
+cd /srv/ostyr/deploy/compose
+sudo curl --noproxy '*' --cacert secrets/ca.crt --resolve <server-name>:18443:127.0.0.1 https://<server-name>:18443/health
+```
+
+### Two steps left
+
+Without vulnerability feeds no vulnerability is found. Fetch them once now:
+
+```sh
+cd /srv/ostyr/deploy/compose
+sudo ./fetch-feeds.sh
+```
+
+Nothing runs it again by itself. Run it once a day, with this line in `/etc/cron.d/ostyr-feeds`:
+
+```
+17 4 * * * root /srv/ostyr/deploy/compose/fetch-feeds.sh
+```
+
+Without a Discord webhook no alert leaves the server. Follow steps 1 to 5 of "Discord alerts for page-level alerts" in `deploy/compose/README.md`.
 
 ## 2. Issue an enrolment bundle
 
@@ -93,7 +170,7 @@ serial: 17eaac1c9ec12dc5f71ddb4ece2c7222
 fingerprint_sha256: ef6860b604ffea4236885be46a994123e45a50efec566582f2b353861fa221c2
 ```
 
-The bundle holds five files, the fifth being `command-keys.yaml` (the routine public key the agent trusts for platform-issued pings); the digest covers all five. Keep the `manifest_digest`: the installer checks the bundle against it.
+The bundle holds five files, the fifth being `command-keys.yaml` (the three public keys the agent trusts for the platform's orders); the digest covers all five. Keep the `manifest_digest`: the installer checks the bundle against it.
 
 ## 3. Install the agent
 
@@ -106,10 +183,10 @@ tar -C /srv/ostyr-stage -cf - . | ssh <endpoint> 'sudo install -d -m 0755 /srv/o
 tar -C deploy/agent-linux -cf - install.sh | ssh <endpoint> 'sudo install -d -m 0755 /srv/ostyr-agent && sudo tar -C /srv/ostyr-agent -xpf -'
 ```
 
-Move the bundle straight into a root 0700 directory on the endpoint (from the server, any directory):
+Move the bundle straight into a root 0700 directory on the endpoint (from the server, any directory). The bundle holds the agent's private key, so the same command deletes the server's copy once the transfer succeeded:
 
 ```sh
-sudo tar -C /root/bundle-pc01 -cf - . | ssh <endpoint> 'sudo install -d -m 0700 /root/ostyr-bundle && sudo tar -C /root/ostyr-bundle -xpf -'
+sudo tar -C /root/bundle-pc01 -cf - . | ssh <endpoint> 'sudo install -d -m 0700 /root/ostyr-bundle && sudo tar -C /root/ostyr-bundle -xpf -' && sudo rm -rf /root/bundle-pc01
 ```
 
 On the endpoint, as root, with the digest from step 2:
@@ -120,11 +197,17 @@ sudo /bin/bash -p install.sh /srv/ostyr-stage /root/ostyr-bundle 41208332112372c
 systemctl is-active ostyr-agent-linux
 ```
 
-It lists each file it wrote (`/etc/ostyr/agent.yaml`, `/usr/local/bin/ostyr-agent-linux`, `ostyr-agent-linux.service`, ...) and the last command prints `active`.
+When the last command prints `active`, delete the endpoint's copy of the bundle:
+
+```sh
+sudo rm -rf /root/ostyr-bundle
+```
+
+`install.sh` lists each file it wrote (`/etc/ostyr/agent.yaml`, `/usr/local/bin/ostyr-agent-linux`, `ostyr-agent-linux.service`, ...).
 
 ## 4. Raise an alert
 
-The V0 detection rule `whoami-run-seen` (`deploy/compose/config/detection-rules.yaml` in the clone, level high) fires when a process named `whoami` runs on an enrolled endpoint. On the endpoint (any directory):
+The detection rule `whoami-run-seen` (`deploy/compose/config/detection-rules.yaml` in the clone, level high) fires when a process named `whoami` runs on an enrolled endpoint. On the endpoint (any directory):
 
 ```sh
 /usr/bin/whoami
@@ -132,11 +215,11 @@ The V0 detection rule `whoami-run-seen` (`deploy/compose/config/detection-rules.
 
 Sign in at `https://<server-name>:9443/login` with the administrator's passkey; the page sends you to `/alerts`. Then open:
 
-- `/alerts`: a row `High  Whoami run seen` within a minute (the Host column reads `(none)`: agent events carry no host name yet).
+- `/alerts`: a row `High  Whoami run seen` within a minute with the endpoint's host name in the Host column.
 - `/events`: the process events of the endpoint (dataset `ostyr.exec`, a `whoami` row among them). The page lists the newest rows first and every login to the endpoint adds a dozen `ostyr.exec` rows (`bash`, `cat`, `curl`), so the `whoami` row may sit behind the `Older events` button.
 - `/assets`: a row `name:agent:pc01` (kind `server`, `in_service`) for the enrolled agent, written within the hour of its first metrics.
 
-The rule `tmp-process-seen` (a process run from `/tmp`) does not fire on agent events yet: they carry no executable path.
+The rule `tmp-process-seen` (a process run from `/tmp`, `/dev/shm` or `/var/tmp`) fires in the same way.
 
 ## 5. Host metrics alert
 
@@ -246,4 +329,57 @@ sudo rmdir --ignore-fail-on-non-empty /etc/ostyr /etc/systemd/system/docker.serv
 
 The third-party images that were pulled or used by the build (PostgreSQL, ClickHouse, NATS, Zitadel and the base images) and Docker's build cache stay: remove them with `docker image rm` and `docker builder prune` if nothing else on the host uses them.
 
-`secrets/` stays: it holds the CA, the keys, the administrator's user id and `install-done`, so a later `install.sh` on the same checkout reports `already installed` and starts nothing. For a fresh install, remove the stack first (above), then `sudo rm -rf secrets` in `deploy/compose`: the new install creates a new administrator and a new enrolment link. Delete it (and the checkout) last, and run `sudo rm -rf` on `/root/bundle-pc01` and `/root/ostyr-bundle` too.
+`secrets/` stays: it holds the CA, the keys, the administrator's user id and `install-done`, so a later `install.sh` on the same checkout reports `already installed` and starts nothing. For a fresh install, remove the stack first (above), then `sudo rm -rf secrets` in `deploy/compose`: the new install creates a new administrator and a new enrolment link. Delete `secrets/` (and the checkout) last. If a bundle is still on the server or on an endpoint (`/root/bundle-pc01`, `/root/ostyr-bundle`), delete it with `sudo rm -rf`.
+
+## 7. Retire one machine
+
+The platform stays; one endpoint, here `pc01`, leaves. Do the steps in this order.
+
+1. On the server, if you added rules for this machine (`host.down.pc01`, `host.disk.low.pc01`, `host.memory.low.pc01`) to `deploy/compose/config/metric-alerts-rules.yaml`, remove them. The file is read again without a restart. Left in place, `host.down.pc01` reports the machine as down.
+
+2. Revoke its certificate. This prints the serial of every certificate issued for the machine:
+
+   ```sh
+   cd /srv/ostyr/deploy/compose
+   sudo awk '$2 == "default" && $3 == "pc01" { print $1 }' secrets/issued-agents
+   ```
+
+   Add each serial, in quotes, to `config/revoked.yaml`, keeping the serials already there:
+
+   ```yaml
+   revoked_serials: ["<serial>"]
+   ```
+
+   The gateway reads the file again by itself, and then refuses the machine.
+
+3. On the machine, remove the agent: the endpoint steps of section 6.
+
+4. There is no page and no command yet to close its asset: `pc01` stays listed on `/hosts` and `/assets`.
+
+## 8. After a full disk or a power cut
+
+A record of an audit log that was cut in the middle stops the program from starting: its log repeats `line <n>: line is not terminated by a newline`. The program never repairs its audit log itself. Free disk space first. Then cut the unfinished last line; the commands below touch only a log whose last line is unfinished, and keep a copy of it beside it.
+
+On the server, stop the services, open a root shell and repair:
+
+```sh
+cd /srv/ostyr/deploy/compose
+sudo docker compose --profile passkey stop
+sudo -i
+```
+
+```sh
+for log in /var/lib/docker/volumes/ostyr_*/_data/*audit.log; do
+    [ -n "$(tail -c 1 "$log")" ] || continue
+    cp -p "$log" "$log.torn-copy"
+    truncate -s "$(( $(stat -c %s "$log") - $(tail -n 1 "$log" | wc -c) ))" "$log"
+    echo "repaired $log"
+done
+exit
+```
+
+```sh
+sudo docker compose --profile passkey up -d
+```
+
+On an endpoint, open a root shell with `sudo -i`, run the same loop with `/var/lib/ostyr-agent/*audit.log` in place of the server's path, and leave the shell. The agent restarts by itself.

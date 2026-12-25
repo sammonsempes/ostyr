@@ -18,7 +18,7 @@
 
 Ostyr is an IT platform that you host yourself, not only a security one. From one installation and one interface it monitors the estate, manages its Windows and Linux devices and detects and responds to threats. It covers monitoring, RMM, EDR, SIEM, incident response, identity, a WAF, DNS and DHCP, as modules that install alone or together. It is written in Rust and licensed AGPL-3.0-only, agent included.
 
-**Status: pre-alpha.** Nothing is packaged or released. Parts run end to end on a lab server, parts are libraries not yet wired into a service, parts are planned. The table below says which.
+**Status: pre-alpha.** The platform is not packaged or released. Parts run end to end on a lab server, parts are libraries not yet wired into a service, parts are planned. The table below says which.
 
 ## Why Ostyr
 
@@ -61,13 +61,13 @@ Garage S3 (artefacts, backups) is specified but not yet in the compose install.
 
 ## Modules and status
 
-"Works" means a binary exists and a service in [`deploy/compose/compose.yaml`](deploy/compose/compose.yaml) runs it in the install described in the [quickstart](docs/quickstart.md); the endpoint agent installed by the quickstart also counts, since it runs on devices, not in compose. "Partial" means code exists but is not wired into that install, or covers part of the specification. "Planned" means specified, not built as a running service.
+"Works" means a binary exists and a service in [`deploy/compose/compose.yaml`](deploy/compose/compose.yaml) runs it in the install described in the [quickstart](docs/quickstart.md); the endpoint agent installed by the quickstart also counts, since it runs on devices, not in compose, and so does a service that an install script under `deploy/` sets up on a host. "Partial" means code exists but is not wired into that install, or covers part of the specification. "Planned" means specified, not built as a running service.
 
 | Module | What it does | Status |
 | --- | --- | --- |
-| Linux agent | eBPF telemetry, metrics and local response on Linux endpoints, enrolled over an mTLS channel | works |
+| Linux agent | eBPF telemetry, metrics and local response on Linux endpoints, decoy files, Docker container logs, enrolled over an mTLS channel | works |
 | Agent channel, relay, event gateway | Device-initiated mTLS transport, layer-4 relay, ingestion to NATS JetStream | works |
-| SIEM ingest and detection | Event ingestion to ClickHouse, Sigma-derived rules compiled to SQL, alerts | works |
+| SIEM ingest and detection | Event ingestion to ClickHouse, Sigma rules and correlations on the event stream, alerts | works |
 | Metrics and metric alerts | Host metrics in ClickHouse and threshold alerts | works |
 | Alerts, cases, CMDB, risk score | Platform API and web UI: alert list, cases, asset inventory, risk | works |
 | Response playbooks | Playbook engine fed by alerts | works |
@@ -77,22 +77,26 @@ Garage S3 (artefacts, backups) is specified but not yet in the compose install.
 | Attack paths, hunting | Exposure paths and threat-hunting packs | works |
 | On-call | Schedules, escalation, notification routing | works |
 | Certificate inventory | Certificate expiry tracking | works |
+| Service watch | Discord message when a platform service fails | works |
+| Network canary | OpenCanary decoy services on a site host ([guide](deploy/site/README.md)) | works |
 | Windows agent | Windows endpoint agent | partial |
 | Site collector | Syslog, SNMP traps and flows from a remote site ([guide](docs/site-collector.md)) | partial |
-| Status page | Public status page and SLA reports | partial |
+| Status page | Public status page and SLA reports | works |
 | DNS and DHCP | Filtering resolver, Kea high availability | partial |
 | Remote desktop and shell | RustDesk-based sessions through a relay-only gate; remote shell | partial |
-| Vulnerability, patches, compliance, SBOM | CVE matching, patch inventory and rollout, baselines | partial |
-| Synthetic checks, traces | Active checks and trace ingestion | partial |
+| Vulnerability matching | CVE matching on the package inventory; needs the feeds fetched by `fetch-feeds.sh` | works |
+| Patches, compliance, SBOM | Patch inventory and rollout, baselines, software bills of materials | partial |
+| Synthetic checks | Active checks | works |
+| Traces | Trace ingestion | partial |
 | Android device management | Device Owner policy client | partial |
 | AI gateway and policy validator | AI triage under a deterministic validator | partial |
 | Threat intelligence service | Feed service ([guide](docs/ostyr-intel.md)) | partial |
-| NDR | Library only: YARA-X scan of files Suricata extracts and an eve.json follower; no service, no Suricata deployment | partial |
+| NDR | Suricata on a Linux endpoint (`deploy/agent-linux/suricata.sh`), its alerts in the SIEM; the YARA-X scan of extracted files is a library only | partial |
 | macOS agent, iOS and iPadOS management | Need external accounts held by the owner | planned (version 2) |
 
 ## Try it
 
-Nothing is packaged: you build from source. [docs/quickstart.md](docs/quickstart.md) takes two Ubuntu 24.04 VMs from nothing to a first alert on one Linux endpoint, with the commands as they ran. A lab of throwaway VMs for development lives under `lab/`.
+You build the platform from source (`packaging/` only holds an example module). [docs/quickstart.md](docs/quickstart.md) takes two Ubuntu 24.04 VMs from nothing to a first alert on one Linux endpoint; its server and endpoint commands come from a real run. A lab of throwaway VMs for development lives under `lab/`.
 
 ## Quality bar
 
