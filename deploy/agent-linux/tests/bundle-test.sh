@@ -6,6 +6,7 @@
 # LA4CK, LA4CU1: `mutants` runs the mutants of the key order, the start check, the lock and the systemctl retries, each against the one check meant to kill it (MUTANTS=<regex> picks some by name). The stub
 # systemctl replays fixtures/systemctl-show-255.txt: the output of systemd 255 (Ubuntu 24.04), one `show` every 3 s, one reading a line; it prints only the properties asked for.
 # LA4CU1: fixtures/systemctl-lost-255.txt holds what systemd 255 wrote on stderr, with exit 1 and no output, while it re-executed itself; the stub writes the same.
+# R01AX7: the checks named `settings:` run an update over the owner's linux.yaml; the fields of the agent's LinuxFile are read from crates/agent-linux/src/model.rs.
 # LA4CU2: fixtures/systemctl-verbs-255.txt holds what systemd 255 answered to every verb the installer uses on a host with a running agent, one "<call> TAB <exit code> <output, LF as |>" a line
 # (a process id is written N; the agent's restart count, which depends on the host's history, is compared as any number). The stub must answer the same, unit by unit.
 set -euo pipefail
@@ -2848,8 +2849,8 @@ run_mutants() {
     mutant_is_caught settings_not_judged 'path: linux.yaml as fifo is refused' '/^refuse_other_state_directory\(\)/,/^\}/{/^    check_keys_file "\$file"$/d}'
     mutant_is_caught settings_directory_not_judged 'path: a group-writable /etc/ostyr is refused' '/^refuse_other_state_directory\(\)/,/^\}/{/^    check_config_dir /d}'
     mutant_is_caught settings_after_the_marker 'path: another cursor_file is refused before the marker' '/^refuse_other_state_directory$/d; s/^take_update_lock$/&\nrefuse_other_state_directory/'
-    mutant_is_caught settings_first_line_only 'path: two cursor_file lines are refused, nothing' 's/^(        cursor="\$\(sed -nE .*\$file")\)"$/\1 | head -n 1)"/'
-    mutant_is_caught settings_last_line_only 'path: two cursor_file lines are refused in the other order' 's/^(        cursor="\$\(sed -nE .*\$file")\)"$/\1 | tail -n 1)"/'
+    mutant_is_caught settings_first_line_only 'path: two cursor_file lines are refused, nothing' 's/^(        cursor="\$\(sed -nE .*\$LINUX_EXISTING")\)"$/\1 | head -n 1)"/'
+    mutant_is_caught settings_last_line_only 'path: two cursor_file lines are refused in the other order' 's/^(        cursor="\$\(sed -nE .*\$LINUX_EXISTING")\)"$/\1 | tail -n 1)"/'
     mutant_is_caught settings_hash_is_a_comment 'path: '"'cursor_file: /var/lib/ostyr-agent/source/cursor#x'"' cannot be read' 's/\( #\.\*\)\?/(#.*)?/'
     mutant_is_caught settings_double_quotes_refused 'path: cursor_file "/var/lib/ostyr-agent/source/cursor" passes' '/^readonly CURSOR_LINE=/s/\[\\"/[/'
     mutant_is_caught settings_comment_refused 'path: cursor_file /var/lib/ostyr-agent/source/cursor # ours passes' '/^readonly CURSOR_LINE=/s/\( #\.\*\)\?//'
@@ -2918,6 +2919,326 @@ run_mutants() {
     mutant_is_caught timer_outside_the_helper 'busy: timer lost twice is repeated' 's/systemd_accepts "\$\(files_in_place\)" enable --now /"$SYSTEMCTL" enable --now /'
 }
 
+# R01AX7: what an update of the agent keeps of the owner's linux.yaml. Each check starts from the file a first run wrote on a machine with journalctl, dpkg-query and apt.
+readonly OFF_LINE='kept off (it was off in linux.yaml; set'
+MODEL_FILE="$REPO_DIR/crates/agent-linux/src/model.rs"
+readonly UNREAD='linux.yaml has a form this installer does not read: line'
+
+settings_root() {
+    local name
+    prepare_plain
+    mkdir -m 0700 "$ROOT/root"
+    for name in journalctl dpkg-query apt; do plant_program "$name" exec || return 1; done
+    SETTINGS="$ROOT/etc/ostyr/linux.yaml"
+    install_as bundle && cp "$SETTINGS" "$HARNESS/settings.first"
+}
+
+settings_changed() {
+    settings_root && sed -i -E "$1" "$SETTINGS" && ! cmp -s "$SETTINGS" "$HARNESS/settings.first" && cp "$SETTINGS" "$HARNESS/settings.old"
+}
+
+settings_with() {
+    settings_root && printf '%b' "$1" >>"$SETTINGS" && cp "$SETTINGS" "$HARNESS/settings.old"
+}
+
+update_settings() { install_as bundle; }
+
+reset_settings() { run_fast --reset-settings "$STAGE" "$GOOD" "$(digest_of "$GOOD")"; }
+
+settings_copies() { find "$ROOT/etc/ostyr" -name 'linux.yaml.before-*' | sort; }
+
+settings_untouched() {
+    [ -z "$(settings_copies)" ] && ! grep -q '^not kept' "$HARNESS/last.out"
+}
+
+said() { grep -Fxq -- "$1" "$HARNESS/last.out"; }
+
+one_copy_of_the_old_file() {
+    local copy
+    copy="$(settings_copies)"
+    [ "$copy" = "$SETTINGS.before-$(sha_of "$HARNESS/settings.old" | cut -c1-12)" ] && cmp -s "$HARNESS/settings.old" "$copy" && [ "$(stat -c '%U:%G %a %h' "$copy")" = 'root:root 600 1' ] &&
+        said "your linux.yaml as it was: $copy"
+}
+
+settings_rerun_is_silent() {
+    local before
+    settings_root || return 1
+    set_dates_back
+    before="$(file_state)"
+    update_settings && [ "$before" = "$(file_state)" ] && settings_untouched && ! grep -Fq 'linux.yaml)' "$HARNESS/last.out"
+}
+
+settings_off_is_kept() {
+    local section="$1" word="$2" back="$3" line="$4"
+    settings_changed "/^$section:/,/^[^ ]/s/^  (enabled|manager): (true|apt)\$/  \\1: $word/" || return 1
+    update_settings && cmp -s "$SETTINGS" "$HARNESS/settings.old" && settings_untouched && said "$section: $OFF_LINE $back to turn it on)" && said "$line" &&
+        [ "$(grep -Fc "$OFF_LINE" "$HARNESS/last.out")" -eq 1 ]
+}
+
+settings_probe_off() {
+    settings_off_is_kept exec_probe false 'enabled: true' 'agent-linux-install: warning: programs started here and the decoy files are not watched' && no_trap_text || return 1
+    rm "$ROOT$DECOY_AWS"
+    sed -i '/^  decoys:/,/^journal:/{/^  /d}' "$SETTINGS"
+    update_settings && [ ! -e "$ROOT$DECOY_AWS" ] && said "decoy not planted (the exec probe is off): $DECOY_AWS" && [ -f "$ROOT$DECOY_KDBX" ] && no_trap_text &&
+        ! grep -Fq "$DECOY_AWS" "$SETTINGS" && grep -Fxq "    - $DECOY_KDBX" "$SETTINGS"
+}
+
+settings_absent_section_is_named() {
+    settings_changed '/^journal:$/,+1d' && update_settings && cmp -s "$SETTINGS" "$HARNESS/settings.first" && said 'journal: on (it was not in linux.yaml)' && settings_untouched
+}
+
+settings_section_without_enabled_is_off() {
+    settings_changed '/^journal:$/{n;s/.*/  interval_seconds: 30/}' && update_settings && said "journal: $OFF_LINE enabled: true to turn it on)" && one_copy_of_the_old_file &&
+        said 'not kept: journal.interval_seconds (was 30)' && [ "$(grep -A1 -Fx 'journal:' "$SETTINGS" | tail -n 1)" = '  enabled: false' ]
+}
+
+settings_other_manager_is_named() {
+    settings_changed 's/^  manager: apt$/  manager: dnf/' && update_settings && cmp -s "$SETTINGS" "$HARNESS/settings.first" && said 'not kept: updates.manager (was dnf)' && one_copy_of_the_old_file
+}
+
+# The line behind the value of an off is dropped with it, so it is named.
+settings_off_with_a_comment() {
+    settings_changed 's/^  enabled: true$/&  # why/; /^journal:/,/^packages:/s/true  # why/false   # private/' && update_settings && said "journal: $OFF_LINE enabled: true to turn it on)" &&
+        said 'not kept: the comments of journal' && said 'not kept: the comments of packages' && one_copy_of_the_old_file && [ "$(grep -A1 -Fx 'journal:' "$SETTINGS" | tail -n 1)" = '  enabled: false' ]
+}
+
+# The file now in place is refused at this line before any write or call that changes the agent; with --reset-settings, a fresh file and one copy.
+settings_refused_at() {
+    local line="$1" before
+    set_dates_back
+    before="$(file_state)"
+    : >"$STUB_DIR/calls"
+    ! update_settings && grep -Fq -- "$UNREAD $line, nothing was changed" "$HARNESS/last.out" && [ "$before" = "$(file_state)" ] && never_called stop && never_called kill && never_called enable || return 1
+    reset_settings && cmp -s "$SETTINGS" "$HARNESS/settings.first" && one_copy_of_the_old_file &&
+        said "not kept: the whole file (line $line has a form this installer does not read): what was off in it may be on now"
+}
+
+settings_form_refused() { settings_changed "$2" && settings_refused_at "$1"; }
+
+settings_tail_refused() { settings_with "$2" && settings_refused_at "$(($(wc -l <"$HARNESS/settings.first") + $1))"; }
+
+readonly SETTINGS_ODD=$'settings:\n  poll_millis: 250\n\n  # in a section\nisolation:\n  dns: [192.0.2.1,\n    "192.0.2.2"]\ncredentials_path: "/etc/with space/cred"   # mine\nmetrics  :   # odd\n     interval_seconds:   300\n     mounts:\n     - /\n     - "/srv: [a"\n"osquery":\n  deadline_seconds: 90\n# between two\n\'clamav\': {enabled: true, socket: \'/run/it\'\'s.ctl\'}\nsuricata:\n  enabled: true\n  eve_path: "/var/log/a#b \\" {"\ndocker_logs:\n  enabled: false\n  exclude_ids: []\nfim:\n  table: /etc/ostyr/fim-roles.yaml\n  role: homelab\n  planted: /etc/ostyr/fim-planted.tsv\n\n# the last line'
+
+settings_sections_carried() {
+    settings_root || return 1
+    printf '%s' "$SETTINGS_ODD" >>"$SETTINGS"
+    set_dates_back
+    update_settings && [ "$(cat "$SETTINGS")" = "$(cat "$HARNESS/settings.first")"$'\n'"$SETTINGS_ODD" ] && [ "$(tail -c 1 "$SETTINGS" | wc -l)" -eq 1 ] && settings_untouched &&
+        said 'credentials_path: kept' || return 1
+    set_dates_back
+    file_state >"$HARNESS/settings.before"
+    update_settings && cmp -s "$HARNESS/settings.before" <(file_state) && settings_untouched
+}
+
+# The same sections in front of ours and in another order: each once, whole.
+settings_sections_moved() {
+    settings_root || return 1
+    { printf 'suricata:\n  enabled: true\nmetrics:\n  interval_seconds: 300\n'; cat "$HARNESS/settings.first"; printf 'fim:\n  role: x\nclamav:\n  enabled: true\n'; } >"$SETTINGS"
+    update_settings && settings_untouched && [ "$(cat "$SETTINGS")" = "$(cat "$HARNESS/settings.first"; printf 'metrics:\n  interval_seconds: 300\nclamav:\n  enabled: true\nsuricata:\n  enabled: true\nfim:\n  role: x\n')" ]
+}
+
+settings_comments_kept() {
+    settings_root || return 1
+    { printf '# at the top\n\n'; sed 's|^    - /root/passwords.kdbx$|  # in the list\n&\n# behind the list|' "$HARNESS/settings.first"; printf 'suricata:\n# at the margin\n  enabled: true\n# at the end\n'; } >"$SETTINGS"
+    cp "$SETTINGS" "$HARNESS/settings.old"
+    update_settings && cmp -s "$SETTINGS" "$HARNESS/settings.old" && settings_untouched
+}
+
+settings_dropped_comments_are_named() {
+    settings_with '# about nothing\n\n' && sed -i 's/^agent_file: .*$/&  # ours/' "$SETTINGS" && cp "$SETTINGS" "$HARNESS/settings.old" && update_settings && cmp -s "$SETTINGS" "$HARNESS/settings.first" &&
+        said 'not kept: the comments of sensor' && said 'not kept: the comments of agent_file' && one_copy_of_the_old_file
+}
+
+settings_unknown_section_is_named() {
+    settings_with 'deception:\n  enabled: true\nsuricata:\n  enabled: true\n' && update_settings && said 'not kept: the section deception' && one_copy_of_the_old_file &&
+        [ "$(cat "$SETTINGS")" = "$(cat "$HARNESS/settings.first"; printf 'suricata:\n  enabled: true\n')" ]
+}
+
+settings_inner_keys_are_named() {
+    settings_changed 's/^(  window_seconds: )240$/\1120/; s/^(  max_restarts_per_hour: ).*$/\1"6"/; s/^(export_path: ).*$/\1\/srv\/t.log/; s/^journal:$/&\n  interval_seconds: 30\n  max_entries_per_round: "$(id) x"/' &&
+        update_settings && cmp -s "$SETTINGS" "$HARNESS/settings.first" && one_copy_of_the_old_file && [ "$(grep -c '^not kept' "$HARNESS/last.out")" -eq 5 ] &&
+        said 'not kept: sensor.window_seconds (was 120)' && said 'not kept: sensor.max_restarts_per_hour (was 6)' && said 'not kept: export_path (was /srv/t.log)' &&
+        said 'not kept: journal.interval_seconds (was 30)' && said 'not kept: journal.max_entries_per_round'
+}
+
+settings_long_value_is_not_printed() {
+    local value
+    value="$(printf 'a%.0s' $(seq "$1"))"
+    settings_changed "s/^(export_path: ).*\$/\\1$value/" && update_settings && said "not kept: export_path$2"
+}
+
+settings_quotes_are_no_change() {
+    settings_changed 's/^(agent_file: )(.*)$/\1"\2"/; s/^(audit_file: )(.*)$/\1'"'\\2'"'/' && update_settings && cmp -s "$SETTINGS" "$HARNESS/settings.first" && settings_untouched
+}
+
+settings_scope_is_kept() {
+    settings_changed '/^journal:$/{n;s/$/\n  scope: system  # family/}' && update_settings && cmp -s "$SETTINGS" "$HARNESS/settings.old" && settings_untouched && said 'journal.scope: kept (is system)'
+}
+
+settings_reset_names_all() {
+    settings_changed 's/^  enabled: true$/  enabled: false/; s/^    - .*passwords.*$/    - \/opt\/mine/; $a\credentials_path: /srv/c\nfim:\n  role: x' && sed -i '1i # mine' "$SETTINGS" && cp "$SETTINGS" "$HARNESS/settings.old" &&
+        reset_settings && cmp -s "$SETTINGS" "$HARNESS/settings.first" && one_copy_of_the_old_file && ! grep -Fq "$OFF_LINE" "$HARNESS/last.out" &&
+        [ "$(grep '^not kept' "$HARNESS/last.out")" = "$(printf 'not kept: %s\n' 'the lines at the top' exec_probe.decoys 'exec_probe.enabled (was false)' 'journal.enabled (was false)' 'packages.enabled (was false)' \
+            'the section credentials_path' 'the section fim')" ]
+}
+
+settings_reset_of_ours_keeps_no_copy() {
+    settings_root && reset_settings && cmp -s "$SETTINGS" "$HARNESS/settings.first" && settings_untouched
+}
+
+settings_same_loss_one_copy() {
+    settings_with 'other: 1\n' && update_settings && one_copy_of_the_old_file && cp "$HARNESS/settings.old" "$SETTINGS" && update_settings && one_copy_of_the_old_file
+}
+
+settings_ninth_copy_refused() {
+    local i before
+    settings_with 'other: 1\n' || return 1
+    for i in 1 2 3 4 5 6 7; do echo "$i" >"$SETTINGS.before-$i"; done
+    update_settings && [ "$(settings_copies | wc -l)" -eq 8 ] || return 1
+    printf 'other: 2\n' >>"$SETTINGS"
+    set_dates_back
+    before="$(file_state)"
+    : >"$STUB_DIR/calls"
+    ! update_settings && [ "$before" = "$(file_state)" ] && never_called stop && never_called enable && grep -Fq 'there are 8 already, nothing was changed' "$HARNESS/last.out" || return 1
+    for i in $(settings_copies); do grep -Fq -- "$i" "$HARNESS/last.out" || return 1; done
+    rm "$SETTINGS.before-3"
+    update_settings && [ "$(settings_copies | wc -l)" -eq 8 ]
+}
+
+settings_planted_copy_refused() {
+    local kind="$1" needle="$2" copy before
+    settings_with 'other: 1\n' || return 1
+    copy="$SETTINGS.before-$(sha_of "$SETTINGS" | cut -c1-12)"
+    case "$kind" in
+        other) echo mine >"$copy" ;;
+        link) ln -s "$OUTSIDE/none" "$copy" ;;
+        foreign) cp "$SETTINGS" "$copy" && chown 1000:1000 "$copy" ;;
+    esac
+    before="$(file_state)"
+    ! update_settings && grep -Fq -- "$needle" "$HARNESS/last.out" && [ "$before" = "$(file_state)" ] && [ ! -e "$OUTSIDE/none" ]
+}
+
+settings_file_refused() {
+    local kind="$1" needle="$2" before
+    settings_root || return 1
+    case "$kind" in
+        two-links) ln "$SETTINGS" "$ROOT/second-name" ;;
+        group) chmod 0664 "$SETTINGS" ;;
+        other) chmod 0646 "$SETTINGS" ;;
+        big) printf '#%0*d\n' "$((65535 - $(stat -c %s "$SETTINGS")))" 0 >>"$SETTINGS" ;;
+    esac
+    before="$(file_state)"
+    ! update_settings && grep -Fq -- "$needle" "$HARNESS/last.out" && [ "$before" = "$(file_state)" ] && ! reset_settings && [ "$before" = "$(file_state)" ]
+}
+
+settings_of_64_kib_pass() {
+    settings_root && printf 'fim:\n#%0*d\n' "$((65529 - $(stat -c %s "$SETTINGS")))" 0 >>"$SETTINGS" && [ "$(stat -c %s "$SETTINGS")" -eq 65536 ] && cp "$SETTINGS" "$HARNESS/settings.old" && update_settings &&
+        cmp -s "$SETTINGS" "$HARNESS/settings.old"
+}
+
+# settings_run_with <line to insert> <text>: a run of the installer with one more line before the first line that holds the text.
+settings_run_with() {
+    local cut="$HARNESS/install-settings.sh"
+    awk -v line="$1" -v text="$2" 'index($0, text) && !done { print line; done = 1 } { print }' "$FAST_INSTALL" >"$cut"
+    chmod 0755 "$cut"
+    ! cmp -s "$cut" "$FAST_INSTALL" && STUB_LOSSES="$RECORDED_LOSSES" STUB_STATE="$STUB_DIR" AGENT_INSTALL_ROOT="$ROOT" "$cut" "$STAGE" "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1
+}
+
+settings_changed_meanwhile_are_kept() {
+    settings_with 'other: 1\n' || return 1
+    ! settings_run_with 'echo "late: 1" >>"$DEST$CONFIG_DIR/linux.yaml"' '    ensure_root_dir "$DEST$STATE_DIR" 700' && grep -Fq 'linux.yaml was changed during this run and was kept' "$HARNESS/last.out" &&
+        [ "$(tail -n 2 "$SETTINGS")" = $'other: 1\nlate: 1' ] && [ -z "$(settings_copies)" ] || return 1
+    rm "$SETTINGS"
+    ! settings_run_with 'echo "late: 1" >"$DEST$CONFIG_DIR/linux.yaml"' '    ensure_root_dir "$DEST$STATE_DIR" 700' && grep -Fq 'linux.yaml was made during this run and was kept' "$HARNESS/last.out" && [ "$(cat "$SETTINGS")" = 'late: 1' ]
+}
+
+settings_killed_before_the_new_file() {
+    settings_with 'other: 1\n' || return 1
+    { ! settings_run_with 'kill -9 $$' '    place_file "$BUNDLE_COPY/render/linux.yaml"'; } 2>/dev/null
+    cmp -s "$SETTINGS" "$HARNESS/settings.old" && one_copy_of_the_old_file && said 'not kept: the section other' && update_settings && one_copy_of_the_old_file && cmp -s "$SETTINGS" "$HARNESS/settings.first"
+}
+
+settings_list_is_the_agents() {
+    local names
+    names="$(sed -n '/^pub struct LinuxFile {$/,/^}$/p' "$MODEL_FILE" | awk '/#\[serde\(skip\)\]/ { skip = 1; next } /^    pub / { if (!skip) { sub(/:.*/, ""); print $2 } skip = 0 }' | sort)"
+    [ "$(wc -l <<<"$names")" -gt 15 ] &&
+        [ "$names" = "$(sed -nE 's/^readonly (WRITTEN_PATHS|WRITTEN_SECTIONS|CARRIED_SECTIONS)=\((.*)\)$/\2/p' "$FILE_INSTALL" | tr ' ' '\n' | sort)" ]
+}
+
+settings_new_field_is_seen() {
+    local model="$HARNESS/model.rs"
+    sed 's/^    pub fim: Option<FimFile>,$/&\n    #[serde(default)]\n    pub later: LaterSettings,/' "$MODEL_FILE" >"$model"
+    ! cmp -s "$model" "$MODEL_FILE" && settings_list_is_the_agents && ! MODEL_FILE="$model" settings_list_is_the_agents
+}
+
+run_settings_mutants() {
+    local silent="settings: a rerun with nothing of the owner's" carried='settings: the known sections are carried byte for byte' named="settings: the owner's keys in our sections are named" unknown='settings: an unknown section is not carried' section word
+    local margin='at the margin is refused' in_reader='/^read_settings\(\)/,/^\}/' killed='settings: a run killed after the copy' ninth='settings: a ninth copy is refused' late='settings: a file changed or made during the run'
+    for word in 'exec_probe PROBE the' 'journal JOURNAL journal' 'packages PACKAGES packages' 'updates UPDATES updates'; do
+        section="${word%% *}"
+        word="${word#* }"
+        case "$section" in exec_probe) set -- 'settings: the exec probe off stays off' ;; *) set -- "settings: $section off stays off" ;; esac
+        mutant_is_caught "off_dropped_$section" "$1" "/^    if is_switched_off $section /d"
+        mutant_is_caught "off_of_all_$section" 'settings: journal off stays off' "s/^(    if is_switched_off journal .*then SOURCE_JOURNAL=false);/\\1; SOURCE_${word%% *}=0;/"
+    done
+    mutant_is_caught missing_enabled_is_on 'settings: a section without enabled is off' 's/\$1\.\$2\]:-none\}/$1.$2]:-true}/'
+    mutant_is_caught absent_section_is_off 'settings: a section that is not there' 's/^(            SETTINGS_NOTES\+=.*it was not in linux.yaml.*)$/\1; off=0/'
+    mutant_is_caught absent_section_silent 'settings: a section that is not there' '/it was not in linux.yaml\)/s/SETTINGS_NOTES\+=.*/:/'
+    mutant_is_caught probe_warning_dropped 'settings: the exec probe off stays off' '/programs started here and the decoy files/d'
+    mutant_is_caught probe_off_plants_decoys 'settings: the exec probe off stays off' 's/^            if \[ "\$SOURCE_PROBE" = true \]; then$/            if true; then/'
+    mutant_is_caught probe_off_names_traps 'settings: the exec probe off stays off' '/^    \[ "\$SOURCE_PROBE" = true \] \|\| in_place=\(\)$/d'
+    mutant_is_caught other_enabled_read "settings: 'enabled: False' in journal is refused" '/\.enabled\$\/ && raw/d'
+    mutant_is_caught quoted_enabled_read "settings: 'enabled: \"false\"' in journal is refused" 's/(\.enabled\$\/ && )raw/\1value_of(value)/'
+    mutant_is_caught other_manager_read 'settings: manager: yum is refused' '/"updates\.manager" && raw/d'
+    mutant_is_caught spaced_colon_ignored "settings: 'enabled : false' in journal is refused" 's/^( +)if \(\$0 !~ .*index\(\$0, ":"\) > 66\) refuse\(NR\)$/\1if ($0 !~ \/^  [A-Za-z_][A-Za-z0-9_]*:( |$)\/) return/'
+    mutant_is_caught one_line_section_ignored 'settings: journal: {enabled: false} is refused' '/section in is_written && rest !~/s/refuse\(NR\)/scan_new(rest)/'
+    mutant_is_caught second_key_accepted 'settings: enabled twice is refused' "$in_reader"'s/if \(name in seen\) refuse\(NR\)/;/'
+    mutant_is_caught second_section_accepted "settings: the line journal: $margin" "$in_reader"'s/^( +)once\("section " name\)$/\1;/'
+    mutant_is_caught margin_text_accepted "settings: the line --- $margin" '/ \*:\( \|\$\)\/\) refuse\(NR\)$/d'
+    mutant_is_caught path_second_line_accepted 'settings: a second line of a path is refused' 's/^( +)section == "" \|\| section in is_value \{ refuse\(NR\); next \}$/\1section == "" { refuse(NR); next }/'
+    mutant_is_caught first_indent_accepted 'settings: a first line with a space in front' 's/^( +)section == "" \|\| section in is_value \{ refuse\(NR\); next \}$/\1section in is_value { refuse(NR); next }/'
+    mutant_is_caught open_bracket_accepted "settings: the line fim: {a: b" "$in_reader"'s/if \(open_at_end\(\)\) refuse\(opened\)/;/'
+    mutant_is_caught marks_accepted "settings: the line fim: | $margin" 's/index\("&\*!\|>%@`,\]\}", c\)/index("]}", c)/'
+    mutant_is_caught bytes_not_checked "settings: the line fim: \\0033[31m $margin" 's/^    UNREAD_LINE="\$\(tr .*$/    UNREAD_LINE=""/'
+    mutant_is_caught high_bytes_not_checked "settings: the line fim: x\\0302\\0205y $margin" '/^readonly UNREAD_BYTES=/s/\|\\302\[\\200-\\237\]//'
+    mutant_is_caught line_breaks_not_checked "settings: the line fim: x\\0342\\0200\\0250y $margin" '/^readonly UNREAD_BYTES=/s/\|\\342\\200\[\\250\\251\]//'
+    mutant_is_caught comment_is_a_form 'settings: comments and empty lines stay' 's/^( +)!open_at_end\(\) && \/\^ \*\(#\.\*\)\?\$\/ \{$/\1!open_at_end() \&\& \/^ *$\/ {/'
+    mutant_is_caught comments_silent 'settings: a comment that goes is named' '/^                else if \(\/#\/\) note_comment\(\)$/d'
+    mutant_is_caught value_comments_silent 'settings: an off with a comment behind it' '/^                    else if \(commented\) note_comment\(\)$/d'
+    mutant_is_caught path_comments_silent 'settings: a comment that goes is named' '/section in is_value && commented/d'
+    for section in settings isolation credentials_path metrics osquery clamav suricata docker_logs fim; do
+        mutant_is_caught "section_dropped_$section" "$carried" "/^readonly CARRIED_SECTIONS=/s/([( ])$section( |\\))/\\1\\2/"
+    done
+    mutant_is_caught sections_twice "$carried" 's/^    carried_text "\$\{CARRIED_SECTIONS\[@\]\}"$/&\n&/'
+    mutant_is_caught last_line_glued "$carried" 's/^( +function keep\(name\) .*)\$0 "\\n" \}$/\1$0 (NR == last ? "" : "\\n") }/; s/^        awk -v directory=/        awk -v last="$(grep -c "" "$file")" -v directory=/'
+    mutant_is_caught unknown_carried "$unknown" 's/^( +)if \(section in is_carried\) keep\(section\)$/\1if (!(section in is_written || section in is_value)) keep("fim")/'
+    mutant_is_caught lost_section_silent "$unknown" "/LOST_SETTINGS\\+=\\(\"the \\\$\\{name/s/\\|\\| .*/|| :/"
+    mutant_is_caught lost_key_silent "$named" '/LOST_SETTINGS\+=\("\$name\$\(printed_value/s/LOST.*/:/'
+    mutant_is_caught odd_value_printed "$named" 's/^    if \[\[ \$1 =~ \$PRINTED_VALUE_RE \]\]; then/    if true; then/'
+    mutant_is_caught long_value_printed 'settings: a value of 65 characters' '/^readonly PRINTED_VALUE_RE=/s/64/65/'
+    mutant_is_caught quotes_are_a_change 'settings: quotes around our own value' 's/^( +)return raw ~ .*$/\1return raw/'
+    mutant_is_caught scope_dropped 'settings: journal.scope is kept' '/^    carried_text journal\.scope$/d'
+    mutant_is_caught copy_each_time "$silent" 's/^    if \[ "\$\{#LOST_SETTINGS\[@\]\}" -gt 0 \]; then$/    if [ "$HAS_SETTINGS" -eq 1 ]; then/; s/^( +printf .not kept: )/true || &/'
+    mutant_is_caught copy_open "$unknown" 's/(place_file "\$LINUX_EXISTING" "\$SETTINGS_COPY") 600/\1 644/'
+    mutant_is_caught copy_not_made "$unknown" 's/^    if \[ -n "\$SETTINGS_COPY" \]; then place_file .*$/    :/'
+    mutant_is_caught copy_after_the_new_file "$killed" 's/^    if \[ -n "\$SETTINGS_COPY" \]; then place_file .*$/    :/; s/^    place_file "\$BUNDLE_COPY\/render\/linux.yaml" .*$/&\n    if [ -n "$SETTINGS_COPY" ]; then place_file "$LINUX_EXISTING" "$SETTINGS_COPY" 600; fi/'
+    mutant_is_caught lines_after_the_new_file "$killed" 's/^        printf .not kept: .*$/        :/; s/^    place_file "\$BUNDLE_COPY\/render\/linux.yaml" .*$/&\n    printf "not kept: %s\\n" "${LOST_SETTINGS[@]}"/'
+    mutant_is_caught ninth_copy_goes_on "$ninth" 's/^            \[ "\$\{#copies\[@\]\}" -lt "\$MAX_SETTINGS_COPIES" \] \|\|$/            true ||/'
+    mutant_is_caught ninth_copy_not_kept "$ninth" 's/^            \[ "\$\{#copies\[@\]\}" -lt "\$MAX_SETTINGS_COPIES" \] \|\|$/            [ "${#copies[@]}" -lt "$MAX_SETTINGS_COPIES" ] || SETTINGS_COPY="" || /'
+    mutant_is_caught copy_not_compared 'settings: other text under the name of the copy' '/ is not the copy its name says/d'
+    mutant_is_caught copy_link_followed 'settings: a link under the name of the copy' '/^            check_keys_file "\$SETTINGS_COPY"$/d'
+    mutant_is_caught settings_size_unchecked 'settings: linux.yaml of 65537 bytes' '/ is larger than \$SETTINGS_MAX_BYTES bytes/d'
+    mutant_is_caught settings_size_one_less 'settings: linux.yaml of 65536 bytes' '/^readonly SETTINGS_MAX_BYTES=/s/65536/65535/'
+    mutant_is_caught late_change_overwritten "$late" '/ was changed during this run and was kept/d'
+    mutant_is_caught late_file_overwritten "$late" 's/^        ! is_present "\$file" \|\| fail .* was made during this run.*$/        :/'
+    mutant_is_caught written_before_the_check "settings: the line --- $margin" 's/^    render_agent_yaml >"\$BUNDLE_COPY\/render\/agent.yaml"$/&\n    place_file "$BUNDLE_COPY\/render\/agent.yaml" "$DEST$CONFIG_DIR\/agent.yaml" 644; touch "$DEST$CONFIG_DIR\/agent.yaml"/'
+    mutant_is_caught checked_after_the_stop "settings: the line --- $margin" '/^    read_owner_settings$/d; s/^        stop_if_allowed$/&\n        "$SYSTEMCTL" enable x\n        read_owner_settings/'
+    mutant_is_caught form_goes_on "settings: the line --- $margin" 's/^            fail (.* has a form this installer does not read: )/            echo \1/'
+    mutant_is_caught reset_carries 'settings: --reset-settings on a file it reads' 's/^        if \[ "\$RESET_SETTINGS" -eq 0 \] && \[ -f/        if [ -f/'
+    mutant_is_caught reset_keeps_the_offs 'settings: --reset-settings on a file it reads' 's/^    if \[ "\$OLD_IS_READ" -eq 1 \] && \[ "\$RESET_SETTINGS" -eq 0 \]; then$/    if [ "$OLD_IS_READ" -eq 1 ]; then/'
+    mutant_is_caught reset_without_a_bundle 'settings: --reset-settings needs a bundle' 's/ \|\| \[ "\$RESET_SETTINGS" -eq 1 \] \|\| / || /'
+}
+
 make_pki
 make_certificates
 make_second_pki
@@ -2930,6 +3251,7 @@ if [ "${1:-}" = mutants ]; then
     run_mutants
     run_release_mutants
     run_trap_mutants
+    run_settings_mutants
     [ "$failures" -eq 0 ] || { echo "$failures mutant(s) not caught" >&2; exit 1; }
     echo "all mutants caught"
     exit 0
@@ -3407,6 +3729,59 @@ expect "release: older command keys are refused before a bad release keys file" 
 expect "release: the printed digest and ids are those of the placed file" release_prints_the_placed_file
 expect "release: the file is placed under both locks" release_placed_under_both_locks
 expect "release: the file is placed right after the command keys" release_placed_after_the_command_keys
+
+expect "settings: a rerun with nothing of the owner's changes no file, says nothing, makes no copy" settings_rerun_is_silent
+expect "settings: journal off stays off, is said, the others stay on" settings_off_is_kept journal false 'enabled: true' 'sources: journal=off packages=on updates=apt'
+expect "settings: packages off stays off, is said, the others stay on" settings_off_is_kept packages false 'enabled: true' 'sources: journal=on packages=off updates=apt'
+expect "settings: updates off stays off, is said, the others stay on" settings_off_is_kept updates none 'manager: apt' 'sources: journal=on packages=on updates=none'
+expect "settings: the exec probe off stays off with its warning, no decoy is planted, no trap is named" settings_probe_off
+expect "settings: a section that is not there is as the machine gives, and is said" settings_absent_section_is_named
+expect "settings: a section without enabled is off" settings_section_without_enabled_is_off
+expect "settings: another package manager is named, copy kept" settings_other_manager_is_named
+expect "settings: an off with a comment behind it stays off, the comment is named" settings_off_with_a_comment
+for text in '{enabled: false}' '{enabled: true}' 'null' '&a'; do expect "settings: journal: $text is refused, or reset with a copy" settings_form_refused 11 "s/^journal:\$/journal: $text/"; done
+for text in 'enabled: False' 'enabled: FALSE' 'enabled: True' 'enabled: no' 'enabled: "false"' "enabled: 'false'" 'enabled: false#x' 'enabled:' 'enabled: # x' 'enabled : false' 'enabled : true' '  enabled: false' '"enabled": false' 'enabled: [false' '- enabled'; do
+    expect "settings: '$text' in journal is refused, or reset with a copy" settings_form_refused 12 "/^journal:\$/{n;s/.*/  $text/}"
+done
+expect "settings: enabled twice is refused, or reset with a copy" settings_form_refused 13 '/^journal:$/{n;s/.*/  enabled: false\n  enabled: true/}'
+expect "settings: exec_probe on one line is refused, or reset with a copy" settings_form_refused 5 '/^exec_probe:$/,/passwords/c\exec_probe: {enabled: false}'
+expect "settings: sensor on one line is refused, or reset with a copy" settings_form_refused 17 '/^sensor:$/,$c\sensor: {window_seconds: 10}'
+for text in None '"none"' '' yum; do expect "settings: manager: $text is refused, or reset with a copy" settings_form_refused 16 "s/^  manager: .*\$/  manager: $text/"; done
+expect "settings: a second line of a path is refused, or reset with a copy" settings_form_refused 2 '1s/$/\n  more/'
+expect "settings: a first line with a space in front is refused, or reset with a copy" settings_form_refused 1 '1s/^/ /'
+for text in '---' '...' '{a: 1}' '- a' 'text' '? a' '<<: x' '%YAML 1.2' '!!str a: 1' '&a b: 1' 'a:b' 'journal:' '"journal":' "'agent_file': /x" 'fim: |' 'fim: >-' 'fim: *a' 'fim: !!map {}' 'fim: "x' 'fim: [a' 'fim: {a: b,' 'fim: ]' 'fim:\t' 'fim:\r' \
+    'fim: \0' 'fim: \0177' 'fim: \0033[31m' 'fim: x\0302\0205y' 'fim: x\0342\0200\0250y' '\0357\0273\0277fim: x' 'fim: {a: b\njournal2: c}' "$(printf 'a%.0s' $(seq 65)):"; do
+    expect "settings: the line ${text:0:30} at the margin is refused, or reset with a copy" settings_tail_refused 1 "$text\\n"
+done
+for text in 'note: |' 'note: >' 'note: &a 1' 'note: *a' 'note: "a' "note: 'it''s" 'dns: [a, b' '- - "x' '\tenabled: true'; do
+    expect "settings: the inner line $text is refused, or reset with a copy" settings_tail_refused 2 "suricata:\\n  $text\\nother: 1\\n"
+done
+expect "settings: the known sections are carried byte for byte, once, in a second run too" settings_sections_carried
+expect "settings: sections in another place are carried whole, once" settings_sections_moved
+expect "settings: comments and empty lines stay with the section in front" settings_comments_kept
+expect "settings: a comment that goes is named, copy kept" settings_dropped_comments_are_named
+expect "settings: an unknown section is not carried but named, copy kept" settings_unknown_section_is_named
+expect "settings: the owner's keys in our sections are named with a plain value, copy kept" settings_inner_keys_are_named
+expect "settings: a value of 64 characters is printed" settings_long_value_is_not_printed 64 " (was $(printf 'a%.0s' $(seq 64)))"
+expect "settings: a value of 65 characters is not printed" settings_long_value_is_not_printed 65 ''
+expect "settings: quotes around our own value are no change" settings_quotes_are_no_change
+expect "settings: journal.scope is kept" settings_scope_is_kept
+expect "settings: --reset-settings on a file it reads names all that goes, copy kept" settings_reset_names_all
+expect "settings: --reset-settings on our own file makes no copy" settings_reset_of_ours_keeps_no_copy
+expect "settings: the same loss twice gives one copy" settings_same_loss_one_copy
+expect "settings: a ninth copy is refused with the eight names, nothing changes" settings_ninth_copy_refused
+expect "settings: other text under the name of the copy is refused, nothing changes" settings_planted_copy_refused other 'is not the copy its name says, nothing was changed'
+for text in link foreign; do expect "settings: a $text under the name of the copy is refused, nothing changes" settings_planted_copy_refused "$text" 'is not a regular root-owned file with one link'; done
+for text in two-links group other; do expect "settings: linux.yaml as $text is refused, nothing changes" settings_file_refused "$text" 'linux.yaml is not a regular root-owned file with one link'; done
+expect "settings: linux.yaml of 65537 bytes is refused, nothing changes" settings_file_refused big 'linux.yaml is larger than 65536 bytes'
+expect "settings: linux.yaml of 65536 bytes is carried" settings_of_64_kib_pass
+expect "settings: a file changed or made during the run is kept" settings_changed_meanwhile_are_kept
+expect "settings: a run killed after the copy leaves the old file whole, the next one ends it" settings_killed_before_the_new_file
+expect "settings: the three lists are the fields of the agent's LinuxFile" settings_list_is_the_agents
+expect "settings: a field added to LinuxFile is seen" settings_new_field_is_seen
+expect "settings: --reset-settings needs a bundle" flag_usage_refused --reset-settings "$STAGE"
+expect "settings: --reset-settings comes before the stage" flag_usage_refused "$STAGE" --reset-settings "$GOOD" "$NO_DIGEST"
+expect "settings: --reset-settings comes after --restart-running" flag_usage_refused --reset-settings --restart-running "$STAGE" "$GOOD" "$NO_DIGEST"
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures check(s) failed" >&2

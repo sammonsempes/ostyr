@@ -1,8 +1,10 @@
 #!/bin/bash -p
-# Usage: deploy/agent-linux/install.sh [--restart-running] [--release-keys <file> --release-keys-digest <64 lowercase hex>] [--with-remote-desktop <endpoint binary> <rendezvous host:port> <relay host:port> <hbbs key file> [--keep-peer-id]] <stage dir> [<bundle dir> <bundle sha256>]      (as root, on the endpoint; the stage is the output of build.sh)
+# Usage: deploy/agent-linux/install.sh [--restart-running] [--reset-settings] [--release-keys <file> --release-keys-digest <64 lowercase hex>] [--with-remote-desktop <endpoint binary> <rendezvous host:port> <relay host:port> <hbbs key file> [--keep-peer-id]] <stage dir> [<bundle dir> <bundle sha256>]      (as root, on the endpoint; the stage is the output of build.sh)
 #        deploy/agent-linux/install.sh --uninstall-remote-desktop
 # RD3B-S4D: --with-remote-desktop (bundle form only) also installs the patched RustDesk endpoint, its unit and root's endpoint configuration; see the "Remote desktop endpoint" section of README.md. Without the flag nothing about the endpoint is read or written.
 # LA4CR: --release-keys (bundle form only) also installs the owner's public release keys as /etc/ostyr/release-keys.yaml and never replaces a different file there; see the "Release keys" section of README.md. Without the option nothing about that file is read, written or printed.
+# R01AX7: an update keeps the owner's linux.yaml: the sections this script does not write, byte for byte, and what he switched off. What it cannot keep is named and a copy of the file is
+# made; a form it does not read stops it before any write (--reset-settings goes on with a fresh file and keeps a copy). See "What an update keeps" in README.md.
 # SHA256SUMS must name exactly the three installed files, one line each (checked on the copy before sha256sum -c, which ignores lines it cannot read).
 # The stage must be owned by root and writable by root only at every level, itself and every ancestor included; it is refused by name otherwise.
 # It is first copied into a fresh root-owned 0700 directory; the copy is checked (entry types, owners, modes, links, sizes, SHA256SUMS) and the
@@ -22,9 +24,10 @@ fail() {
     exit 1
 }
 
-readonly USAGE="usage: install.sh [--restart-running] [--release-keys <file> --release-keys-digest <64 lowercase hex>] [--with-remote-desktop <binary> <rendezvous host:port> <relay host:port> <key file> [--keep-peer-id]] <stage dir> [<bundle dir> <bundle sha256>] (the options need a bundle and come first, in this order)"
+readonly USAGE="usage: install.sh [--restart-running] [--reset-settings] [--release-keys <file> --release-keys-digest <64 lowercase hex>] [--with-remote-desktop <binary> <rendezvous host:port> <relay host:port> <key file> [--keep-peer-id]] <stage dir> [<bundle dir> <bundle sha256>] (the options need a bundle and come first, in this order)"
 readonly UNINSTALL_USAGE="usage: install.sh --uninstall-remote-desktop (no other argument)"
 RESTART_RUNNING=0
+RESET_SETTINGS=0
 RELEASE_ENABLED=0
 RELEASE_FILE_ARG=""
 RELEASE_DIGEST_ARG=""
@@ -41,6 +44,10 @@ else
     MODE_UNINSTALL=0
     if [ "${1:-}" = --restart-running ]; then
         RESTART_RUNNING=1
+        shift
+    fi
+    if [ "${1:-}" = --reset-settings ]; then
+        RESET_SETTINGS=1
         shift
     fi
     if [ "${1:-}" = --release-keys ]; then
@@ -67,7 +74,7 @@ else
             shift
         fi
     fi
-    if [ "$RESTART_RUNNING" -eq 1 ] || [ "$RELEASE_ENABLED" -eq 1 ] || [ "$RD_ENABLED" -eq 1 ]; then
+    if [ "$RESTART_RUNNING" -eq 1 ] || [ "$RESET_SETTINGS" -eq 1 ] || [ "$RELEASE_ENABLED" -eq 1 ] || [ "$RD_ENABLED" -eq 1 ]; then
         [ $# -eq 3 ] || fail "$USAGE"
     fi
     [ $# -eq 1 ] || [ $# -eq 3 ] || fail "$USAGE"
@@ -75,7 +82,7 @@ else
         [[ $argument != --* ]] || fail "$USAGE"
     done
 fi
-readonly RESTART_RUNNING RELEASE_ENABLED RELEASE_FILE_ARG RELEASE_DIGEST_ARG RD_ENABLED RD_KEEP_PEER_ID MODE_UNINSTALL RD_EXECUTABLE_ARG RD_RENDEZVOUS_ARG RD_RELAY_ARG RD_KEY_ARG
+readonly RESTART_RUNNING RESET_SETTINGS RELEASE_ENABLED RELEASE_FILE_ARG RELEASE_DIGEST_ARG RD_ENABLED RD_KEEP_PEER_ID MODE_UNINSTALL RD_EXECUTABLE_ARG RD_RENDEZVOUS_ARG RD_RELAY_ARG RD_KEY_ARG
 readonly STAGE_ARG="${1:-}"
 readonly BUNDLE_ARG="${2:-}"
 readonly DIGEST_ARG="${3:-}"
@@ -161,6 +168,17 @@ readonly NUMERIC_TAIL_RE='(^|\.)[0-9]+$'
 readonly NAME_RE='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
 readonly ENROL_KEYS=(server server_name tenant agent_id)
 readonly DECOY_PATHS=(/root/.aws/credentials /root/.ssh/id_ed25519_backup /root/passwords.kdbx)
+readonly SETTINGS_MAX_BYTES=65536
+readonly SETTINGS_COPY_PREFIX=linux.yaml.before-
+readonly SETTINGS_COPY_DIGITS=12
+readonly MAX_SETTINGS_COPIES=8
+readonly WRITTEN_PATHS=(agent_file export_path cursor_file audit_file)
+readonly WRITTEN_SECTIONS=(exec_probe journal packages updates sensor)
+readonly CARRIED_SECTIONS=(settings isolation credentials_path metrics osquery clamav suricata docker_logs fim)
+readonly KEPT_KEYS=(journal.scope)
+readonly CARRIED_TEXTS=(top exec_probe.decoys "${KEPT_KEYS[@]}" "${CARRIED_SECTIONS[@]}")
+readonly PRINTED_VALUE_RE='^[A-Za-z0-9._/-]{1,64}$'
+readonly UNREAD_BYTES=$'[\001-\011\013-\037\177]|\302[\200-\237]|\342\200[\250\251]|\357\273\277'
 readonly DECOY_DIR_MODE=700
 readonly DECOY_FILE_MODE=600
 readonly RD_UNIT_NAME=ostyr-rd-endpoint.service
@@ -486,6 +504,7 @@ is_runnable() {
     [ -f "$DEST$1" ] && [ -x "$DEST$1" ]
 }
 
+SOURCE_PROBE=true
 SOURCE_JOURNAL=false
 SOURCE_PACKAGES=false
 SOURCE_UPDATES=none
@@ -523,11 +542,13 @@ DECOY_LISTED=()
 DECOY_TO_PLANT=()
 DECOY_WHY=""
 DECOY_STATE=""
-DECOY_CARRY=""
-SURICATA_CARRY=""
-DOCKER_CARRY=""
-FIM_CARRY=""
-LINUX_EXISTING=""
+HAS_SETTINGS=0
+UNREAD_LINE=""
+SETTINGS_COPY=""
+SETTINGS_NOTES=()
+LOST_SETTINGS=()
+OLD_IS_READ=0
+declare -A KEYS=()
 
 is_closed_root_dir() {
     [ ! -L "$1" ] && [ -d "$1" ] &&
@@ -562,8 +583,12 @@ plan_decoys() {
         classify_decoy "$path"
         case "$DECOY_STATE" in
         plant)
-            DECOY_TO_PLANT+=("$path")
-            DECOY_LISTED+=("$path")
+            if [ "$SOURCE_PROBE" = true ]; then
+                DECOY_TO_PLANT+=("$path")
+                DECOY_LISTED+=("$path")
+            else
+                echo "decoy not planted (the exec probe is off): $path"
+            fi
             ;;
         own) DECOY_LISTED+=("$path") ;;
         *) echo "decoy skipped ($DECOY_WHY): $path" ;;
@@ -571,42 +596,291 @@ plan_decoys() {
     done
 }
 
-carry_existing_sections() {
-    local existing="$DEST$CONFIG_DIR/linux.yaml"
-    LINUX_EXISTING="$BUNDLE_COPY/render/linux.existing"
-    DECOY_CARRY="$BUNDLE_COPY/render/decoys.carried"
-    SURICATA_CARRY="$BUNDLE_COPY/render/suricata.carried"
-    DOCKER_CARRY="$BUNDLE_COPY/render/docker.carried"
-    FIM_CARRY="$BUNDLE_COPY/render/fim.carried"
-    : >"$LINUX_EXISTING"
-    if [ -e "$existing" ]; then cat "$existing" >"$LINUX_EXISTING"; fi
-    awk '
-        /^exec_probe:/ { section = 1; next }
-        section && /^[^ \t]/ { section = 0 }
-        section && /^  decoys:/ { captured = 1; print; next }
-        captured && /^(  -|   )/ { print; next }
-        captured { captured = 0 }
-    ' "$LINUX_EXISTING" >"$DECOY_CARRY"
-    awk '
-        /^["'"'"']?suricata["'"'"']? *:/ && !done { section = 1; done = 1; print; next }
-        section && /^[^ \t]/ { section = 0 }
-        section { print }
-    ' "$LINUX_EXISTING" >"$SURICATA_CARRY"
-    awk '
-        /^["'"'"']?docker_logs["'"'"']? *:/ && !done { section = 1; done = 1; print; next }
-        section && /^[^ \t]/ { section = 0 }
-        section { print }
-    ' "$LINUX_EXISTING" >"$DOCKER_CARRY"
-    awk '
-        /^["'"'"']?fim["'"'"']? *:/ && !done { section = 1; done = 1; print; next }
-        section && /^[^ \t]/ { section = 0 }
-        section { print }
-    ' "$LINUX_EXISTING" >"$FIM_CARRY"
+# read_settings <file> <directory>: sets UNREAD_LINE when the file has a form this script does not read. Else <directory>/records holds a line for each section, key and group of
+# comments ("section NAME", "key SECTION.KEY VALUE", "comments SECTION", separated by tabs, which the file cannot hold), and <directory>/<name> each text of CARRIED_TEXTS byte for byte.
+read_settings() {
+    local file="$1" directory="$2"
+    UNREAD_LINE="$(tr '\000' '\001' <"$file" | grep -anEm1 -e "$UNREAD_BYTES" | cut -d: -f1 || true)"
+    if [ -z "$UNREAD_LINE" ]; then
+        awk -v directory="$directory" -v paths="${WRITTEN_PATHS[*]}" -v written="${WRITTEN_SECTIONS[*]}" -v carried="${CARRIED_SECTIONS[*]}" -v kept="${KEPT_KEYS[*]}" '
+            function names(list, table, parts, count, i) {
+                count = split(list, parts, " ")
+                for (i = 1; i <= count; i++) table[parts[i]] = 1
+            }
+            function refuse(number) { if (!unread) unread = number }
+            function open_at_end() { return quote != "" || depth > 0 }
+            # Follows the quotes and brackets of a text; returns where its comment starts. A tag, an anchor, an alias, a block text and a complex key are refused.
+            function scan(text, i, c, after, size) {
+                size = length(text)
+                for (i = 1; i <= size; i++) {
+                    c = substr(text, i, 1)
+                    after = substr(text, i + 1, 1)
+                    if (quote == "\"" && c == "\\") {
+                        i++
+                    } else if (quote == "\047" && c == quote && after == quote) {
+                        i++
+                    } else if (quote != "") {
+                        if (c == quote) { quote = ""; quoted = 1 }
+                    } else if (c == " ") {
+                        continue
+                    } else if (c == "#" && (i == 1 || substr(text, i - 1, 1) == " ")) {
+                        return i
+                    } else if (depth > 0 && index(",]}", c)) {
+                        if (c == ",") fresh = 1
+                        else { depth--; fresh = 0 }
+                        quoted = 0
+                    } else if (c == ":" && (after == "" || after == " " || quoted || (depth > 0 && index(",[]{}", after)))) {
+                        fresh = 1
+                        quoted = 0
+                    } else if (fresh && index("\"\047[{", c)) {
+                        if (!open_at_end()) opened = NR
+                        if (index("[{", c)) depth++
+                        else { quote = c; fresh = 0 }
+                    } else if (fresh && c == "-" && depth == 0 && (after == "" || after == " ")) {
+                        continue
+                    } else if ((fresh && index("&*!|>%@`,]}", c)) || (fresh && c == "?" && (after == "" || after == " ")) || (depth > 0 && index("[{", c))) {
+                        refuse(NR)
+                    } else {
+                        fresh = 0
+                        quoted = 0
+                    }
+                }
+                return size + 1
+            }
+            function scan_new(text) {
+                fresh = 1
+                quoted = 0
+                return scan(text)
+            }
+            # The one value of a line: raw keeps its quotes, the result does not; commented tells a comment behind it.
+            function value_of(text, comment_at) {
+                comment_at = scan_new(text)
+                commented = comment_at <= length(text)
+                raw = substr(text, 1, comment_at - 1)
+                gsub(/^ +| +$/, "", raw)
+                if (raw == "" || open_at_end()) refuse(NR)
+                return raw ~ /^"[^"\\]*"$/ || raw ~ /^\047[^\047]*\047$/ ? substr(raw, 2, length(raw) - 2) : raw
+            }
+            function once(name) {
+                if (name in seen) refuse(NR)
+                seen[name] = 1
+            }
+            function keep(name) { texts[name] = texts[name] $0 "\n" }
+            function note_comment() {
+                if (!(("comments " section) in seen)) {
+                    seen["comments " section] = 1
+                    records = records "comments\t" section "\n"
+                }
+            }
+            function margin_line(name, rest) {
+                if (open_at_end()) refuse(opened)
+                in_decoys = 0
+                if ($0 !~ /^([A-Za-z_][A-Za-z0-9_-]*|"[A-Za-z_][A-Za-z0-9_-]*"|\047[A-Za-z_][A-Za-z0-9_-]*\047) *:( |$)/) refuse(NR)
+                name = substr($0, 1, index($0, ":") - 1)
+                rest = substr($0, index($0, ":") + 1)
+                gsub(/["\047 ]/, "", name)
+                if (length(name) > 64) refuse(NR)
+                once("section " name)
+                section = name
+                records = records "section\t" name "\n"
+                if (section in is_value) records = records "key\t" name "\t" value_of(rest) "\n"
+                else if (section in is_written && rest !~ /^ *( #.*)?$/) refuse(NR)
+                else if (section in is_written && rest ~ /#/) note_comment()
+                else scan_new(rest)
+                if (section in is_carried) keep(section)
+                else if (section in is_value && commented) note_comment()
+            }
+            function decoy_line() {
+                scan_new($0)
+                keep("exec_probe.decoys")
+            }
+            # In a section this script writes: two spaces, a key, one value; only the list of the decoys may go deeper.
+            function written_line(name, value) {
+                if (open_at_end()) refuse(opened)
+                in_decoys = 0
+                if ($0 !~ /^  [A-Za-z_][A-Za-z0-9_]*:( |$)/ || index($0, ":") > 66) refuse(NR)
+                name = section "." substr($0, 3, index($0, ":") - 3)
+                value = substr($0, index($0, ":") + 1)
+                once(name)
+                if (name == "exec_probe.decoys") {
+                    in_decoys = 1
+                    scan_new(value)
+                    keep(name)
+                } else {
+                    records = records "key\t" name "\t" value_of(value) "\n"
+                    if (name ~ /\.enabled$/ && raw !~ /^(true|false)$/) refuse(NR)
+                    if (name == "updates.manager" && raw !~ /^(apt|dnf|none)$/) refuse(NR)
+                    if (name in is_kept) keep(name)
+                    else if (commented) note_comment()
+                }
+            }
+            BEGIN {
+                names(paths " credentials_path", is_value)
+                names(written, is_written)
+                names(carried, is_carried)
+                names(kept, is_kept)
+            }
+            unread { exit }
+            !open_at_end() && /^ *(#.*)?$/ {
+                if (section == "") keep("top")
+                else if (section in is_carried) keep(section)
+                else if (in_decoys) keep("exec_probe.decoys")
+                else if (/#/) note_comment()
+                next
+            }
+            /^[^ ]/ { margin_line(); next }
+            section == "" || section in is_value { refuse(NR); next }
+            in_decoys && /^  ( |-)/ { decoy_line(); next }
+            section in is_written { written_line(); next }
+            {
+                scan_new($0)
+                if (section in is_carried) keep(section)
+            }
+            END {
+                if (open_at_end()) refuse(opened)
+                printf "%s", (unread ? "unread\t" unread "\n" : records) > (directory "/records")
+                if (!unread) for (name in texts) printf "%s", texts[name] > (directory "/" name)
+            }
+        ' "$file"
+        UNREAD_LINE="$(sed -n 's/^unread\t//p' "$directory/records")"
+    fi
+}
+
+# load_keys <old|new>: KEYS gets "<old|new> section NAME", "<old|new> comments NAME" and "<old|new> SECTION.KEY" (or the name of a path); a key has its value.
+load_keys() {
+    local age="$1" line kind name
+    local -a lines
+    mapfile -t lines <"$SETTINGS_WORK/$age/records"
+    for line in "${lines[@]}"; do
+        kind="${line%%$'\t'*}"
+        name="${line#*$'\t'}"
+        if [ "$kind" = key ]; then KEYS["$age ${name%%$'\t'*}"]="${name#*$'\t'}"; else KEYS["$age $kind $name"]=1; fi
+    done
+}
+
+carried_text() {
+    local name
+    for name in "$@"; do
+        if [ "$RESET_SETTINGS" -eq 0 ] && [ -f "$OLD_SETTINGS/$name" ]; then cat "$OLD_SETTINGS/$name"; fi
+    done
+}
+
+carried_sections() {
+    carried_text "${CARRIED_SECTIONS[@]}"
+}
+
+# is_switched_off <section> <key> <what the machine gives> <how to turn it on>: true when the owner's file has the section and it is off there (off is the agent's default).
+is_switched_off() {
+    local off=1
+    if [ "$OLD_IS_READ" -eq 1 ] && [ "$RESET_SETTINGS" -eq 0 ]; then
+        if [ -z "${KEYS[old section $1]:-}" ]; then
+            SETTINGS_NOTES+=("$1: $3 (it was not in linux.yaml)")
+        elif [[ ${KEYS[old $1.$2]:-none} =~ ^(false|none)$ ]]; then
+            SETTINGS_NOTES+=("$1: kept off (it was off in linux.yaml; set $4 to turn it on)")
+            off=0
+        fi
+    fi
+    [ "$off" -eq 0 ]
+}
+
+read_owner_settings() {
+    local manager="$SOURCE_UPDATES"
+    [ "$manager" != none ] || manager="apt or dnf"
+    if [ "$HAS_SETTINGS" -eq 1 ]; then
+        read_settings "$LINUX_EXISTING" "$OLD_SETTINGS"
+        if [ -z "$UNREAD_LINE" ]; then
+            load_keys old
+            OLD_IS_READ=1
+        elif [ "$RESET_SETTINGS" -eq 1 ]; then
+            LOST_SETTINGS+=("the whole file (line $UNREAD_LINE has a form this installer does not read): what was off in it may be on now")
+        else
+            fail "$(quoted "$DEST$CONFIG_DIR/linux.yaml") has a form this installer does not read: line $UNREAD_LINE, nothing was changed: see 'What an update keeps' in README.md"
+        fi
+    fi
+    if is_switched_off exec_probe enabled on 'enabled: true'; then SOURCE_PROBE=false; fi
+    if is_switched_off journal enabled "$(sources_word "$SOURCE_JOURNAL")" 'enabled: true'; then SOURCE_JOURNAL=false; fi
+    if is_switched_off packages enabled "$(sources_word "$SOURCE_PACKAGES")" 'enabled: true'; then SOURCE_PACKAGES=false; fi
+    if is_switched_off updates manager "$SOURCE_UPDATES" "manager: $manager"; then SOURCE_UPDATES=none; fi
+}
+
+printed_value() {
+    if [[ $1 =~ $PRINTED_VALUE_RE ]]; then printf ' (%s %s)' "${2:-was}" "$1"; fi
+}
+
+# The new file is read back by the same rules. What the owner's file holds and the new one does not is lost: named here, and plan_settings_copy keeps his file.
+compare_settings() {
+    local name
+    local -a old_names=()
+    read_settings "$BUNDLE_COPY/render/linux.yaml" "$NEW_SETTINGS"
+    [ -z "$UNREAD_LINE" ] || fail "the new linux.yaml cannot be read back (line $UNREAD_LINE), nothing was changed"
+    load_keys new
+    for name in "${CARRIED_TEXTS[@]}"; do
+        if [ "$OLD_IS_READ" -eq 1 ] && [ -f "$OLD_SETTINGS/$name" ] && ! cmp -s "$OLD_SETTINGS/$name" "$NEW_SETTINGS/$name"; then
+            [ "$RESET_SETTINGS" -eq 1 ] || fail "the new linux.yaml does not hold $name as it was, nothing was changed"
+            case "$name" in
+                top) LOST_SETTINGS+=("the lines at the top") ;;
+                exec_probe.decoys) LOST_SETTINGS+=("$name") ;;
+            esac
+        fi
+    done
+    mapfile -t old_names < <(printf '%s\n' "${!KEYS[@]}" | sed -n 's/^old //p' | sort)
+    for name in "${old_names[@]}"; do
+        case "$name" in
+            'section '* | 'comments '*)
+                [ -n "${KEYS[new $name]+x}" ] || LOST_SETTINGS+=("the ${name/comments/comments of}")
+                ;;
+            *)
+                if [ -n "${KEYS[new section ${name%%.*}]+x}" ] && [ "${KEYS[new $name]-}" != "${KEYS[old $name]}" ]; then
+                    LOST_SETTINGS+=("$name$(printed_value "${KEYS[old $name]}")")
+                fi
+                ;;
+        esac
+    done
+    for name in credentials_path "${KEPT_KEYS[@]}"; do
+        if [ -n "${KEYS[new $name]+x}" ]; then SETTINGS_NOTES+=("$name: kept$(printed_value "${KEYS[new $name]}" is)"); fi
+    done
+}
+
+plan_settings_copy() {
+    local path
+    local copies=()
+    if [ "${#LOST_SETTINGS[@]}" -gt 0 ]; then
+        path="$(sha256sum <"$LINUX_EXISTING")"
+        SETTINGS_COPY="$DEST$CONFIG_DIR/$SETTINGS_COPY_PREFIX${path:0:SETTINGS_COPY_DIGITS}"
+        if is_present "$SETTINGS_COPY"; then
+            check_keys_file "$SETTINGS_COPY"
+            cmp -s "$LINUX_EXISTING" "$SETTINGS_COPY" || fail "$(quoted "$SETTINGS_COPY") is not the copy its name says, nothing was changed: move it away, then run the same command again"
+        else
+            for path in "$DEST$CONFIG_DIR/$SETTINGS_COPY_PREFIX"*; do
+                if is_present "$path"; then copies+=("$(quoted "$path")"); fi
+            done
+            [ "${#copies[@]}" -lt "$MAX_SETTINGS_COPIES" ] ||
+                fail "a copy of linux.yaml is needed and there are ${#copies[@]} already, nothing was changed: remove those you do not need, then run the same command again: ${copies[*]}"
+        fi
+    fi
+}
+
+# The copy comes first, then the lines, then the new file: a run cut in between has lost nothing.
+place_settings() {
+    local file="$DEST$CONFIG_DIR/linux.yaml"
+    if [ "$HAS_SETTINGS" -eq 1 ]; then
+        cmp -s "$LINUX_EXISTING" "$file" || fail "$(quoted "$file") was changed during this run and was kept: run the same command again"
+    else
+        ! is_present "$file" || fail "$(quoted "$file") was made during this run and was kept: run the same command again"
+    fi
+    if [ -n "$SETTINGS_COPY" ]; then place_file "$LINUX_EXISTING" "$SETTINGS_COPY" 600; fi
+    if [ "${#SETTINGS_NOTES[@]}" -gt 0 ]; then printf '%s\n' "${SETTINGS_NOTES[@]}"; fi
+    if [ "$SOURCE_PROBE" = false ]; then echo 'agent-linux-install: warning: programs started here and the decoy files are not watched' >&2; fi
+    if [ -n "$SETTINGS_COPY" ]; then
+        printf 'not kept: %s\n' "${LOST_SETTINGS[@]}"
+        echo "your linux.yaml as it was: $(quoted "$SETTINGS_COPY")"
+    fi
+    place_file "$BUNDLE_COPY/render/linux.yaml" "$file" 644
 }
 
 decoys_block() {
-    if [ -s "$DECOY_CARRY" ]; then
-        cat "$DECOY_CARRY"
+    if [ "$RESET_SETTINGS" -eq 0 ] && [ -f "$OLD_SETTINGS/exec_probe.decoys" ]; then
+        carried_text exec_probe.decoys
     elif [ "${#DECOY_LISTED[@]}" -gt 0 ]; then
         echo "  decoys:"
         printf '    - %s\n' "${DECOY_LISTED[@]}"
@@ -614,18 +888,22 @@ decoys_block() {
 }
 
 render_linux_yaml() {
+    carried_text top
     cat <<YAML
 agent_file: /etc/ostyr/agent.yaml
 export_path: $STATE_DIR/tetragon-absent/tetragon.log
 cursor_file: $AGENT_STATE_DIR/cursor
 audit_file: $STATE_DIR/linux-audit.log
 exec_probe:
-  enabled: true
+  enabled: $SOURCE_PROBE
 YAML
     decoys_block
     cat <<YAML
 journal:
   enabled: $SOURCE_JOURNAL
+YAML
+    carried_text journal.scope
+    cat <<YAML
 packages:
   enabled: $SOURCE_PACKAGES
 updates:
@@ -635,9 +913,7 @@ sensor:
   interval_seconds: 30
   max_restarts_per_hour: 0
 YAML
-    cat "$SURICATA_CARRY"
-    cat "$DOCKER_CARRY"
-    cat "$FIM_CARRY"
+    carried_sections
 }
 
 plant_decoys() {
@@ -664,6 +940,7 @@ name_decoys() {
         classify_decoy "$path"
         if [ "$DECOY_STATE" = own ] && grep -Fq -- "$path" "$DEST$CONFIG_DIR/linux.yaml"; then in_place+=("$path"); fi
     done
+    [ "$SOURCE_PROBE" = true ] || in_place=()
     if [ "${#in_place[@]}" -gt 0 ]; then
         echo "These files are traps: opening one sends an alert. Leave them out of your backups, or each backup sends one:"
         printf '  %s\n' "${in_place[@]}"
@@ -743,7 +1020,10 @@ refuse_other_state_directory() {
     check_config_dir "$DEST$CONFIG_DIR"
     check_keys_file "$file"
     if is_present "$file"; then
-        cursor="$(sed -nE "s/$CURSOR_LINE/\\2/p" "$file")"
+        "$RD_HEAD" -c $((SETTINGS_MAX_BYTES + 1)) "$file" >"$LINUX_EXISTING"
+        [ "$(stat -c %s "$LINUX_EXISTING")" -le "$SETTINGS_MAX_BYTES" ] || fail "$(quoted "$file") is larger than $SETTINGS_MAX_BYTES bytes, nothing was changed"
+        HAS_SETTINGS=1
+        cursor="$(sed -nE "s/$CURSOR_LINE/\\2/p" "$LINUX_EXISTING")"
         [ -n "$cursor" ] || fail "$(quoted "$file") has no cursor_file line this installer can read: see 'Agent updates' in README.md"
         [ "$(dirname "$cursor")" = "$AGENT_STATE_DIR" ] || fail "$(quoted "$file") has its cursor_file outside $AGENT_STATE_DIR: see 'Agent updates' in README.md"
     fi
@@ -1347,8 +1627,14 @@ readonly COPY
 BUNDLE_COPY=""
 RUNNING_OLD=0
 STOPPED_HERE=0
-trap 'rm -rf "$COPY" ${BUNDLE_COPY:+"$BUNDLE_COPY"}' EXIT
+SETTINGS_WORK="$(mktemp -d "$WORK_DIR/settings.XXXXXX")"
+readonly SETTINGS_WORK
+trap 'rm -rf "$COPY" "$SETTINGS_WORK" ${BUNDLE_COPY:+"$BUNDLE_COPY"}' EXIT
 chmod 0700 "$COPY"
+readonly LINUX_EXISTING="$SETTINGS_WORK/linux.existing"
+readonly OLD_SETTINGS="$SETTINGS_WORK/old"
+readonly NEW_SETTINGS="$SETTINGS_WORK/new"
+mkdir "$OLD_SETTINGS" "$NEW_SETTINGS"
 cp -a "$SOURCE/." "$COPY/"
 refuse_unsafe_entries "$COPY"
 ! LC_ALL=C grep -qvxE "$SUMS_LINE" "$COPY/SHA256SUMS" || fail "SHA256SUMS holds a line that is not '<64 hex>  <path>'"
@@ -1394,9 +1680,11 @@ if [ -n "$BUNDLE_ARG" ]; then
         printf 'keys: []\n' >"$BUNDLE_COPY/render/$KEYS_NAME"
     fi
     measure_sources
+    read_owner_settings
     plan_decoys
-    carry_existing_sections
     render_linux_yaml >"$BUNDLE_COPY/render/linux.yaml"
+    compare_settings
+    plan_settings_copy
     echo "sources: journal=$(sources_word "$SOURCE_JOURNAL") packages=$(sources_word "$SOURCE_PACKAGES") updates=$SOURCE_UPDATES"
     render_unit >"$BUNDLE_COPY/render/$UNIT_NAME"
     render_rollback_service >"$BUNDLE_COPY/render/$ROLLBACK_SERVICE_NAME"
@@ -1432,7 +1720,7 @@ if [ -n "$BUNDLE_ARG" ]; then
     place_file "$BUNDLE_COPY/render/agent.yaml" "$DEST$CONFIG_DIR/agent.yaml" 644
     place_keys
     if [ "$RELEASE_ENABLED" -eq 1 ]; then place_release_keys; fi
-    place_file "$BUNDLE_COPY/render/linux.yaml" "$DEST$CONFIG_DIR/linux.yaml" 644
+    place_settings
     place_file "$BUNDLE_COPY/render/$UNIT_NAME" "$DEST$UNIT_DIR/$UNIT_NAME" 644
     place_file "$BUNDLE_COPY/render/$ROLLBACK_SERVICE_NAME" "$DEST$UNIT_DIR/$ROLLBACK_SERVICE_NAME" 644
     place_file "$BUNDLE_COPY/render/$ROLLBACK_TIMER_NAME" "$DEST$UNIT_DIR/$ROLLBACK_TIMER_NAME" 644
