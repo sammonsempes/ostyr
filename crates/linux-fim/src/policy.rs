@@ -80,6 +80,41 @@ pub const MAP_SHARED_MASK: &str = "1";
 pub const MAY_WRITE_MASK: &str = "2";
 
 
+/// The hooks the kernel calls before its own permission check: a refused call reaches them, so any user could flood the export.
+pub const HOOKS_BEFORE_PERMISSION: &[&str] = &[
+    HOOK_RENAME,
+    HOOK_SYMLINK,
+    HOOK_LINK,
+    HOOK_UNLINK,
+    HOOK_RMDIR,
+    HOOK_MKNOD,
+    HOOK_CHMOD,
+    HOOK_CHOWN,
+    HOOK_SETXATTR,
+    HOOK_REMOVEXATTR,
+    HOOK_SET_ACL,
+    HOOK_REMOVE_ACL,
+];
+
+
+/// The hooks on contents: a user namespace gives a normal user an `/etc/passwd` of his own to write.
+pub const HOOKS_ON_CONTENTS: &[&str] = &[HOOK_PERMISSION, HOOK_PATH_TRUNCATE, HOOK_FILE_TRUNCATE, HOOK_MMAP];
+
+
+/// The user the kernel checks file access with.
+pub const CALLER_FILE_USER: &str = "cred.fsuid.val";
+
+
+/// The depth of the user namespace of the caller, 0 for that of the host.
+pub const CALLER_NAMESPACE_LEVEL: &str = "cred.user_ns.level";
+
+
+const SOURCE_CURRENT_TASK: &str = "current_task";
+
+
+const ZERO: &str = "0";
+
+
 const OPERATOR_EQUAL: &str = "Equal";
 
 
@@ -123,6 +158,9 @@ const TYPE_PATH: &str = "path";
 
 
 const TYPE_INT: &str = "int";
+
+
+const TYPE_INT32: &str = "int32";
 
 
 const TYPE_DENTRY: &str = "dentry";
@@ -195,6 +233,15 @@ const MMAP_PROT_INDEX: u32 = 1;
 
 
 const MMAP_FLAGS_INDEX: u32 = 2;
+
+
+const MMAP_MODE_POSITION: u32 = 3;
+
+
+const FILE_MODE: &str = "f_mode";
+
+
+const OPEN_FOR_WRITING_MASK: &str = "2";
 
 
 /// Renders the TracingPolicies of a role as YAML documents separated by `---`.
@@ -295,12 +342,70 @@ pub fn build_policies(role: &Role, limits: &Limits) -> Result<Vec<TracingPolicy>
     ];
     let policies: Vec<TracingPolicy> = groups
         .into_iter()
-        .map(|(name, kprobes)| tracing_policy(name, kprobes.into_iter().filter(|probe| !probe.selectors.is_empty()).collect()))
+        .map(|(name, kprobes)| {
+            let filled = kprobes.into_iter().filter(|probe| !probe.selectors.is_empty());
+            tracing_policy(name, filled.map(|probe| flood_bounded(probe, &sets.tokens)).collect())
+        })
         .filter(|policy| !policy.spec.kprobes.is_empty())
         .collect();
     check_selector_counts(&policies, limits.max_kprobe_selectors)?;
     check_string_maps(&policies, limits)?;
     Ok(policies)
+}
+
+
+/// The kprobe limited to callers who can change a file of root; one that proves a honeytoken by its identity reports every attempt and stays as it is.
+pub fn flood_bounded(probe: Kprobe, tokens: &[String]) -> Kprobe {
+    let known = if tokens.is_empty() { without_identity(probe) } else { probe };
+    let identified = known.args.iter().any(is_identity);
+    if HOOKS_BEFORE_PERMISSION.contains(&known.call.as_str()) && !identified {
+        caller_bound(known, TYPE_UINT32, CALLER_FILE_USER)
+    } else if HOOKS_ON_CONTENTS.contains(&known.call.as_str()) {
+        caller_bound(known, TYPE_INT32, CALLER_NAMESPACE_LEVEL)
+    } else {
+        known
+    }
+}
+
+
+/// Whether the argument is the inode number or the device of a file, which only a planted honeytoken is compared with.
+pub fn is_identity(arg: &KprobeArg) -> bool {
+    let (file_inode, file_device) = FILE_IDENTITY;
+    let (dentry_inode, dentry_device) = DENTRY_IDENTITY;
+    arg.resolve
+        .as_deref()
+        .is_some_and(|field| [file_inode, file_device, dentry_inode, dentry_device].contains(&field))
+}
+
+
+/// The kprobe without its identity arguments: they take the place of the caller's field (Tetragon takes 5 arguments and fields at most).
+pub fn without_identity(probe: Kprobe) -> Kprobe {
+    let args = probe.args.into_iter().filter(|arg| !is_identity(arg)).collect();
+    Kprobe { args, ..probe }
+}
+
+
+/// The kprobe with every selector bound to a field of the calling task that must be zero.
+pub fn caller_bound(probe: Kprobe, field_type: &str, field: &str) -> Kprobe {
+    let caller = KprobeArg {
+        index: 0,
+        arg_type: field_type.to_string(),
+        source: Some(SOURCE_CURRENT_TASK.to_string()),
+        resolve: Some(field.to_string()),
+    };
+    let selectors = probe
+        .selectors
+        .into_iter()
+        .map(|selector| Selector {
+            match_data: vec![match_arg(0, OPERATOR_EQUAL, vec![ZERO.to_string()])],
+            ..selector
+        })
+        .collect();
+    Kprobe {
+        data: vec![caller],
+        selectors,
+        ..probe
+    }
 }
 
 
@@ -656,7 +761,6 @@ pub fn user_full_name_policy_name(role_name: &str) -> String {
 pub fn content_kprobes(sets: &WatchSets, max: usize) -> Vec<Kprobe> {
     let directories: Vec<String> = sets.prefixes.iter().map(|prefix| directory_of(prefix)).collect();
     let write_mask = mask_arg(MODE_INDEX, MAY_WRITE_MASK);
-    let shared_mask = mask_arg(MMAP_FLAGS_INDEX, MAP_SHARED_MASK);
     vec![
         kprobe(
             HOOK_PERMISSION,
@@ -682,14 +786,44 @@ pub fn content_kprobes(sets: &WatchSets, max: usize) -> Vec<Kprobe> {
             false,
             watch_selectors(PATH_INDEX, &[], &directories, &[], max),
         ),
-        kprobe(
-            HOOK_MMAP,
-            &[(0, TYPE_FILE), (MMAP_PROT_INDEX, TYPE_UINT32), (MMAP_FLAGS_INDEX, TYPE_UINT32)],
-            false,
-            watch_selectors(PATH_INDEX, &sets.files, &sets.prefixes, &[shared_mask], max),
-        ),
+        mmap_kprobe(sets, max),
         bind_kprobe(open_kprobe(sets, max), HOST_BOTH),
     ]
+}
+
+
+/// The kprobe on shared mappings of a file opened for writing: no other mapping can ever change it, a later `mprotect` included.
+pub fn mmap_kprobe(sets: &WatchSets, max: usize) -> Kprobe {
+    let shared = mask_arg(MMAP_FLAGS_INDEX, MAP_SHARED_MASK);
+    let writable = mask_arg(MMAP_MODE_POSITION, OPEN_FOR_WRITING_MASK);
+    let probe = kprobe(
+        HOOK_MMAP,
+        &[(0, TYPE_FILE), (MMAP_PROT_INDEX, TYPE_UINT32), (MMAP_FLAGS_INDEX, TYPE_UINT32)],
+        false,
+        watch_selectors(PATH_INDEX, &sets.files, &sets.prefixes, &[shared, writable], max),
+    );
+    let args = probe
+        .args
+        .into_iter()
+        .chain(std::iter::once(resolved_arg(PATH_INDEX, TYPE_UINT32, FILE_MODE)))
+        .collect();
+    let selectors = probe.selectors.into_iter().map(by_position).collect();
+    Kprobe { args, selectors, ..probe }
+}
+
+
+/// The selector with each argument named by its position in the kprobe instead of its index in the hook.
+pub fn by_position(selector: Selector) -> Selector {
+    let match_args = selector
+        .match_args
+        .into_iter()
+        .map(|arg| MatchArg {
+            index: None,
+            args: arg.index.into_iter().collect(),
+            ..arg
+        })
+        .collect();
+    Selector { match_args, ..selector }
 }
 
 
@@ -725,6 +859,7 @@ pub fn resolved_arg(index: u32, arg_type: &str, field: &str) -> KprobeArg {
     KprobeArg {
         index,
         arg_type: arg_type.to_string(),
+        source: None,
         resolve: Some(field.to_string()),
     }
 }
@@ -1112,18 +1247,11 @@ pub fn split_selectors(dir_index: u32, name_index: u32, files: &[String], prefix
     let exact = directories.chunks(size).flat_map(|dirs| {
         names.chunks(POSTFIX_VALUES.min(size)).map(move |chunk| Selector {
             match_args: vec![
-                MatchArg {
-                    index: dir_index,
-                    operator: OPERATOR_EQUAL.to_string(),
-                    values: dirs.to_vec(),
-                },
-                MatchArg {
-                    index: name_index,
-                    operator: OPERATOR_POSTFIX.to_string(),
-                    values: chunk.to_vec(),
-                },
+                match_arg(dir_index, OPERATOR_EQUAL, dirs.to_vec()),
+                match_arg(name_index, OPERATOR_POSTFIX, chunk.to_vec()),
             ],
             match_namespaces: Vec::new(),
+            match_data: Vec::new(),
         })
     });
     let tree_directories: Vec<String> = prefixes.iter().map(|prefix| directory_of(prefix)).collect();
@@ -1136,24 +1264,28 @@ pub fn name_selectors(index: u32, files: &[String], prefixes: &[String], max_val
     let size = max_values.max(1);
     let names = unique(files.iter().map(|file| slash_name_of(file)));
     let postfix = names.chunks(POSTFIX_VALUES.min(size)).map(|chunk| Selector {
-        match_args: vec![MatchArg {
-            index,
-            operator: OPERATOR_POSTFIX.to_string(),
-            values: chunk.to_vec(),
-        }],
+        match_args: vec![match_arg(index, OPERATOR_POSTFIX, chunk.to_vec())],
         match_namespaces: Vec::new(),
+        match_data: Vec::new(),
     });
     postfix.chain(watch_selectors(index, &[], prefixes, &[], max_values)).collect()
 }
 
 
+/// A match on the argument of one index.
+pub fn match_arg(index: u32, operator: &str, values: Vec<String>) -> MatchArg {
+    MatchArg {
+        index: Some(index),
+        args: Vec::new(),
+        operator: operator.to_string(),
+        values,
+    }
+}
+
+
 /// A `Mask` match on one argument.
 pub fn mask_arg(index: u32, mask: &str) -> MatchArg {
-    MatchArg {
-        index,
-        operator: OPERATOR_MASK.to_string(),
-        values: vec![mask.to_string()],
-    }
+    match_arg(index, OPERATOR_MASK, vec![mask.to_string()])
 }
 
 
@@ -1164,6 +1296,7 @@ pub fn kprobe(call: &str, arguments: &[(u32, &str)], call_not_found: bool, selec
         .map(|(index, arg_type)| KprobeArg {
             index: *index,
             arg_type: (*arg_type).to_string(),
+            source: None,
             resolve: None,
         })
         .collect();
@@ -1171,6 +1304,7 @@ pub fn kprobe(call: &str, arguments: &[(u32, &str)], call_not_found: bool, selec
         call: call.to_string(),
         syscall: false,
         args,
+        data: Vec::new(),
         ignore: Ignore { call_not_found },
         selectors,
     }
@@ -1184,16 +1318,12 @@ pub fn watch_selectors(index: u32, files: &[String], prefixes: &[String], extra:
     let prefix = prefixes.chunks(size).map(|values| (OPERATOR_PREFIX, values));
     equal
         .chain(prefix)
-        .map(|(operator, values)| {
-            let path = MatchArg {
-                index,
-                operator: operator.to_string(),
-                values: values.to_vec(),
-            };
-            Selector {
-                match_args: std::iter::once(path).chain(extra.iter().cloned()).collect(),
-                match_namespaces: Vec::new(),
-            }
+        .map(|(operator, values)| Selector {
+            match_args: std::iter::once(match_arg(index, operator, values.to_vec()))
+                .chain(extra.iter().cloned())
+                .collect(),
+            match_namespaces: Vec::new(),
+            match_data: Vec::new(),
         })
         .collect()
 }
