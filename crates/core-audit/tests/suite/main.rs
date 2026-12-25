@@ -18,6 +18,8 @@ mod sharing;
 #[cfg(unix)]
 mod swap;
 mod tenant;
+#[cfg(unix)]
+mod torn_repair;
 mod torn_tail;
 #[cfg(unix)]
 mod trusted;
@@ -25,3 +27,4 @@ mod trusted;
 mod types;
 #[cfg(windows)]
 mod windows_sharing;
+mod writable;

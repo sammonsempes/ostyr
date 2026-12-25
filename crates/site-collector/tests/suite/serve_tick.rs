@@ -73,9 +73,6 @@ const CAP: usize = 2;
 const THREE_READS: usize = 3;
 
 
-const YEAR: i32 = 2003;
-
-
 const SOURCE_PORT: u16 = 5000;
 
 
@@ -592,7 +589,7 @@ fn the_drain_reads_until_the_queue_is_empty_and_retries_an_interrupt() -> TestRe
         Err(io::Error::from(io::ErrorKind::WouldBlock)),
         Ok(LINE.len()),
     ]);
-    let (reads, logged) = logging::captured(|| drain_queue(&mut runtime, &mut buffer, &mut recv, (&|| 0, || None), &|| YEAR, MAX_DRAIN_READS));
+    let (reads, logged) = logging::captured(|| drain_queue(&mut runtime, &mut buffer, &mut recv, (&|| 0, || None), MAX_DRAIN_READS));
     assert_eq!(reads, THREE_READS);
     assert_eq!(
         (runtime.stats.received, runtime.stats.accepted, runtime.stats.receive_errors),
@@ -601,7 +598,7 @@ fn the_drain_reads_until_the_queue_is_empty_and_retries_an_interrupt() -> TestRe
     assert!(logged.is_empty(), "{logged}");
     let mut timed_out = scripted(vec![Err(io::Error::from(io::ErrorKind::TimedOut)), Ok(LINE.len())]);
     assert_eq!(
-        drain_queue(&mut runtime, &mut buffer, &mut timed_out, (&|| 0, || None), &|| YEAR, MAX_DRAIN_READS),
+        drain_queue(&mut runtime, &mut buffer, &mut timed_out, (&|| 0, || None), MAX_DRAIN_READS),
         0
     );
     Ok(())
@@ -614,7 +611,7 @@ fn a_failing_read_in_the_drain_is_counted_and_logged_and_ends_it() -> TestResult
     let mut runtime = runtime_in(dir.path())?;
     let mut buffer = vec![0u8; LINE.len() + 1];
     let mut recv = scripted(vec![Err(io::Error::from(io::ErrorKind::PermissionDenied)), Ok(LINE.len())]);
-    let (reads, logged) = logging::captured(|| drain_queue(&mut runtime, &mut buffer, &mut recv, (&|| 0, || None), &|| YEAR, MAX_DRAIN_READS));
+    let (reads, logged) = logging::captured(|| drain_queue(&mut runtime, &mut buffer, &mut recv, (&|| 0, || None), MAX_DRAIN_READS));
     assert_eq!(reads, 0);
     assert_eq!((runtime.stats.received, runtime.stats.receive_errors), (0, 1));
     assert!(
@@ -737,16 +734,9 @@ fn the_stop_drain_stamps_the_unix_clock_and_a_missing_one_gives_version_1() -> T
     let mut runtime = runtime_in(dir.path())?;
     let mut buffer = vec![0u8; LINE.len() + 1];
     let mut recv = scripted(vec![Ok(LINE.len()), Err(io::Error::from(io::ErrorKind::WouldBlock))]);
-    drain_queue(
-        &mut runtime,
-        &mut buffer,
-        &mut recv,
-        (&|| FIVE, || Some(UNIX_MS)),
-        &|| YEAR,
-        MAX_DRAIN_READS,
-    );
+    drain_queue(&mut runtime, &mut buffer, &mut recv, (&|| FIVE, || Some(UNIX_MS)), MAX_DRAIN_READS);
     let mut again = scripted(vec![Ok(LINE.len()), Err(io::Error::from(io::ErrorKind::WouldBlock))]);
-    drain_queue(&mut runtime, &mut buffer, &mut again, (&|| FIVE, || None), &|| YEAR, MAX_DRAIN_READS);
+    drain_queue(&mut runtime, &mut buffer, &mut again, (&|| FIVE, || None), MAX_DRAIN_READS);
     let receipts = read_from(&runtime.spool, 0, RECORDS)?
         .iter()
         .map(|record| Ok(decode_syslog_frame(&record.payload)?.1))

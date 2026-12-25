@@ -11,6 +11,11 @@ spec:
       type: file
     - index: 1
       type: int
+    data:
+    - index: 0
+      type: int32
+      source: current_task
+      resolve: cred.user_ns.level
     ignore:
       callNotFound: false
     selectors:
@@ -30,6 +35,11 @@ spec:
         operator: Mask
         values:
         - "2"
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Prefix
@@ -41,11 +51,21 @@ spec:
         operator: Mask
         values:
         - "2"
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_truncate
     syscall: false
     args:
     - index: 0
       type: path
+    data:
+    - index: 0
+      type: int32
+      source: current_task
+      resolve: cred.user_ns.level
     ignore:
       callNotFound: true
     selectors:
@@ -61,6 +81,11 @@ spec:
         - /root/.ssh/authorized_keys
         - /etc/ld.so.preload
         - /etc/crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Prefix
@@ -68,11 +93,21 @@ spec:
         - /etc/sudoers.d/
         - /etc/ssh/sshd_config.d/
         - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_file_truncate
     syscall: false
     args:
     - index: 0
       type: file
+    data:
+    - index: 0
+      type: int32
+      source: current_task
+      resolve: cred.user_ns.level
     ignore:
       callNotFound: true
     selectors:
@@ -88,6 +123,11 @@ spec:
         - /root/.ssh/authorized_keys
         - /etc/ld.so.preload
         - /etc/crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Prefix
@@ -95,11 +135,21 @@ spec:
         - /etc/sudoers.d/
         - /etc/ssh/sshd_config.d/
         - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_mknod
     syscall: false
     args:
     - index: 0
       type: path
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -110,6 +160,11 @@ spec:
         - /etc/sudoers.d
         - /etc/ssh/sshd_config.d
         - /etc/systemd/system
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_mmap_file
     syscall: false
     args:
@@ -119,11 +174,20 @@ spec:
       type: uint32
     - index: 2
       type: uint32
+    - index: 0
+      type: uint32
+      resolve: f_mode
+    data:
+    - index: 0
+      type: int32
+      source: current_task
+      resolve: cred.user_ns.level
     ignore:
       callNotFound: false
     selectors:
     - matchArgs:
-      - index: 0
+      - args:
+        - 0
         operator: Equal
         values:
         - /etc/passwd
@@ -134,21 +198,44 @@ spec:
         - /root/.ssh/authorized_keys
         - /etc/ld.so.preload
         - /etc/crontab
-      - index: 2
+      - args:
+        - 2
         operator: Mask
         values:
         - "1"
-    - matchArgs:
+      - args:
+        - 3
+        operator: Mask
+        values:
+        - "2"
+      matchData:
       - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - args:
+        - 0
         operator: Prefix
         values:
         - /etc/sudoers.d/
         - /etc/ssh/sshd_config.d/
         - /etc/systemd/system/
-      - index: 2
+      - args:
+        - 2
         operator: Mask
         values:
         - "1"
+      - args:
+        - 3
+        operator: Mask
+        values:
+        - "2"
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -167,6 +254,11 @@ spec:
       type: path
     - index: 3
       type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -184,6 +276,11 @@ spec:
         - /shadow
         - /group
         - /sudoers
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Equal
@@ -198,6 +295,11 @@ spec:
         - /authorized_keys
         - /ld.so.preload
         - /crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Prefix
@@ -205,6 +307,11 @@ spec:
         - /etc/sudoers.d
         - /etc/ssh/sshd_config.d
         - /etc/systemd/system
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_symlink
     syscall: false
     args:
@@ -212,6 +319,11 @@ spec:
       type: path
     - index: 1
       type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -232,6 +344,11 @@ spec:
         - /shadow
         - /group
         - /sudoers
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Equal
@@ -249,6 +366,11 @@ spec:
         - /authorized_keys
         - /ld.so.preload
         - /crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Equal
@@ -266,6 +388,11 @@ spec:
         - /ssh
         - /root
         - /.ssh
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Equal
@@ -283,6 +410,11 @@ spec:
         - /sshd_config.d
         - /systemd
         - /system
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Prefix
@@ -290,6 +422,11 @@ spec:
         - /etc/sudoers.d
         - /etc/ssh/sshd_config.d
         - /etc/systemd/system
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_link
     syscall: false
     args:
@@ -299,6 +436,11 @@ spec:
       type: path
     - index: 2
       type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -310,6 +452,11 @@ spec:
         - /shadow
         - /group
         - /sudoers
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Postfix
@@ -318,6 +465,11 @@ spec:
         - /authorized_keys
         - /ld.so.preload
         - /crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Prefix
@@ -325,6 +477,11 @@ spec:
         - /etc/sudoers.d/
         - /etc/ssh/sshd_config.d/
         - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -343,6 +500,11 @@ spec:
       type: path
     - index: 3
       type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -362,6 +524,11 @@ spec:
         - /ssh
         - /root
         - /.ssh
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Equal
@@ -378,6 +545,11 @@ spec:
         - /sshd_config.d
         - /systemd
         - /system
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_rmdir
     syscall: false
     args:
@@ -385,6 +557,11 @@ spec:
       type: path
     - index: 1
       type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -404,6 +581,11 @@ spec:
         - /ssh
         - /root
         - /.ssh
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Equal
@@ -420,6 +602,11 @@ spec:
         - /sshd_config.d
         - /systemd
         - /system
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Prefix
@@ -427,6 +614,11 @@ spec:
         - /etc/sudoers.d
         - /etc/ssh/sshd_config.d
         - /etc/systemd/system
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -441,6 +633,11 @@ spec:
       type: path
     - index: 1
       type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -458,6 +655,11 @@ spec:
         - /shadow
         - /group
         - /sudoers
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Equal
@@ -472,6 +674,11 @@ spec:
         - /authorized_keys
         - /ld.so.preload
         - /crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Prefix
@@ -479,11 +686,21 @@ spec:
         - /etc/sudoers.d
         - /etc/ssh/sshd_config.d
         - /etc/systemd/system
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_chmod
     syscall: false
     args:
     - index: 0
       type: path
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -499,6 +716,11 @@ spec:
         - /root/.ssh/authorized_keys
         - /etc/ld.so.preload
         - /etc/crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Prefix
@@ -506,11 +728,21 @@ spec:
         - /etc/sudoers.d/
         - /etc/ssh/sshd_config.d/
         - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_chown
     syscall: false
     args:
     - index: 0
       type: path
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -526,6 +758,11 @@ spec:
         - /root/.ssh/authorized_keys
         - /etc/ld.so.preload
         - /etc/crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 0
         operator: Prefix
@@ -533,6 +770,11 @@ spec:
         - /etc/sudoers.d/
         - /etc/ssh/sshd_config.d/
         - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -545,6 +787,11 @@ spec:
     args:
     - index: 1
       type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -556,6 +803,11 @@ spec:
         - /shadow
         - /group
         - /sudoers
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Postfix
@@ -564,6 +816,11 @@ spec:
         - /authorized_keys
         - /ld.so.preload
         - /crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -571,11 +828,21 @@ spec:
         - /etc/sudoers.d/
         - /etc/ssh/sshd_config.d/
         - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_inode_removexattr
     syscall: false
     args:
     - index: 1
       type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -587,6 +854,11 @@ spec:
         - /shadow
         - /group
         - /sudoers
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Postfix
@@ -595,6 +867,11 @@ spec:
         - /authorized_keys
         - /ld.so.preload
         - /crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -602,11 +879,21 @@ spec:
         - /etc/sudoers.d/
         - /etc/ssh/sshd_config.d/
         - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_inode_set_acl
     syscall: false
     args:
     - index: 1
       type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: true
     selectors:
@@ -618,6 +905,11 @@ spec:
         - /shadow
         - /group
         - /sudoers
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Postfix
@@ -626,6 +918,11 @@ spec:
         - /authorized_keys
         - /ld.so.preload
         - /crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -633,11 +930,21 @@ spec:
         - /etc/sudoers.d/
         - /etc/ssh/sshd_config.d/
         - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_inode_remove_acl
     syscall: false
     args:
     - index: 1
       type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: true
     selectors:
@@ -649,6 +956,11 @@ spec:
         - /shadow
         - /group
         - /sudoers
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Postfix
@@ -657,6 +969,11 @@ spec:
         - /authorized_keys
         - /ld.so.preload
         - /crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -664,6 +981,11 @@ spec:
         - /etc/sudoers.d/
         - /etc/ssh/sshd_config.d/
         - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -682,6 +1004,11 @@ spec:
       type: path
     - index: 1
       type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -699,6 +1026,11 @@ spec:
         - /shadow
         - /group
         - /sudoers
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 2
         operator: Equal
@@ -713,6 +1045,11 @@ spec:
         - /authorized_keys
         - /ld.so.preload
         - /crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 2
         operator: Prefix
@@ -720,6 +1057,11 @@ spec:
         - /etc/sudoers.d
         - /etc/ssh/sshd_config.d
         - /etc/systemd/system
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_link
     syscall: false
     args:
@@ -729,6 +1071,11 @@ spec:
       type: dentry
     - index: 0
       type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -746,6 +1093,11 @@ spec:
         - /shadow
         - /group
         - /sudoers
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Equal
@@ -760,6 +1112,11 @@ spec:
         - /authorized_keys
         - /ld.so.preload
         - /crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -767,6 +1124,11 @@ spec:
         - /etc/sudoers.d
         - /etc/ssh/sshd_config.d
         - /etc/systemd/system
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -785,6 +1147,11 @@ spec:
       type: path
     - index: 1
       type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -804,6 +1171,11 @@ spec:
         - /ssh
         - /root
         - /.ssh
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 2
         operator: Equal
@@ -820,6 +1192,11 @@ spec:
         - /sshd_config.d
         - /systemd
         - /system
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -836,12 +1213,11 @@ spec:
       type: path
     - index: 3
       type: dentry
-    - index: 1
-      type: uint64
-      resolve: d_inode.i_ino
-    - index: 1
+    data:
+    - index: 0
       type: uint32
-      resolve: d_sb.s_dev
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -866,6 +1242,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Equal
@@ -887,6 +1268,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -903,6 +1289,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_unlink
     syscall: false
     args:
@@ -910,12 +1301,11 @@ spec:
       type: dentry
     - index: 0
       type: path
-    - index: 1
-      type: uint64
-      resolve: d_inode.i_ino
-    - index: 1
+    data:
+    - index: 0
       type: uint32
-      resolve: d_sb.s_dev
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -940,6 +1330,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Equal
@@ -961,6 +1356,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -977,6 +1377,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -993,12 +1398,11 @@ spec:
       type: path
     - index: 1
       type: dentry
-    - index: 3
-      type: uint64
-      resolve: d_inode.i_ino
-    - index: 3
+    data:
+    - index: 0
       type: uint32
-      resolve: d_sb.s_dev
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -1023,6 +1427,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 3
         operator: Equal
@@ -1044,6 +1453,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 3
         operator: Prefix
@@ -1060,6 +1474,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_rmdir
     syscall: false
     args:
@@ -1067,12 +1486,11 @@ spec:
       type: dentry
     - index: 0
       type: path
-    - index: 1
-      type: uint64
-      resolve: d_inode.i_ino
-    - index: 1
+    data:
+    - index: 0
       type: uint32
-      resolve: d_sb.s_dev
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -1097,6 +1515,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Equal
@@ -1118,6 +1541,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -1134,6 +1562,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -1148,6 +1581,11 @@ spec:
       type: dentry
     - index: 0
       type: path
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -1172,6 +1610,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Equal
@@ -1193,6 +1636,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -1209,6 +1657,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_link
     syscall: false
     args:
@@ -1218,12 +1671,11 @@ spec:
       type: path
     - index: 0
       type: dentry
-    - index: 2
-      type: uint64
-      resolve: d_inode.i_ino
-    - index: 2
+    data:
+    - index: 0
       type: uint32
-      resolve: d_sb.s_dev
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -1248,6 +1700,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 2
         operator: Equal
@@ -1269,6 +1726,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 2
         operator: Prefix
@@ -1285,6 +1747,11 @@ spec:
         operator: In
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -1301,12 +1768,11 @@ spec:
       type: path
     - index: 3
       type: dentry
-    - index: 1
-      type: uint64
-      resolve: d_inode.i_ino
-    - index: 1
+    data:
+    - index: 0
       type: uint32
-      resolve: d_sb.s_dev
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -1327,6 +1793,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Equal
@@ -1344,6 +1815,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -1356,6 +1832,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_unlink
     syscall: false
     args:
@@ -1363,12 +1844,11 @@ spec:
       type: dentry
     - index: 0
       type: path
-    - index: 1
-      type: uint64
-      resolve: d_inode.i_ino
-    - index: 1
+    data:
+    - index: 0
       type: uint32
-      resolve: d_sb.s_dev
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -1389,6 +1869,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Equal
@@ -1406,6 +1891,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -1418,6 +1908,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -1434,12 +1929,11 @@ spec:
       type: path
     - index: 1
       type: dentry
-    - index: 3
-      type: uint64
-      resolve: d_inode.i_ino
-    - index: 3
+    data:
+    - index: 0
       type: uint32
-      resolve: d_sb.s_dev
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -1460,6 +1954,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 3
         operator: Equal
@@ -1477,6 +1976,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 3
         operator: Prefix
@@ -1489,6 +1993,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_rmdir
     syscall: false
     args:
@@ -1496,12 +2005,11 @@ spec:
       type: dentry
     - index: 0
       type: path
-    - index: 1
-      type: uint64
-      resolve: d_inode.i_ino
-    - index: 1
+    data:
+    - index: 0
       type: uint32
-      resolve: d_sb.s_dev
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -1522,6 +2030,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Equal
@@ -1539,6 +2052,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -1551,6 +2069,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -1565,6 +2088,11 @@ spec:
       type: dentry
     - index: 0
       type: path
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -1585,6 +2113,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Equal
@@ -1602,6 +2135,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -1614,6 +2152,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_link
     syscall: false
     args:
@@ -1623,12 +2166,11 @@ spec:
       type: path
     - index: 0
       type: dentry
-    - index: 2
-      type: uint64
-      resolve: d_inode.i_ino
-    - index: 2
+    data:
+    - index: 0
       type: uint32
-      resolve: d_sb.s_dev
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -1649,6 +2191,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 2
         operator: Equal
@@ -1666,6 +2213,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 2
         operator: Prefix
@@ -1678,6 +2230,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -1694,12 +2251,11 @@ spec:
       type: path
     - index: 3
       type: dentry
-    - index: 1
-      type: uint64
-      resolve: d_inode.i_ino
-    - index: 1
+    data:
+    - index: 0
       type: uint32
-      resolve: d_sb.s_dev
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -1724,6 +2280,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Equal
@@ -1745,6 +2306,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -1761,6 +2327,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_unlink
     syscall: false
     args:
@@ -1768,12 +2339,11 @@ spec:
       type: dentry
     - index: 0
       type: path
-    - index: 1
-      type: uint64
-      resolve: d_inode.i_ino
-    - index: 1
+    data:
+    - index: 0
       type: uint32
-      resolve: d_sb.s_dev
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -1798,6 +2368,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Equal
@@ -1819,6 +2394,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -1835,6 +2415,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -1851,12 +2436,11 @@ spec:
       type: path
     - index: 1
       type: dentry
-    - index: 3
-      type: uint64
-      resolve: d_inode.i_ino
-    - index: 3
+    data:
+    - index: 0
       type: uint32
-      resolve: d_sb.s_dev
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -1881,6 +2465,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 3
         operator: Equal
@@ -1902,6 +2491,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 3
         operator: Prefix
@@ -1918,6 +2512,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_rmdir
     syscall: false
     args:
@@ -1925,12 +2524,11 @@ spec:
       type: dentry
     - index: 0
       type: path
-    - index: 1
-      type: uint64
-      resolve: d_inode.i_ino
-    - index: 1
+    data:
+    - index: 0
       type: uint32
-      resolve: d_sb.s_dev
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -1955,6 +2553,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Equal
@@ -1976,6 +2579,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -1992,6 +2600,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -2006,6 +2619,11 @@ spec:
       type: dentry
     - index: 0
       type: path
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -2030,6 +2648,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Equal
@@ -2051,6 +2674,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 1
         operator: Prefix
@@ -2067,6 +2695,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
   - call: security_path_link
     syscall: false
     args:
@@ -2076,12 +2709,11 @@ spec:
       type: path
     - index: 0
       type: dentry
-    - index: 2
-      type: uint64
-      resolve: d_inode.i_ino
-    - index: 2
+    data:
+    - index: 0
       type: uint32
-      resolve: d_sb.s_dev
+      source: current_task
+      resolve: cred.fsuid.val
     ignore:
       callNotFound: false
     selectors:
@@ -2106,6 +2738,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 2
         operator: Equal
@@ -2127,6 +2764,11 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
     - matchArgs:
       - index: 2
         operator: Prefix
@@ -2143,3 +2785,8 @@ spec:
         operator: NotIn
         values:
         - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"

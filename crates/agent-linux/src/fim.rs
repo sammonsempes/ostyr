@@ -1,17 +1,17 @@
 use crate::error::FimError;
 use crate::exec_events::{now_text, with_host};
-use crate::model::{FimFile, FimPlan, LinuxFile, SourceSettings, MAX_PLANTED_BYTES};
+use crate::model::{FimFile, FimOrigin, FimOriginLine, FimPlan, FimRecord, LinuxFile, Losses, Report, SourceSettings, LOSS_COUNT, MAX_PLANTED_BYTES};
 use crate::types::ReadBytesFn;
 use core_audit::ecs::ECS_VERSION;
 use core_config::error::ConfigError;
 use core_config::load::load_file;
-use linux_fim::classify::classify;
+use linux_fim::classify::{classify, declared, oversized_of};
 use linux_fim::cli::parse_planted;
 use linux_fim::limits::default_limits;
-use linux_fim::model::FimEvent;
+use linux_fim::model::{FimEvent, WatchSets};
 use linux_fim::policy::{policy_names, watch_sets, with_planted};
 use linux_fim::roles::load_roles;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::Path;
@@ -20,6 +20,71 @@ use std::sync::Arc;
 
 /// The most characters of a refusal reason that reach the reload audit.
 pub const MAX_REASON_CHARS: usize = 256;
+
+
+pub const DATASET_FIM: &str = "ostyr.fim";
+
+
+/// The line cannot name the changed file.
+pub const ACTION_BLIND: &str = "fim_blind";
+
+
+pub const ACTION_HONEYTOKEN: &str = "fim_honeytoken";
+
+
+/// A container changed a file of the host through a mount of a host directory.
+pub const ACTION_CONTAINER_HOST: &str = "fim_container_host";
+
+
+/// A container changed its own file of a watched name, or a user who is not root acted from a cgroup and a mount namespace of his own.
+pub const ACTION_CONTAINER: &str = "fim_container";
+
+
+/// The program was started by another user than root; often an attempt the kernel refused.
+pub const ACTION_NON_ROOT: &str = "fim_non_root";
+
+
+pub const ACTION_UNCERTAIN: &str = "fim_uncertain";
+
+
+pub const ACTION_CHANGE: &str = "fim_change";
+
+
+/// The `event.action` and the fixed word of each cause that may hide a change, in the order of `loss_flags`.
+pub const LOSSES: [(&str, &str); LOSS_COUNT] = [
+    ("fim_line_too_long", "line_too_long"),
+    ("fim_line_unreadable", "line_unreadable"),
+    ("fim_spool_full", "spool_full"),
+    ("fim_file_missed", "file_missed"),
+    ("fim_records_cut", "records_cut"),
+];
+
+
+/// Seconds between two records of one cause.
+pub const FIM_BLIND_SECONDS: u64 = 60;
+
+
+/// The records any local user can cause are written only while the spool holds less than its bound divided by this.
+pub const FIM_WEAK_SPOOL_DIVISOR: u64 = 16;
+
+
+/// The most weak records of one poll, and apart from them the most records without a file name.
+pub const MAX_WEAK_FIM_PER_PASS: u64 = 10;
+
+
+/// The member every kprobe event of the sensor has.
+const KPROBE_MEMBER: &str = "\"process_kprobe\"";
+
+
+/// The characters of a container id in a record, as in the exec events.
+pub const CONTAINER_ID_CHARS: usize = 12;
+
+
+/// The word for a container id that is not the hexadecimal text of a runtime.
+pub const UNKNOWN_CONTAINER: &str = "unknown";
+
+
+const ROOT_UID: u32 = 0;
 
 
 /// The plan from the bytes of the table and of `planted.tsv`, each read once: the role must exist and every planted path be a honeytoken of it or a directory above one.
@@ -95,23 +160,238 @@ pub fn load_with_plan(path: &Path, read: ReadBytesFn) -> Result<LinuxFile, Confi
 }
 
 
-/// The spool line (kind `agent.fim`) of one classified event; the text fields are the ones linux-fim escaped.
-pub fn event_line(event: &FimEvent, timestamp: &str, host: Option<&str>) -> String {
-    with_host(
-        json!({"@timestamp": timestamp, "ecs": {"version": ECS_VERSION}, "event": {"kind": "agent.fim"}, "agent": {"fim": fields_of(event)}}),
-        host,
-    )
-    .to_string()
+/// The spool line (kind `agent.fim`) of one classified event, with the fields a detection rule reads; the text fields are the ones linux-fim escaped.
+pub fn event_line(event: &FimEvent, origin: &FimOrigin, sets: &WatchSets, timestamp: &str, host: Option<&str>) -> String {
+    record_line(verdict_of(event, origin, sets), event, origin, timestamp, host)
 }
 
 
-/// The spool line of an export line under the plan, `None` for any other line (also one that is not UTF-8, which the ECS path then counts).
-pub fn fim_line(bytes: &[u8], max_line_bytes: u64, plan: &FimPlan, host: Option<&str>) -> Option<String> {
+/// The record that says a change may have been missed: a fixed action and a fixed word, nothing of the lines read.
+pub fn loss_line(action: &str, word: &str, timestamp: &str, host: Option<&str>) -> String {
+    let event = FimEvent::Oversized {
+        policy: word.to_owned(),
+        bytes: 0,
+    };
+    record_line((action, None), &event, &FimOrigin::default(), timestamp, host)
+}
+
+
+/// Whether the cause of each entry of `LOSSES` was met.
+pub fn loss_flags(losses: Losses) -> [bool; LOSS_COUNT] {
+    [
+        losses.line_too_long,
+        losses.line_unreadable,
+        losses.spool_full,
+        losses.file_missed,
+        losses.records_cut,
+    ]
+}
+
+
+/// Whether a user who is not root can cause records of this action at will, without a change of the host's file.
+pub fn is_weak(action: &str) -> bool {
+    [ACTION_NON_ROOT, ACTION_CONTAINER, ACTION_UNCERTAIN].contains(&action)
+}
+
+
+/// How many records of the same share the poll already wrote; `None` for an action that is never cut.
+pub fn share_used(action: &str, report: &Report) -> Option<u64> {
+    if is_weak(action) {
+        Some(report.fim_weak)
+    } else if action == ACTION_BLIND {
+        Some(report.fim_unnamed)
+    } else {
+        None
+    }
+}
+
+
+/// The line of one file record: the action, the path it is about, who acted and the event.
+pub fn record_line((action, path): (&str, Option<&str>), event: &FimEvent, origin: &FimOrigin, timestamp: &str, host: Option<&str>) -> String {
+    let user = origin.uid.map(|uid| uid.to_string());
+    let container = container_id(origin);
+    let named = [
+        ("file", "path", path),
+        ("process", "executable", process_of(event)),
+        ("user", "id", user.as_deref()),
+        ("container", "id", container),
+    ];
+    let known = named
+        .into_iter()
+        .filter_map(|(object, field, text)| text.map(|value| (object, json!({field: value}))));
+    let base = [
+        ("@timestamp", json!(timestamp)),
+        ("ecs", json!({"version": ECS_VERSION})),
+        (
+            "event",
+            json!({"kind": "agent.fim", "category": ["file"], "type": ["change"], "dataset": DATASET_FIM, "action": action}),
+        ),
+        ("agent", json!({"fim": fields_of(event)})),
+    ];
+    let line: Map<String, Value> = base.into_iter().chain(known).map(|(name, value)| (name.to_owned(), value)).collect();
+    with_host(Value::Object(line), host).to_string()
+}
+
+
+/// The `event.action` of an event and the path it is about; the first match wins, a known user who is not root is never a container on the host's files, and what is not known ends loud.
+pub fn verdict_of<'a>(event: &'a FimEvent, origin: &FimOrigin, sets: &WatchSets) -> (&'static str, Option<&'a str>) {
+    let path = path_of(event, sets);
+    let contained = in_container(origin);
+    let other_user = origin.uid.is_some_and(|uid| uid != ROOT_UID);
+    let host_path = dentry_of(event).filter(|_| contained && !other_user);
+    if is_blind(event) {
+        (ACTION_BLIND, path)
+    } else if is_honeytoken(event) {
+        (ACTION_HONEYTOKEN, path)
+    } else if host_path.is_some() {
+        (ACTION_CONTAINER_HOST, host_path)
+    } else if contained {
+        (ACTION_CONTAINER, path)
+    } else if other_user {
+        (ACTION_NON_ROOT, path)
+    } else if is_elsewhere(event) || !path.is_some_and(|named| declared(named, sets)) {
+        (ACTION_UNCERTAIN, path)
+    } else {
+        (ACTION_CHANGE, path)
+    }
+}
+
+
+/// Whether the event cannot name a file: no path in the line, or a line over the caps.
+pub fn is_blind(event: &FimEvent) -> bool {
+    matches!(event, FimEvent::MissingPath { .. } | FimEvent::Oversized { .. })
+}
+
+
+/// Whether linux-fim proved by inode that a planted file was reached.
+pub fn is_honeytoken(event: &FimEvent) -> bool {
+    matches!(
+        event,
+        FimEvent::Honeytoken { .. } | FimEvent::Link { honeytoken: true, .. } | FimEvent::Rename { honeytoken: true, .. }
+    )
+}
+
+
+/// Whether the file may be another one than its path says: another mount namespace, or a path that a mount makes ambiguous.
+pub fn is_elsewhere(event: &FimEvent) -> bool {
+    match event {
+        FimEvent::Write {
+            mount_ambiguous,
+            foreign_mount_ns,
+            ..
+        }
+        | FimEvent::Link {
+            mount_ambiguous,
+            foreign_mount_ns,
+            ..
+        }
+        | FimEvent::Rename {
+            mount_ambiguous,
+            foreign_mount_ns,
+            ..
+        } => *mount_ambiguous || *foreign_mount_ns,
+        FimEvent::Honeytoken { .. } | FimEvent::MissingPath { .. } | FimEvent::Oversized { .. } => false,
+    }
+}
+
+
+/// The path the record is about: of a rename or a link the new name, unless only the old one is declared.
+pub fn path_of<'a>(event: &'a FimEvent, sets: &WatchSets) -> Option<&'a str> {
+    match event {
+        FimEvent::Write { path, .. } | FimEvent::Honeytoken { path, .. } => Some(path),
+        FimEvent::Rename { source, target, .. } => Some(declared_side(target, source, sets)),
+        FimEvent::Link { existing, created, .. } => Some(declared_side(created, existing, sets)),
+        FimEvent::MissingPath { .. } | FimEvent::Oversized { .. } => None,
+    }
+}
+
+
+pub fn declared_side<'a>(new_name: &'a str, old_name: &'a str, sets: &WatchSets) -> &'a str {
+    if !declared(new_name, sets) && declared(old_name, sets) {
+        old_name
+    } else {
+        new_name
+    }
+}
+
+
+/// The declared path of the file inside its own filesystem when the event reached it through another mount, the new name first.
+pub fn dentry_of(event: &FimEvent) -> Option<&str> {
+    match event {
+        FimEvent::Write { dentry_path, .. } => dentry_path.as_deref(),
+        FimEvent::Link { created_dentry, .. } => created_dentry.as_deref(),
+        FimEvent::Rename {
+            source_dentry,
+            target_dentry,
+            ..
+        } => target_dentry.as_deref().or(source_dentry.as_deref()),
+        FimEvent::Honeytoken { .. } | FimEvent::MissingPath { .. } | FimEvent::Oversized { .. } => None,
+    }
+}
+
+
+/// The program linux-fim read and escaped, `None` for a line over the caps.
+pub fn process_of(event: &FimEvent) -> Option<&str> {
+    match event {
+        FimEvent::Write { process, .. }
+        | FimEvent::Honeytoken { process, .. }
+        | FimEvent::Link { process, .. }
+        | FimEvent::Rename { process, .. }
+        | FimEvent::MissingPath { process, .. } => Some(process),
+        FimEvent::Oversized { .. } => None,
+    }
+}
+
+
+/// The first characters of the container id, or `unknown` for any text that is not one; `None` without an id.
+pub fn container_id(origin: &FimOrigin) -> Option<&str> {
+    origin.docker.as_deref().filter(|text| !text.is_empty()).map(|text| {
+        text.get(..CONTAINER_ID_CHARS)
+            .filter(|cut| cut.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+            .unwrap_or(UNKNOWN_CONTAINER)
+    })
+}
+
+
+/// Whether the process is in a container: a cgroup id alone is a name anyone picks, so its mount namespace must also be known and not the host's.
+pub fn in_container(origin: &FimOrigin) -> bool {
+    let mount = origin.ns.as_ref().and_then(|namespaces| namespaces.mnt.as_ref());
+    let foreign = mount.is_some_and(|found| found.inum.is_some_and(|inum| inum != 0) && found.is_host != Some(true));
+    foreign && container_id(origin).is_some()
+}
+
+
+/// Who acted, from the same bytes; everything is absent when the line does not have the expected shape (logged without its text).
+pub fn origin_of(text: &str) -> FimOrigin {
+    match serde_json::from_str::<FimOriginLine>(text) {
+        Ok(line) => line.process_kprobe.process,
+        Err(_) => {
+            tracing::debug!("export line without a readable origin");
+            FimOrigin::default()
+        }
+    }
+}
+
+
+/// The record of an export line under the plan, `None` for any other line (also one that is not UTF-8, which the ECS path then counts).
+pub fn fim_line(bytes: &[u8], max_line_bytes: u64, plan: &FimPlan, host: Option<&str>) -> Option<FimRecord> {
     let text = std::str::from_utf8(bytes)
         .map_err(|error| tracing::debug!(%error, "export line is not UTF-8"))
         .ok()?;
     let limit = usize::try_from(max_line_bytes).unwrap_or(usize::MAX);
-    classify(text, limit, &plan.policies, &plan.sets).map(|event| event_line(&event, &now_text(), host))
+    classify(text, limit, &plan.policies, &plan.sets).map(|event| {
+        let origin = origin_of(text);
+        FimRecord {
+            action: verdict_of(&event, &origin, &plan.sets).0,
+            line: event_line(&event, &origin, &plan.sets, &now_text(), host),
+        }
+    })
+}
+
+
+/// Whether a line that gave no record still names a policy of the plan; the cheap search for a kprobe event comes first.
+pub fn names_policy(bytes: &[u8], plan: &FimPlan) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| text.contains(KPROBE_MEMBER) && oversized_of(text, &plan.policies).is_some())
 }
 
 

@@ -8,7 +8,7 @@ use crate::template_model::{ExporterState, Template, TemplateKey};
 use core_config::types::SharedAuditFn;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -53,7 +53,12 @@ pub type RecvFn<'a> = dyn FnMut(&mut [u8]) -> io::Result<(usize, SocketAddr)> + 
 pub type NowFn<'a> = dyn Fn() -> Millis + 'a;
 
 
-pub type YearFn<'a> = dyn Fn() -> i32 + 'a;
+/// A 3164 date: month, day, hour, minute, second.
+pub type YearlessDate = (u32, u32, u32, u32, u32);
+
+
+/// Opens one segment by its name in the spool directory.
+pub type SegmentOpener<'a> = dyn FnMut(&DirHandle, &str) -> io::Result<Box<dyn Read>> + 'a;
 
 
 pub type CursorWriter = fn(&DirHandle, u64) -> io::Result<()>;

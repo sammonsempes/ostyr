@@ -9,18 +9,20 @@ use core_audit::cli::sample_entry;
 use core_audit::cli::{export_file, verify_file};
 use core_audit::error::AuditError;
 use core_audit::log::{
-    append_declared, check_private, create_new, handle_facts, judge_handle, open_file_log, open_file_log_with, open_read_with, open_with, owner_only,
-    HandleFacts, Opener, SYSTEM_OPENER,
+    append_declared, check_private, create_new, handle_facts, judge_handle, log_cleanup_failure, open_file_log, open_file_log_with, open_read_with,
+    open_with, owner_only, HandleFacts, Opener, SYSTEM_OPENER,
 };
-use core_audit::verify::{verify_capped, MAX_RECORD_BYTES};
-use rustix::fs::OFlags;
+use core_audit::torn::{lock_shared, log_cut_back_failure, log_kept_copy, refuse_repair};
+use core_audit::verify::{empty_scan, verify_capped, MAX_RECORD_BYTES};
+use rustix::fs::{FlockOperation, OFlags};
+use rustix::io::Errno;
 use std::fs;
 use std::io::{BufReader, Cursor, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Component, Path};
 use std::process::Command;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use tempfile::tempdir;
 use types::TestResult;
 
@@ -220,6 +222,33 @@ fn a_real_terabyte_file_opens_and_verifies() -> TestResult {
     drop(continued);
     let report = core_audit::verify::verify(BufReader::new(open_read_with(&sparse, &SEEK_OPENER)?), None)?;
     assert_eq!(report.records, THREE_RECORDS + 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_cut_end_beyond_a_terabyte_is_moved_aside_at_its_own_offset() -> TestResult {
+    let dir = tempdir()?;
+    let seed = dir.path().join("seed.log");
+    let log = open_file_log(&seed)?;
+    (0..THREE_RECORDS).try_for_each(|index| append_declared(&log, sample_entry(index), &["name"]).map(|_| ()))?;
+    drop(log);
+    let records = fs::read(&seed)?;
+    let sparse = dir.path().join("sparse.log");
+    drop(open_file_log(&sparse)?);
+    let mut handle = fs::OpenOptions::new().write(true).open(&sparse)?;
+    handle.seek(SeekFrom::Start(SPARSE_OFFSET))?;
+    handle.write_all(&records)?;
+    handle.write_all(b"cut")?;
+    drop(handle);
+    drop(open_file_log_with(&sparse, &SEEK_OPENER)?);
+    let report = core_audit::verify::verify(BufReader::new(open_read_with(&sparse, &SEEK_OPENER)?), None)?;
+    assert_eq!(report.records, THREE_RECORDS + 1);
+    let prefix = format!("sparse.log.torn-{}-", SPARSE_OFFSET + records.len() as u64);
+    let names = fs::read_dir(dir.path())?
+        .map(|entry| entry.map(|held| held.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(names.iter().filter(|name| name.starts_with(&prefix)).count(), 1, "{names:?}");
     Ok(())
 }
 
@@ -530,6 +559,58 @@ fn a_failed_removal_keeps_the_reopen_error() -> TestResult {
 
 static LISTENING: LazyLock<tracing::Dispatch> =
     LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
+
+
+#[derive(Debug, Clone, Default)]
+struct Captured {
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+
+impl Write for Captured {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.bytes.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+
+fn logged(work: impl FnOnce()) -> String {
+    LazyLock::force(&LISTENING);
+    let sink = Captured::default();
+    let writer = sink.clone();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish());
+    tracing::dispatcher::with_default(&dispatch, work);
+    let bytes = sink.bytes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+
+fn no_locks(_file: &fs::File, _operation: FlockOperation) -> Result<(), Errno> {
+    Err(Errno::NOLCK)
+}
+
+
+#[test]
+fn a_repair_that_cannot_be_done_or_undone_says_why_in_the_log() -> TestResult {
+    let undone = logged(|| log_cut_back_failure(&std::io::Error::other("injected cut failure")));
+    assert!(undone.contains("audit repair not undone") && undone.contains("injected cut failure"));
+    let kept = logged(|| log_kept_copy(&AuditError::LockedElsewhere));
+    assert!(kept.contains("copy kept after a failed cut") && kept.contains(&AuditError::LockedElsewhere.to_string()));
+    let left = logged(|| log_cleanup_failure(&Errno::ACCESS));
+    assert!(left.contains("not removed") && left.contains(&Errno::ACCESS.to_string()));
+    let refused = logged(|| assert!(matches!(refuse_repair(Errno::NOLCK, &empty_scan()), AuditError::Broken { line: 1, .. })));
+    assert!(refused.contains("not repaired") && refused.contains(&Errno::NOLCK.to_string()));
+    let dir = tempdir()?;
+    let file = fs::File::create(dir.path().join("plain"))?;
+    let unlocked = logged(|| assert!(lock_shared(&file, no_locks).is_ok()));
+    assert!(unlocked.contains("audit log not locked") && unlocked.contains(&Errno::NOLCK.to_string()));
+    Ok(())
+}
 
 
 fn failing_facts_for_marked_name(file: &fs::File) -> std::io::Result<core_audit::log::HandleFacts> {

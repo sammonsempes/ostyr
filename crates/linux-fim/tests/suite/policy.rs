@@ -1,6 +1,6 @@
 use crate::support::{
-    fixture, role, BIG_COUNT, DEFAULT_TABLE, MAX_PREFIX_PER_POLICY, MMAP_FLAGS, ONE_SELECTOR, OVER_CAP, RENAME_SOURCE, RENAME_TARGET, SMALL_CAP,
-    SYMLINK_NAME, TOKEN_COUNT,
+    fixture, role, BIG_COUNT, DEFAULT_TABLE, LAST_INDEX, MAX_PREFIX_PER_POLICY, MMAP_FLAGS, ONE_SELECTOR, OVER_CAP, RENAME_SOURCE, RENAME_TARGET,
+    SMALL_CAP, SYMLINK_NAME, TOKEN_COUNT,
 };
 use crate::types::{ResolvedArgs, TestResult};
 use linux_fim::error::PolicyError;
@@ -92,7 +92,7 @@ fn values_of(probe: &Kprobe, index: u32, operator: &str) -> Vec<String> {
         .selectors
         .iter()
         .flat_map(|selector| selector.match_args.iter())
-        .filter(|arg| arg.index == index && arg.operator == operator)
+        .filter(|arg| arg.index == Some(index) && arg.operator == operator)
         .flat_map(|arg| arg.values.clone())
         .collect()
 }
@@ -366,7 +366,7 @@ fn matched_indexes(probe: &Kprobe) -> Vec<u32> {
         probe
             .selectors
             .iter()
-            .flat_map(|selector| selector.match_args.iter().map(|arg| arg.index)),
+            .flat_map(|selector| selector.match_args.iter().filter_map(|arg| arg.index)),
     )
 }
 
@@ -538,11 +538,11 @@ fn symlinks_are_matched_at_the_directories_above_what_is_watched() -> TestResult
 fn a_shared_mapping_is_reported_whatever_its_protection() -> TestResult {
     let mapping = kprobe_in(&named_role("server")?, "ostyr-fim-server", HOOK_MMAP)?;
     assert!(mapping.selectors.iter().all(|selector| {
-        selector.match_args.len() == SMALL_CAP
+        selector.match_args.len() == LAST_INDEX + 1
             && selector
                 .match_args
                 .iter()
-                .any(|arg| arg.index == MMAP_FLAGS && arg.operator == "Mask" && arg.values == [MAP_SHARED_MASK])
+                .any(|arg| arg.index.is_none() && arg.args == [MMAP_FLAGS] && arg.operator == "Mask" && arg.values == [MAP_SHARED_MASK])
     }));
     Ok(())
 }
@@ -700,7 +700,7 @@ fn the_full_path_policies_list_the_dentry_first_and_match_its_whole_path() -> Te
                 .selectors
                 .iter()
                 .flat_map(|selector| selector.match_args.iter())
-                .all(|arg| arg.index == dentry_index));
+                .all(|arg| arg.index == Some(dentry_index)));
             let equal = values_of(&probe, dentry_index, "Equal");
             assert!(["/etc/passwd", "/root/.aws/credentials", "/root"]
                 .iter()
@@ -878,7 +878,7 @@ fn every_honeytoken_kprobe_ends_with_the_inode_and_the_device_of_its_matched_fil
             let content_hook = policy.metadata.name.starts_with("ostyr-fim-") && probe.call != HOOK_OPEN;
             assert!(is_identified || plain_symlink || content_hook, "{} {}", policy.metadata.name, probe.call);
             assert!(probe.args.len() <= TETRAGON_MAX_ARGS, "{} {}", policy.metadata.name, probe.call);
-            if is_identified {
+            if is_identified && !content_hook {
                 assert_eq!(resolved.len(), IDENTITY_ARGS);
                 assert_eq!(
                     probe.args.iter().rev().take(IDENTITY_ARGS).filter(|arg| arg.resolve.is_some()).count(),

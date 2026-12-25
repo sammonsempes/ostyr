@@ -30,6 +30,14 @@ pub struct MetricQuery {
 }
 
 
+/// A query over label sets: each row starts with `label_columns` label texts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetQuery {
+    pub query: MetricQuery,
+    pub label_columns: usize,
+}
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Aggregate {
     Max,
@@ -193,16 +201,13 @@ pub struct Span {
 }
 
 
-/// One parameterised query over `span` for `(metric, aggregate)`.
-pub fn range_sql(rule: &Rule, tenant: &TenantScope, span: &Span, (metric, aggregate): (&str, Aggregate)) -> Result<MetricQuery, RuleError> {
-    let table = span.table;
+/// The `WHERE` clause every query of a rule carries (tenant, metric, time bounds, selector) and its parameters.
+pub fn filters_of(rule: &Rule, tenant: &TenantScope, span: &Span, metric: &str) -> Result<(String, QueryParams), RuleError> {
     let (clauses, label_params) = selector_clauses(rule)?;
-    let name = quote_identifier(table_name(table))?;
-    let time = quote_identifier(time_column(table))?;
+    let time = quote_identifier(time_column(span.table))?;
     let tenant_column = quote_identifier(TENANT_COLUMN)?;
-    let value = value_expression(table, aggregate);
-    let sql = format!(
-        "SELECT toUnixTimestamp({time}) AS `ts`, {value} AS `value`\nFROM {name}\nWHERE {tenant_column} = {{tenant:String}}\n    AND `metric` = {{metric:String}}\n    AND {time} >= toDateTime64({{from:UInt64}}, 3, 'UTC')\n    AND {time} <= toDateTime64({{to:UInt64}}, 3, 'UTC')\n{}GROUP BY `ts`\nORDER BY `ts` ASC\n",
+    let text = format!(
+        "WHERE {tenant_column} = {{tenant:String}}\n    AND `metric` = {{metric:String}}\n    AND {time} >= toDateTime64({{from:UInt64}}, 3, 'UTC')\n    AND {time} <= toDateTime64({{to:UInt64}}, 3, 'UTC')\n{}",
         clauses.concat()
     );
     let base = vec![
@@ -211,11 +216,19 @@ pub fn range_sql(rule: &Rule, tenant: &TenantScope, span: &Span, (metric, aggreg
         ("from".to_string(), span.from.to_string()),
         ("to".to_string(), span.to.to_string()),
     ];
-    Ok(MetricQuery {
-        sql,
-        params: [base, label_params].concat(),
-        table,
-    })
+    Ok((text, [base, label_params].concat()))
+}
+
+
+/// One parameterised query over `span` for `(metric, aggregate)`.
+pub fn range_sql(rule: &Rule, tenant: &TenantScope, span: &Span, (metric, aggregate): (&str, Aggregate)) -> Result<MetricQuery, RuleError> {
+    let table = span.table;
+    let (filters, params) = filters_of(rule, tenant, span, metric)?;
+    let name = quote_identifier(table_name(table))?;
+    let time = quote_identifier(time_column(table))?;
+    let value = value_expression(table, aggregate);
+    let sql = format!("SELECT toUnixTimestamp({time}) AS `ts`, {value} AS `value`\nFROM {name}\n{filters}GROUP BY `ts`\nORDER BY `ts` ASC\n");
+    Ok(MetricQuery { sql, params, table })
 }
 
 

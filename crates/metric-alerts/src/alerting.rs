@@ -11,6 +11,7 @@ use alerts::model::{Alert, Severity};
 use alerts::store::{insert_alerts, summarise, MAX_ALERTS_PER_INSERT, MAX_CREATED_MICROS, MAX_TITLE_CHARS};
 use alerts::types::Executor;
 use core_pg::scope::{tenant_of, TenantScope};
+use metrics_ingest::host::HOST_LABEL;
 use serde_json::json;
 
 
@@ -38,13 +39,17 @@ pub const MICROS_PER_SECOND: u64 = 1_000_000;
 pub const REFUSED_TOO_LONG: &str = "too_long";
 
 
-/// The shared entity text of the asset label, `Absent` when the firing has none.
+/// The shared entity text of the asset label, else of the `host.id` label, `Absent` when the firing has neither.
 pub fn asset_entity(firing: &Firing) -> EntityText {
-    firing.labels.get(ASSET_LABEL).map_or(EntityText::Absent, |asset| entity_text(asset))
+    firing
+        .labels
+        .get(ASSET_LABEL)
+        .or_else(|| firing.labels.get(HOST_LABEL))
+        .map_or(EntityText::Absent, |host| entity_text(host))
 }
 
 
-/// True when the firing carries an asset label over the entity source bound.
+/// True when the firing names a host over the entity source bound.
 pub fn host_refused(firing: &Firing) -> bool {
     asset_entity(firing) == EntityText::TooLong
 }

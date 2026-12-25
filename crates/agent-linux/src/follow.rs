@@ -1,15 +1,24 @@
 use crate::cursor::write_cursor;
 use crate::dedup::{apply, event_key, is_candidate, observe, register, DedupTable, Verdict, DEDUP_SUFFIX_MAX_BYTES};
 use crate::error::SourceError;
-use crate::fim::fim_line;
-use crate::model::{Cursor, Follower, Notes, Paths, Report, SourceSettings, StateDir, Stop};
+use crate::exec_events::now_text;
+use crate::fim::{
+    fim_line, is_weak, loss_flags, loss_line, names_policy, share_used, ACTION_BLIND, FIM_BLIND_SECONDS, FIM_WEAK_SPOOL_DIVISOR, LOSSES,
+    MAX_WEAK_FIM_PER_PASS,
+};
+use crate::model::{Cursor, FimRecord, Follower, LossState, Losses, Notes, Paths, Report, SourceSettings, StateDir, Stop};
 use crate::spool::append_within;
 use crate::types::StepFn;
 use core_export::ecs::{to_json, EcsEvent};
 use ecs_normalise::convert::Outcome;
+use ecs_normalise::error::NormaliseError;
 use ecs_normalise::stream::{decode, read_raw_line, RawLine};
+use rustix::fs::{fstat, statat, AtFlags, Dir, FileType, Stat};
+use rustix::io::Errno;
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -18,6 +27,10 @@ const FIRST_REPEAT: u32 = 2;
 
 
 const NEWLINE: u8 = b'\n';
+
+
+/// The most entries of the export directory looked at when the source switches to a new file; more is told as a possible loss.
+pub const MAX_EXPORT_ENTRIES: usize = 64;
 
 
 /// One pass over the export file: the lines kept for the spool, the offset after the last consumed line and the counts.
@@ -101,14 +114,19 @@ pub fn file_len(path: &Path) -> io::Result<u64> {
 }
 
 
+/// Whether a persisted cursor names another file than the one opened; no cursor names none.
+pub fn replaced(persisted: Cursor, opened: Cursor) -> bool {
+    persisted != Cursor::default() && (persisted.dev, persisted.ino) != (opened.dev, opened.ino)
+}
+
+
 /// Opens the export file for a follower that holds none; a missing file is `None`, and the cursor follows the file actually opened.
 pub fn open_current(path: &Path, cursor: &mut Cursor) -> Result<Option<File>, SourceError> {
     match open_export(path) {
         Ok(file) => {
             let persisted = *cursor;
             *cursor = cursor_for(&file, persisted)?;
-            let replaced = persisted != Cursor::default() && (persisted.dev, persisted.ino) != (cursor.dev, cursor.ino);
-            if replaced {
+            if replaced(persisted, *cursor) {
                 let (old, new) = ((persisted.dev, persisted.ino), (cursor.dev, cursor.ino));
                 tracing::warn!(?old, ?new, "export file replaced while not followed");
             }
@@ -149,6 +167,7 @@ fn fit(pass: Pass, json: String, offset: u64, context: &PassContext, fim: bool) 
             offset,
             report: Report {
                 oversized: pass.report.oversized + 1,
+                too_long: pass.report.too_long + u64::from(fim),
                 ..pass.report
             },
             ..pass
@@ -176,14 +195,42 @@ fn fit(pass: Pass, json: String, offset: u64, context: &PassContext, fim: bool) 
 pub fn process_line(pass: Pass, bytes: Vec<u8>, offset: u64, context: &PassContext) -> Result<Pass, SourceError> {
     let line_number = pass.line_number + 1;
     let counted = Pass { line_number, ..pass };
-    let classified = context
-        .settings
-        .fim
-        .as_ref()
-        .and_then(|plan| fim_line(&bytes, context.settings.max_line_bytes, plan, context.host));
-    match classified {
-        Some(json) => Ok(fit(counted, json, offset, context, true)),
-        None => ecs_line(counted, bytes, offset, context),
+    let plan = context.settings.fim.as_ref();
+    match plan.and_then(|known| fim_line(&bytes, context.settings.max_line_bytes, known, context.host)) {
+        Some(record) => Ok(keep_record(counted, record, offset, context)),
+        None => {
+            let unexpected = plan.is_some_and(|known| names_policy(&bytes, known));
+            let report = Report {
+                unreadable: counted.report.unreadable + u64::from(unexpected),
+                ..counted.report
+            };
+            ecs_line(Pass { report, ..counted }, bytes, offset, context)
+        }
+    }
+}
+
+
+/// Keeps one file record; one that any local user can cause is cut beyond its share of the poll and of the spool.
+pub fn keep_record(counted: Pass, record: FimRecord, offset: u64, context: &PassContext) -> Pass {
+    let FimRecord { action, line } = record;
+    let room = counted.pending < context.settings.max_spool_bytes / FIM_WEAK_SPOOL_DIVISOR;
+    let cut = share_used(action, &counted.report).is_some_and(|used| !room || used >= MAX_WEAK_FIM_PER_PASS);
+    if cut {
+        Pass {
+            offset,
+            report: Report {
+                fim_cut: counted.report.fim_cut + 1,
+                ..counted.report
+            },
+            ..counted
+        }
+    } else {
+        let report = Report {
+            fim_weak: counted.report.fim_weak + u64::from(is_weak(action)),
+            fim_unnamed: counted.report.fim_unnamed + u64::from(action == ACTION_BLIND),
+            ..counted.report
+        };
+        fit(Pass { report, ..counted }, line, offset, context, true)
     }
 }
 
@@ -240,6 +287,27 @@ pub fn finish_dedup(pass: Pass) -> Result<Pass, SourceError> {
 }
 
 
+/// Whether the error leaves the kind of the line unknown, so that it may have been a file event.
+pub fn kind_unknown(error: &NormaliseError) -> bool {
+    match error {
+        NormaliseError::Syntax(_) | NormaliseError::Utf8(_) => true,
+        NormaliseError::Schema(_)
+        | NormaliseError::MissingField(_)
+        | NormaliseError::TooLong { .. }
+        | NormaliseError::Serialize(_)
+        | NormaliseError::Io(_)
+        | NormaliseError::Sysmon(_)
+        | NormaliseError::WinSecurity(_)
+        | NormaliseError::Caddy(_)
+        | NormaliseError::Journal(_)
+        | NormaliseError::Dns(_)
+        | NormaliseError::Docker(_)
+        | NormaliseError::Usage
+        | NormaliseError::UnknownFormat(_) => false,
+    }
+}
+
+
 /// The ECS path of one line.
 pub fn ecs_line(counted: Pass, bytes: Vec<u8>, offset: u64, context: &PassContext) -> Result<Pass, SourceError> {
     match decode(counted.line_number, RawLine::Text(bytes), context.settings.max_line_bytes) {
@@ -252,10 +320,11 @@ pub fn ecs_line(counted: Pass, bytes: Vec<u8>, offset: u64, context: &PassContex
             },
             ..counted
         }),
-        Err(_) => Ok(Pass {
+        Err(refused) => Ok(Pass {
             offset,
             report: Report {
                 malformed: counted.report.malformed + 1,
+                unreadable: counted.report.unreadable + u64::from(kind_unknown(&refused.error)),
                 ..counted.report
             },
             ..counted
@@ -293,6 +362,7 @@ pub fn read_step(reader: &mut BufReader<&File>, file: &File, pass: Pass, context
                     line_number: pass.line_number + 1,
                     report: Report {
                         oversized: pass.report.oversized + 1,
+                        too_long: pass.report.too_long + 1,
                         stop: if skipping { Stop::Eof } else { Stop::Running },
                         ..pass.report
                     },
@@ -489,13 +559,93 @@ pub fn log_states(notes: &mut Notes, full: bool, unusable: bool, pending: u64, l
 pub fn no_step(_paths: &Paths) {}
 
 
+/// Marks the causes a poll met as still to be told.
+pub fn owe(notes: &mut Notes, losses: Losses) {
+    notes
+        .losses
+        .iter_mut()
+        .zip(loss_flags(losses))
+        .for_each(|(state, met)| state.owed = state.owed || met);
+}
+
+
+/// Writes one record per owed cause, at most one in `FIM_BLIND_SECONDS`; a cause that is too early or finds no room stays owed, an I/O error is returned.
+pub fn tell_losses(notes: &mut Notes, paths: &Paths, max_spool_bytes: u64) -> Result<(), SourceError> {
+    let now = (paths.monotonic)();
+    notes
+        .losses
+        .iter_mut()
+        .zip(LOSSES)
+        .filter(|(state, _)| state.owed && state.told_at.is_none_or(|told| now.saturating_sub(told) >= FIM_BLIND_SECONDS))
+        .try_for_each(|(state, (action, word))| {
+            let line = loss_line(action, word, &now_text(), paths.host.as_deref());
+            if append_within(&paths.lock, &paths.spool, &paths.sending, max_spool_bytes, &[line])? {
+                *state = LossState {
+                    owed: false,
+                    told_at: Some(now),
+                };
+            }
+            Ok(())
+        })
+}
+
+
+/// The names of a directory without `.` and `..`, one more than the bound at most; an entry that cannot be read is the error.
+pub fn first_names(entries: impl Iterator<Item = Result<CString, Errno>>) -> Result<Vec<CString>, Errno> {
+    entries
+        .filter(|name| !matches!(name.as_deref().map(|text| text.to_bytes()), Ok(b"." | b"..")))
+        .take(MAX_EXPORT_ENTRIES + 1)
+        .collect()
+}
+
+
+/// What each name that starts with the prefix is, never followed or opened; a name that is gone is the error.
+pub fn stat_named(directory: &File, names: &[CString], prefix: &[u8]) -> Result<Vec<Stat>, Errno> {
+    names
+        .iter()
+        .filter(|name| name.as_bytes().starts_with(prefix))
+        .map(|name| statat(directory, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW))
+        .collect()
+}
+
+
+/// Whether the directory of the export file holds a rotated file, neither the drained one nor the new one, written at or after the end of the drained one.
+pub fn unread_backup(export: &Path, drained: &File, followed: Cursor) -> io::Result<bool> {
+    let last = fstat(drained)?;
+    let known = [(last.st_dev, last.st_ino), (followed.dev, followed.ino)];
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(export.parent().unwrap_or(Path::new("/")))?;
+    let mut prefix = export.file_stem().unwrap_or(export.as_os_str()).as_bytes().to_vec();
+    prefix.push(b'-');
+    let entries = Dir::read_from(&directory)?.map(|entry| entry.map(|found| found.file_name().to_owned()));
+    let names = first_names(entries)?;
+    let backups = stat_named(&directory, &names, &prefix)?;
+    let unread = backups.iter().any(|found| {
+        let regular = FileType::from_raw_mode(found.st_mode) == FileType::RegularFile;
+        regular && !known.contains(&(found.st_dev, found.st_ino)) && (found.st_mtime, found.st_mtime_nsec) >= (last.st_mtime, last.st_mtime_nsec)
+    });
+    Ok(names.len() > MAX_EXPORT_ENTRIES || unread)
+}
+
+
+/// `unread_backup`, where a directory that cannot be read counts as a possible loss.
+pub fn backup_missed(export: &Path, drained: &File, followed: Cursor) -> bool {
+    unread_backup(export, drained, followed).unwrap_or_else(|error| {
+        tracing::warn!(%error, "export directory not listed, a rotated file may be unread");
+        true
+    })
+}
+
+
 /// One poll with the production steps.
 pub fn poll(follower: &mut Follower, state: &StateDir, paths: &Paths, settings: &SourceSettings, line_limit: usize) -> Result<Report, SourceError> {
     poll_stepped(follower, state, paths, settings, line_limit, no_step)
 }
 
 
-/// One poll: the new identity at the export path is detected first, `step` runs, the old file is drained to its end, then the follower switches.
+/// One poll: the new identity at the export path is detected first, `step` runs, the old file is drained to its end, the possible losses are told, then the cursor is saved and the follower switches.
 pub fn poll_stepped(
     follower: &mut Follower,
     state: &StateDir,
@@ -507,8 +657,20 @@ pub fn poll_stepped(
     let Follower { cursor, current, notes } = follower;
     let mut unusable = false;
     let before = *cursor;
+    let watching = settings.fim.is_some();
+    if watching {
+        tell_losses(notes, paths, settings.max_spool_bytes)?;
+    }
     if current.is_none() {
         *current = open_current(&paths.export, cursor)?;
+        let file_missed = watching && replaced(before, *cursor);
+        owe(
+            notes,
+            Losses {
+                file_missed,
+                ..Losses::default()
+            },
+        );
     }
     let (report, replacement) = match current.as_ref() {
         None => (
@@ -523,14 +685,26 @@ pub fn poll_stepped(
             unusable = blocked;
             step(paths);
             let (drained, undrained) = drain_old(file, cursor, paths, settings, line_limit, next.is_some())?;
-            let saved = save_if_changed(state, &paths.cursor_file, *cursor, before)?;
             let follow = undrained || matches!(drained.stop, Stop::Eof | Stop::Partial);
             let switch = next.filter(|_| follow);
+            let lost = u64::from(switch.is_some() && drained.stop == Stop::Partial) + u64::from(undrained);
+            if watching {
+                let missed = switch.as_ref().is_some_and(|(_, fresh)| backup_missed(&paths.export, file, *fresh));
+                let losses = Losses {
+                    line_too_long: drained.too_long > 0,
+                    line_unreadable: drained.unreadable + lost > 0,
+                    spool_full: drained.stop == Stop::Full,
+                    file_missed: drained.truncated || missed,
+                    records_cut: drained.fim_cut > 0,
+                };
+                owe(notes, losses);
+                tell_losses(notes, paths, settings.max_spool_bytes)?;
+            }
+            let saved = save_if_changed(state, &paths.cursor_file, *cursor, before)?;
             if let Some((_, fresh)) = &switch {
                 *cursor = *fresh;
             }
             save_if_changed(state, &paths.cursor_file, *cursor, saved)?;
-            let lost = u64::from(switch.is_some() && drained.stop == Stop::Partial) + u64::from(undrained);
             (
                 Report {
                     rotated: switch.is_some(),

@@ -128,6 +128,8 @@ pub struct Kprobe {
     pub call: String,
     pub syscall: bool,
     pub args: Vec<KprobeArg>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub data: Vec<KprobeArg>,
     pub ignore: Ignore,
     pub selectors: Vec<Selector>,
 }
@@ -138,6 +140,8 @@ pub struct KprobeArg {
     pub index: u32,
     #[serde(rename = "type")]
     pub arg_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolve: Option<String>,
 }
@@ -156,6 +160,8 @@ pub struct Selector {
     pub match_args: Vec<MatchArg>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub match_namespaces: Vec<MatchNamespace>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub match_data: Vec<MatchArg>,
 }
 
 
@@ -167,9 +173,13 @@ pub struct MatchNamespace {
 }
 
 
+/// A match on one value, named by its `index` in the hook, or by its position in the kprobe (`args`) when two arguments share an index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MatchArg {
-    pub index: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<u32>,
     pub operator: String,
     pub values: Vec<String>,
 }

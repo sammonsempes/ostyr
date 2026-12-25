@@ -48,6 +48,10 @@ pub const MAX_JOURNAL_CHUNK_BYTES: usize = 4_194_304;
 pub const JOURNAL_SPOOL_DIVISOR: u64 = 16;
 
 
+/// The chunks that always fit in an empty share: a chunk as large as the share would be refused beside any other line, and for ever.
+pub const JOURNAL_CHUNKS_PER_SHARE: u64 = 2;
+
+
 /// A round that finds the source disabled looks again after this many seconds, so turning it on never waits for the interval.
 pub const JOURNAL_DISABLED_RECHECK_SECONDS: u64 = 60;
 
@@ -129,6 +133,43 @@ pub fn flush_chunk(env: &JournalEnv, round: &mut JournalRound, cap: u64) -> Resu
 }
 
 
+/// The bytes of one chunk at most, for a share of `cap` bytes; only a single line may be more.
+pub fn chunk_limit(cap: u64) -> u64 {
+    (MAX_JOURNAL_CHUNK_BYTES as u64).min(cap / JOURNAL_CHUNKS_PER_SHARE)
+}
+
+
+/// Keeps one event with its cursor: the waiting chunk is written before the line that would take it over its limit, and when the spool refuses it the line is left for the next round. A line no share or batch can hold is passed and counted.
+pub fn keep_line(
+    round: &mut JournalRound,
+    env: &JournalEnv,
+    cap: u64,
+    (json, cursor): (String, String),
+    unusable: bool,
+) -> Result<bool, SourceError> {
+    let added = json.len() + 1;
+    if json.len() > env.line_limit {
+        round.counts.oversized += 1;
+        round.pending_cursor = Some(cursor);
+        Ok(true)
+    } else if added as u64 > cap {
+        round.counts.over_cap += 1;
+        round.pending_cursor = Some(cursor);
+        Ok(true)
+    } else {
+        let due = (round.chunk_bytes + added) as u64 > chunk_limit(cap);
+        let room = !due || flush_chunk(env, round, cap)?;
+        if room {
+            round.counts.unusable += u64::from(unusable);
+            round.chunk_bytes += added;
+            round.chunk.push(json);
+            round.pending_cursor = Some(cursor);
+        }
+        Ok(room)
+    }
+}
+
+
 /// One entry: its scanned cursor is the only cursor source; a line with none, one the mapper refuses and an event over the batch limit are each skipped and counted alone.
 pub fn take_entry(round: &mut JournalRound, env: &JournalEnv, cap: u64, text: &str, cursor: Option<String>) -> Result<bool, SourceError> {
     match (cursor, parse_journal(text)) {
@@ -137,21 +178,8 @@ pub fn take_entry(round: &mut JournalRound, env: &JournalEnv, cap: u64, text: &s
             Ok(true)
         }
         (Some(found), Ok(Outcome::Event(event))) => {
-            let json = to_json(&event)?;
-            round.pending_cursor = Some(found);
-            if json.len() > env.line_limit {
-                round.counts.oversized += 1;
-                Ok(true)
-            } else {
-                round.counts.unusable += u64::from(event.labels.keys().any(|key| key.starts_with(BAD_LABEL_PREFIX)));
-                round.chunk_bytes += json.len() + 1;
-                round.chunk.push(json);
-                if round.chunk_bytes >= MAX_JOURNAL_CHUNK_BYTES {
-                    flush_chunk(env, round, cap)
-                } else {
-                    Ok(true)
-                }
-            }
+            let unusable = event.labels.keys().any(|key| key.starts_with(BAD_LABEL_PREFIX));
+            keep_line(round, env, cap, (to_json(&event)?, found), unusable)
         }
         (Some(found), Ok(Outcome::Unknown(_)) | Err(_)) => {
             round.pending_cursor = Some(found);
@@ -299,7 +327,7 @@ pub fn note_faults(memory: JournalMemory, counts: &JournalCounts) -> JournalMemo
 }
 
 
-/// The counts of a round, numbers only: one warning when it lost entries, one when it kept entries with unusable fields.
+/// The counts of a round, numbers only: one warning when it lost entries, one when lines were too large for the share, one when it kept entries with unusable fields.
 pub fn log_counts(counts: &JournalCounts) {
     let lost = counts.refused
         + counts.oversized
@@ -313,6 +341,10 @@ pub fn log_counts(counts: &JournalCounts) {
         let (refused, oversized, no_cursor, spool_full) = (counts.refused, counts.oversized, counts.no_cursor, counts.spool_full);
         let (deadline, overrun) = (counts.deadline, counts.overrun);
         tracing::warn!(refused, oversized, no_cursor, spool_full, deadline, overrun, "journal round lost entries");
+    }
+    if counts.over_cap > 0 {
+        let over_cap = counts.over_cap;
+        tracing::warn!(over_cap, "journal lines larger than the spool share passed");
     }
     if counts.unusable > 0 {
         let unusable = counts.unusable;

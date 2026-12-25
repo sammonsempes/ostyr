@@ -181,6 +181,7 @@ async fn agent_to_its_end(
         desktop_root: unused_root(),
         desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
         read_cgroup: agent_linux::kill::read_proc_file,
+        monotonic: agent_linux::sensor::monotonic_seconds,
         probe: probe_until_stopped,
         spawn,
         site: agent_linux::site_drain::production_site_config(),
