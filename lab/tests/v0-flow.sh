@@ -317,7 +317,8 @@ triage_alert() {
     local output
     output="$(web triage "$alert_id" acknowledged)"
     printf '%s\n' "$output"
-    expect "the triage form was accepted" grep -qx 'triage_status 200' <<<"$output"
+    expect "the triage form was accepted" grep -qx 'triage_status 303' <<<"$output"
+    expect "the triage answer leads back to the alert" grep -qxF "triage_location /alerts/$alert_id?done=saved" <<<"$output"
     expect "the alert page reads back the acknowledged state" page_has "/alerts/$alert_id" '<dt>Status</dt><dd>Acknowledged</dd>'
     web get "/alerts/$alert_id" | grep -o '<h2>Triage</h2><dl>.*</dl>' | cut -c1-500
 }

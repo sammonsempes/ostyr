@@ -5,7 +5,7 @@
 #   v0-web-client.sh <dir> get <path>                               prints the status line, then the body, of one page with the session cookie
 #   v0-web-client.sh <dir> anonymous <path>                         prints the status of one page with no cookie
 #   v0-web-client.sh <dir> find-event <process> <from-ms> <to-ms>   walks /events newest-first inside [from-ms - 5 s, to-ms + 5 s] until the process row
-#   v0-web-client.sh <dir> triage <alert-id> <status>               posts the triage form of one alert with the page's own CSRF token and prints the status
+#   v0-web-client.sh <dir> triage <alert-id> <status>               posts the triage form of one alert with the page's own CSRF token and prints the status and the Location
 # The link reaches python on standard input only, the signed assertions go through files, nothing secret is in an argument.
 set -euo pipefail
 umask 077
@@ -102,7 +102,7 @@ triage)
     [[ -n "$csrf" ]] || { echo "v0-web-client: the alert page holds no CSRF token" >&2; exit 1; }
     version_option=()
     [[ -z "$version" ]] || version_option=(--data-urlencode "version=$version")
-    web_curl --output /dev/null --write-out 'triage_status %{http_code}\n' --cookie "$JAR" --data-urlencode "csrf=$csrf" "${version_option[@]}" \
+    web_curl --output /dev/null --write-out 'triage_status %{http_code}\ntriage_location %header{location}\n' --cookie "$JAR" --data-urlencode "csrf=$csrf" "${version_option[@]}" \
         --data-urlencode "status=$triage_status" --data-urlencode 'note=V0 flow proof' "$WEB/alerts/$alert_id/triage"
     ;;
 *)
