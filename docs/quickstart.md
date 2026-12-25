@@ -1,6 +1,6 @@
 # Quickstart: one server, one Linux endpoint, first alert
 
-The server and endpoint commands of sections 1 to 6 ran on two cold Ubuntu 24.04 VMs (2 vCPU, 4 GB, 20 GB disk): `server` (192.168.102.157 in the run, written `<server-ip>` here, named `<server-name>` in DNS or `/etc/hosts`) and `endpoint` (`<endpoint-ip>`). Replace the names, never the order. The build host preparation, the passkey advice, and sections 7 and 8 come from the scripts and the code and have not been run on a clean machine.
+Most server and endpoint commands of sections 1 to 6 ran on two cold Ubuntu 24.04 VMs (2 vCPU, 4 GB, 20 GB disk): `server` (192.168.102.157 in the run, written `<server-ip>` here, named `<server-name>` in DNS or `/etc/hosts`) and `endpoint` (`<endpoint-ip>`). Replace the names, never the order. The build host preparation, the recovery of a stolen phone (section 1) and the retirement of a machine (section 7) ran on 2026-12-25. Later additions and section 8 come from the scripts and the code.
 
 ## Requirements
 
@@ -35,6 +35,20 @@ sudo apt-get install -y docker.io docker-compose-v2 curl build-essential protobu
   ```
 
   `down` keeps the data volumes. Never add `-v` here: it deletes them.
+- Behind a proxy, the build also downloads Go from `go.dev` and the CrowdSec package from `packagecloud.io` with `curl`, as root. Put the proxy in `/root/.curlrc`:
+
+  ```sh
+  echo 'proxy = "http://<proxy>:3128"' | sudo tee -a /root/.curlrc
+  ```
+
+- Behind a proxy, the Docker daemon needs its own setting to pull images. Do this before the first run:
+
+  ```sh
+  sudo install -d -m 0755 /etc/systemd/system/docker.service.d
+  printf '[Service]\nEnvironment="HTTP_PROXY=http://<proxy>:3128" "HTTPS_PROXY=http://<proxy>:3128" "NO_PROXY=localhost,127.0.0.1"\n' | sudo tee /etc/systemd/system/docker.service.d/http-proxy.conf
+  sudo systemctl daemon-reload
+  sudo systemctl restart docker
+  ```
 - The free disk asked above covers a first install. A reinstall over the old `target/` needs more: it failed on a 20 GB disk and passed on a 45 GB one.
 - The checkout must be owned by root and not group- or other-writable, along its whole path (`init.sh` refuses it otherwise): `sudo git clone <repository> /srv/ostyr`, or `sudo chmod -R go-w /srv/ostyr` on a copy.
 
@@ -358,28 +372,72 @@ The platform stays; one endpoint, here `pc01`, leaves. Do the steps in this orde
 
 ## 8. After a full disk or a power cut
 
-A record of an audit log that was cut in the middle stops the program from starting: its log repeats `line <n>: line is not terminated by a newline`. The program never repairs its audit log itself. Free disk space first. Then cut the unfinished last line; the commands below touch only a log whose last line is unfinished, and keep a copy of it beside it.
+Free disk space first: while the disk is full, a program cannot start and says `audit I/O failed: No space left on device`. Then start again.
 
-On the server, stop the services, open a root shell and repair:
+On the server:
+
+```sh
+df -h /
+cd /srv/ostyr/deploy/compose
+sudo docker compose --profile passkey up -d
+sudo docker compose --profile passkey ps -a
+```
+
+On an endpoint, systemd already tries to start the agent again every two seconds, so freeing space is enough:
+
+```sh
+df -h /var/lib/ostyr-agent
+systemctl is-active ostyr-agent-linux
+```
+
+### What is repaired by itself
+
+A power cut or a full disk can leave the last line of an audit log unfinished. On Linux, most programs, the agent included, repair this when they start:
+
+- The unfinished end is moved to a file beside the log, named `<log>.torn-<number>-<16 characters>`, readable by its owner only. The log then records `audit.torn_tail` with the name of that file.
+- When only the line break was missing, the line stays. The break is added and the log records `audit.tail_completed`.
+
+At most 8 such files are kept beside one log. With a ninth cut, the program does not start and says `8 cut ends of the audit log are already kept in <directory>`. Read them, then move them away and start again. On the server:
+
+```sh
+sudo install -d -m 0700 /root/ostyr-torn
+sudo find /var/lib/docker/volumes -path '*/ostyr_*' -name '*.torn-*' -exec mv -n -t /root/ostyr-torn {} +
+```
+
+On an endpoint:
+
+```sh
+sudo install -d -m 0700 /root/ostyr-torn
+sudo find /var/lib/ostyr-agent -maxdepth 1 -name '*.torn-*' -exec mv -n -t /root/ostyr-torn {} +
+```
+
+### Two programs that do not repair
+
+The relay and the passkey enrolment command of `install.sh` still stop on an unfinished line. Set the whole log aside, without changing it: the program then starts a new one. Keep the old file, it holds the history.
+
+The relay: `sudo docker compose --profile passkey logs --tail 20 relay` shows `line is not terminated by a newline`, and agents cannot connect.
 
 ```sh
 cd /srv/ostyr/deploy/compose
-sudo docker compose --profile passkey stop
-sudo -i
-```
-
-```sh
-for log in /var/lib/docker/volumes/ostyr_*/_data/*audit.log; do
-    [ -n "$(tail -c 1 "$log")" ] || continue
-    cp -p "$log" "$log.torn-copy"
-    truncate -s "$(( $(stat -c %s "$log") - $(tail -n 1 "$log" | wc -c) ))" "$log"
-    echo "repaired $log"
-done
-exit
-```
-
-```sh
+sudo docker compose --profile passkey stop relay
+sudo mv -n /var/lib/docker/volumes/ostyr_relaystate/_data/relay-audit.log "/var/lib/docker/volumes/ostyr_relaystate/_data/relay-audit.log.kept-$(date +%F-%H%M)"
 sudo docker compose --profile passkey up -d
 ```
 
-On an endpoint, open a root shell with `sudo -i`, run the same loop with `/var/lib/ostyr-agent/*audit.log` in place of the server's path, and leave the shell. The agent restarts by itself.
+The enrolment command: `install.sh` says `the CLI audit log: line <n>: line is not terminated by a newline`, then `install: step decoy failed`. Run this, then the same `install.sh` command again:
+
+```sh
+sudo mv -n /var/lib/docker/volumes/ostyr_passkeystate/_data/audit-cli.log "/var/lib/docker/volumes/ostyr_passkeystate/_data/audit-cli.log.kept-$(date +%F-%H%M)"
+```
+
+### A damaged line
+
+A program also refuses to start when a complete line of its log is wrong. It says `line <n>:` followed by another reason, for example `line is not a valid record` or `record hash does not match its content`. Nothing repairs this. Do not edit the log. Keep a copy of it (`sudo cp -p <log> /root/`), then open an issue in the repository you cloned from, with the message only: the log holds names and actions. If you think someone changed the log, report it privately instead, as [SECURITY.md](../SECURITY.md) says.
+
+The logs of the server are listed by:
+
+```sh
+sudo find /var/lib/docker/volumes -path '*/ostyr_*' -name '*audit*.log'
+```
+
+The log of the agent is in `/var/lib/ostyr-agent`.

@@ -96,7 +96,7 @@ Garage S3 (artefacts, backups) is specified but not yet in the compose install.
 
 ## Try it
 
-You build the platform from source (`packaging/` only holds an example module). [docs/quickstart.md](docs/quickstart.md) takes two Ubuntu 24.04 VMs from nothing to a first alert on one Linux endpoint; its server and endpoint commands come from a real run. A lab of throwaway VMs for development lives under `lab/`.
+You build the platform from source (`packaging/` only holds an example module). [docs/quickstart.md](docs/quickstart.md) takes two Ubuntu 24.04 VMs from nothing to a first alert on one Linux endpoint; most of its server and endpoint commands come from real runs, the rest from the scripts and the code. A lab of throwaway VMs for development lives under `lab/`.
 
 ## Quality bar
 
