@@ -1,5 +1,5 @@
 use crate::common::types::TestResult;
-use crate::consume::{held, make_bus, recording_sender, Capture, ANCHOR};
+use crate::consume::{held, make_bus, recording_sender, tally, Capture, ANCHOR};
 use crate::host_cap::{event, feed, names, sent, CAP, NOW};
 use crate::host_cap_types::Bench;
 use core_audit::error::AuditError;
@@ -47,6 +47,9 @@ const LIVE_CYCLES: u64 = 3;
 
 
 const UP_CAP: usize = 192;
+
+
+const SMALL_ROW_BUDGET: usize = 20_000;
 
 
 fn logged<Answer>(work: impl FnOnce() -> Answer) -> Result<(Answer, String), Box<dyn std::error::Error>> {
@@ -123,6 +126,61 @@ fn a_full_tenant_is_told_once_an_hour_for_each_label() -> TestResult {
 
 
 #[test]
+fn a_tenant_at_its_byte_cap_is_told_once_without_a_label() -> TestResult {
+    let mut bench = Bench::default();
+    feed(&mut bench, vec![sent("a", "pc", &event(&names(0..1), &[]))])?;
+    bench.limits.max_state_bytes_per_tenant = bench.state.tenants.get("a").ok_or("no tenant a")?.bytes;
+    let (answer, text) = logged(|| feed(&mut bench, vec![sent("a", "pc", &marked(0)), sent("a", "pc", &marked(1))]))?;
+    assert_eq!(answer?.0.dropped.get(&DropReason::StateBytesCap), Some(&u64::try_from(PAIR)?));
+    assert_eq!(text.matches(TENANT_LINE).count(), 1, "{text}");
+    assert!(text.contains(r#"tenant="a" cap="state_bytes_cap" label="none""#), "{text}");
+    Ok(())
+}
+
+
+#[test]
+fn a_machine_whose_event_is_refused_for_its_size_is_told_all_the_same() -> TestResult {
+    let mut bench = Bench::default();
+    fill(&mut bench, "pc")?;
+    bench.limits.max_row_bytes_total = SMALL_ROW_BUDGET;
+    let payload = event(&["/secret-mount".to_owned()], &names(0..LIST));
+    let (answer, text) = logged(|| feed(&mut bench, vec![sent("a", "pc", &payload)]))?;
+    let (report, rows) = answer?;
+    assert_eq!((tally(&report, "refused"), rows.len()), (1, 0));
+    assert_eq!(report.dropped.get(&DropReason::HostValueCap), Some(&1));
+    assert_eq!(text.matches(MACHINE_LINE).count(), 1, "{text}");
+    Ok(())
+}
+
+
+#[test]
+fn the_line_of_a_machine_gives_the_cap_of_the_settings() -> TestResult {
+    let mut bench = Bench::default();
+    bench.limits.max_mounts_per_host = LIST;
+    let (answer, text) = logged(|| fill(&mut bench, "pc"))?;
+    answer?;
+    assert_eq!(text.matches(MACHINE_LINE).count(), 1, "{text}");
+    assert!(text.contains(r#"tenant="a" host="pc" cap=64"#), "{text}");
+    Ok(())
+}
+
+
+#[test]
+fn a_machine_and_its_tenant_at_their_caps_in_one_event_are_both_told() -> TestResult {
+    let mut bench = Bench::default();
+    fill(&mut bench, "pc")?;
+    bench.limits.max_series_per_tenant = 1;
+    let payload = event(&["/secret-mount".to_owned()], &[]).replace(r#""system.uptime""#, r#""system.oom_kills":1,"system.uptime""#);
+    let (answer, text) = logged(|| feed(&mut bench, vec![sent("a", "pc", &payload)]))?;
+    let dropped = answer?.0.dropped;
+    assert_eq!(dropped.get(&DropReason::SeriesCap), Some(&1));
+    assert_eq!(dropped.get(&DropReason::HostValueCap), Some(&1));
+    assert_eq!((text.matches(MACHINE_LINE).count(), text.matches(TENANT_LINE).count()), (1, 1), "{text}");
+    Ok(())
+}
+
+
+#[test]
 fn a_warning_is_due_at_first_and_after_an_hour_either_way() -> TestResult {
     assert!(warn_due(None, 0));
     assert!(!warn_due(Some(NOW), NOW));
@@ -150,11 +208,11 @@ fn an_unknown_tenant_or_machine_has_nothing_to_tell() -> TestResult {
 }
 
 
-fn otlp(name: &str) -> Vec<u8> {
+fn otlp(label: &str, value: &str) -> Vec<u8> {
     let point = NumberDataPoint {
         time_unix_nano: NOW,
         value: Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(1)),
-        attributes: vec![metrics_ingest::host::string_pair("secret-label", name)],
+        attributes: vec![metrics_ingest::host::string_pair(label, value)],
         ..NumberDataPoint::default()
     };
     let metric = Metric {
@@ -185,11 +243,49 @@ fn an_otlp_sender_at_a_tenant_cap_is_told_without_its_label() -> TestResult {
     };
     let settings = metrics_view(&IngestSettings::default(), &limits);
     let state = Mutex::new(CardinalityState::default());
-    let export = |name: &str| receive_export(&settings, &otlp(name), "a", &state, NOW, &|| Duration::ZERO, &|| false);
+    let export = |name: &str| receive_export(&settings, &otlp("secret-label", name), "a", &state, NOW, &|| Duration::ZERO, &|| false);
     let (_, text) = logged(|| ["one", "two", "three"].map(export))?;
     assert_eq!(text.matches(TENANT_LINE).count(), 1, "{text}");
     assert!(text.contains(r#"tenant="a" cap="label_value_cap" label="none""#), "{text}");
     assert!(!text.contains("secret-label"), "{text}");
+    Ok(())
+}
+
+
+#[test]
+fn an_otlp_sender_at_the_label_key_cap_is_told_without_its_label() -> TestResult {
+    let limits = Limits {
+        max_label_keys_per_tenant: 1,
+        ..Limits::default()
+    };
+    let settings = metrics_view(&IngestSettings::default(), &limits);
+    let state = Mutex::new(CardinalityState::default());
+    let export = |label: &str| receive_export(&settings, &otlp(label, "x"), "a", &state, NOW, &|| Duration::ZERO, &|| false);
+    let (_, text) = logged(|| ["secret-one", "secret-two", "secret-three"].map(export))?;
+    assert_eq!(text.matches(TENANT_LINE).count(), 1, "{text}");
+    assert!(text.contains(r#"tenant="a" cap="label_key_cap" label="none""#), "{text}");
+    assert!(!text.contains("secret-"), "{text}");
+    Ok(())
+}
+
+
+#[test]
+fn an_otlp_sender_that_stays_at_a_cap_is_told_again_after_an_hour() -> TestResult {
+    let limits = Limits {
+        max_values_per_label: 1,
+        ..Limits::default()
+    };
+    let settings = metrics_view(&IngestSettings::default(), &limits);
+    let state = Mutex::new(CardinalityState::default());
+    let export = |now: u64| {
+        let work = || ["one", "two"].map(|name| receive_export(&settings, &otlp("key", name), "a", &state, now, &|| Duration::ZERO, &|| false));
+        logged(work).map(|(_, text)| text.matches(TENANT_LINE).count())
+    };
+    let told = [NOW, NOW + WARN_INTERVAL_NANOS - 1, NOW + WARN_INTERVAL_NANOS]
+        .into_iter()
+        .map(export)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(told, vec![1, 0, 1]);
     Ok(())
 }
 

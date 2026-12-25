@@ -5,7 +5,10 @@ use metrics_ingest::agent_writer::idle_front;
 use metrics_ingest::cardinality::{admit_series, series_cost, text_cost, CardinalityState, TenantCardinality};
 use metrics_ingest::consume::run_cycle;
 use metrics_ingest::consumer_settings::metrics_view;
-use metrics_ingest::model::{DropReason, HostMount, Limits, DEFAULT_MAX_MOUNTS_PER_HOST};
+use metrics_ingest::decode::{row_bytes, Series};
+use metrics_ingest::host::host_rows;
+use metrics_ingest::model::{DropReason, HostCaller, HostMount, Limits, MetricKind, Outcome, Refusal, SampleRow, DEFAULT_MAX_MOUNTS_PER_HOST};
+use metrics_ingest::types::LabelMap;
 use serde_json::Value;
 use siem_ingest::model::{AckAction, Delivery};
 use siem_ingest::settings::IngestSettings;
@@ -325,6 +328,97 @@ fn the_gauge_counts_each_refused_name_once_and_goes_back_to_zero_at_every_later_
         assert_eq!(gauge(&after, "full"), vec!["0.0"]);
         Ok(())
     })
+}
+
+
+#[test]
+fn the_gauge_counts_the_names_of_the_free_list_alone() -> TestResult {
+    let mut bench = Bench::default();
+    feed(&mut bench, both("a", "full", 0..CAP))?;
+    let (report, rows) = feed(&mut bench, vec![sent("a", "full", &event(&[], &names(CAP..CAP + FIVE)))])?;
+    assert_eq!(report.dropped.get(&DropReason::HostValueCap), Some(&u64::try_from(FIVE)?));
+    assert_eq!(gauge(&rows, "full"), vec!["5.0"]);
+    Ok(())
+}
+
+
+#[test]
+fn the_gauge_is_stored_as_a_gauge_that_is_not_monotonic() -> TestResult {
+    let mut bench = Bench::default();
+    let (_, rows) = feed(&mut bench, both("a", "pc", 0..1))?;
+    let kinds: Vec<Option<&str>> = of(&rows, REFUSED, "pc")
+        .iter()
+        .map(|row| row.get("kind").and_then(Value::as_str))
+        .collect();
+    assert_eq!(kinds, vec![Some("gauge")]);
+    let (outcome, _) = converted(&Limits::default());
+    let built: Vec<(MetricKind, bool)> = outcome
+        .rows
+        .iter()
+        .filter(|row| row.name == REFUSED)
+        .map(|row| (row.kind, row.monotonic))
+        .collect();
+    assert_eq!(built, vec![(MetricKind::Gauge, false)]);
+    Ok(())
+}
+
+
+#[test]
+fn a_full_machine_is_told_of_the_text_of_a_name_before_its_cap() -> TestResult {
+    let mut bench = Bench::default();
+    feed(&mut bench, both("a", "full", 0..CAP))?;
+    let (report, rows) = feed(&mut bench, vec![sent("a", "full", &event(&["/\u{1b}[31m".to_owned()], &[]))])?;
+    assert_eq!(report.dropped.get(&DropReason::ControlCharacter), Some(&1));
+    assert_eq!(report.dropped.get(&DropReason::HostValueCap), None);
+    assert_eq!(gauge(&rows, "full"), vec!["1.0"]);
+    Ok(())
+}
+
+
+fn converted(limits: &Limits) -> (Outcome, CardinalityState) {
+    let mut state = CardinalityState::default();
+    let caller = HostCaller {
+        tenant: "a",
+        agent_id: "pc",
+        received_nanos: NOW,
+    };
+    let payload = event(&["/data".to_owned()], &[]);
+    let outcome = host_rows(payload.as_bytes(), &caller, limits, &mut state);
+    (outcome, state)
+}
+
+
+fn owned_bytes(row: &SampleRow) -> usize {
+    let series = Series {
+        name: &row.name,
+        unit: &row.unit,
+        kind: row.kind,
+        monotonic: row.monotonic,
+        resource: &Ok(LabelMap::new()),
+    };
+    row_bytes(&row.tenant, &series, &row.labels, &row.buckets)
+}
+
+
+#[test]
+fn the_row_budget_counts_the_mount_name_to_the_byte() -> TestResult {
+    let (free, state) = converted(&Limits::default());
+    let exact = free.rows.iter().map(owned_bytes).sum::<usize>() + recount(tenant_of(&state, "a")?);
+    let within = |bytes: usize| {
+        let limits = Limits {
+            max_row_bytes_total: bytes,
+            ..Limits::default()
+        };
+        converted(&limits).0
+    };
+    let taken = within(exact);
+    assert_eq!((taken.refusal, taken.rows.len()), (None, free.rows.len()));
+    let refused = within(exact - 1);
+    assert_eq!(
+        (refused.refusal, refused.rows.len()),
+        (Some(Refusal::TooManyRowBytes { bytes: exact }), 0)
+    );
+    Ok(())
 }
 
 
