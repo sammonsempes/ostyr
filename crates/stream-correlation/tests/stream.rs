@@ -39,6 +39,8 @@ mod pack_support;
 mod received;
 #[path = "stream/reload.rs"]
 mod reload;
+#[path = "stream/repeated.rs"]
+mod repeated;
 #[path = "stream/support.rs"]
 mod support;
 #[path = "stream/sweep.rs"]

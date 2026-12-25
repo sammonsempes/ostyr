@@ -167,7 +167,14 @@ fn a_host_ten_minutes_fast_fires_by_arrival() -> TestResult {
     let spread = [0, SEC_2 * MINUTE_MS, SEC_2 * SEC_2 * MINUTE_MS];
     let mut fired = Vec::new();
     spread.iter().try_for_each(|offset| -> TestResult {
-        fired.extend(send(&mut state, &rules, "e", NOW_MS + offset + FAST_MS, NOW_MS + offset, "fast")?);
+        fired.extend(send(
+            &mut state,
+            &rules,
+            &format!("e{offset}"),
+            NOW_MS + offset + FAST_MS,
+            NOW_MS + offset,
+            "fast",
+        )?);
         Ok(())
     })?;
     let alert = fired.first().ok_or("no alert")?;

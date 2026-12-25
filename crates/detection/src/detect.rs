@@ -406,6 +406,15 @@ pub fn warn_dropped(tenant: &str, before: &Counters, after: &Counters) {
 }
 
 
+/// One line per batch when the bus delivered again events a window already held.
+pub fn tell_repeated(tenant: &str, before: &Counters, after: &Counters) {
+    let repeated = after.repeated.saturating_sub(before.repeated);
+    if repeated > 0 {
+        info!(tenant, repeated, "events already in a window, not counted again");
+    }
+}
+
+
 pub fn detect_with_engine(detector: &Detector, engine: &Engine, tenant: &str, documents: &[Document]) -> Result<(), BoxError> {
     let saved = snapshot(engine);
     let alerts = collect_alerts(engine, documents, &detector.invalid);
@@ -436,6 +445,7 @@ pub fn detect_with_engine(detector: &Detector, engine: &Engine, tenant: &str, do
                 warn!(tenant, unstamped, "events without a stored time, windows use their own time");
             }
             warn_dropped(tenant, &saved.counters, &counters);
+            tell_repeated(tenant, &saved.counters, &counters);
             detector.late.fetch_add(late, Ordering::SeqCst);
             detector.ahead.fetch_add(ahead, Ordering::SeqCst);
             detector.unstamped.fetch_add(unstamped as u64, Ordering::SeqCst);

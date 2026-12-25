@@ -183,6 +183,9 @@ const UNSTAMPED_TEXT: &str = "events without a stored time, windows use their ow
 const DROPPED_TEXT: &str = "windows full, oldest groups or hits dropped";
 
 
+const REPEATED_TEXT: &str = "events already in a window, not counted again";
+
+
 const TWO_HOURS_MS: i64 = 7_200_000;
 
 
@@ -1355,12 +1358,20 @@ static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subsc
 
 
 fn captured_logs(action: impl FnOnce() -> Result<(), core_config::types::BoxError>) -> Result<String, Box<dyn Error + Send + Sync>> {
+    captured_at(tracing::Level::WARN, action)
+}
+
+
+fn captured_at(
+    level: tracing::Level,
+    action: impl FnOnce() -> Result<(), core_config::types::BoxError>,
+) -> Result<String, Box<dyn Error + Send + Sync>> {
     LazyLock::force(&ANCHOR);
     let captured = Shared::default();
     let writer = captured.clone();
     let dispatch = Dispatch::new(
         tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
+            .with_max_level(level)
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish(),
@@ -1686,18 +1697,67 @@ fn hits_over_the_cap_of_one_group_are_told_with_their_number() -> TestResult {
     let never = seen_thrice("never", "").replace("gte: 3", "gte: 5000");
     let bench = bench(&[WHOAMI, &never])?;
     let gear = default_gear(&bench);
-    let hits = |count: usize| -> Result<Vec<Document>, Box<dyn Error + Send + Sync>> {
-        (0..count).map(|i| stored(&whoami(&format!("e{i}"), 0), 0)).collect()
+    let hits = |ids: std::ops::Range<usize>| -> Result<Vec<Document>, Box<dyn Error + Send + Sync>> {
+        ids.map(|i| stored(&whoami(&format!("e{i}"), 0), 0)).collect()
     };
-    assert_eq!(captured_logs(|| detect_batch(&gear.detector, "a", &hits(MAX_EVENTS_PER_GROUP)?))?, "");
-    let told = captured_logs(|| detect_batch(&gear.detector, "a", &hits(FIVE)?))?;
+    assert_eq!(captured_logs(|| detect_batch(&gear.detector, "a", &hits(0..MAX_EVENTS_PER_GROUP)?))?, "");
+    let told = captured_logs(|| detect_batch(&gear.detector, "a", &hits(MAX_EVENTS_PER_GROUP..MAX_EVENTS_PER_GROUP + FIVE)?))?;
     assert_eq!(told.lines().count(), 1, "{told}");
     assert!(
         told.contains(DROPPED_TEXT) && told.contains("tenant=\"a\" dropped_groups=0 dropped_events=5"),
         "{told}"
     );
-    let next = captured_logs(|| detect_batch(&gear.detector, "a", &hits(1)?))?;
+    let next = captured_logs(|| detect_batch(&gear.detector, "a", &hits(0..1)?))?;
     assert!(next.contains("dropped_groups=0 dropped_events=1"), "{next}");
+    Ok(())
+}
+
+
+#[test]
+fn a_batch_delivered_again_counts_once_and_a_new_event_fires_with_the_ids_of_both() -> TestResult {
+    let bench = thrice_bench()?;
+    let times: [fn(&str) -> String; TWO] = [str::to_owned, earlier];
+    times.iter().try_for_each(|dated| -> TestResult {
+        let gear = default_gear(&bench);
+        let event = |id: &str, second: usize| stored(&dated(&whoami(id, second)), second as i64 * SECOND_MS);
+        let batch = [event("e1", 1)?, event("e2", TWO)?];
+        let first = captured_at(tracing::Level::INFO, || detect_batch(&gear.detector, "a", &batch))?;
+        assert_eq!(first, "");
+        gear.fail.store(true, Ordering::SeqCst);
+        let mut refused = false;
+        let failed = captured_at(tracing::Level::INFO, || {
+            let fires = [event("e1", 1)?, event("e3", THREE)?];
+            refused = detect_batch(&gear.detector, "a", &fires).is_err();
+            Ok(())
+        })?;
+        assert!(refused && !failed.contains(REPEATED_TEXT), "{failed}");
+        gear.fail.store(false, Ordering::SeqCst);
+        let again = captured_at(tracing::Level::INFO, || detect_batch(&gear.detector, "a", &batch))?;
+        assert_eq!(again.lines().count(), 1, "{again}");
+        assert!(
+            again.contains("INFO") && again.contains(REPEATED_TEXT) && again.contains("tenant=\"a\" repeated=2"),
+            "{again}"
+        );
+        let third = captured_at(tracing::Level::INFO, || detect_batch(&gear.detector, "a", &[event("e1", 1)?]))?;
+        assert!(third.contains("tenant=\"a\" repeated=1"), "{third}");
+        assert!(records_of(&gear.output)?.is_empty());
+        assert_eq!(counts_of(&gear.detector), (0, 0, 0));
+        detect_batch(&gear.detector, "a", &[event("e3", THREE)?])?;
+        assert_eq!(rules_and_ids(&gear.output)?, fired_by_both("e1 e2 e3"));
+        Ok(())
+    })
+}
+
+
+#[test]
+fn events_that_share_an_event_id_with_other_content_each_count() -> TestResult {
+    let bench = thrice_bench()?;
+    let gear = default_gear(&bench);
+    let batch: Vec<Document> = (1..=THREE)
+        .map(|second| stored(&whoami("same", second), second as i64 * SECOND_MS))
+        .collect::<Result<_, _>>()?;
+    detect_batch(&gear.detector, "a", &batch)?;
+    assert_eq!(rules_and_ids(&gear.output)?, fired_by_both("same same same"));
     Ok(())
 }
 

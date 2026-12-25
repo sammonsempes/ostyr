@@ -4,8 +4,10 @@
 mod types;
 
 
+use alerts::id::alert_id;
 use serde_json::{json, Value};
 use sigma_sql::mapping::parse_mapping;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use stream_correlation::correlation::CorrelationRule;
@@ -567,11 +569,16 @@ fn several_events_cases(refused: usize, before_guess: usize) -> Vec<Case> {
 }
 
 
-#[test]
-fn a_rule_over_several_events_passes_with_its_whole_case_and_is_named_one_event_short() -> TestResult {
+fn several_events_rules() -> Result<RuleSet, TestError> {
     let mapping = SHIPPED_MAPPING.replace("services:\n", &format!("{SEVERAL_EVENTS_MAPPING}services:\n"));
     let texts = RuleTexts::from([("several.yaml".to_owned(), SEVERAL_EVENTS_RULES.to_owned())]);
-    let rules = parse_ruleset(&texts, &parse_mapping(&mapping)?)?;
+    Ok(parse_ruleset(&texts, &parse_mapping(&mapping)?)?)
+}
+
+
+#[test]
+fn a_rule_over_several_events_passes_with_its_whole_case_and_is_named_one_event_short() -> TestResult {
+    let rules = several_events_rules()?;
     let whole = several_events_cases(REFUSALS, REFUSALS_BEFORE_GUESS);
     assert_eq!(rules_blind_to_a_case(&rules, &whole)?, Vec::<String>::new());
     let short = several_events_cases(REFUSALS - 1, REFUSALS_BEFORE_GUESS - 1);
@@ -608,5 +615,31 @@ fn a_case_is_judged_on_time_then_three_hours_past_the_window_behind_newer_lines(
             row("case-1", behind + SECOND_MS, behind),
         ]
     );
+    Ok(())
+}
+
+
+/// The ids of the alerts of one rule when the case is delivered twice.
+fn alert_ids_of_a_case_given_twice(rules: &RuleSet, rule: &str, events: &[Received]) -> Result<Vec<String>, TestError> {
+    let mut state = State::default();
+    let twice = on_time(events)?.into_iter().chain(on_time(events)?);
+    Ok(twice
+        .flat_map(|delivery| step_received(&mut state, rules, &delivery.id, Some(delivery.received_ms), &delivery.event))
+        .filter(|alert| alert.rule_id == rule)
+        .map(|alert| alert_id("a", &alert.rule_id, &alert.event_ids))
+        .collect())
+}
+
+
+#[test]
+fn a_guess_delivered_twice_needs_its_five_refusals_and_gives_one_alert_id() -> TestResult {
+    let rules = several_events_rules()?;
+    let guessed = |refused: usize| alert_ids_of_a_case_given_twice(&rules, "ssh-password-guessed", &guessed_after(refused));
+    assert_eq!(guessed(REFUSALS_BEFORE_GUESS - PAIR)?, Vec::<String>::new());
+    assert_eq!(guessed(REFUSALS_BEFORE_GUESS - 1)?, Vec::<String>::new());
+    let whole = guessed(REFUSALS_BEFORE_GUESS)?;
+    assert_eq!((whole.len(), whole.iter().collect::<BTreeSet<_>>().len()), (PAIR, 1));
+    let sprayed = alert_ids_of_a_case_given_twice(&rules, "ssh-password-refused-seen", &refusals(REFUSALS / PAIR))?;
+    assert_eq!(sprayed, Vec::<String>::new());
     Ok(())
 }

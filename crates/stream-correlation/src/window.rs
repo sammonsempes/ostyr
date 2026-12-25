@@ -65,6 +65,8 @@ pub struct Counters {
     pub ahead: u64,
     #[serde(default)]
     pub idle_groups: u64,
+    #[serde(default)]
+    pub repeated: u64,
 }
 
 
@@ -100,11 +102,12 @@ pub struct Alert {
 }
 
 
-/// What one hit did to a rule: it fired it, stays in a window, or was too old for the window.
+/// What one hit did to a rule: it fired it, stays in a window, was in the window already, or was too old for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Fired(Alert),
     Kept,
+    Repeated,
     Missed,
 }
 
@@ -263,8 +266,13 @@ pub fn build_alert(rule: &CorrelationRule, key: &str, hits: &[Hit], dedupe: Opti
 }
 
 
-/// Adds a hit to its group in one map of at most `max_groups`; a firing resets that group.
-pub fn observe(
+/// The bus delivers an event again under the same identity and receipt; without a receipt (corpus, command line) the id proves nothing.
+pub fn is_repeated(hits: &[Hit], hit: &Hit) -> bool {
+    hit.received_ms.is_some() && hits.iter().any(|kept| kept.event_id == hit.event_id)
+}
+
+
+fn insert_new(
     rule: &CorrelationRule,
     groups: &mut GroupMap,
     max_groups: usize,
@@ -287,5 +295,23 @@ pub fn observe(
         Verdict::Kept
     } else {
         Verdict::Missed
+    }
+}
+
+
+/// Adds a hit to its group in one map of at most `max_groups`; a firing resets that group, a hit already there changes nothing.
+pub fn observe(
+    rule: &CorrelationRule,
+    groups: &mut GroupMap,
+    max_groups: usize,
+    counters: &mut Counters,
+    key: &str,
+    hit: Hit,
+    dedupe: Option<DedupeSpec>,
+) -> Verdict {
+    if groups.get(key).is_some_and(|hits| is_repeated(hits, &hit)) {
+        Verdict::Repeated
+    } else {
+        insert_new(rule, groups, max_groups, counters, key, hit, dedupe)
     }
 }

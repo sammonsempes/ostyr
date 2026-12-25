@@ -149,8 +149,8 @@ fn judge_hit(rule: &CorrelationRule, windows: &mut RuleState, counters: &mut Cou
         dedupe.clone(),
     );
     match live {
-        Verdict::Kept if late => match observe_late(rule, windows, counters, &found) {
-            Verdict::Missed => Verdict::Kept,
+        settled @ (Verdict::Kept | Verdict::Repeated) if late => match observe_late(rule, windows, counters, &found) {
+            Verdict::Missed => settled,
             other => other,
         },
         Verdict::Missed => match observe_late(rule, windows, counters, &found) {
@@ -176,7 +176,7 @@ fn observe_late(rule: &CorrelationRule, windows: &mut RuleState, counters: &mut 
 }
 
 
-/// Judges the event under every rule it gives a hit; `late` counts it once when a rule could not use it, `ahead` once when its date was lowered.
+/// Judges the event under every rule it gives a hit; `late` counts it once when a rule could not use it, `ahead` once when its date was lowered, `repeated` once when a window already held it.
 fn judge_event(state: &mut State, rules: &RuleSet, observation: &Observation) -> Vec<Alert> {
     let State {
         rules: rule_states,
@@ -195,11 +195,14 @@ fn judge_event(state: &mut State, rules: &RuleSet, observation: &Observation) ->
     if verdicts.contains(&Verdict::Missed) {
         counters.late = counters.late.saturating_add(1);
     }
+    if verdicts.contains(&Verdict::Repeated) {
+        counters.repeated = counters.repeated.saturating_add(1);
+    }
     let alerts: Vec<Alert> = verdicts
         .into_iter()
         .filter_map(|verdict| match verdict {
             Verdict::Fired(alert) => Some(alert),
-            Verdict::Kept | Verdict::Missed => None,
+            Verdict::Kept | Verdict::Repeated | Verdict::Missed => None,
         })
         .collect();
     counters.alerts = counters.alerts.saturating_add(alerts.len() as u64);
