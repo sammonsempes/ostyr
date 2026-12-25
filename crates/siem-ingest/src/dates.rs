@@ -1,9 +1,9 @@
-use crate::model::Document;
+use crate::model::{Document, ReceiptCounts};
 use crate::repair::seconds_value;
 use serde_json::{Map, Value};
-use siem_schema::schema::TIMESTAMP_COLUMN;
+use siem_schema::schema::{INGESTED_COLUMN, TIMESTAMP_COLUMN};
 use std::collections::BTreeSet;
-use tracing::warn;
+use tracing::{info, warn};
 
 
 /// The sender's date of an event stored at its time of receipt; only this rule fills it, never the payload.
@@ -21,17 +21,24 @@ pub const MAX_AGE_NANOS: i128 = 31 * NANOS_PER_DAY;
 pub const MAX_AHEAD_NANOS: i128 = NANOS_PER_DAY;
 
 
+/// The oldest receipt time of a sender kept, and the oldest date a row keeps without one, counted back from the time JetStream stored the message.
+pub const MAX_RECEIPT_AGE_NANOS: i128 = 7 * NANOS_PER_DAY;
+
+
 /// Agents named in one line about moved dates; the others are counted.
 pub const MAX_NAMED_AGENTS: usize = 16;
+
+
+/// The time JetStream stored the message, the same at each redelivery.
+pub fn stored_time(document: &Document) -> Option<i128> {
+    document.identity.map(|identity| i128::from(identity.stored_nanos))
+}
 
 
 /// The time of receipt that replaces the sender's date, none when that date is within the bounds or the message has no stored time.
 pub fn receipt_in_place(document: &Document) -> Option<i128> {
     let sent = document.timestamp.unix_timestamp_nanos();
-    document
-        .identity
-        .map(|identity| i128::from(identity.stored_nanos))
-        .filter(|stored| !(stored - MAX_AGE_NANOS..=stored + MAX_AHEAD_NANOS).contains(&sent))
+    stored_time(document).filter(|stored| !(stored - MAX_AGE_NANOS..=stored + MAX_AHEAD_NANOS).contains(&sent))
 }
 
 
@@ -42,6 +49,57 @@ pub fn write_dates(row: &mut Map<String, Value>, document: &Document) {
     row.insert(TIMESTAMP_COLUMN.to_owned(), seconds_value(receipt.unwrap_or(sent)));
     if receipt.is_some() {
         row.insert(SENT_AT_COLUMN.to_owned(), seconds_value(sent));
+    }
+}
+
+
+/// Writes `event.ingested`, which decides when the row is deleted: `sent` is the sender's, kept only within the bounds.
+pub fn write_ingested(row: &mut Map<String, Value>, sent: Option<i128>, document: &Document) -> ReceiptCounts {
+    let date = receipt_in_place(document).unwrap_or(document.timestamp.unix_timestamp_nanos());
+    let mut counts = ReceiptCounts::default();
+    let written = match (sent, stored_time(document)) {
+        (Some(time), Some(stored)) if (stored - MAX_RECEIPT_AGE_NANOS..=stored).contains(&time) => Some(time),
+        (Some(_), Some(stored)) => {
+            counts.ingested_replaced = 1;
+            Some(stored)
+        }
+        (None, Some(stored)) if date < stored - MAX_RECEIPT_AGE_NANOS => {
+            counts.ingested_filled = 1;
+            Some(stored)
+        }
+        (Some(_), None) => {
+            counts.ingested_removed = 1;
+            None
+        }
+        (None, _) => None,
+    };
+    row.remove(INGESTED_COLUMN);
+    if let Some(nanos) = written {
+        row.insert(INGESTED_COLUMN.to_owned(), seconds_value(nanos));
+    }
+    counts
+}
+
+
+/// Sums two counts.
+pub fn add_receipts(left: ReceiptCounts, right: ReceiptCounts) -> ReceiptCounts {
+    ReceiptCounts {
+        ingested_replaced: left.ingested_replaced + right.ingested_replaced,
+        ingested_filled: left.ingested_filled + right.ingested_filled,
+        ingested_removed: left.ingested_removed + right.ingested_removed,
+    }
+}
+
+
+/// One line per insert when a receipt time was not the sender's; counts only.
+pub fn log_receipts(counts: ReceiptCounts) {
+    let ReceiptCounts {
+        ingested_replaced,
+        ingested_filled,
+        ingested_removed,
+    } = counts;
+    if counts != ReceiptCounts::default() {
+        info!(ingested_replaced, ingested_filled, ingested_removed, "receipt times set by the platform");
     }
 }
 
