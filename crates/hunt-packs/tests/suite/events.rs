@@ -8,8 +8,8 @@ use hunt_packs::events::{
     canonical, failure_of, fetch_events, first_cursor, in_order, ip_of, load_events_settings, next_page, parse_body, parse_cursor, parse_query,
     read_body, read_events, read_pins, render_cursor, statement, validate_events_settings, Cursor, EventView, EventsError, EventsRequest,
     EventsSettingsError, Filter, LimitKind, ACTION_CUT, CATEGORY_CUT, CODE_ROWS, DATASET_CUT, DESTINATION_IP_CUT, EVENTS_DATABASE, FETCH_ROWS,
-    HOST_CUT, IP_SKEW_MS, KIND_CUT, LAZY_PINS, LIMITS, MAX_BODY_BYTES, MAX_CATEGORIES, MAX_LINE_BYTES, MAX_TIE_SKIP, MESSAGE_CUT, MIN_TIMEOUT_MS,
-    OUTCOME_CUT, PAGE_ROWS, PROCESS_CUT, SELECT_LIST, SOURCE_IP_CUT, USER_CUT,
+    HOST_CUT, HOST_PINS, IP_SKEW_MS, KIND_CUT, LAZY_PINS, LIMITS, MAX_BODY_BYTES, MAX_CATEGORIES, MAX_LINE_BYTES, MAX_TIE_SKIP, MESSAGE_CUT,
+    MIN_TIMEOUT_MS, OUTCOME_CUT, PAGE_ROWS, PROCESS_CUT, SELECT_LIST, SOURCE_IP_CUT, USER_CUT, WAIT_FOR_END,
 };
 use hunt_packs::run::RunError;
 use metric_alerts::fetch::agent_for;
@@ -109,6 +109,9 @@ const HOSTILE_HOST: usize = 129;
 
 
 const HOSTILE_ENTRY: usize = 65;
+
+
+const OVER_URL: usize = 70_000;
 
 
 const TWO: usize = 2;
@@ -576,8 +579,8 @@ const SELECT_START: &str = "SELECT\ntoString(toUnixTimestamp64Milli(`@timestamp`
 fn the_statement_is_one_template_with_typed_parameters_and_the_pins() -> TestResult {
     let plain = statement(&Filter::None, 0);
     let hosted = statement(&Filter::Host(String::new()), OFFSET_SEVEN);
-    let pins = pin_clause(&read_pins(), FETCH_ROWS);
-    for text in [&plain, &hosted] {
+    for (text, filter) in [(&plain, Filter::None), (&hosted, Filter::Host(String::new()))] {
+        let pins = pin_clause(&read_pins(&filter), FETCH_ROWS);
         assert!(text.contains("WHERE tenant = {tenant:String}"));
         assert!(text.contains("`@timestamp` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')"));
         assert!(text.contains("`@timestamp` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')"));
@@ -593,8 +596,8 @@ fn the_statement_is_one_template_with_typed_parameters_and_the_pins() -> TestRes
     }
     assert!(plain.contains("OFFSET 0 SETTINGS "));
     assert!(hosted.contains("OFFSET 7 SETTINGS "));
-    assert!(hosted.contains("AND `host.name` = {host:String}\nORDER BY"));
-    assert!(!plain.contains("host:String"));
+    assert!(hosted.contains("\nFROM events\nPREWHERE `host.name` = {host:String}\nWHERE tenant"));
+    assert!(!plain.contains("host:String") && !plain.contains("PREWHERE"));
     for (name, value) in LIMIT_TABLE {
         assert!(plain.contains(&format!("{name} = {value}")));
     }
@@ -683,15 +686,18 @@ fn the_settings_check_allows_the_readers_own_limits_and_nothing_else() -> TestRe
     let refused = spawn(move || serve(accept_guarded(&stray)?, OK, "", outside.as_bytes()));
     assert_eq!(read_at(stray_port, &request(None, 0), TENANT, LONG), Err(EventsError::ProfileChanged(1)));
     finished(refused)?;
-    let (lazy, lazy_port) = bound()?;
-    let lazy_names: Vec<&str> = LAZY_PINS.iter().map(|(name, _)| *name).collect();
-    let changed = format!("{}\n{}\n", CLEAN_NAMES.join("\n"), lazy_names.join("\n"));
-    let lazy_refused = spawn(move || serve(accept_guarded(&lazy)?, OK, "", changed.as_bytes()));
-    assert_eq!(
-        read_at(lazy_port, &request(None, 0), TENANT, LONG),
-        Err(EventsError::ProfileChanged(LAZY_PINS.len()))
-    );
-    finished(lazy_refused)?;
+    for (pins, host) in [(&LAZY_PINS[..], None), (&HOST_PINS[..], Some("web-01"))] {
+        let (pinned, pinned_port) = bound()?;
+        let pin_names: Vec<&str> = pins.iter().map(|(name, _)| *name).collect();
+        let changed = format!("{}\n{}\n", CLEAN_NAMES.join("\n"), pin_names.join("\n"));
+        let pin_refused = spawn(move || serve(accept_guarded(&pinned)?, OK, "", changed.as_bytes()));
+        assert_eq!(
+            read_at(pinned_port, &request(host, 0), TENANT, LONG),
+            Err(EventsError::ProfileChanged(pins.len())),
+            "{pin_names:?}"
+        );
+        finished(pin_refused)?;
+    }
     Ok(())
 }
 
@@ -934,6 +940,26 @@ fn a_dead_server_a_spent_budget_and_a_bad_tenant_never_read() -> TestResult {
 
 
 #[test]
+fn a_host_name_over_the_routes_length_is_refused_before_any_read() -> TestResult {
+    let (listener, port) = bound()?;
+    for name in ["h".repeat(HOSTILE_HOST), "\u{e9}".repeat(HOSTILE_ENTRY), "h".repeat(OVER_URL)] {
+        assert_eq!(
+            read_at(port, &request(Some(&name), 0), TENANT, SHORT),
+            Err(EventsError::BadRequest),
+            "{} bytes",
+            name.len()
+        );
+    }
+    assert!(untouched(&listener)?);
+    let (longest_port, handle) = served(OK, "", Vec::new())?;
+    let longest = "h".repeat(HOST_MAX);
+    assert!(read_at(longest_port, &request(Some(&longest), 0), TENANT, LONG)?.is_empty());
+    assert_eq!(param(&finished(handle)?, "param_host")?, longest);
+    Ok(())
+}
+
+
+#[test]
 fn a_failure_after_the_clean_check_is_an_outage() -> TestResult {
     let (listener, port) = bound()?;
     let handle = spawn(move || {
@@ -1166,24 +1192,23 @@ fn the_ip_statement_is_typed_bounded_by_receipt_and_never_holds_the_address() ->
     let plain = statement(&Filter::None, 0);
     let hosted = statement(&Filter::Host("web-01".to_owned()), 0);
     assert!(by_ip.contains("WHERE tenant = {tenant:String}\nAND `@timestamp` >= "));
-    assert!(by_ip.contains("AND `@timestamp` <= fromUnixTimestamp64Milli({upper_ms:Int64}, 'UTC')\nAND has(`host.ip`, {ip:String})"));
+    assert!(by_ip.contains("AND `@timestamp` <= fromUnixTimestamp64Milli({upper_ms:Int64}, 'UTC')\nAND has(`host.ip`, {ip:String})\nAND "));
     assert!(by_ip.contains("AND `event.ingested` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')"));
     assert!(by_ip.contains("AND `event.ingested` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')"));
     assert!(by_ip.contains("\nORDER BY `event.ingested` DESC, `@timestamp` DESC, out_time,"));
     assert!(by_ip.contains("LIMIT 51 OFFSET 0 SETTINGS "));
-    assert!(!by_ip.contains(IP_V4) && !by_ip.contains("{before_ms:Int64}, 'UTC')\nAND has"));
+    assert!(!by_ip.contains(IP_V4) && by_ip.matches("{ip:String}").count() == 1 && !by_ip.contains("PREWHERE"));
     assert!(!by_ip.contains("`@timestamp` <= fromUnixTimestamp64Milli({before_ms:Int64}"));
     for text in [&plain, &hosted] {
         assert!(!text.contains("upper_ms") && !text.contains("host.ip") && !text.contains("ORDER BY `event.ingested`"));
         assert!(text.contains("`@timestamp` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')"));
         assert!(text.contains("\nORDER BY `@timestamp` DESC, out_time,"));
     }
-    assert!(hosted.contains("AND `host.name` = {host:String}\nORDER BY"));
     for text in [&plain, &hosted, &by_ip] {
         assert!(text.contains(
             "toString(if(`event.ingested` > fromUnixTimestamp64Milli(0, 'UTC') AND `event.ingested` <= fromUnixTimestamp64Milli(9999999999999, 'UTC'), toUnixTimestamp64Milli(`event.ingested`), 0)) AS out_ingested,\n"
         ));
-        assert!(text.contains("AS out_message_omitted\nFROM events\nWHERE tenant = {tenant:String}"));
+        assert!(text.contains("AS out_message_omitted\nFROM events\n") && text.contains("\nWHERE tenant = {tenant:String}"));
         assert!(text.contains("out_process, out_process_omitted, out_ingested, `event.sequence` NULLS FIRST, `_block_number`, `_part_offset`\nLIMIT"));
     }
     assert_eq!(hunt_packs::events::MAX_NOW_MS.to_string(), "9999999999999");
@@ -1318,13 +1343,13 @@ const VIRTUAL_KEYS: [&str; 2] = ["`_block_number`", "`_part_offset`"];
 const BLOCK_ROWS: u64 = 7;
 
 
-const TENANT_CONDITION: &str = "tenant = {tenant:String}";
+const TENANT_CONDITION: &str = "WHERE tenant = {tenant:String}";
 
 
-const FROM_CONDITION: &str = "`@timestamp` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')";
+const FROM_CONDITION: &str = "AND `@timestamp` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')";
 
 
-const BEFORE_CONDITION: &str = "`@timestamp` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')";
+const BEFORE_CONDITION: &str = "AND `@timestamp` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')";
 
 
 fn message_row(message: &str, omitted: u64) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -1495,26 +1520,129 @@ fn a_merge_between_two_pages_moves_no_event_over_the_border() -> TestResult {
 fn a_read_filters_on_the_named_conditions_only() -> TestResult {
     let conditions = |filter: &Filter| -> Result<Vec<String>, Box<dyn std::error::Error>> {
         let text = statement(filter, 0);
-        let (_, rest) = text.split_once("\nFROM events\nWHERE ").ok_or("no filter")?;
+        let (_, rest) = text.split_once("\nFROM events\n").ok_or("no table")?;
         let (filtered, _) = rest.split_once("\nORDER BY ").ok_or("no order")?;
-        Ok(filtered.split("\nAND ").map(str::to_owned).collect())
+        Ok(filtered.split('\n').map(str::to_owned).collect())
     };
-    assert_eq!(conditions(&Filter::None)?, [TENANT_CONDITION, FROM_CONDITION, BEFORE_CONDITION]);
+    let window = [TENANT_CONDITION, FROM_CONDITION, BEFORE_CONDITION];
+    assert_eq!(conditions(&Filter::None)?, window);
     assert_eq!(
         conditions(&Filter::Host("web-01".to_owned()))?,
-        [TENANT_CONDITION, FROM_CONDITION, BEFORE_CONDITION, "`host.name` = {host:String}"]
+        ["PREWHERE `host.name` = {host:String}", TENANT_CONDITION, FROM_CONDITION, BEFORE_CONDITION]
     );
     assert_eq!(
         conditions(&Filter::Ip(IP_V4.to_owned()))?,
         [
             TENANT_CONDITION,
             FROM_CONDITION,
-            "`@timestamp` <= fromUnixTimestamp64Milli({upper_ms:Int64}, 'UTC')",
-            "has(`host.ip`, {ip:String})",
-            "`event.ingested` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')",
-            "`event.ingested` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')",
+            "AND `@timestamp` <= fromUnixTimestamp64Milli({upper_ms:Int64}, 'UTC')",
+            "AND has(`host.ip`, {ip:String})",
+            "AND `event.ingested` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')",
+            "AND `event.ingested` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')",
         ]
     );
+    Ok(())
+}
+
+
+/// The whole text of the three reads, settings included: any change of a statement is a change of these files.
+#[test]
+fn the_whole_text_of_each_statement_is_the_one_measured() -> TestResult {
+    let cases = [
+        (Filter::None, include_str!("statements/none.sql")),
+        (Filter::Host("web-01".to_owned()), include_str!("statements/host.sql")),
+        (Filter::Ip(IP_V4.to_owned()), include_str!("statements/ip.sql")),
+    ];
+    for (filter, expected) in cases {
+        assert_eq!(format!("{}\n", statement(&filter, 0)), expected);
+        assert_eq!(
+            format!("{}\n", statement(&filter, OFFSET_SEVEN)),
+            expected.replace(" OFFSET 0 SETTINGS ", " OFFSET 7 SETTINGS ")
+        );
+    }
+    Ok(())
+}
+
+
+#[test]
+fn the_pins_of_each_read_are_the_limits_the_lazy_text_and_the_order_of_a_machine() -> TestResult {
+    let listed = |filter: &Filter| {
+        read_pins(filter)
+            .into_iter()
+            .map(|(name, value)| format!("{name} = {value}"))
+            .collect::<Vec<String>>()
+            .join(", ")
+    };
+    let shared = "max_execution_time = 10, max_rows_to_read = 10000000, max_bytes_to_read = 2000000000, \
+        query_plan_optimize_lazy_materialization = 1, query_plan_max_limit_for_lazy_materialization = 1051";
+    assert_eq!(listed(&Filter::None), shared);
+    assert_eq!(listed(&Filter::Ip(IP_V4.to_owned())), shared);
+    assert_eq!(
+        listed(&Filter::Host("web-01".to_owned())),
+        format!("{shared}, read_in_order_use_buffering = 0")
+    );
+    Ok(())
+}
+
+
+#[test]
+fn every_event_read_waits_for_the_end_and_its_settings_check_does_not() -> TestResult {
+    for filter in [Filter::None, Filter::Host("web-01".to_owned()), Filter::Ip(IP_V4.to_owned())] {
+        let (listener, port) = bound()?;
+        let handle = spawn(move || {
+            let check = serve_check(&listener)?;
+            serve(accept_guarded(&listener)?, OK, "", b"").map(|read| (check, read))
+        });
+        let asked = EventsRequest { cursor: cursor(), filter };
+        assert!(read_at(port, &asked, TENANT, LONG)?.is_empty());
+        let (check, read) = handle.join().map_err(|_panic| "the stand-in panicked")??;
+        let waits = |seen: &str| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+            Ok(sent_params(seen)?
+                .into_iter()
+                .filter(|(name, _)| ["wait", "buffer"].iter().any(|word| name.contains(word)))
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect())
+        };
+        assert_eq!(waits(&read)?, ["wait_end_of_query=1", "buffer_size=1048576"], "{:?}", asked.filter);
+        assert!(waits(&check)?.is_empty(), "{check}");
+    }
+    Ok(())
+}
+
+
+/// ClickHouse writes what passes the buffer to its disk: a reply that fits is served when that disk is full.
+#[test]
+fn the_server_holds_the_largest_body_in_memory() -> TestResult {
+    let (_, size) = WAIT_FOR_END.iter().find(|(name, _)| *name == "buffer_size").ok_or("no buffer")?;
+    assert!(size.parse::<u64>()? > MAX_BODY_BYTES, "{size} {MAX_BODY_BYTES}");
+    Ok(())
+}
+
+
+/// As ClickHouse 26.8 does when the byte limit is met after the first rows: asked to wait, an error code, otherwise a 200 cut in the middle.
+fn late_limit(mut stream: TcpStream, waits_are_kept: bool) -> io::Result<()> {
+    let seen = read_request(&mut stream)?;
+    let reply = if waits_are_kept && seen.contains("wait_end_of_query=1") {
+        format!("HTTP/1.1 {FAILED}\r\nX-ClickHouse-Exception-Code: 307\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    } else {
+        let line = row(BEFORE, "web-01");
+        format!("HTTP/1.1 {OK}\r\nContent-Length: {MAX_BODY_BYTES}\r\nConnection: close\r\n\r\n{line}\n__exception__\r\n{MARKER}")
+    };
+    stream.write_all(reply.as_bytes())
+}
+
+
+#[test]
+fn a_limit_met_late_is_a_read_limit_and_a_body_cut_all_the_same_is_an_outage() -> TestResult {
+    for (waits_are_kept, expected) in [(true, EventsError::ReadLimit(LimitKind::Bytes)), (false, EventsError::Unavailable)] {
+        let (listener, port) = bound()?;
+        let handle = spawn(move || {
+            serve_check(&listener)?;
+            late_limit(accept_guarded(&listener)?, waits_are_kept)
+        });
+        assert_eq!(read_at(port, &request(Some("web-01"), 0), TENANT, LONG), Err(expected));
+        handle.join().map_err(|_panic| "the stand-in panicked")??;
+    }
     Ok(())
 }
 

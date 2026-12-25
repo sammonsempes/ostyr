@@ -229,7 +229,7 @@ pub fn left_of(budget: &dyn Fn() -> Duration) -> Result<Duration, RunError> {
 }
 
 
-/// One POST: the two URL settings, the parameters (escaped) as query values, the statement as body; only a transport failure is an error here.
+/// `post_statement` with nothing added to the URL: the reply may start before the read has ended.
 pub fn send_statement(
     agent: &Agent,
     settings: &FetchSettings,
@@ -238,10 +238,25 @@ pub fn send_statement(
     params: &[(&str, &str)],
     remaining: Duration,
 ) -> Result<Response<Body>, RunError> {
+    post_statement(agent, settings, password, statement, params, &[], remaining)
+}
+
+
+/// One POST: the two URL settings and `extra`, the parameters (escaped) as query values, the statement as body; only a transport failure is an error here.
+pub fn post_statement(
+    agent: &Agent,
+    settings: &FetchSettings,
+    password: &str,
+    statement: &str,
+    params: &[(&str, &str)],
+    extra: &[(&str, &str)],
+    remaining: Duration,
+) -> Result<Response<Body>, RunError> {
     let with_url = url_settings(settings.database.as_deref())
         .iter()
         .fold(agent.post(&settings.url), |builder, (name, value)| builder.query(*name, value));
-    let builder = params.iter().fold(with_url, |builder, (name, value)| {
+    let with_extra = extra.iter().fold(with_url, |builder, (name, value)| builder.query(*name, *value));
+    let builder = params.iter().fold(with_extra, |builder, (name, value)| {
         builder.query(format!("{PARAM_PREFIX}{name}"), escape_param(value))
     });
     builder
