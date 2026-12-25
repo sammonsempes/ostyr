@@ -3,11 +3,11 @@
 use crate::error::RuleError;
 use crate::fetch::FetchError;
 use crate::model::RuleFile;
-use crate::query::{parse_tenant_id, MetricQuery};
+use crate::query::{parse_tenant_id, MetricQuery, SetQuery};
 use crate::recover::{recover_states, recovery_class};
-use crate::round::{evaluate_round, store_round, RoundError, RoundStates};
+use crate::round::{evaluate_round, store_round, Fetches, RoundError, RoundStates};
 use crate::rules::load_rules;
-use crate::types::{FetchFn, FetchResult, InterruptWait, LiveFn, NowFn, PassFn, TenantStates, Timestamp, WaitFn};
+use crate::types::{InterruptWait, LiveFn, NowFn, PassFn, TenantStates, Timestamp, WaitFn};
 use alerts::error::StoreError;
 use alerts::types::{Executor, RowFuture};
 use core_audit::tenant::AUDIT_TENANT;
@@ -315,7 +315,11 @@ pub fn fault_class(fault: &TenantFault) -> &'static str {
 
 
 /// Answers a fetch only while the service runs: once the flag is set no query is sent.
-pub fn guarded_fetch(stop: &AtomicBool, fetch: FetchFn<'_>, query: &MetricQuery) -> FetchResult {
+pub fn guarded_fetch<Asked, Reply>(
+    stop: &AtomicBool,
+    fetch: &dyn Fn(&Asked) -> Result<Reply, FetchError>,
+    query: &Asked,
+) -> Result<Reply, FetchError> {
     if stop.load(Ordering::SeqCst) {
         Err(FetchError::Stopped)
     } else {
@@ -327,7 +331,7 @@ pub fn guarded_fetch(stop: &AtomicBool, fetch: FetchFn<'_>, query: &MetricQuery)
 /// A store fault of the recovery is logged by class and retried next round; the evaluation still runs. A stop drops the evaluation unstored.
 pub async fn attempt(
     exec: Executor<'_, '_>,
-    fetch: FetchFn<'_>,
+    fetch: Fetches<'_>,
     stop: &AtomicBool,
     scope: &TenantScope,
     rules: &RuleFile,
@@ -342,8 +346,13 @@ pub async fn attempt(
         }
         other => other,
     }?;
-    let guarded = |query: &MetricQuery| guarded_fetch(stop, fetch, query);
-    let outcome = evaluate_round(rules, scope, now, &MetricsRetention::default(), &guarded, states)?;
+    let series = |query: &MetricQuery| guarded_fetch(stop, fetch.series, query);
+    let sets = |query: &SetQuery| guarded_fetch(stop, fetch.sets, query);
+    let guarded = Fetches {
+        series: &series,
+        sets: &sets,
+    };
+    let outcome = evaluate_round(rules, scope, now, &MetricsRetention::default(), guarded, states)?;
     let stored = if stop.load(Ordering::SeqCst) {
         Err(TenantFault::Stopped)
     } else {
@@ -361,7 +370,7 @@ pub async fn attempt(
 /// Runs one tenant's round; answers whether it succeeded, a failure is logged by class and never reaches another tenant.
 pub async fn tenant_round(
     exec: Executor<'_, '_>,
-    fetch: FetchFn<'_>,
+    fetch: Fetches<'_>,
     stop: &AtomicBool,
     scope: &TenantScope,
     rules: &RuleFile,
@@ -390,7 +399,7 @@ pub async fn tenant_round(
 
 
 /// One round over every tenant, each with its own `RoundStates`; the stop flag is read before each tenant and each fetch.
-pub async fn run_pass(exec: Executor<'_, '_>, fetch: FetchFn<'_>, live: &Live, now: Timestamp, states: &mut TenantStates) -> PassReport {
+pub async fn run_pass(exec: Executor<'_, '_>, fetch: Fetches<'_>, live: &Live, now: Timestamp, states: &mut TenantStates) -> PassReport {
     let (scopes, refused) = tenants_of(&live.settings);
     let listed: BTreeSet<&String> = scopes.iter().map(|(name, _)| name).collect();
     states.retain(|name, _| listed.contains(name));
@@ -458,7 +467,7 @@ pub fn note_connect_if_quiet(record: &Mutex<RoundRecord>) {
 
 
 /// The ClickHouse fetch result is noted and passed on unchanged.
-pub fn note_fetch(record: &Mutex<RoundRecord>, result: FetchResult) -> FetchResult {
+pub fn note_fetch<Reply>(record: &Mutex<RoundRecord>, result: Result<Reply, FetchError>) -> Result<Reply, FetchError> {
     note_call(record, StoreName::ClickHouse, &result);
     result
 }

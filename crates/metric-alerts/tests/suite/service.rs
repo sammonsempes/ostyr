@@ -1,4 +1,5 @@
 use crate::common::types::TestResult;
+use crate::fetches::only;
 use alerts::types::RowFuture;
 use core_audit::log::open_file_log;
 use core_config::heartbeat::{HeartbeatState, VerdictState};
@@ -131,6 +132,8 @@ fn threshold_rule() -> Rule {
         id: "disk".to_owned(),
         metric: "disk.used".to_owned(),
         selector: BTreeMap::new(),
+        for_each: None,
+        except: BTreeMap::new(),
         condition: Condition::Threshold {
             direction: Direction::Above,
             threshold: THRESHOLD,
@@ -434,7 +437,7 @@ async fn a_firing_for_one_tenant_is_stored_for_that_tenant_only_with_states_kept
     let exec = executor(&store);
     let mut states = TenantStates::new();
     let live = live_of(&["a", "b"], vec![threshold_rule()]);
-    let report = run_pass(&exec, &breaching_tenant_a, &live, NOW, &mut states).await;
+    let report = run_pass(&exec, only(&breaching_tenant_a), &live, NOW, &mut states).await;
     assert_eq!(
         report,
         PassReport {
@@ -464,7 +467,7 @@ async fn a_tenant_that_leaves_the_list_leaves_the_states_and_a_refused_one_stops
     let mut states = TenantStates::new();
     run_pass(
         &exec,
-        &breaching_tenant_a,
+        only(&breaching_tenant_a),
         &live_of(&["a", "b"], vec![threshold_rule()]),
         NOW,
         &mut states,
@@ -472,7 +475,7 @@ async fn a_tenant_that_leaves_the_list_leaves_the_states_and_a_refused_one_stops
     .await;
     let report = run_pass(
         &exec,
-        &breaching_tenant_a,
+        only(&breaching_tenant_a),
         &live_of(&["-x", "b"], vec![threshold_rule()]),
         NOW,
         &mut states,
@@ -497,7 +500,14 @@ async fn a_tenant_whose_states_belong_to_another_fails_alone() -> TestResult {
         },
     );
     let live = live_of(&["a", "b"], vec![threshold_rule()]);
-    let report = run_pass(&exec, &|_query: &MetricQuery| Ok(vec![(NOW, BREACH)].into()), &live, NOW, &mut states).await;
+    let report = run_pass(
+        &exec,
+        only(&|_query: &MetricQuery| Ok(vec![(NOW, BREACH)].into())),
+        &live,
+        NOW,
+        &mut states,
+    )
+    .await;
     assert_eq!((report.tenants, report.failed), (TWO, 1));
     assert_eq!(stored_by(&store)?, vec![("b".to_owned(), "metric.disk".to_owned())]);
     Ok(())
@@ -511,7 +521,14 @@ async fn a_store_fault_for_one_tenant_fails_that_tenant_and_the_other_still_stor
     let exec = executor(&store);
     let mut states = TenantStates::new();
     let live = live_of(&["a", "b"], vec![threshold_rule()]);
-    let report = run_pass(&exec, &|_query: &MetricQuery| Ok(vec![(NOW, BREACH)].into()), &live, NOW, &mut states).await;
+    let report = run_pass(
+        &exec,
+        only(&|_query: &MetricQuery| Ok(vec![(NOW, BREACH)].into())),
+        &live,
+        NOW,
+        &mut states,
+    )
+    .await;
     assert_eq!((report.tenants, report.failed), (TWO, 1));
     assert_eq!(stored_by(&store)?, vec![("b".to_owned(), "metric.disk".to_owned())]);
     Ok(())
@@ -529,12 +546,12 @@ async fn a_recovery_fault_is_retried_next_round_and_the_evaluation_still_runs() 
         rules: vec![threshold_rule(), absence_rule()],
     };
     let fetch = |_query: &MetricQuery| -> FetchResult { Ok(vec![(NOW, BREACH)].into()) };
-    let ok = tenant_round(&exec, &fetch, &AtomicBool::new(false), &scope, &rules, NOW, &mut states).await;
+    let ok = tenant_round(&exec, only(&fetch), &AtomicBool::new(false), &scope, &rules, NOW, &mut states).await;
     assert!(ok);
     assert!(!states.recovered);
     assert_eq!(stored_by(&store)?, vec![("a".to_owned(), "metric.disk".to_owned())]);
     *store.failing_recovery.lock().map_err(|_poisoned| "poisoned")? = None;
-    assert!(tenant_round(&exec, &fetch, &AtomicBool::new(false), &scope, &rules, NOW, &mut states).await);
+    assert!(tenant_round(&exec, only(&fetch), &AtomicBool::new(false), &scope, &rules, NOW, &mut states).await);
     assert!(states.recovered);
     assert_eq!(store.recoveries.lock().map_err(|_poisoned| "poisoned")?.len(), 1);
     Ok(())
@@ -605,7 +622,7 @@ async fn a_stop_set_inside_a_fetch_ends_the_pass_before_the_next_fetch_and_store
         live.stop.store(true, Ordering::SeqCst);
         Ok(vec![(NOW, BREACH)].into())
     };
-    let report = run_pass(&exec, &fetch, &live, NOW, &mut states).await;
+    let report = run_pass(&exec, only(&fetch), &live, NOW, &mut states).await;
     assert_eq!(calls.get(), 1);
     assert_eq!(report.failed, 1);
     assert!(stored_by(&store)?.is_empty());
@@ -626,7 +643,7 @@ async fn a_stop_already_set_runs_no_tenant_and_sends_no_query() -> TestResult {
         calls.set(calls.get() + 1);
         Ok(vec![(NOW, BREACH)].into())
     };
-    run_pass(&exec, &fetch, &live, NOW, &mut states).await;
+    run_pass(&exec, only(&fetch), &live, NOW, &mut states).await;
     assert_eq!(calls.get(), NO_CALLS);
     assert!(states.is_empty());
     assert!(stored_by(&store)?.is_empty());
