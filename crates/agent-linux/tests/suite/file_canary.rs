@@ -10,6 +10,7 @@ use agent_linux::file_events::{FileHealth, FileState, OwnProcess};
 use agent_linux::model::StateDir;
 use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, RecursionMisses};
 use ebpf_probes::record::{decode_exec, ExecRecord, FileRecord, EXEC_RECORD_BYTES};
+use ebpf_probes::shape::{EXEC_PROBE, FILE_PROBE};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -710,6 +711,59 @@ fn two_stalled_rounds_publish_the_same_verdict_once() -> TestResult {
 fn two_attached_rounds_publish_the_same_verdict_once() -> TestResult {
     let _log = scoped_logging();
     two_rounds_publish_once(&environment(spawn_exited_true), true, FileState::Attached)
+}
+
+
+/// A whole round of both probes, published at each drain; the child shows in both last drains only when `seen`.
+fn published_round_of_both(
+    state: CanaryState,
+    env: &CanaryEnv,
+    now: u64,
+    seen: bool,
+    states: &std::sync::mpsc::Sender<StateChange>,
+) -> Result<CanaryState, Box<dyn std::error::Error>> {
+    let (silent_file, silent_exec) = (quiet(), execs(&[], report())?);
+    let poll = |current: CanaryState, file: &Drained<FileRecord>, exec: &Drained| {
+        let drains = CanaryPoll {
+            file,
+            file_available: true,
+            exec: Some(exec),
+        };
+        publish_transition(canary_drain(current, env, &own(), now, &drains).0, states)
+    };
+    let started = poll(state, &silent_file, &silent_exec);
+    let pid = pid_of(&started)?;
+    let waiting = (1..FILE_CANARY_DRAINS).fold(started, |current, _| poll(current, &silent_file, &silent_exec));
+    let (last_file, last_exec) = if seen {
+        (drain(vec![record(pid, INODE)], report()), execs(&[pid], report())?)
+    } else {
+        (silent_file, silent_exec)
+    };
+    Ok(poll(waiting, &last_file, &last_exec))
+}
+
+
+#[test]
+fn a_probe_once_attached_that_stops_seeing_the_child_is_told_stalled() -> TestResult {
+    let _log = scoped_logging();
+    let env = environment(spawn_exited_true);
+    let (sender, receiver) = channel();
+    let first = published_round_of_both(CanaryState::default(), &env, 0, true, &sender)?;
+    assert_eq!((first.health, first.exec_health), (EXEC_ATTACHED, EXEC_ATTACHED));
+    let second = published_round_of_both(first, &env, FILE_CANARY_SECONDS, false, &sender)?;
+    assert_eq!((second.health, second.exec_health), (EXEC_STALLED, EXEC_STALLED));
+    drop(sender);
+    let told: Vec<(&str, Option<FileHealth>)> = receiver.try_iter().map(|change| (change.probe, Some(change.health))).collect();
+    assert_eq!(
+        told,
+        [
+            (FILE_PROBE.name, EXEC_ATTACHED),
+            (EXEC_PROBE.name, EXEC_ATTACHED),
+            (FILE_PROBE.name, EXEC_STALLED),
+            (EXEC_PROBE.name, EXEC_STALLED)
+        ]
+    );
+    Ok(())
 }
 
 
