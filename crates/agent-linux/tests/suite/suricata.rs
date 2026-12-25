@@ -78,6 +78,12 @@ const DEEP_NESTING: usize = 30_000;
 const TINY_CAP: u64 = 10;
 
 
+const ROOM: u64 = 5_000;
+
+
+const OVER_SHARE: &str = "eve lines larger than the spool share passed";
+
+
 const ELAPSED: u64 = 4;
 
 
@@ -559,7 +565,9 @@ fn a_full_spool_keeps_the_cursor_and_the_lines_are_read_once_there_is_room() -> 
     let rig = rig()?;
     let settings = enabled(&rig.eve);
     write_lines(&rig.eve, &[alert(1), other("flow", r#","flow":{}"#), alert(TWO)])?;
-    let full = suricata_round(&rig.env, &settings, TINY_CAP, None)?;
+    fs::write(&rig.env.sending, "x".repeat(ROOM as usize))?;
+    let full = suricata_round(&rig.env, &settings, ROOM, None)?;
+    fs::remove_file(&rig.env.sending)?;
     assert_eq!((full.counts.spooled, full.counts.spool_full, full.counts.skipped_other), (0, 1, 0));
     assert_eq!(cursor_number(&rig, "offset")?, 0);
     let (later, _held) = next_round(&rig, &settings, full.held)?;
@@ -655,6 +663,7 @@ fn ones() -> SuricataCounts {
         unparsed: 1,
         malformed: 1,
         oversized: 1,
+        over_cap: 1,
         spool_full: 1,
         open_refused: 1,
         missing: 1,
@@ -683,6 +692,7 @@ fn counts_add_field_by_field() -> TestResult {
         unparsed: TWO,
         malformed: TWO,
         oversized: TWO,
+        over_cap: TWO,
         spool_full: TWO,
         open_refused: TWO,
         missing: TWO,
@@ -1048,6 +1058,9 @@ fn classification_without_a_host_name_adds_none() -> TestResult {
 const PAYLOAD_BYTES: usize = 10_240;
 
 
+const LONG_SIGNATURE: usize = 200;
+
+
 const ALERT_COUNT: u64 = 20;
 
 
@@ -1061,6 +1074,31 @@ fn heavy_alert(id: u64) -> String {
     let mut line = alert(id);
     line.pop();
     format!(r#"{line},"payload_printable":"{}"}}"#, "p".repeat(PAYLOAD_BYTES))
+}
+
+
+#[test]
+fn an_alert_larger_than_the_share_is_passed_counted_and_told_and_the_next_one_is_stored() -> TestResult {
+    let long = alert_named(TWO, &"s".repeat(LONG_SIGNATURE));
+    let probe = rig()?;
+    write_lines(&probe.eve, std::slice::from_ref(&long))?;
+    first_round(&probe, &enabled(&probe.eve))?;
+    let bytes = fs::metadata(&probe.env.spool)?.len();
+    for (sent, cap, kept, over) in [(vec![long.clone()], bytes, 1, 0), (vec![long, alert(THREE)], bytes - 1, 1, 1)] {
+        let rig = rig()?;
+        write_lines(&rig.eve, &sent)?;
+        let mut ended = Ok(SuricataCounts::default());
+        let logs = captured_logs(|| {
+            ended = suricata_round(&rig.env, &enabled(&rig.eve), cap, None).map(|done| done.counts);
+            ended.iter().for_each(log_counts);
+        })?;
+        let counts = ended?;
+        assert_eq!((counts.spooled, counts.over_cap, counts.spool_full), (kept, over, 0));
+        assert_eq!(logs.matches("over_cap=1").count() as u64, over, "{logs}");
+        assert_eq!(logs.matches(OVER_SHARE).count() as u64, over, "{logs}");
+        assert_eq!(cursor_number(&rig, "offset")?, fs::metadata(&rig.eve)?.len());
+    }
+    Ok(())
 }
 
 

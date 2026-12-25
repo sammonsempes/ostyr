@@ -6,8 +6,8 @@ use agent_channel::types::PauseFuture;
 use agent_linux::cursor::open_state_dir;
 use agent_linux::error::SourceError;
 use agent_linux::journal::{
-    count_end, end_of, exit_code, feed, journal_arguments, journal_round, journal_spec, journal_spool_cap, load_cursor, note_faults, read_all,
-    read_step, round_pause, run_journal, run_journalctl, signal_group, wait_exited, watch_group, Reading, JOURNALCTL_PATH,
+    chunk_limit, count_end, end_of, exit_code, feed, journal_arguments, journal_round, journal_spec, journal_spool_cap, load_cursor, note_faults,
+    read_all, read_step, round_pause, run_journal, run_journalctl, signal_group, wait_exited, watch_group, Reading, JOURNALCTL_PATH,
     JOURNAL_DISABLED_RECHECK_SECONDS, JOURNAL_OUTPUT_FIELDS, JOURNAL_SPOOL_DIVISOR, MAX_JOURNAL_CHUNK_BYTES, TRAILER_PREFIX,
 };
 use agent_linux::model::{
@@ -96,9 +96,6 @@ const HANG_GUARD: Duration = Duration::from_secs(60);
 const TWO_MIB: usize = 2_097_152;
 
 
-const SMALL_CAP: u64 = 10;
-
-
 const ROUND_COUNT: u64 = 1;
 
 
@@ -113,6 +110,31 @@ const FAKE_CURSOR_DIGITS: u64 = 255;
 
 /// Enough wide entries for more than twice `MAX_JOURNAL_CHUNK_BYTES`.
 const THREE_CHUNK_ENTRIES: u64 = 3_000;
+
+
+/// What a local user writes to stop the source: each line is short of every limit, all of them are more than the share.
+const LONG_ENTRIES: u64 = 1_000;
+
+
+const LONG_TEXT: usize = 2_300;
+
+
+const ROOM: u64 = 2_000;
+
+
+const FEW_ENTRIES: u64 = 30;
+
+
+const SMALL_SPOOL: u64 = 640_000;
+
+
+const HALF_DEFAULT_SHARE: u64 = 2_097_152;
+
+
+const LARGEST_SPOOL: u64 = 268_435_456;
+
+
+const OVER_SHARE: &str = "journal lines larger than the spool share passed";
 
 
 const LOST_ENTRIES: &str = "journal round lost entries";
@@ -211,6 +233,293 @@ fn entry(index: u64) -> String {
 
 fn trailer(index: u64) -> String {
     format!("{TRAILER_PREFIX}{}", cursor_of(index))
+}
+
+
+/// The spool holds as much as the cap allows, written by another producer.
+fn fill(rig: &Rig, bytes: u64) -> io::Result<()> {
+    fs::write(&rig.env.sending, "x".repeat(bytes as usize))
+}
+
+
+fn long_entry(index: u64) -> String {
+    let text = "m".repeat(LONG_TEXT);
+    entry_of(index, &format!(r#""_TRANSPORT":"syslog","MESSAGE":"{index} {text}","_CMDLINE":"{text}""#))
+}
+
+
+fn long_round() -> Vec<String> {
+    (1..=LONG_ENTRIES).map(long_entry).chain([trailer(LONG_ENTRIES)]).collect()
+}
+
+
+/// The number each stored message starts with, in the order of the lines.
+fn numbers(text: &str) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
+    text.lines()
+        .map(|line| {
+            let event: serde_json::Value = serde_json::from_str(line)?;
+            let message = event.get("message").and_then(serde_json::Value::as_str).ok_or("no message")?;
+            Ok(message.split(' ').next().ok_or("no number")?.parse()?)
+        })
+        .collect()
+}
+
+
+/// The script from the line after the cursor asked for, as `journalctl` does; before each line `between` acts on the directory.
+fn resumed(spec: &JournalSpec, sink: &mut JournalSink<'_>, between: fn(&Path) -> io::Result<()>) -> Result<JournalEnd, SourceError> {
+    let text = fs::read_to_string(&spec.program)?;
+    let after = spec
+        .arguments
+        .iter()
+        .find_map(|argument| argument.to_str().and_then(|word| word.strip_prefix("--after-cursor=")));
+    let seen = text
+        .lines()
+        .position(|line| line.starts_with('{') && after.is_some_and(|cursor| line.contains(cursor)));
+    let first = seen.unwrap_or(0) + 1;
+    let directory = spec.program.with_file_name("");
+    let whole = text.lines().skip(first).try_fold(true, |go_on, line| {
+        between(&directory)?;
+        if go_on {
+            sink(line_entry(line.as_bytes())?)
+        } else {
+            Ok::<bool, SourceError>(false)
+        }
+    })?;
+    Ok(if whole { JournalEnd::Exited(Some(0)) } else { JournalEnd::Stopped })
+}
+
+
+fn nothing_between(_directory: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+
+fn resuming(spec: &JournalSpec, sink: &mut JournalSink<'_>) -> Result<JournalEnd, SourceError> {
+    resumed(spec, sink, nothing_between)
+}
+
+
+/// What the channel does: everything in the spool leaves for the platform.
+fn send(directory: &Path) -> io::Result<()> {
+    let spool = directory.join("spool");
+    if spool.exists() {
+        let mut sent = text_or_empty(&directory.join("sent"))?;
+        sent.push_str(&fs::read_to_string(&spool)?);
+        fs::write(directory.join("sent"), sent)?;
+        fs::remove_file(&spool)?;
+    }
+    Ok(())
+}
+
+
+fn with_a_sender(spec: &JournalSpec, sink: &mut JournalSink<'_>) -> Result<JournalEnd, SourceError> {
+    resumed(spec, sink, send)
+}
+
+
+/// Once the first chunk is in the spool another producer takes all the room.
+fn fill_after_the_first_chunk(directory: &Path) -> io::Result<()> {
+    if directory.join("spool").exists() && !directory.join("spool.sending").exists() {
+        fs::write(directory.join("spool.sending"), "x".repeat(MAX_JOURNAL_CHUNK_BYTES))?;
+    }
+    Ok(())
+}
+
+
+fn refused_after_the_first_chunk(spec: &JournalSpec, sink: &mut JournalSink<'_>) -> Result<JournalEnd, SourceError> {
+    resumed(spec, sink, fill_after_the_first_chunk)
+}
+
+
+#[test]
+fn a_thousand_long_lines_are_stored_in_one_round_while_the_channel_sends() -> TestResult {
+    let mut rig = rig()?;
+    rig.env.run = with_a_sender;
+    script(&rig, "exit0", &long_round())?;
+    let counts = round(&rig, journal_spool_cap(&SourceSettings::default()))?;
+    assert_eq!((counts.spooled, counts.spool_full, counts.over_cap), (LONG_ENTRIES, 0, 0));
+    assert_eq!(stored(&rig)?, Some(cursor_of(LONG_ENTRIES)));
+    send(rig.dir.path())?;
+    let sent = fs::read_to_string(rig.dir.path().join("sent"))?;
+    assert_eq!(numbers(&sent)?, (1..=LONG_ENTRIES).collect::<Vec<u64>>());
+    assert!(sent.len() > MAX_JOURNAL_CHUNK_BYTES);
+    Ok(())
+}
+
+
+/// All the lines are more than the share, so with nobody sending the round stops at the share; the next one goes on from there.
+#[test]
+fn a_thousand_long_lines_that_nobody_sends_never_stop_the_source() -> TestResult {
+    let mut rig = rig()?;
+    rig.env.run = resuming;
+    script(&rig, "exit0", &long_round())?;
+    let cap = journal_spool_cap(&SourceSettings::default());
+    let first = round(&rig, cap)?;
+    assert_eq!(first.spool_full, 1);
+    assert!(first.spooled > LONG_ENTRIES / TWO && first.spooled < LONG_ENTRIES);
+    assert!(fs::metadata(&rig.env.spool)?.len() <= cap);
+    assert_eq!(stored(&rig)?, Some(cursor_of(first.spooled)));
+    let stuck = round(&rig, cap)?;
+    assert_eq!((stuck.spooled, stuck.spool_full), (0, 1));
+    assert_eq!(stored(&rig)?, Some(cursor_of(first.spooled)));
+    send(rig.dir.path())?;
+    let second = round(&rig, cap)?;
+    assert_eq!((second.spooled, second.spool_full), (LONG_ENTRIES - first.spooled, 0));
+    send(rig.dir.path())?;
+    let sent = fs::read_to_string(rig.dir.path().join("sent"))?;
+    assert_eq!(numbers(&sent)?, (1..=LONG_ENTRIES).collect::<Vec<u64>>());
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_second_chunk_of_three_loses_and_doubles_nothing() -> TestResult {
+    let mut rig = rig()?;
+    rig.env.run = refused_after_the_first_chunk;
+    script(&rig, "exit0", &long_round())?;
+    let cap = journal_spool_cap(&SourceSettings::default());
+    let first = round(&rig, cap)?;
+    let kept = spooled(&rig)?.len() as u64;
+    assert!(kept > 0 && kept < LONG_ENTRIES / TWO);
+    assert_eq!((first.spooled, first.spool_full), (kept, 1));
+    assert_eq!(stored(&rig)?, Some(cursor_of(kept)));
+    fs::remove_file(&rig.env.sending)?;
+    rig.env.run = with_a_sender;
+    let second = round(&rig, cap)?;
+    assert_eq!((second.spooled, second.spool_full), (LONG_ENTRIES - kept, 0));
+    send(rig.dir.path())?;
+    let sent = fs::read_to_string(rig.dir.path().join("sent"))?;
+    assert_eq!(numbers(&sent)?, (1..=LONG_ENTRIES).collect::<Vec<u64>>());
+    Ok(())
+}
+
+
+/// The entry the spool had no room for is counted by the round that stores it, not by the one that refused it.
+#[test]
+fn a_line_left_for_the_next_round_is_not_counted_yet() -> TestResult {
+    let mut rig = rig()?;
+    rig.env.run = resuming;
+    let text = "m".repeat(LONG_TEXT);
+    let odd = entry_of(TWO, &format!(r#""_PID":"x","MESSAGE":"{text}""#));
+    script(&rig, "exit0", &[entry(1), odd, trailer(TWO)])?;
+    fill(&rig, ROOM + ROOM)?;
+    let refused = round(&rig, ROOM + ROOM)?;
+    assert_eq!((refused.spooled, refused.spool_full, refused.unusable), (0, 1, 0));
+    assert_eq!(stored(&rig)?, None);
+    fs::remove_file(&rig.env.sending)?;
+    let kept = round(&rig, BIG_SPOOL)?;
+    assert_eq!((kept.spooled, kept.unusable), (TWO, 1));
+    Ok(())
+}
+
+
+#[test]
+fn a_line_larger_than_the_share_is_passed_counted_and_told_and_the_next_one_is_stored() -> TestResult {
+    let probe = rig()?;
+    let wide = |index: u64| entry_with(index, &"w".repeat(WIDE_MESSAGE));
+    script(&probe, "exit0", &[wide(TWO)])?;
+    round(&probe, BIG_SPOOL)?;
+    let bytes = fs::metadata(&probe.env.spool)?.len();
+    for (cap, kept, over) in [(bytes, THREE, 0), (bytes - 1, TWO, 1)] {
+        let mut rig = rig()?;
+        rig.env.run = with_a_sender;
+        script(&rig, "exit0", &[entry(1), wide(TWO), entry(THREE), trailer(THREE)])?;
+        let mut ended = Ok(JournalCounts::default());
+        let logs = captured_logs(|| ended = round(&rig, cap))?;
+        let counts = ended?;
+        assert_eq!((counts.spooled, counts.over_cap, counts.spool_full), (kept, over, 0), "{cap}");
+        assert_eq!(logs.matches(OVER_SHARE).count() as u64, over, "{logs}");
+        assert_eq!(logs.matches("over_cap=1").count() as u64, over);
+        assert_eq!(stored(&rig)?, Some(cursor_of(THREE)));
+    }
+    let last = rig()?;
+    script(&last, "deadline", &[entry(1), wide(TWO)])?;
+    assert_eq!(round(&last, bytes - 1)?.over_cap, 1);
+    assert_eq!(stored(&last)?, Some(cursor_of(TWO)));
+    Ok(())
+}
+
+
+#[test]
+fn a_line_of_exactly_the_batch_limit_is_stored_and_one_byte_more_is_not() -> TestResult {
+    let probe = rig()?;
+    script(&probe, "exit0", &[entry(1)])?;
+    round(&probe, BIG_SPOOL)?;
+    let width = usize::try_from(fs::metadata(&probe.env.spool)?.len())? - 1;
+    for (line_limit, kept, oversized) in [(width, 1, 0), (width - 1, 0, 1)] {
+        let mut rig = rig()?;
+        rig.env.line_limit = line_limit;
+        script(&rig, "exit0", &[entry(1), trailer(1)])?;
+        let counts = round(&rig, BIG_SPOOL)?;
+        assert_eq!((counts.spooled, counts.oversized), (kept, oversized), "{line_limit}");
+        assert_eq!(stored(&rig)?, Some(cursor_of(1)));
+    }
+    Ok(())
+}
+
+
+/// The room left holds one line: a round that wrote the first line alone would store it.
+#[test]
+fn two_lines_of_exactly_the_chunk_limit_are_written_together() -> TestResult {
+    let probe = rig()?;
+    script(&probe, "exit0", &[entry(1)])?;
+    round(&probe, BIG_SPOOL)?;
+    let width = fs::metadata(&probe.env.spool)?.len();
+    let cap = FOUR * width;
+    assert_eq!(chunk_limit(cap), TWO * width);
+    for (taken, kept, full) in [(TWO * width, TWO, 0), (THREE * width, 0, 1)] {
+        let rig = rig()?;
+        script(&rig, "exit0", &[entry(1), entry(TWO), trailer(TWO)])?;
+        fill(&rig, taken)?;
+        let counts = round(&rig, cap)?;
+        assert_eq!((counts.spooled, counts.spool_full), (kept, full), "{taken}");
+    }
+    Ok(())
+}
+
+
+/// Another producer keeps a quarter of the share: only a chunk of at most half of it always finds room beside.
+#[tokio::test]
+async fn a_small_spool_beside_another_producer_does_not_stop_the_source() -> TestResult {
+    let _log = scoped_logging();
+    let mut rig = rig()?;
+    rig.env.run = resuming;
+    script(&rig, "exit0", &(1..=FEW_ENTRIES).map(long_entry).collect::<Vec<String>>())?;
+    let (journal, _default) = shared(enabled());
+    let settings = SourceSettings {
+        max_spool_bytes: SMALL_SPOOL,
+        ..SourceSettings::default()
+    };
+    let share = journal_spool_cap(&settings);
+    fill(&rig, share / FOUR)?;
+    let kept = run_journal(
+        &journal,
+        &Arc::new(ArcSwap::from_pointee(settings)),
+        &rig.env,
+        ROUND_COUNT,
+        &|_| immediate(ONE_SECOND),
+        &clock_zero,
+        &clock_now,
+    )
+    .await?;
+    assert!(kept > 1 && kept < FEW_ENTRIES, "{kept}");
+    assert_eq!(stored(&rig)?, Some(cursor_of(kept)));
+    Ok(())
+}
+
+
+#[test]
+fn two_chunks_fit_a_share_and_none_is_above_the_fixed_bound() -> TestResult {
+    let share = |max_spool_bytes: u64| {
+        journal_spool_cap(&SourceSettings {
+            max_spool_bytes,
+            ..SourceSettings::default()
+        })
+    };
+    assert_eq!(chunk_limit(journal_spool_cap(&SourceSettings::default())), HALF_DEFAULT_SHARE);
+    assert_eq!(chunk_limit(share(SMALL_SPOOL)), share(SMALL_SPOOL) / TWO);
+    assert_eq!(chunk_limit(share(LARGEST_SPOOL)), MAX_JOURNAL_CHUNK_BYTES as u64);
+    Ok(())
 }
 
 
@@ -407,7 +716,8 @@ fn a_full_spool_keeps_the_cursor_and_writes_nothing() -> TestResult {
     let rig = rig()?;
     plant_cursor(&rig, &format!("{}\n", cursor_of(1)))?;
     script(&rig, "exit0", &[entry(TWO), entry(THREE), trailer(THREE)])?;
-    let counts = round(&rig, SMALL_CAP)?;
+    fill(&rig, ROOM)?;
+    let counts = round(&rig, ROOM)?;
     assert_eq!((counts.spool_full, counts.spooled), (1, 0));
     assert!(spooled(&rig)?.is_empty());
     assert_eq!(stored(&rig)?, Some(cursor_of(1)));
@@ -1044,7 +1354,8 @@ fn the_counts_are_logged_once_the_round_is_settled() -> TestResult {
         .last()
         .is_some_and(|line| line.contains(UNUSABLE_FIELDS) && line.contains("unusable=1")));
     let mut full = Ok(JournalCounts::default());
-    let full_logs = captured_logs(|| full = round(&rig, 0))?;
+    fill(&rig, ROOM)?;
+    let full_logs = captured_logs(|| full = round(&rig, ROOM))?;
     assert_eq!(full.map(|counts| (counts.spool_full, counts.unusable))?, (1, 1));
     assert!(full_logs.contains("spool_full=1") && full_logs.contains("unusable=1"));
     Ok(())
@@ -1258,7 +1569,7 @@ fn a_reload_swaps_the_shared_journal_settings_and_an_invalid_one_keeps_the_old()
 
 
 #[test]
-fn a_spool_too_small_for_one_chunk_stops_inside_the_run_and_the_settle_writes_nothing_more() -> TestResult {
+fn a_spool_without_room_for_one_chunk_stops_inside_the_run_and_the_settle_writes_nothing_more() -> TestResult {
     let rig = rig()?;
     let message = "m".repeat(WIDE_MESSAGE);
     let lines: Vec<String> = (1..=WIDE_ENTRIES)
@@ -1266,7 +1577,9 @@ fn a_spool_too_small_for_one_chunk_stops_inside_the_run_and_the_settle_writes_no
         .chain([trailer(WIDE_ENTRIES)])
         .collect();
     script(&rig, "exit0", &lines)?;
-    let counts = round(&rig, MAX_JOURNAL_CHUNK_BYTES as u64 / SIXTEEN)?;
+    let cap = MAX_JOURNAL_CHUNK_BYTES as u64 / SIXTEEN;
+    fill(&rig, cap)?;
+    let counts = round(&rig, cap)?;
     assert_eq!((counts.spooled, counts.spool_full), (0, 1));
     assert!(spooled(&rig)?.is_empty());
     assert_eq!(stored(&rig)?, None);
@@ -1383,7 +1696,8 @@ fn a_full_spool_after_an_oversized_line_stores_nothing_after_the_last_successful
     let rig = rig()?;
     plant_cursor(&rig, &format!("{}\n", cursor_of(1)))?;
     script(&rig, "exit0", &[entry(TWO), format!("toolong {}", cursor_of(THREE)), trailer(THREE)])?;
-    let counts = round(&rig, SMALL_CAP)?;
+    fill(&rig, ROOM)?;
+    let counts = round(&rig, ROOM)?;
     assert_eq!((counts.spool_full, counts.spooled, counts.oversized), (1, 0, 1));
     assert_eq!(stored(&rig)?, Some(cursor_of(1)));
     Ok(())
