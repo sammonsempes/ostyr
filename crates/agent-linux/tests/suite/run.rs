@@ -489,6 +489,61 @@ async fn the_running_agent_tells_a_line_it_could_not_read_on_the_injected_clock(
 }
 
 
+/// The file of the one test that uses the double below: one line for each look.
+static LOOKS: OnceLock<PathBuf> = OnceLock::new();
+
+
+/// A daemon that is another process at each look.
+fn unit_restarted_before_each_look(_program: PathBuf, arguments: Vec<String>) -> RunFuture {
+    Box::pin(async move {
+        if arguments.first().is_some_and(|word| word == "show") {
+            let looks = LOOKS.get().ok_or(SensorError::Parse)?;
+            append(looks, "x\n")?;
+            let pid = fs::read_to_string(looks)?.lines().count();
+            Ok(format!("ActiveState=active\nSubState=running\nExecMainPID={pid}\n"))
+        } else {
+            Err(SensorError::Exit(None))
+        }
+    })
+}
+
+
+#[tokio::test]
+async fn the_running_agent_tells_each_restart_of_the_sensor_after_the_lines_already_spooled() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    LOOKS.get_or_init(|| dir.path().join("looks"));
+    let config = write_files(dir.path())?;
+    fs::write(dir.path().join("planted.tsv"), "")?;
+    fs::copy(FIM_TABLE, dir.path().join("roles.yaml"))?;
+    let root = dir.path().display();
+    let settings = fs::read_to_string(&config)?;
+    fs::write(
+        &config,
+        format!("{settings}fim:\n  table: {root}/roles.yaml\n  role: server\n  planted: {root}/planted.tsv\n"),
+    )?;
+    fs::write(dir.path().join("spool"), EARLIER_LINES)?;
+    run_linux_with(
+        &config,
+        THREE,
+        &|_| Box::pin(async {}),
+        unit_restarted_before_each_look,
+        std::future::pending(),
+        injected_with(UpdateInjection {
+            unit_run: unit_reads_active,
+            ..agent_linux::app::production_update()
+        }),
+    )
+    .await?;
+    let restarted = spool_lines_of(dir.path(), "\"action\":\"sensor_restarted\"");
+    assert_eq!(restarted.len(), LEN_TWO, "{restarted:?}");
+    let hosted = host_marker()?;
+    assert!(restarted.iter().all(|line| line.contains(&hosted)));
+    assert!(fs::read_to_string(dir.path().join("spool"))?.starts_with(EARLIER_LINES));
+    Ok(())
+}
+
+
 const FIXTURE_PACKAGE: &str = "tzdata";
 
 

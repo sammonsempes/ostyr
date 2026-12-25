@@ -36,7 +36,7 @@ use std::os::fd::AsFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::channel;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
@@ -1562,6 +1562,10 @@ fn file_records_reach_the_spool_and_the_disable_leaves_a_final_file_status() -> 
 }
 
 
+/// Set once both deliveries have returned: after the last file line the second one still writes for the exec probe, and a spool replaced under it would end the thread before the stop.
+static FILES_DELIVERED_TWICE: OnceLock<()> = OnceLock::new();
+
+
 fn probe_file_records_twice(
     stop: &AtomicBool,
     _max_polls: u32,
@@ -1573,6 +1577,7 @@ fn probe_file_records_twice(
     attached(&[], true);
     deliver(file_poll());
     deliver(file_poll());
+    FILES_DELIVERED_TWICE.get_or_init(|| ());
     spin_until_stop(stop);
     Ok(1)
 }
@@ -1598,15 +1603,12 @@ fn a_final_file_status_the_spool_refuses_is_logged_and_the_thread_still_ends() -
         ..base
     };
     let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
-    wait_until(|| {
-        spooled_datasets(&env).is_ok_and(|events| {
-            events
-                .iter()
-                .filter(|event| event.pointer("/event/dataset") == Some(&"ostyr.file".into()))
-                .count()
-                == FILE_DELIVERIES
-        })
-    })?;
+    wait_until(|| FILES_DELIVERED_TWICE.get().is_some())?;
+    let files = spooled_datasets(&env)?
+        .iter()
+        .filter(|event| event.pointer("/event/dataset") == Some(&"ostyr.file".into()))
+        .count();
+    assert_eq!(files, FILE_DELIVERIES);
     fs::remove_file(&env.sink.spool)?;
     fs::create_dir(&env.sink.spool)?;
     let stopping = tick(started, false, 1, &env, sink.audit.as_ref());

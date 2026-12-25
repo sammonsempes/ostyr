@@ -428,6 +428,7 @@ pub async fn run_linux_with(
         run,
         spawn,
         host: host.clone(),
+        source: Arc::clone(&shared),
     };
     let sensor_audit = shared_log_audit(&log);
     let sensor = Box::pin(async {
