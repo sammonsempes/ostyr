@@ -424,6 +424,13 @@ The `playbooks` service (`ostyr-playbooks`, uid 65533, no published port) reads 
 
 `config/` is mounted read-only at `/etc/ostyr` in the services: `web-ui.yaml` (web settings), `module.yaml` (modules and file paths), `pg.yaml` (PostgreSQL host, database, service user, its password file, CA), `risk-weights.yaml`, `compromised.txt`. The service watches these files: an edit on the host applies without a restart, except the start-only keys `settings.modules`, `settings.pg_settings` and `settings.risk.weights_file`, which need `docker compose restart platform`.
 
+Request limits of the platform (`config/module.yaml`), per address and per minute, on the API and the web pages together (one page of the web UI makes several requests): `rate_max_requests: 600` in all, and `rate_max_anonymous_requests: 30` without a valid session, past which nothing more is written in the audit log. A refused request is a `429 too_many_requests`; a page refused at its first request says "Too many requests", one refused half way marks each cell it could not read `busy`. With 10 machines and 5 network devices the dearest page (`/workstations`, 71 requests) loads 8 times a minute. Above that size, raise `rate_max_requests` and keep the other line. The passkey enrolment service (port 9445) keeps its default of 30. What else bounds a stranger:
+
+- the web UI admits 10 sign-in requests a minute per address (`login_max`; a passkey sign-in is two);
+- 20 failed sign-ins of an address lock it for 15 minutes, from that address only;
+- 4 passkey sign-ins may be open per address and 256 in all, and Zitadel is asked 4 things at once, 1 per address;
+- machines that send junk without a session from the owner's own address can hold his sign-in for a minute at a time, never the pages of a session already open, up to the 600.
+
 ## Zitadel (person login)
 
 Every person logs in through Zitadel (v4.20.6, pinned by OCI index digest); there are no local accounts. Zitadel has no published port and sits on two internal networks: `zitadel_net` (172.29.66.0/24: `zitadel`, `platform` and the `zitadelinit` one-shot) and `zitadel_pg` (172.29.67.0/24: `zitadel`, `postgres` and the one-shots `zitadelschema` and `zitadelsetup`). Its hosted login and console cannot be turned off, so network isolation is the only control on direct access: nothing else may join `zitadel_net`. It uses the compose PostgreSQL (role and database `zitadel`, no privilege, 20 connections at most, `hostssl` from `172.29.67.0/24` only) and the internal TLS name `zitadel` (`secrets/zitadel_server.*`, signed by the compose CA).

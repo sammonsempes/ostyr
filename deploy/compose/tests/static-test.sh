@@ -155,6 +155,10 @@ forwarders_agree_with_addresses() {
         && grep -qx "  trusted_forwarders: $web_default, $waf_api" "$CONFIG_DIR/module.yaml" && grep -qx "trusted_forwarders: $waf_web" "$CONFIG_DIR/web-ui.yaml"
 }
 
+request_limits_are_the_platforms_only() {
+    [[ "$(grep 'rate_' "$CONFIG_DIR/module.yaml")" == $'  rate_max_requests: 600\n  rate_max_anonymous_requests: 30' ]] && ! grep -q 'rate_' "$CONFIG_DIR/passkey-enrol-module.yaml"
+}
+
 all_services_hardened() {
     local services
     services="$(grep -c '^    image:' "$COMPOSE_FILE")"
@@ -4385,6 +4389,7 @@ for refused_secret in pg_password pg_service_password pg_server store_key; do
 done
 expect "the web service runs ostyr-web-ui on its own settings file" web_has 'command: \["/usr/local/bin/ostyr-web-ui", "/etc/ostyr/web-ui.yaml"\]'
 expect "the platform trusts the web and WAF addresses only as forwarders, the web UI and passkey enrolment the WAF address only" forwarders_agree_with_addresses
+expect "the platform admits 600 requests a minute per address, 30 without a session, and passkey enrolment keeps the default" request_limits_are_the_platforms_only
 expect "the module file selects the twenty modules the compose stack serves" grep -qx '  modules: alerts, cases, cmdb, risk, hunts, certificates, oncall, dhcp, compliance, vulnerabilities, remote_shell, posture, status, grc, attack_paths, playbooks, events, commands, sla, metrics' "$CONFIG_DIR/module.yaml"
 expect "the module file names the events settings file" grep -qx '  events.settings_file: /etc/ostyr/events-fetch.yaml' "$COMPOSE_DIR/config/module.yaml"
 expect "the events settings are the events user over the compose CA and database ostyr" events_settings_are_exact
