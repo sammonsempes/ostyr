@@ -6,6 +6,9 @@ use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, SecondsFormat, TimeDelta,
 use serde_json::Value;
 
 
+pub const MOMENT_FORM: &str = "%Y-%m-%d %H:%M UTC";
+
+
 pub fn shown_year(time: &DateTime<Utc>) -> bool {
     EVENT_YEARS.contains(&time.year())
 }
@@ -63,35 +66,46 @@ pub fn is_apart(event: &EventTime, seen: DateTime<Utc>) -> bool {
 }
 
 
-pub fn notice_time(text: &str, created_micros: i64) -> NoticeTime {
+/// `back_micros` is 0 for an alert that the platform did not close.
+pub fn notice_time(text: &str, created_micros: i64, back_micros: i64) -> NoticeTime {
     let event = event_time_of(text);
     NoticeTime {
         event,
         seen: time_of_micros(created_micros).filter(|seen| is_apart(&event, *seen)),
+        back: time_of_micros(back_micros),
     }
 }
 
 
-/// `Time: 2026-12-24 10:02 UTC (seen at 10:09 UTC)`; Discord also gets the form that it shows in the hour of its reader.
+/// The form that Discord shows in the hour of its reader, nothing for the other kinds.
+pub fn local_text(at: DateTime<Utc>, kind: ChannelKind) -> String {
+    if kind == ChannelKind::Discord {
+        format!(" <t:{}:f>", at.timestamp())
+    } else {
+        String::new()
+    }
+}
+
+
+/// `Time: 2026-12-24 10:02 UTC (seen at 10:09 UTC)`, then `Back to normal at 2026-12-24 11:30 UTC` when the platform closed the alert.
 pub fn time_line(time: &NoticeTime, kind: ChannelKind) -> String {
     let (event, day) = match time.event {
-        EventTime::At(at) => (at.format("%Y-%m-%d %H:%M UTC").to_string(), Some(at.date_naive())),
+        EventTime::At(at) => (at.format(MOMENT_FORM).to_string(), Some(at.date_naive())),
         EventTime::Day(day) => (day.to_string(), None),
         EventTime::Unknown => ("unknown".to_owned(), None),
     };
     let seen = time.seen.map_or_else(String::new, |seen| {
-        let form = if day == Some(seen.date_naive()) {
-            "%H:%M UTC"
-        } else {
-            "%Y-%m-%d %H:%M UTC"
-        };
+        let form = if day == Some(seen.date_naive()) { "%H:%M UTC" } else { MOMENT_FORM };
         format!(" (seen at {})", seen.format(form))
     });
-    let local = match (kind, time.event) {
-        (ChannelKind::Discord, EventTime::At(at)) => format!(" <t:{}:f>", at.timestamp()),
-        _ => String::new(),
+    let local = match time.event {
+        EventTime::At(at) => local_text(at, kind),
+        EventTime::Day(_) | EventTime::Unknown => String::new(),
     };
-    format!("Time: {event}{seen}{local}\n")
+    let back = time.back.map_or_else(String::new, |at| {
+        format!("Back to normal at {}{}\n", at.format(MOMENT_FORM), local_text(at, kind))
+    });
+    format!("Time: {event}{seen}{local}\n{back}")
 }
 
 

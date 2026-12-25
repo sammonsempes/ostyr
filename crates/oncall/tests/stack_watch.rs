@@ -1889,6 +1889,26 @@ fn a_low_disk_is_told_without_docker_and_with_a_refused_settings_file() -> TestR
 
 
 #[test]
+fn a_low_disk_is_the_first_line_of_a_message_that_is_cut() -> TestResult {
+    let host = watching(0)?;
+    let lines: Vec<String> = (0..MAX_IDS)
+        .map(|number| line(number, "running unhealthy", 0, &format!("a-service-with-a-name-{number}")))
+        .collect();
+    containers(&host, &lines)?;
+    tick(&host, BOOT)?;
+    tick(&host, BOOT + UNHEALTHY_AFTER)?;
+    let body = last_body(&host)?;
+    assert_eq!(
+        body.lines().next(),
+        Some("\\(data\\): less free space than its limit for 10 min"),
+        "{body}"
+    );
+    assert!(body.contains(" more: docker compose") && body.ends_with(LAST_LINE), "{body}");
+    Ok(())
+}
+
+
+#[test]
 fn a_disk_around_its_limit_is_told_once_until_it_has_room_for_30_minutes() -> TestResult {
     let host = watching(0)?;
     tick(&host, BOOT)?;

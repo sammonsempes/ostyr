@@ -237,11 +237,12 @@ pub enum EventTime {
 }
 
 
-/// `seen` is when the platform raised the alert, present only when it is far from the time of the event.
+/// `seen` is when the platform raised the alert, present only when it is far from the time of the event; `back` is when the platform itself closed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoticeTime {
     pub event: EventTime,
     pub seen: Option<DateTime<Utc>>,
+    pub back: Option<DateTime<Utc>>,
 }
 
 

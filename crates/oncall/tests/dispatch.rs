@@ -32,7 +32,7 @@ use oncall::alert_source::{SourceSettings, LEASE_SQL};
 use oncall::dispatch::read_channel;
 use oncall::dispatch::{
     attempt, cause_of, counts_line, dispatch_round, due_of_row, gave_up_entry, is_one_name, load_channels, validate_notify, Attempt, Cause,
-    DispatchContext, DispatchCounts, NotifySettings, CLOSED_SQL, DUE_NEWEST_SQL, DUE_SQL, GAVE_UP_ACTION, LATE_SQL, START_SQL,
+    DispatchContext, DispatchCounts, NotifySettings, CLOSED_SQL, DUE_NEWEST_SQL, DUE_SQL, GAVE_UP_ACTION, LATE_SQL, PLATFORM_ACTOR, START_SQL,
 };
 use oncall::error::{StoreError, TransportError, TransportKind};
 use oncall::limits::{MAX_ATTEMPTS_CAP, MAX_NOTIFY_CHANNELS, MAX_PER_ROUND_CAP, MAX_SEND_NAMES};
@@ -135,7 +135,7 @@ struct StoredAlert {
     opened: DateTime<Utc>,
     event: &'static str,
     created: i64,
-    triage: Option<(&'static str, DateTime<Utc>)>,
+    triage: Option<(&'static str, &'static str, DateTime<Utc>)>,
 }
 
 
@@ -215,7 +215,19 @@ fn time_param(statement: &Statement, index: usize) -> DateTime<Utc> {
 
 
 fn is_closed(stored: &StoredAlert) -> bool {
-    stored.triage.is_some_and(|(status, _at)| ["closed", "false_positive"].contains(&status))
+    stored
+        .triage
+        .is_some_and(|(status, _actor, _at)| ["closed", "false_positive"].contains(&status))
+        && platform_close(stored).is_none()
+}
+
+
+/// When the platform itself closed the alert, as the statements read it.
+fn platform_close(stored: &StoredAlert) -> Option<DateTime<Utc>> {
+    stored
+        .triage
+        .filter(|(status, actor, _at)| (*status, *actor) == ("closed", PLATFORM_ACTOR))
+        .map(|(_status, _actor, at)| at)
 }
 
 
@@ -232,7 +244,7 @@ fn closed_row(db: &Db, scope: &TenantScope, statement: &Statement) -> Row {
         .alerts
         .iter()
         .filter(|stored| is_unsent(db, scope, statement, stored) && is_closed(stored))
-        .filter(|stored| stored.triage.is_some_and(|(_status, at)| at.timestamp_micros() >= since))
+        .filter(|stored| stored.triage.is_some_and(|(_status, _actor, at)| at.timestamp_micros() >= since))
         .take(limit)
         .count();
     vec![Cell::Int(count as i64)]
@@ -308,6 +320,7 @@ fn due_rows(db: &Db, scope: &TenantScope, statement: &Statement) -> Vec<Row> {
                 Cell::Time(Some(stored.opened)),
                 Cell::Text(stored.event.to_owned()),
                 Cell::Int(stored.created),
+                Cell::Int(platform_close(stored).map_or(0, |at| at.timestamp_micros())),
             ]
         })
         .collect()
@@ -865,6 +878,7 @@ fn a_due_row_needs_every_column_and_a_non_negative_count() -> TestResult {
         Cell::Time(Some(DateTime::<Utc>::MIN_UTC)),
         Cell::Text("2026-12-24T10:02:00Z".to_owned()),
         Cell::Int(OPENED_MICROS),
+        Cell::Int(OPENED_MICROS),
     ];
     let due = due_of_row(&full)?;
     assert_eq!(
@@ -874,6 +888,7 @@ fn a_due_row_needs_every_column_and_a_non_negative_count() -> TestResult {
     let event = DateTime::from_timestamp_micros(OPENED_MICROS).ok_or("no time")? - TimeDelta::minutes(SEVEN);
     assert_eq!(due.time.event, EventTime::At(event));
     assert_eq!(due.time.seen, DateTime::from_timestamp_micros(OPENED_MICROS));
+    assert_eq!(due.time.back, DateTime::from_timestamp_micros(OPENED_MICROS));
     assert!(due_of_row(&full.iter().take(THREE_INDEX).cloned().collect()).is_err());
     (0..full.len()).for_each(|column| {
         let mut broken = full.clone();
@@ -917,19 +932,25 @@ fn the_due_statement_is_tenant_scoped_filters_severity_before_the_limit_and_uses
     let event =
         " LEFT JOIN LATERAL (SELECT s.event_time, s.created FROM alerts s WHERE s.tenant = a.tenant AND s.id = d.source_alert LIMIT 1) s ON true";
     assert_eq!(DUE_SQL.matches(event).count(), 1);
-    assert!(DUE_SQL.contains("a.opened_at, left(COALESCE(s.event_time, ''), 65), COALESCE(s.created, 0) FROM oncall_alerts a"));
+    let platform = "(t.status = 'closed' AND t.actor = 'metric-alerts')";
+    assert_eq!(PLATFORM_ACTOR, "metric-alerts");
+    let key = "FROM alert_triage t WHERE t.tenant = a.tenant AND t.alert_id = d.source_alert";
+    assert!(DUE_SQL.contains(&format!(
+        "a.opened_at, left(COALESCE(s.event_time, ''), 65), COALESCE(s.created, 0), \
+         COALESCE((SELECT t.updated_at {key} AND {platform}), 0) FROM oncall_alerts a"
+    )));
     let plain = DUE_SQL.replace(event, "");
     let start = plain.find("FROM oncall_alerts a").ok_or("no table")?;
     let end = plain.find(" AND (a.id = ANY").ok_or("no list of held alerts")?;
     let shared = plain.get(start..end).ok_or("no shared text")?;
-    let state = "FROM alert_triage t WHERE t.tenant = a.tenant AND t.alert_id = d.source_alert AND l.sent = 0";
-    let open = format!(" AND COALESCE((SELECT t.status {state}), '') NOT IN ('closed', 'false_positive')");
+    let state = format!("{key} AND l.sent = 0");
+    let open = format!(" AND COALESCE((SELECT t.status {state} AND NOT {platform}), '') NOT IN ('closed', 'false_positive')");
     let unsent = shared.strip_suffix(open.as_str()).ok_or("the closed alerts are not left out")?;
     assert_eq!(
         CLOSED_SQL,
         format!(
             "SELECT count(*) FROM (SELECT a.id {unsent} AND (SELECT t.updated_at {state} \
-             AND t.status IN ('closed', 'false_positive')) >= $6::bigint LIMIT $2::bigint) closed"
+             AND t.status IN ('closed', 'false_positive') AND NOT {platform}) >= $6::bigint LIMIT $2::bigint) closed"
         )
     );
     assert!(LATE_SQL.ends_with(&format!(

@@ -71,6 +71,9 @@ pub const DUE_EVENT: usize = 7;
 pub const DUE_CREATED: usize = 8;
 
 
+pub const DUE_BACK: usize = 9;
+
+
 /// A mail server asks to try again later with these codes.
 pub const MAIL_TRANSIENT_CODES: RangeInclusive<u16> = 400..=499;
 
@@ -102,13 +105,34 @@ macro_rules! unsent_text {
 }
 
 
-/// The unsent alerts that nobody closed: the state is read by the whole key of `alert_triage`, so its plan never rests on statistics, and only for an alert without a `sent` row.
+macro_rules! platform_actor_text {
+    () => {
+        "metric-alerts"
+    };
+}
+
+
+/// The actor of `metric-alerts` when it closes an alert whose measure is back to normal; any other actor is a person.
+pub const PLATFORM_ACTOR: &str = platform_actor_text!();
+
+
+/// The platform closed the alert: nobody has read it.
+macro_rules! platform_closed_text {
+    () => {
+        concat!("(t.status = 'closed' AND t.actor = '", platform_actor_text!(), "')")
+    };
+}
+
+
+/// The unsent alerts that no person closed: the state is read by the whole key of `alert_triage`, so its plan never rests on statistics, and only for an alert without a `sent` row.
 macro_rules! due_conditions_text {
     () => {
         concat!(
             unsent_text!(),
-            " AND COALESCE((SELECT t.status FROM alert_triage t WHERE t.tenant = a.tenant AND t.alert_id = d.source_alert AND l.sent = 0), '') \
-            NOT IN ('closed', 'false_positive')"
+            " AND COALESCE((SELECT t.status FROM alert_triage t WHERE t.tenant = a.tenant AND t.alert_id = d.source_alert AND l.sent = 0 \
+            AND NOT ",
+            platform_closed_text!(),
+            "), '') NOT IN ('closed', 'false_positive')"
         )
     };
 }
@@ -121,12 +145,15 @@ macro_rules! due_alerts_text {
 }
 
 
-/// `$2` limit; the last columns are the failed count, the opening time, the start of the text of the event's time and when the platform raised the alert. `$6` is a JSON array of alert ids, left out when `$7` is 0 and the only ones read when it is 1; the ids are above `$8` and at most `$9`.
+/// `$2` limit; the last columns are the failed count, the opening time, the start of the text of the event's time, when the platform raised the alert and when it closed it. `$6` is a JSON array of alert ids, left out when `$7` is 0 and the only ones read when it is 1; the ids are above `$8` and at most `$9`.
 macro_rules! due_page_text {
     () => {
         concat!(
             "SELECT a.id, d.severity, d.title, COALESCE(d.host, ''), COALESCE(d.username, ''), l.failed, a.opened_at, \
-            left(COALESCE(s.event_time, ''), 65), COALESCE(s.created, 0) ",
+            left(COALESCE(s.event_time, ''), 65), COALESCE(s.created, 0), \
+            COALESCE((SELECT t.updated_at FROM alert_triage t WHERE t.tenant = a.tenant AND t.alert_id = d.source_alert AND ",
+            platform_closed_text!(),
+            "), 0) ",
             due_tables_text!(),
             " LEFT JOIN LATERAL (SELECT s.event_time, s.created FROM alerts s WHERE s.tenant = a.tenant AND s.id = d.source_alert LIMIT 1) s ON true",
             due_conditions_text!(),
@@ -151,13 +178,15 @@ pub const LATE_SQL: &str = concat!(
 );
 
 
-/// Params: `$2` limit, `$6` microseconds. The unsent alerts that were closed at that time or later.
+/// Params: `$2` limit, `$6` microseconds. The unsent alerts that a person closed at that time or later.
 pub const CLOSED_SQL: &str = concat!(
     "SELECT count(*) FROM (SELECT a.id ",
     due_tables_text!(),
     unsent_text!(),
     " AND (SELECT t.updated_at FROM alert_triage t WHERE t.tenant = a.tenant AND t.alert_id = d.source_alert AND l.sent = 0 \
-    AND t.status IN ('closed', 'false_positive')) >= $6::bigint LIMIT $2::bigint) closed"
+    AND t.status IN ('closed', 'false_positive') AND NOT ",
+    platform_closed_text!(),
+    ") >= $6::bigint LIMIT $2::bigint) closed"
 );
 
 
@@ -412,7 +441,11 @@ pub fn due_of_row(row: &Row) -> Result<Due, StoreError> {
         alert: cell_int(row, DUE_ID, "id")?,
         failed,
         opened: cell_time(row, DUE_OPENED, "opened_at")?.ok_or(StoreError::BadRow { column: "opened_at" })?,
-        time: notice_time(cell_text(row, DUE_EVENT, "event_time")?, cell_int(row, DUE_CREATED, "created")?),
+        time: notice_time(
+            cell_text(row, DUE_EVENT, "event_time")?,
+            cell_int(row, DUE_CREATED, "created")?,
+            cell_int(row, DUE_BACK, "closed_at")?,
+        ),
         details: SourceDetails {
             severity: cell_text(row, DUE_SEVERITY, "severity")?.to_owned(),
             title: cell_text(row, DUE_TITLE, "title")?.to_owned(),

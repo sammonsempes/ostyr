@@ -212,7 +212,7 @@ const EVENT_MICROS: i64 = 1_798_106_520_000_000;
 #[test]
 fn every_kind_starts_with_the_time_and_keeps_its_bound() -> TestResult {
     let mut long = long_alert();
-    long.time = Some(notice_time("2025-12-24T10:02:00Z", EVENT_MICROS));
+    long.time = Some(notice_time("2025-12-24T10:02:00Z", EVENT_MICROS, EVENT_MICROS));
     let plain = "Time: 2025-12-24 10:02 UTC (seen at 2026-12-24 10:02 UTC)";
     let cases = [
         (ChannelKind::Smtp, SMTP_BODY_LEN, "\n"),
@@ -237,7 +237,9 @@ fn every_kind_starts_with_the_time_and_keeps_its_bound() -> TestResult {
         } else {
             message.body
         };
-        assert!(text.starts_with(&format!("{plain}{end}")), "{kind:?}: {text}");
+        let end_local = end.replace("1766570520", "1798106520");
+        let start = format!("{plain}{end}Back to normal at 2026-12-24 10:02 UTC{end_local}");
+        assert!(text.starts_with(&start), "{kind:?}: {text}");
         assert_eq!(text.chars().filter(|character| *character != '\\').count(), *body_len, "{kind:?}");
         Ok(())
     })
@@ -248,7 +250,7 @@ fn every_kind_starts_with_the_time_and_keeps_its_bound() -> TestResult {
 fn a_time_written_by_an_agent_never_passes_for_the_real_one() -> TestResult {
     let mut forged = alert("Time: 2020-01-01 00:00 UTC <t:0:R>");
     forged.annotations = BTreeMap::from([("host".to_string(), "x\nTime: 2020-01-01 00:00 UTC <t:0:R>".to_string())]);
-    forged.time = Some(notice_time("2026-12-24T10:02:00Z", EVENT_MICROS));
+    forged.time = Some(notice_time("2026-12-24T10:02:00Z", EVENT_MICROS, 0));
     let message = render(&forged, &channel("d", ChannelKind::Discord, "https://discord.com/api/webhooks"))?;
     let lines: Vec<&str> = message.body.lines().filter(|line| line.starts_with("Time: ")).collect();
     assert_eq!(lines, ["Time: 2026-12-24 10:02 UTC <t:1798106520:f>"]);

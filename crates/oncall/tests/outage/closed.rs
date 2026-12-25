@@ -1,15 +1,24 @@
 use super::line::{down, fine, line_bench, lines, messages, push, titles, HOUR, INTERVAL, MINUTE, SHORTEST_CUT};
 use super::state::{captured, round_of, sent_ids, step, steps, Bench};
-use super::{write_channel, TestResult, FIVE, FOUR, OPENED_MICROS, SECOND, SEVEN, THREE, TWO};
+use super::{write_channel, TestResult, EIGHT, FIVE, FOUR, OPENED_MICROS, SECOND, SEVEN, THREE, TWO};
 use chrono::{DateTime, TimeDelta, Utc};
+use oncall::dispatch::PLATFORM_ACTOR;
 use std::fs::read_to_string;
 
 
 const THOUSAND: i64 = 1_000;
 
 
-/// The state of `/alerts` for the alert `id`, written `ago` seconds before the time of the bench.
+const PERSON: &str = "sam";
+
+
+/// The state that a person gives to the alert `id`, written `ago` seconds before the time of the bench.
 fn triage(bench: &Bench, id: i64, status: Option<&'static str>, ago: i64) {
+    triage_by(bench, id, PERSON, status, ago);
+}
+
+
+fn triage_by(bench: &Bench, id: i64, actor: &'static str, status: Option<&'static str>, ago: i64) {
     let at: DateTime<Utc> = bench.clock.get() - TimeDelta::seconds(ago);
     bench
         .db
@@ -17,7 +26,7 @@ fn triage(bench: &Bench, id: i64, status: Option<&'static str>, ago: i64) {
         .alerts
         .iter_mut()
         .filter(|stored| stored.id == id)
-        .for_each(|stored| stored.triage = status.map(|word| (word, at)));
+        .for_each(|stored| stored.triage = status.map(|word| (word, actor, at)));
 }
 
 
@@ -148,5 +157,113 @@ async fn the_message_of_an_alert_says_when_its_event_happened() -> TestResult {
         text.starts_with("Time: 2026-12-24 10:02 UTC (seen at 10:09 UTC)\nlabel severity: page"),
         "{text}"
     );
+    Ok(())
+}
+
+
+/// The text of each message that the receiver was given, in order.
+fn texts(bench: &Bench) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let path = bench.dir.path().join("messages");
+    let all = if path.exists() { read_to_string(path)? } else { String::new() };
+    all.lines()
+        .map(|body| {
+            let parsed: serde_json::Value = serde_json::from_str(body)?;
+            Ok(parsed.get("text").and_then(serde_json::Value::as_str).ok_or("no text")?.to_owned())
+        })
+        .collect()
+}
+
+
+/// What the receiver gets after a cut in which the one alert, raised at 10:02, was given `states` one after the other, at 10:07.
+async fn told_after(states: &[(&'static str, &'static str)]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut bench = line_bench(down, 0)?;
+    bench.clock.set("2026-12-24T10:02:00Z".parse()?);
+    push(&bench, 1, 0);
+    bench
+        .db
+        .borrow_mut()
+        .alerts
+        .iter_mut()
+        .for_each(|stored| stored.event = "2026-12-24T10:02:00Z");
+    step(&bench, SHORTEST_CUT).await;
+    states.iter().for_each(|(status, actor)| triage_by(&bench, 1, actor, Some(status), 0));
+    step(&bench, INTERVAL).await;
+    bench.run.send = fine;
+    steps(&bench, FIVE, INTERVAL).await;
+    texts(&bench)
+}
+
+
+const TOLD: &str = "Time: 2026-12-24 10:02 UTC\n";
+
+
+const LABELS: &str = "label severity: page\nlabel user: root\n";
+
+
+const LATE_ONE: &str = "Messages were held from 2026-12-24 10:02 UTC to 10:07 UTC: 1 alert is late";
+
+
+#[tokio::test]
+async fn an_alert_that_the_platform_closed_during_a_cut_is_told_once_with_both_times() -> TestResult {
+    let told = told_after(&[("closed", PLATFORM_ACTOR)]).await?;
+    assert_eq!(
+        told,
+        [format!("{TOLD}Back to normal at 2026-12-24 10:07 UTC\n{LABELS}"), LATE_ONE.to_owned()]
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn only_the_exact_name_of_the_platform_and_the_state_closed_let_the_message_leave() -> TestResult {
+    let stopped = [
+        ("closed", PERSON),
+        ("false_positive", PLATFORM_ACTOR),
+        ("false_positive", PERSON),
+        ("closed", "Metric-Alerts"),
+        ("closed", "metric-alerts "),
+        ("closed", " metric-alerts"),
+        ("closed", "metric-alerts2"),
+        ("closed", ""),
+    ];
+    for state in stopped {
+        assert!(told_after(&[state]).await?.is_empty(), "{state:?}");
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_alert_that_a_person_opened_again_after_the_platform_has_no_back_to_normal_line() -> TestResult {
+    let told = told_after(&[("closed", PLATFORM_ACTOR), ("acknowledged", PERSON)]).await?;
+    assert_eq!(told, [format!("{TOLD}{LABELS}"), LATE_ONE.to_owned()]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_alert_already_sent_says_nothing_more_when_the_platform_closes_it() -> TestResult {
+    let bench = line_bench(fine, 1)?;
+    step(&bench, INTERVAL).await;
+    triage_by(&bench, 1, PLATFORM_ACTOR, Some("closed"), 0);
+    steps(&bench, FIVE, INTERVAL).await;
+    assert_eq!((sent_ids(&bench), messages(&bench)?), (vec![1], titles(1..=1)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_machine_that_flaps_during_a_cut_gives_one_message_an_alert_within_the_cap_of_a_round() -> TestResult {
+    let mut bench = line_bench(down, SEVEN)?;
+    step(&bench, SHORTEST_CUT).await;
+    (1..=SEVEN).for_each(|id| triage_by(&bench, id, PLATFORM_ACTOR, Some("closed"), 0));
+    triage(&bench, THREE as i64, Some("closed"), 0);
+    bench.run.send = fine;
+    assert_eq!(step(&bench, INTERVAL).await.sent, FIVE);
+    steps(&bench, FIVE, INTERVAL).await;
+    assert_eq!(sent_ids(&bench), [1, SECOND, FOUR as i64, FIVE as i64, SEVEN - 1, SEVEN]);
+    assert_eq!(messages(&bench)?.len(), EIGHT - 1);
+    let expected = "Messages were held from 1979-11-10 00:00 UTC to 00:05 UTC: 6 alerts are late, 1 was closed meanwhile";
+    assert_eq!(lines(&bench)?, [expected]);
     Ok(())
 }
