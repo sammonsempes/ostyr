@@ -411,6 +411,36 @@ if ! check_published_mentions; then exit 1; fi
 
 PUBLISHED_REF=refs/remotes/public/main
 
+history_heads() {
+  local merge_file
+  merge_file=$(git rev-parse --git-path MERGE_HEAD) || return 1
+  if git rev-parse -q --verify HEAD || git symbolic-ref -q HEAD >/dev/null; then
+    [ ! -e "$merge_file" ] || cat -- "$merge_file"
+  else
+    return 1
+  fi
+}
+
+never_in_branch() {
+  local path=$1 indexed heads shallow held=""
+  local -a commits
+  if [ -e "$path" ] || [ -L "$path" ]; then return 1; fi
+  indexed=$(git --literal-pathspecs ls-files -s -- "$path") || return 1
+  [ -z "$indexed" ] || return 1
+  if ! heads=$(history_heads) || ! shallow=$(git rev-parse --is-shallow-repository) || [ "$shallow" != false ]; then
+    echo "pre-commit: cannot read the history of $path (a shallow clone does not hold it all)" >&2
+    return 1
+  fi
+  if [ -n "$heads" ]; then
+    mapfile -t commits <<<"$heads"
+    if ! held=$(git --literal-pathspecs rev-list -1 --full-history "${commits[@]}" -- "$path"); then
+      echo "pre-commit: cannot read the history of $path" >&2
+      return 1
+    fi
+  fi
+  [ -z "$held" ]
+}
+
 check_published_migrations() {
   local path published found=0
   local -a paths
@@ -431,6 +461,10 @@ check_published_migrations() {
     published=$(git rev-parse "$PUBLISHED_REF:$path")
     if [ "$(git rev-parse -q --verify ":$path" || echo missing)" != "$published" ] ||
       [ "$(git hash-object -- "$path" 2>/dev/null || echo missing)" != "$published" ]; then
+      if never_in_branch "$path"; then
+        echo "pre-commit: $path is a published migration not in this branch yet" >&2
+        continue
+      fi
       echo "pre-commit: $path is a published migration and differs from $PUBLISHED_REF: a published migration is never edited; add a new one" >&2
       found=1
     fi
