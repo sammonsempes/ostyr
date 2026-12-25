@@ -22,7 +22,7 @@ readonly GONE_ID=555555555555555555555555555555555555555555555555555555555555555
 readonly WAF_ID=6666666666666666666666666666666666666666666666666666666666666666
 readonly DATABASE_BYTES=1000000
 readonly SPARE_BYTES=5368709120
-readonly WRAPPED=(age awk date dd df du find flock git ip mkfifo mv realpath sha256sum stat tar tee test timeout)
+readonly WRAPPED=(age awk date dd df du find flock git ip mkfifo mv realpath sha256sum sleep stat sync tar tee test timeout)
 readonly AWAKE="postgres=running platform=running passkeyenrol=running other=paused waf=running"
 readonly OLD_BACKUP=ostyr-20200101T000000Z.tar.age
 failures=0
@@ -67,8 +67,13 @@ script_pid() {
 }
 if [ -e "$case_dir/when" ] && [[ $line =~ $(<"$case_dir/when") ]]; then . "$case_dir/do"; fi
 STUB
-        [[ "$tool" == docker ]] || echo 'exec "$real" "$@"' >>"$work/bin/$tool"
+        [[ "$tool" == docker || "$tool" == sleep ]] || echo 'exec "$real" "$@"' >>"$work/bin/$tool"
     done
+    # A wait of the script costs no time: it moves the clock of the case.
+    cat >>"$work/bin/sleep" <<'STUB'
+read -r now _ <"$case_dir/uptime"
+echo "$((${now%%.*} + $1)).50 0.00" >"$case_dir/uptime"
+STUB
     cat >>"$work/bin/docker" <<'STUB'
 last="${!#}"
 env >"$case_dir/docker.env"
@@ -86,25 +91,55 @@ set_state() {
     done
     exit "$status"
 }
+# land: Docker carries out the pauses whose client has gone, each once the clock of the case has reached its time in the file late.
+land() {
+    local now at id
+    if [ -e "$case_dir/stall" ] && [ "$(grep -c '^docker ps -a --no-trunc' "$case_dir/log")" -eq 2 ]; then
+        read -r now _ <"$case_dir/uptime"
+        echo "$((${now%%.*} + $(<"$case_dir/stall"))).50 0.00" >"$case_dir/uptime"
+        rm "$case_dir/stall"
+    fi
+    [ -e "$case_dir/late" ] || return 0
+    read -r now _ <"$case_dir/uptime"
+    for id in $(/usr/bin/awk -v now="${now%%.*}" '$1 <= now {print $2}' "$case_dir/late"); do sed -i "s/^\($id [^ ]*\) running /\1 paused /" "$case_dir/containers"; done
+    /usr/bin/awk -v now="${now%%.*}" '$1 > now' "$case_dir/late" >"$case_dir/later"
+    if [ -s "$case_dir/later" ]; then mv "$case_dir/later" "$case_dir/late"; else rm "$case_dir/late" "$case_dir/later"; fi
+}
+# ids: like Docker, twelve digits unless the whole id is asked for.
+ids() {
+    if [[ $line == *--no-trunc* ]]; then cat; else sed -E 's/^([0-9a-f]{12})[0-9a-f]*/\1/'; fi
+}
+[ "$1" != ps ] || land
 case "$1 $2" in
 "volume inspect")
     [ -d "$case_dir/volumes/${last#ostyr_}" ] || { echo "Error response from daemon: get $last: no such volume" >&2; exit 1; }
     echo "$case_dir/volumes/${last#ostyr_} $(cat "$case_dir/options" 2>/dev/null || echo 0)" ;;
-"ps -a") /usr/bin/awk '{print $1, $3}' "$case_dir/containers" ;;
-"ps -q")
+"ps -a") if [[ $line == *" -q "* ]]; then /usr/bin/awk '{print $1}' "$case_dir/containers"; else /usr/bin/awk '{print $1, $3}' "$case_dir/containers"; fi | ids ;;
+"ps -q" | "ps --format")
     case "$line" in
-    *service=postgres*) /usr/bin/awk '$2 == "postgres" {print $1}' "$case_dir/containers" ;;
+    *service=postgres*)
+        /usr/bin/awk '$2 == "postgres" {print $1}' "$case_dir/containers"
+        [ ! -e "$case_dir/oneoff" ] || [[ $line == *oneoff=False* ]] || cat "$case_dir/oneoff" ;;
     *project=ostyr*) /usr/bin/awk '$3 != "exited" {print $1}' "$case_dir/containers" ;;
     *) while read -r id service state volumes; do
             [[ $line == *"status=$state "* ]] || continue
             for volume in $volumes; do
-                if [[ "$line " == *"volume=ostyr_$volume "* ]]; then echo "$id"; break; fi
+                if [[ "$line " == *"volume=ostyr_$volume "* ]]; then if [ "$2" = -q ]; then echo "$id"; else echo "ostyr-$service-1"; fi; break; fi
             done
         done <"$case_dir/containers" ;;
-    esac ;;
+    esac | ids ;;
 "pause "*) shift; set_state running paused "$@" ;;
 "unpause "*) shift; set_state paused running "$@" ;;
-"inspect "*) while read -r id service state volumes; do
+"inspect "*) if [[ $line == *.Mounts* ]]; then
+        while read -r id service state volumes; do
+            [[ " $line " == *" $id "* ]] || continue
+            for volume in $volumes; do printf '%s\tvolume\tostyr_%s\t"/var/lib/%s"\t"%s"\n' "$service" "$volume" "$volume" "$case_dir/volumes/$volume"; done
+            echo
+        done <"$case_dir/containers"
+        cat "$case_dir/mounts" 2>/dev/null
+        exit 0
+    fi
+    while read -r id service state volumes; do
         [[ " $line " != *" $id "* ]] || echo "$service sha256:$id $(cat "$case_dir/image.$service" 2>/dev/null || echo "ostyr-$service:local")"
     done <"$case_dir/containers" ;;
 "compose --profile")
@@ -148,7 +183,7 @@ render() {
     [[ "$(grep -c "$work" "$compose/backup.sh")" -eq 6 ]] || because "the script was not rendered"
 }
 
-# fresh: a finished installation in a clone of a published commit, four running services, one container the owner paused and one old backup.
+# fresh: a finished installation in a clone of a published commit, four running services, one container without a saved volume that the owner paused and one old backup.
 fresh() {
     local name
     rm -rf -- "${work:?}/case"
@@ -162,7 +197,7 @@ fresh() {
         mkdir "$case_dir/volumes/$name"
         echo "data of $name" >"$case_dir/volumes/$name/file"
     done
-    printf '%s postgres running pgdata\n%s platform running state feeds\n%s passkeyenrol running passkeystate\n%s other paused webstate\n%s waf running wafadmin wafstate\n' \
+    printf '%s postgres running pgdata\n%s platform running state relayspool\n%s passkeyenrol running passkeystate\n%s other paused chdata\n%s waf running wafadmin wafstate\n' \
         "$PG_ID" "$PLATFORM_ID" "$PASSKEY_ID" "$OWNER_PAUSED_ID" "$WAF_ID" >"$case_dir/containers"
     (
         cd "$case_dir/origin"
@@ -312,7 +347,7 @@ order_is_kept() {
     lines=("$(line_of '^docker exec .* pg_dump .* ostyr$')" "$(line_of '^docker exec .* pg_dump .* zitadel$')" "$(line_of '^mv -T -- .*/paused.new ')" "$(line_of '^docker pause ')"
         "$(line_of '^tar --create --totals --sparse')" "$(last_line_of '^tar --create --totals --sparse .*/volume-')" "$(line_of '^docker unpause ')" "$(line_of '^flock -w 30 9$')" "$(line_of '^tar .* secrets$')" "$(line_of '^tar .* config compose.yaml$')"
         "$(line_of '^docker exec .*pg_restore -f /dev/null$')" "$(last_line_of '^tar --list')" "$(line_of '^tar --create --totals --numeric')" "$(line_of '^stat -c %s -- ./\.ostyr')" "$(line_of '^sha256sum -- ./\.ostyr')"
-        "$(line_of '^mv -T -- ./\.ostyr.*\.tar\.age$')" "$(line_of '^mv -T -- ./\.ostyr.*\.sha256$')" "$(line_of '^mv -T -- .*/last-success$')")
+        "$(line_of '^mv -T -- ./\.ostyr.*\.tar\.age$')" "$(line_of '^mv -T -- ./\.ostyr.*\.sha256$')" "$(line_of '^sync -- \.$')" "$(line_of '^sync -- .*/last-success.new$')" "$(line_of '^mv -T -- .*/last-success$')" "$(line_of '^sync -- .*/lib$')")
     for ((i = 0; i < ${#lines[@]}; i++)); do
         [[ -n "${lines[$i]}" ]] || because "step $i did not happen" || return 1
         ((i == 0)) || ((lines[i] > lines[i - 1])) || because "step $i came before step $((i - 1))" || return 1
@@ -398,7 +433,7 @@ cut_archive_is_refused() {
 # signal_ends_the_pause <signal>: sent to the script alone while an archive is made; the archive program is ended, not waited for.
 signal_ends_the_pause() {
     fresh || return 1
-    hook '^tar --create --totals --sparse .*volume-state.tar' "[ \"\$(grep -c ' paused ' \"\$case_dir/containers\")\" -ne 4 ] || : >\"\$case_dir/was_paused\"; kill -$1 \"\$(script_pid 1)\"; sleep $HOLD_SECONDS; : >\"\$case_dir/waited\"; exit 1"
+    hook '^tar --create --totals --sparse .*volume-state.tar' "[ \"\$(grep -c ' paused ' \"\$case_dir/containers\")\" -ne 4 ] || : >\"\$case_dir/was_paused\"; kill -$1 \"\$(script_pid 1)\"; /usr/bin/sleep $HOLD_SECONDS; : >\"\$case_dir/waited\"; exit 1"
     run_backup
     [[ -e "$case_dir/was_paused" && ! -e "$case_dir/waited" ]] || because "the archive was waited for, or nothing was paused" || return 1
     failed_cleanly
@@ -407,7 +442,7 @@ signal_ends_the_pause() {
 # killed_run <regex> <how far the script is above the program> <seconds the orphan goes on>
 killed_run() {
     fresh || return 1
-    hook "$1" "kill -KILL \"\$(script_pid $2)\"; sleep $3; exit 1"
+    hook "$1" "kill -KILL \"\$(script_pid $2)\"; /usr/bin/sleep $3; exit 1"
     run_backup
     unhook
     [[ "$status" -eq 137 ]] || because "the run was not killed: $status"
@@ -451,15 +486,15 @@ gone_container_is_skipped() {
 
 silent_docker_keeps_the_list() {
     leftover "$PLATFORM_ID" || return 1
-    hook '^docker ps -a' 'echo "Cannot connect to the Docker daemon" >&2; exit 1'
+    hook '^docker ps -a --no-trunc' 'echo "Cannot connect to the Docker daemon" >&2; exit 1'
     run_backup --unpause
-    [[ "$status" -eq 1 && -s "$case_dir/lib/paused" ]] && said "Docker gave no answer: containers may still be paused"
+    [[ "$status" -eq 1 && -s "$case_dir/lib/paused" ]] && said "Docker gave no answer: containers may still be paused, run backup.sh --unpause: ${PLATFORM_ID:0:5}"
 }
 
 # silent_docker_leaves_no_clear_copy: Docker goes silent in the pause, so the services cannot be woken; the clear copies go all the same.
 silent_docker_leaves_no_clear_copy() {
     fresh || return 1
-    hook '^docker (ps -a|unpause)' 'exit 1'
+    hook '^docker (ps -a --no-trunc|unpause)' 'exit 1'
     run_backup
     [[ "$status" -eq 1 && -s "$case_dir/lib/paused" && -z "$(find "$case_dir/lib/work" -mindepth 1)" ]] && old_kept && no_new_file && said "the pause could not be ended"
 }
@@ -468,7 +503,280 @@ stubborn_pause_keeps_the_list() {
     leftover "$PLATFORM_ID" || return 1
     hook '^docker unpause' 'exit 0'
     run_backup --unpause
-    [[ "$status" -eq 1 && -s "$case_dir/lib/paused" ]] && said "still paused, run backup.sh --unpause: ${PLATFORM_ID:0:5}"
+    [[ "$status" -eq 1 && -s "$case_dir/lib/paused" ]] && ! grep -q 'not by this script' "$case_dir/stderr" && said "container(s) still paused, or paused again, run backup.sh --unpause: ${PLATFORM_ID:0:5}"
+}
+
+# cut_pause <seconds> <what happens to the client>: Docker pauses the first container that many seconds after its client has gone, and each other one 3 s after the one before.
+cut_pause() {
+    fresh || return 1
+    hook '^docker pause' "read -r now _ <\"\$case_dir/uptime\"; now=\$((\${now%%.*} + $1)); for id in \"\${@:2}\"; do echo \"\$now \$id\"; now=\$((now + 3)); done >\"\$case_dir/late\"; $2"
+    run_backup
+    unhook
+}
+
+# pause_is_over: Docker has nothing left to carry out, and every container is awake.
+pause_is_over() {
+    [[ ! -e "$case_dir/late" ]] || because "the script ended before Docker had carried out the pause" || return 1
+    nothing_left
+}
+
+late_pause_after_a_signal() {
+    cut_pause 10 "kill -TERM \"\$(script_pid 1)\"; /usr/bin/sleep $HOLD_SECONDS; exit 1" || return 1
+    [[ "$status" -eq 1 ]] && old_kept && no_new_file && pause_is_over && said "the pause was cut: Docker may still carry it out"
+}
+
+late_pause_after_a_kill() {
+    local arguments
+    for arguments in --unpause ""; do
+        cut_pause 10 'kill -KILL "$(script_pid 1)"; exit 1' || return 1
+        [[ "$status" -eq 137 && -s "$case_dir/lib/paused" && -e "$case_dir/late" ]] || because "the run was not killed in its pause: $status" || return 1
+        run_backup ${arguments:+"$arguments"}
+        succeeded && pause_is_over || return 1
+    done
+}
+
+# late_pause_after_a_stall: Docker takes 12 s over its second answer and carries the pause out one second later: the wait was not a look at the containers.
+late_pause_after_a_stall() {
+    cut_pause 14 "echo 12 >\"\$case_dir/stall\"; kill -TERM \"\$(script_pid 1)\"; /usr/bin/sleep $HOLD_SECONDS; exit 1" || return 1
+    [[ "$status" -eq 1 && ! -e "$case_dir/stall" ]] && old_kept && no_new_file && pause_is_over
+}
+
+late_pause_after_a_limit() {
+    cut_pause 5 'exit 124' || return 1
+    [[ "$status" -eq 1 ]] && old_kept && no_new_file && pause_is_over && said "the services cannot be paused (the step 'pause' reached its limit of 300 s)"
+}
+
+returned_pause_is_not_watched() {
+    good && ! grep -q '^sleep ' "$case_dir/log" || because "the services stayed paused for a wait"
+}
+
+# stale_list: a list of an earlier start of the host, with lines that are no container: nothing of it reaches docker unpause.
+stale_list_is_harmless() {
+    leftover "$GONE_ID" "--all" "returned" "$OWNER_PAUSED_ID x" || return 1
+    sed -i "s/^\($PLATFORM_ID platform\) paused/\1 running/" "$case_dir/containers"
+    run_backup --unpause
+    succeeded && nothing_left && ! grep -q '^docker unpause' "$case_dir/log" && ! grep -qE 'container (returned|--all)' "$case_dir/stderr" || return 1
+    leftover || return 1
+    sed -i "s/^\($PLATFORM_ID platform\) paused/\1 running/" "$case_dir/containers"
+    : >"$case_dir/lib/paused"
+    run_backup
+    succeeded && nothing_left
+}
+
+# recreated_container: a container of the list goes away in the pause and another takes its place.
+recreated_container_ends_nothing() {
+    fresh || return 1
+    hook '^docker unpause' "sed -i 's/^$WAF_ID waf paused/$GONE_ID waf running/' \"\$case_dir/containers\""
+    run_backup
+    succeeded && nothing_left
+}
+
+pause_that_comes_back_keeps_the_list() {
+    leftover "$PLATFORM_ID" || return 1
+    hook '^docker ps -a --no-trunc' "sed -i 's/ platform running / platform paused /' \"\$case_dir/containers\""
+    run_backup --unpause
+    [[ "$status" -eq 1 && -s "$case_dir/lib/paused" ]] && said "container(s) still paused, or paused again, run backup.sh --unpause: ${PLATFORM_ID:0:5}"
+}
+
+slow_wake_is_waited_for() {
+    leftover "$PLATFORM_ID" || return 1
+    hook '^docker unpause' 'if [ "$(grep -c "^docker unpause" "$case_dir/log")" -lt 40 ]; then exit 1; fi'
+    run_backup --unpause
+    succeeded && nothing_left
+}
+
+unpause_that_complains_is_read_back() {
+    fresh || return 1
+    hook '^docker unpause' 'trap "exit 1" EXIT'
+    run_backup
+    succeeded && nothing_left
+}
+
+other_pause_is_named() {
+    local arguments
+    for arguments in "" --unpause; do
+        fresh || return 1
+        sed -i 's/ waf running / waf paused /' "$case_dir/containers"
+        mkdir -m 0700 "$case_dir/lib/work"
+        echo clear >"$case_dir/lib/work/ostyr.dump"
+        run_backup ${arguments:+"$arguments"}
+        [[ "$status" -eq 1 && "$(states)" == "${AWAKE/waf=running/waf=paused}" ]] || because "status $status, states $(states)" || return 1
+        old_kept && no_new_file && said "paused, but not by this script, which does not wake them (docker unpause does): ostyr-waf-1" && ! grep -qE '^docker (pause|unpause)|pg_dump' "$case_dir/log" || return 1
+        [[ -z "$(find "$case_dir/lib/work" -mindepth 1)" ]] || because "a clear copy is left" || return 1
+    done
+}
+
+second_signal_is_ignored() {
+    fresh || return 1
+    hook '^(tar --create --totals --sparse .*volume-state.tar|docker unpause)' "kill -TERM \"\$(script_pid 1)\"; [[ \$line != tar* ]] || { /usr/bin/sleep $HOLD_SECONDS; exit 1; }"
+    run_backup
+    failed_cleanly
+}
+
+closed_output_ends_nothing() {
+    fresh || return 1
+    status=0
+    timeout -k 5 "$HANG_GUARD_SECONDS" python3 -I -c 'import os, subprocess, sys
+reader, writer = os.pipe()
+os.close(reader)
+sys.exit(subprocess.run([sys.argv[1]], stdin=subprocess.DEVNULL, stdout=open(sys.argv[2], "w"), stderr=writer).returncode != 0)' "$compose/backup.sh" "$case_dir/stdout" || status=$?
+    [[ "$status" -eq 0 && -n "$(new_file)" ]] && nothing_left || because "a reader that went away ended the run: status $status"
+}
+
+no_core_is_written() {
+    fresh || return 1
+    hook '^tar --create --totals --sparse .*volume-state.tar' 'ulimit -c >"$case_dir/core"'
+    (ulimit -c unlimited && run_backup)
+    [[ "$(cat "$case_dir/core")" == 0 ]] || because "a core of $(cat "$case_dir/core") blocks could hold a secret"
+}
+
+clear_copies_are_private() {
+    fresh || return 1
+    rm -r -- "${case_dir:?}/lib"
+    hook '^tar --list .*volume-state.tar' 'stat -c %a "$case_dir/lib" "$case_dir/lib/work" "$case_dir/run" >"$case_dir/modes"; find "$case_dir/lib/work" -type f -perm /077 >>"$case_dir/modes"'
+    run_backup
+    succeeded && [[ "$(xargs <"$case_dir/modes")" == "700 700 700" ]] || because "modes: $(xargs <"$case_dir/modes")"
+}
+
+files_are_synced() {
+    good || return 1
+    [[ "$(grep -cE '^dd of=\./\.ostyr-[^ ]*\.part conv=excl,fsync ' "$case_dir/log")" -eq 2 ]] || because "a file is not synced, or can replace another one"
+}
+
+# unsynced <regex on sync>: what cannot be brought to the disk is no success.
+unsynced() {
+    fresh || return 1
+    hook "$1" 'echo "Input/output error" >&2; exit 1'
+    run_backup
+    [[ "$status" -eq 1 ]] && nothing_left && said "cannot be synced to its disk"
+}
+
+unsynced_file_is_no_success() {
+    unsynced '^sync -- \.$' && old_kept && unsynced '^sync -- .*/last-success.new$' && old_kept && unsynced '^sync -- .*/lib$'
+}
+
+planted_digest_part_is_not_followed() {
+    fresh || return 1
+    echo victim >"$case_dir/victim"
+    hook '^dd of=./\.ostyr[^ ]* conv=[a-z,]* status=none$' 'ln -s "$case_dir/victim" "${1#of=}"'
+    run_backup
+    [[ "$status" -eq 1 && "$(cat "$case_dir/victim")" == victim ]] && old_kept && said "the digest file cannot be written"
+}
+
+unfinished_file_has_its_own_limit() {
+    fresh || return 1
+    hook '^(dd of=./\.ostyr.*bs=1M|find .*/lib/work -mindepth 1 -delete)' 'if [[ $line == dd* ]]; then "$real" "$@"; exit 1; fi
+if compgen -G "$case_dir/out/.ostyr-*" >/dev/null; then echo "1200.50 0.00" >"$case_dir/uptime"; fi'
+    run_backup
+    failed_cleanly
+}
+
+kept_clear_copies_are_said() {
+    fresh || return 1
+    hook '^find .*/lib/work -mindepth 1 -delete$' 'if [ -e "$case_dir/lib/work/manifest" ]; then exit 1; fi'
+    run_backup
+    [[ "$status" -eq 1 ]] && said "lib/work could not be emptied: it holds secrets in clear"
+}
+
+# wake_comes_first: old clear copies that cannot be removed never keep the platform paused.
+wake_comes_first() {
+    leftover "$PLATFORM_ID" || return 1
+    mkdir -m 0700 "$case_dir/lib/work"
+    hook '^find .*/lib/work -mindepth 1 -delete$' 'exit 1'
+    run_backup --unpause
+    [[ "$status" -eq 1 && "$(states)" == "$AWAKE" && ! -e "$case_dir/lib/paused" ]] || because "status $status, states $(states)" || return 1
+    said "lib/work cannot be emptied"
+}
+
+error_text_is_cut() {
+    fresh || return 1
+    hook '^docker pause' "printf 'bad \\033[31m%05000d\\n' 0 >&2; exit 1"
+    run_backup
+    failed_cleanly && said "backup:   bad [31m000" || return 1
+    [[ "$(wc -c <"$case_dir/stderr")" -lt 4000 && -z "$(tr -d '[:print:]\n' <"$case_dir/stderr")" ]] || because "the text of the command is not cut or not cleaned"
+}
+
+one_off_postgres_is_not_the_database() {
+    fresh || return 1
+    echo "$GONE_ID" >"$case_dir/oneoff"
+    run_backup
+    succeeded
+}
+
+# clone_settings: the owner's settings of git change neither the patch nor what runs.
+clone_settings_change_nothing() {
+    fresh || return 1
+    printf '#!/bin/sh\n: >%s/ran\n' "$case_dir" >"$case_dir/evil"
+    chmod 0755 "$case_dir/evil"
+    printf 'one\nmine\n' >"$case_dir/clone/product.txt"
+    commit_in_clone mine
+    printf '[core]\n\tfsmonitor = %s/evil\n[diff]\n\tnoprefix = true\n\texternal = %s/evil\n' "$case_dir" "$case_dir" >>"$case_dir/clone/.git/config"
+    run_backup
+    succeeded && open_backup || return 1
+    [[ ! -e "$case_dir/ran" ]] || because "a program named by the settings of the clone ran" || return 1
+    git clone -q "$case_dir/origin" "$case_dir/again"
+    git -C "$case_dir/again" apply "$case_dir/clear/clone.patch" && cmp "$case_dir/again/product.txt" "$case_dir/clone/product.txt" || because "the patch does not apply"
+}
+
+every_owner_file_is_saved_once() {
+    local name names=".env compose.override.yaml compose.override.yml docker-compose.override.yaml docker-compose.override.yml"
+    fresh || return 1
+    for name in $names; do echo "a: 1" >"$compose/$name"; done
+    commit_in_clone mine
+    run_backup
+    succeeded && open_backup || return 1
+    [[ "$(tar -tf "$case_dir/clear/config.tar" | grep -v '^config/' | sort | xargs)" == "$(tr ' ' '\n' <<<"$names compose.yaml" | sort | xargs)" ]] || because "a file of the owner is not in config.tar" || return 1
+    [[ ! -s "$case_dir/clear/clone.patch" ]] || because "the patch holds what config.tar holds"
+}
+
+secrets_lock_is_held_and_released() {
+    fresh || return 1
+    echo keep >"$compose/secrets/.lock"
+    hook '^tar .* (secrets|config compose.yaml)$' 'if /usr/bin/flock -n "$case_dir/clone/deploy/compose/secrets/.lock" /bin/true; then echo free; else echo held; fi >>"$case_dir/locks"'
+    run_backup
+    succeeded && [[ "$(xargs <"$case_dir/locks")" == "held free" && "$(cat "$compose/secrets/.lock")" == keep ]] || because "the lock was $(xargs <"$case_dir/locks"), its file holds '$(cat "$compose/secrets/.lock")'"
+}
+
+compose_error_is_not_shown() {
+    local call
+    for call in '--volumes' 'config'; do
+        fresh || return 1
+        hook "^docker compose .*$call\$" 'echo "failed to read .env: line 2: unexpected character in \"MARKER-SECRET\"" >&2; exit 1'
+        run_backup
+        failed_cleanly && said "docker compose refuses compose.yaml, an override or .env" || return 1
+        ! grep -rqa MARKER-SECRET "$case_dir/stdout" "$case_dir/stderr" "$case_dir/lib" || because "a line of .env is shown" || return 1
+    done
+}
+
+# linked_file_is_refused <bash text run in deploy/compose> <text said>
+linked_file_is_refused() {
+    fresh || return 1
+    (cd "$compose" && eval "$1")
+    run_backup
+    failed_cleanly && said "$2" && ! grep -q '^docker' "$case_dir/log" || because "$1"
+}
+
+linked_files_are_refused() {
+    linked_file_is_refused 'mv config/pg.yaml ..; ln -s ../../pg.yaml config/pg.yaml' "deploy/compose/config/pg.yaml is a link" && linked_file_is_refused 'mkdir config/sub; ln -s /none config/sub/x' "deploy/compose/config/sub/x is a link" \
+        && linked_file_is_refused 'mv compose.yaml ..; ln -s ../compose.yaml compose.yaml' "compose.yaml cannot be saved" && linked_file_is_refused 'rm compose.yaml' "compose.yaml cannot be saved"
+}
+
+# mount_is <0 accepted, 1 refused> <type> <name> <destination> <source>
+mount_is() {
+    fresh || return 1
+    mkdir "$case_dir/volumes/mine"
+    printf 'platform\t%s\t%s\t"%s"\t"%s"\n' "${@:2}" >"$case_dir/mounts"
+    run_backup
+    if [[ "$1" -eq 0 ]]; then succeeded; else failed_cleanly && said "platform writes to $4 in the $2 $3" && ! grep -q pg_dump "$case_dir/log"; fi || because "$*"
+}
+
+strange_mounts_are_refused() {
+    mount_is 1 volume mine_state /var/lib/ostyr /v && mount_is 1 volume ostyr_state2 /var/lib/ostyr /v && mount_is 1 volume "$GONE_ID" /var/lib/ostyr /v && mount_is 1 bind - /var/lib/ostyr /srv/data \
+        && mount_is 1 bind - /var/lib/ostyr "$work/case/clone/deploy/compose/state" && mount_is 1 bind - /var/lib/ostyr "$work/case/clone/deploy/compose/config/../state"
+}
+
+known_mounts_are_accepted() {
+    mount_is 0 volume ostyr_mine /mine /v && mount_is 0 volume "$GONE_ID" /var/lib/clickhouse /v && mount_is 0 tmpfs - /tmp "" && mount_is 0 bind - /run/admin-work "$work/case/clone/deploy/compose/secrets/admin-work"
 }
 
 lock_is_respected() {
@@ -541,7 +849,7 @@ limit_of() {
 production_limits() {
     good || return 1
     limit_of 600 'df ' && limit_of 3600 'docker exec .* pg_dump' && limit_of 300 'tar --create --totals --sparse' && limit_of 120 'docker unpause' && limit_of 300 'docker pause' || return 1
-    limit_of 3600 'docker exec .*pg_restore' && limit_of 7200 'tar --create --totals --numeric' && limit_of 7200 'dd of=.*bs=1M' && limit_of 600 'mv -T -- ./.ostyr' && grep -qx 'flock -w 30 9' "$case_dir/log" && said "this run ends within 16560 s"
+    limit_of 3600 'docker exec .*pg_restore' && limit_of 7200 'tar --create --totals --numeric' && limit_of 7200 'dd of=.*bs=1M' && limit_of 600 'mv -T -- ./.ostyr' && limit_of 600 'sync ' && grep -qx 'flock -w 30 9' "$case_dir/log" && said "this run ends within 16560 s"
 }
 
 # saved_bytes: what the script must count: the allocated size of the volumes and both databases.
@@ -897,10 +1205,13 @@ owner_files_are_saved() {
 }
 
 other_compose_files_are_refused() {
-    fresh || return 1
-    echo COMPOSE_FILE=compose.yaml:mine.yaml >"$compose/.env"
-    run_backup
-    failed_cleanly && said ".env names other compose files"
+    local text
+    for text in COMPOSE_FILE=compose.yaml:mine.yaml COMPOSE_PROJECT_NAME=mine 'export COMPOSE_FILE=mine.yaml' '  COMPOSE_FILE=mine.yaml'; do
+        fresh || return 1
+        echo "$text" >"$compose/.env"
+        run_backup
+        failed_cleanly && said ".env names other compose files" || because "$text" || return 1
+    done
 }
 
 changed_secrets_wait() {
@@ -1020,7 +1331,10 @@ caller_is_checked() {
     [[ "$status" -eq 1 ]] && said "run as root" || return 1
     status=0
     env COMPOSE_FILE=evil DOCKER_HOST=evil "$compose/backup.sh" >"$case_dir/stdout" 2>"$case_dir/stderr" || status=$?
-    succeeded && ! grep -q evil "$case_dir/docker.env" || because "the environment of the caller reached Docker"
+    succeeded && ! grep -q evil "$case_dir/docker.env" || because "the environment of the caller reached Docker" || return 1
+    status=0
+    env OSTYR_BACKUP_CLEAN=1 LC_ALL=en_US.UTF-8 "$compose/backup.sh" --unpause >"$case_dir/stdout" 2>"$case_dir/stderr" || status=$?
+    succeeded && grep -qx LC_ALL=C "$case_dir/docker.env" || because "the language of the caller reached the script"
 }
 
 run_checks() {
@@ -1055,7 +1369,11 @@ run_checks() {
     expect fail_databases docker_lies '^docker exec .*datname'
     expect fail_database_size docker_lies '^docker exec .*pg_database_size'
     expect fail_images_list docker_lies '^docker ps -q --no-trunc --filter label=com.docker.compose.project=ostyr$'
-    expect fail_inspect docker_lies '^docker inspect'
+    expect fail_inspect docker_lies '^docker inspect .*Config.Image'
+    expect fail_mounts_list docker_lies '^docker ps -a -q'
+    expect fail_mounts docker_lies '^docker inspect .*Mounts'
+    expect fail_other_pause docker_lies '^docker ps --format .*status=paused'
+    expect fail_unfinished_files step_lies '^find .*-regex'
     expect fail_compose docker_lies '^docker compose .*config$'
     expect fail_volumes_list docker_lies '^docker compose .*volumes$'
     expect fail_volume_inspect docker_lies '^docker volume inspect .*ostyr_state$'
@@ -1080,6 +1398,36 @@ run_checks() {
     expect silent_docker silent_docker_keeps_the_list
     expect silent_docker_clear silent_docker_leaves_no_clear_copy
     expect stubborn_pause stubborn_pause_keeps_the_list
+    expect late_pause_term late_pause_after_a_signal
+    expect late_pause_kill late_pause_after_a_kill
+    expect late_pause_stall late_pause_after_a_stall
+    expect late_pause_limit late_pause_after_a_limit
+    expect returned_pause returned_pause_is_not_watched
+    expect stale_list stale_list_is_harmless
+    expect recreated recreated_container_ends_nothing
+    expect pause_comes_back pause_that_comes_back_keeps_the_list
+    expect slow_wake slow_wake_is_waited_for
+    expect unpause_complains unpause_that_complains_is_read_back
+    expect other_pause other_pause_is_named
+    expect second_signal second_signal_is_ignored
+    expect closed_output closed_output_ends_nothing
+    expect no_core no_core_is_written
+    expect private_copies clear_copies_are_private
+    expect synced files_are_synced
+    expect unsynced unsynced_file_is_no_success
+    expect planted_digest_part planted_digest_part_is_not_followed
+    expect part_limit unfinished_file_has_its_own_limit
+    expect kept_copies kept_clear_copies_are_said
+    expect wake_first wake_comes_first
+    expect error_text error_text_is_cut
+    expect one_off one_off_postgres_is_not_the_database
+    expect clone_settings clone_settings_change_nothing
+    expect owner_files_once every_owner_file_is_saved_once
+    expect secrets_lock_span secrets_lock_is_held_and_released
+    expect compose_error compose_error_is_not_shown
+    expect linked_files linked_files_are_refused
+    expect strange_mounts strange_mounts_are_refused
+    expect known_mounts known_mounts_are_accepted
     expect lock lock_is_respected
     expect awake_during service_awake_during_the_archives
     expect awake_at_once service_awake_at_once
@@ -1199,7 +1547,7 @@ run_mutants() {
     run_mutant writers_status_ignored fail_writers 'ids="$(running_writers)" || failed' 'ids="$(running_writers)" || true'
     run_mutant databases_status_ignored fail_databases '|| failed $? "the list of the databases cannot be read"' '|| true'
     run_mutant size_query_ignored fail_database_size "size=\"\$(postgres_query \"SELECT pg_database_size('\$name')\")\" &&" "size=\"\$(postgres_query \"SELECT pg_database_size('\$name')\")\" || true;"
-    run_mutant images_list_ignored fail_images_list 'project=ostyr)" || failed' 'project=ostyr)" || true'
+    run_mutant images_list_ignored fail_images_list 'docker ps -q --no-trunc --filter label=com.docker.compose.project=ostyr)" || failed' 'docker ps -q --no-trunc --filter label=com.docker.compose.project=ostyr)" || true'
     run_mutant inspect_ignored fail_inspect '|| failed $? "the running containers cannot be read"' '|| true'
     run_mutant compose_ignored fail_compose "config)\" || failed" "config)\" || true"
     run_mutant volumes_list_ignored fail_volumes_list "config --volumes)\" || failed" "config --volumes)\" || true"
@@ -1242,13 +1590,13 @@ run_mutants() {
     run_mutant lock_not_taken lock 'flock -n 8 ||' 'true ||'
     run_mutant unpause_without_the_lock lock 'flock -n 8 ||' '[ "$unpause_only" -eq 1 ] || flock -n 8 ||'
     run_mutant gone_container_fails gone_container 'if [ "$state" = paused ]; then' 'if [ "$state" = paused ] || [ -z "$state" ]; then'
-    run_mutant silent_docker_forgotten silent_docker '|| { say "Docker gave no answer: containers may still be paused, run backup.sh $UNPAUSE_FLAG"; return 1; }' '|| true'
+    run_mutant silent_docker_forgotten silent_docker '|| { say "Docker gave no answer: containers may still be paused, run backup.sh $UNPAUSE_FLAG: ${ids[*]:0:5}"; return 1; }' '|| true'
     run_mutant list_dropped_too_early stubborn_pause $'        paused=()\n' $'        paused=()\n        rm -f -- "$PAUSED_FILE"\n'
-    run_mutant stubborn_pause_forgotten stubborn_pause $'${paused[*]:0:5}"\n    return 1' $'${paused[*]:0:5}"\n    return 0'
+    run_mutant stubborn_pause_forgotten stubborn_pause $'${still[*]:0:5}"\n    return 1' $'${still[*]:0:5}"\n    return 0'
     run_mutant every_paused_container_woken good_run '        for id in "${ids[@]}"; do' $'        mapfile -t ids < <(awk \'$2 == "paused" {print $1}\' <<<"$states")\n        for id in "${ids[@]}"; do'
     run_mutant profile_left_out good_run $'    passkeystate\n' ''
     run_mutant second_look_dropped awake_during $'    done\n    require_quiet\n' $'    done\n'
-    run_mutant first_look_dropped awake_at_once $'    pausing=0\n    require_quiet\n' $'    pausing=0\n'
+    run_mutant first_look_dropped awake_at_once $'"$PAUSED_FILE"\n    require_quiet\n' $'"$PAUSED_FILE"\n'
     run_mutant restarting_ignored restarting ' --filter status=restarting' ''
     run_mutant no_writer_accepted stopped_platform '[ -n "$ids" ] || fail "no service of the platform runs"' '[ -n "$ids" ] || return 0'
     run_mutant postgres_unchecked stopped_postgres '[[ $postgres =~ $DIGEST_RE ]] ||' 'true ||'
@@ -1358,6 +1706,79 @@ left_out'
     run_mutant any_argument_accepted caller 'elif [ $# -ne 0 ]; then' 'elif false; then'
     run_mutant root_unchecked caller '[ "$(id -u)" -eq 0 ] ||' 'true ||'
     run_mutant environment_kept caller '/usr/bin/env -i ' '/usr/bin/env '
+    run_mutant record_ignored returned_pause 'needed=$SETTLED_ANSWERS' 'needed=$SETTLED_ANSWERS
+    else
+        needed=$SETTLED_ANSWERS'
+    run_mutant record_assumed late_pause_term '!= "$PAUSE_RETURNED" ]; then' '= "" ]; then'
+    run_mutant record_before_the_pause late_pause_kill $'    bounded docker pause $ids' $'    echo "$PAUSE_RETURNED" >>"$PAUSED_FILE"\n    bounded docker pause $ids'
+    run_mutant record_of_a_failed_pause late_pause_limit '|| failed $? "the services cannot be paused"' '|| { echo "$PAUSE_RETURNED" >>"$PAUSED_FILE"; failed 124 "the services cannot be paused"; }'
+    run_mutant watch_too_short late_pause_term 'readonly SETTLED_ANSWERS=11' 'readonly SETTLED_ANSWERS=10'
+    run_mutant watch_not_restarted late_pause_term $'            quiet=0\n' $'            quiet=$needed\n'
+    run_mutant watch_by_the_clock late_pause_stall '        quiet=$((quiet + 1))' $'        read -r now _ <"$UPTIME_FILE"\n        [ "$quiet" -gt 0 ] || first="${now%%.*}"\n        quiet=$((${now%%.*} - first + 1))'
+    run_mutant watch_without_a_wait late_pause_kill $'        sleep 1\n' ''
+    run_mutant list_lines_unchecked stale_list 'grep -E "$DIGEST_RE" "$PAUSED_FILE"' 'cat "$PAUSED_FILE"'
+    run_mutant wake_given_up_early slow_wake 'readonly UNPAUSE_ROUNDS=60' 'readonly UNPAUSE_ROUNDS=2'
+    run_mutant unpause_error_fatal unpause_complains 'bounded docker unpause "${paused[@]}" >/dev/null || true' 'bounded docker unpause "${paused[@]}" >/dev/null || return 1'
+    run_mutant short_ids_read good_run 'docker ps -a --no-trunc --format' 'docker ps -a --format'
+    run_mutant comes_back_unnamed pause_comes_back '            still=("${paused[@]}")
+' ''
+    run_mutant other_pause_ignored_by_a_run other_pause $'check_commit\nrefuse_other_pause\n' $'check_commit\n'
+    run_mutant other_pause_ignored_by_unpause other_pause $'then\n    refuse_other_pause\n' $'then\n'
+    run_mutant other_pause_woken other_pause '[ -z "$names" ] || fail' '[ -z "$names" ] || bounded docker unpause $(users_of_saved_volumes -q --no-trunc --filter status=paused) >/dev/null; [ -z "$names" ] || fail'
+    run_mutant other_pause_unread fail_other_pause '--filter status=paused)" || failed $? "Docker gave no answer"' '--filter status=paused)" || true'
+    run_mutant sigpipe_not_ignored closed_output $'trap \'\' PIPE\n' ''
+    run_mutant second_signal_in_cleanup second_signal $'    trap \'\' HUP INT TERM\n    set +e' '    set +e'
+    run_mutant core_limit_dropped no_core $'ulimit -c 0\n' ''
+    run_mutant umask_022 private_copies $'umask 077\n' $'umask 022\n'
+    run_mutant work_dir_mode private_copies 'install -d -m 0700 -- "$WORK_DIR"' 'install -d -m 0755 -- "$WORK_DIR"'
+    run_mutant state_dir_mode private_copies 'install -d -m 0700 -- "$RUN_DIR" "$STATE_DIR"' 'install -d -m 0755 -- "$RUN_DIR" "$STATE_DIR"'
+    run_mutant fsync_dropped synced 'conv=excl,fsync bs=1M' 'conv=excl bs=1M'
+    run_mutant digest_fsync_dropped synced 'conv=excl,fsync status=none &&' 'conv=excl status=none &&'
+    run_mutant digest_part_excl_dropped planted_digest_part 'conv=excl,fsync status=none &&' 'conv=fsync status=none &&'
+    run_mutant directory_unsynced order $'    bounded sync -- . || failed $? "$directory cannot be synced to its disk"\n' ''
+    run_mutant directory_sync_ignored unsynced 'bounded sync -- . || failed' 'bounded sync -- . || true'
+    run_mutant stamp_unsynced order $'bounded sync -- "$STAMP_FILE.new" || failed $? "the stamp cannot be synced to its disk"\n' ''
+    run_mutant stamp_sync_ignored unsynced 'bounded sync -- "$STAMP_FILE.new" || failed' 'bounded sync -- "$STAMP_FILE.new" || true'
+    run_mutant stamp_name_unsynced order $'bounded sync -- "$STATE_DIR" || failed $? "the stamp cannot be synced to its disk"\n' ''
+    run_mutant stamp_name_sync_ignored unsynced 'bounded sync -- "$STATE_DIR" || failed' 'bounded sync -- "$STATE_DIR" || true'
+    run_mutant part_no_new_limit part_limit $'        phase clean-up "$UNPAUSE_SECONDS"\n        bounded rm' $'        bounded rm'
+    run_mutant empty_failure_silent kept_copies 'could not be emptied: it holds secrets in clear"; status=1; }' 'could not be emptied: it holds secrets in clear"; }'
+    run_mutant empty_failure_unsaid kept_copies '|| { say "error: $WORK_DIR could not be emptied: it holds secrets in clear"; status=1; }' '|| true'
+    run_mutant start_empty_ignored wake_first 'empty_work || fail "$WORK_DIR cannot be emptied"' 'empty_work || true'
+    run_mutant emptied_before_the_wake wake_first $'phase preparation "$PREPARE_SECONDS"\nend_pause ||' $'phase preparation "$PREPARE_SECONDS"\ntrap - EXIT\nempty_work\nend_pause ||'
+    run_mutant unfinished_files_status fail_unfinished_files '|| failed $? "the unfinished files of $directory cannot be removed"' '|| true'
+    run_mutant error_text_raw error_text "| tr -cd '[:print:]\\n' |" '|'
+    run_mutant error_text_unbounded error_text 'head -c 1200 "$ERRORS_FILE"' 'cat "$ERRORS_FILE"'
+    run_mutant one_off_accepted one_off ' --filter label=com.docker.compose.oneoff=False' ''
+    run_mutant env_project_name other_files 'COMPOSE_(FILE|PROJECT_NAME)' 'COMPOSE_(FILE)'
+    run_mutant env_export other_files '(export[[:space:]]+)?' ''
+    run_mutant env_indented other_files "'^[[:space:]]*(export" "'^(export"
+    run_mutant clone_fsmonitor clone_settings ' -c core.fsmonitor=false' ''
+    run_mutant clone_noprefix clone_settings ' -c diff.noprefix=false -c diff.mnemonicPrefix=false' ''
+    run_mutant clone_external_diff clone_settings ' --no-ext-diff --no-textconv' ''
+    run_mutant override_in_the_patch owner_files_once $'        outside+=(":(exclude)deploy/compose/$name")\n' ''
+    run_mutant owner_file_names_forgotten owner_files_once 'compose.override.yaml compose.override.yml docker-compose.override.yaml docker-compose.override.yml)' 'compose.override.yaml)'
+    run_mutant secrets_lock_emptied secrets_lock_span 'exec 9>>"$SECRETS_DIR/.lock"' 'exec 9>"$SECRETS_DIR/.lock"'
+    run_mutant secrets_lock_kept secrets_lock_span $'    exec 9>&-\n' ''
+    run_mutant secrets_lock_too_short secrets_lock_span $'    make_archive secrets.tar -C' $'    exec 9>&-; make_archive secrets.tar -C'
+    run_mutant caller_language caller $'export LC_ALL=C\numask' 'umask'
+    run_mutant compose_error_shown compose_error $'    : >"$ERRORS_FILE"\n    return "$status"' $'    return "$status"'
+    run_mutant config_link_accepted linked_files '[ -z "$link" ] || fail' 'true || fail'
+    run_mutant config_link_at_the_top_only linked_files '"$COMPOSE_DIR/config" -type l' '"$COMPOSE_DIR/config" -maxdepth 1 -type l'
+    run_mutant compose_link_accepted linked_files 'refuse_unsafe_destination "$COMPOSE_DIR/compose.yaml" || fail' 'true || fail'
+    run_mutant compose_absent_accepted linked_files 'require_present "$COMPOSE_DIR/compose.yaml" &&' 'true &&'
+    run_mutant mounts_unchecked strange_mounts $'    check_mounts "$known' $'    true "$known'
+    run_mutant mounts_list_ignored fail_mounts_list '-a -q --no-trunc --filter label=com.docker.compose.project=ostyr)" || failed' '-a -q --no-trunc --filter label=com.docker.compose.project=ostyr)" || true'
+    run_mutant mounts_status_ignored fail_mounts '|| failed $? "the mounts of the containers cannot be read"' '|| true'
+    run_mutant mount_prefix_enough strange_mounts '[[ $name != ostyr_* || $1 != *" ${name#ostyr_} "* ]]' '[[ $name != ostyr_* ]]'
+    run_mutant mount_without_a_name_accepted strange_mounts ' || $IMAGE_VOLUMES != *" $destination "* ]]' ' ]]'
+    run_mutant mount_of_an_image_refused known_mounts '[[ ! $name =~ $DIGEST_RE || $IMAGE_VOLUMES' '[[ true || $IMAGE_VOLUMES'
+    run_mutant bind_accepted strange_mounts 'source="$(realpath -m -- "$source")"' 'continue'
+    run_mutant bind_in_the_clone_accepted strange_mounts '"$COMPOSE_DIR/secrets/"*' '"$COMPOSE_DIR/"*'
+    run_mutant bind_path_as_written strange_mounts 'source="$(realpath -m -- "$source")"' 'true'
+    run_mutant bind_of_the_secrets_refused known_mounts ' && $source/ != "$COMPOSE_DIR/secrets/"* ]]' ' ]]'
+    run_mutant memory_mount_refused known_mounts '"" | tmpfs) continue' '"") continue'
+    run_mutant said_volume_refused known_mounts 'check_mounts "$known $(tr' 'check_mounts "$known $(true'
     printf '%s mutants run\n' "$count"
 }
 

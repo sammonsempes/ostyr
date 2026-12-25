@@ -1886,7 +1886,7 @@ backup_script_is_pinned() {
     [[ -x "$COMPOSE_DIR/backup.sh" && "$(head -n 1 "$BACKUP_SCRIPT")" == '#!/bin/bash -p' && "$(cat "$CONFIG_DIR/backup.conf")" == 'directory=/var/backups/ostyr' ]] || return 1
     for limit in PREPARE_SECONDS=600 DUMP_SECONDS=3600 PAUSE_SECONDS=300 UNPAUSE_SECONDS=120 COPY_SECONDS=300 CHECK_SECONDS=3600 ENCRYPT_SECONDS=7200 FINISH_SECONDS=600 SECRETS_LOCK_SECONDS=30 \
         KILL_AFTER_SECONDS=10 SPARE_BYTES=5368709120 PATCH_BYTES=16777216 MANIFEST_BYTES=65536 SETTINGS_BYTES=4096 RECIPIENT_FILE=/etc/ostyr-backup/recipient STATE_DIR=/var/lib/ostyr-backup \
-        RUN_DIR=/run/ostyr-backup UPTIME_FILE=/proc/uptime; do
+        RUN_DIR=/run/ostyr-backup UPTIME_FILE=/proc/uptime UNPAUSE_ROUNDS=60 SETTLED_ANSWERS=11; do
         grep -qxF "readonly $limit" "$BACKUP_SCRIPT" || return 1
     done
 }

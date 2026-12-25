@@ -1,6 +1,6 @@
 #!/bin/bash -p
 # Usage: sudo deploy/compose/backup.sh             (root, on the compose host, with the stack up)
-#        sudo deploy/compose/backup.sh --unpause   (ends the pause a killed run left and empties its work directory)
+#        sudo deploy/compose/backup.sh --unpause   (ends the pause a killed run left and empties its work directory; a pause that was cut is watched for 10 s more)
 # Writes one file, encrypted for the owner's age key, that holds what the platform cannot make again: both databases, the state volumes, secrets/, config/ and compose.yaml. The settings are config/backup.conf.
 # Services that write to a saved volume are paused while the volumes are read. What is left out is named at each run. The clear copies are in WORK_DIR during the run only.
 set -euo pipefail
@@ -47,8 +47,9 @@ readonly MANIFEST_BYTES=65536
 readonly PATCH_BYTES=16777216
 readonly SPARE_BYTES=5368709120
 readonly SECRETS_LOCK_SECONDS=30
-readonly UNPAUSE_ROUNDS=4
-readonly SETTLE_SECONDS=2
+readonly UNPAUSE_ROUNDS=60
+readonly SETTLED_ANSWERS=11
+readonly PAUSE_RETURNED=returned
 readonly KILL_AFTER_SECONDS=10
 readonly PREPARE_SECONDS=600
 readonly DUMP_SECONDS=3600
@@ -61,6 +62,7 @@ readonly FINISH_SECONDS=600
 # The longest run: every step at its limit, then the clean-up in its two parts.
 readonly RUN_SECONDS=$((PREPARE_SECONDS + DUMP_SECONDS + PAUSE_SECONDS + UNPAUSE_SECONDS + COPY_SECONDS + CHECK_SECONDS + ENCRYPT_SECONDS + FINISH_SECONDS + 2 * UNPAUSE_SECONDS))
 readonly UNPAUSE_FLAG=--unpause
+readonly COMPOSE_REFUSED="docker compose refuses compose.yaml, an override or .env (its own words are not shown, they can hold a secret: run docker compose config in this directory)"
 readonly DATABASES=(ostyr zitadel)
 readonly EXPECTED_DATABASES=$'ostyr\npostgres\nzitadel'
 readonly OPTIONAL_FILES=(.env compose.override.yaml compose.override.yml docker-compose.override.yaml docker-compose.override.yml)
@@ -98,6 +100,8 @@ readonly LEFT_OUT_VOLUMES=(
     "waflog in memory"
     "wafownlog in memory"
 )
+# Where the images of PostgreSQL and ClickHouse declare a volume: a one-shot service that starts from them gets an empty one without a name.
+readonly IMAGE_VOLUMES=" /var/lib/postgresql/data /var/lib/clickhouse "
 readonly LEFT_OUT_OTHERS="feeds/ and intel-feeds/ (fetched again), container logs, agent bundles, units and packet filter of the host (the scripts make them again)"
 
 step=start
@@ -105,7 +109,6 @@ step_seconds=0
 step_end=0
 left=0
 child=""
-pausing=0
 part=""
 
 say() {
@@ -226,14 +229,19 @@ empty_work() {
     fi
 }
 
-# end_pause: wakes exactly the containers the list names. One that is gone or already awake is said and skipped; the list goes only once none of them is paused.
+# end_pause: wakes exactly the containers the list names, and removes the list once none of them is paused. One that is gone or already awake is said and skipped.
+# Docker still carries out the pauses of a client that was killed. The list ends with PAUSE_RETURNED once the client has come back; without that line, "not paused" must be the answer SETTLED_ANSWERS times in a row, one second apart: each counts once, however long Docker took over it.
 end_pause() {
-    local round id state states
-    local -a ids paused
+    local round id state states quiet=0 needed=1
+    local -a ids paused still=()
     [ -e "$PAUSED_FILE" ] || return 0
-    mapfile -t ids <"$PAUSED_FILE"
+    mapfile -t ids < <(grep -E "$DIGEST_RE" "$PAUSED_FILE")
+    if [ "$(tail -n 1 "$PAUSED_FILE")" != "$PAUSE_RETURNED" ]; then
+        needed=$SETTLED_ANSWERS
+        say "the pause was cut: Docker may still carry it out, so the containers are watched for $((SETTLED_ANSWERS - 1)) s"
+    fi
     for ((round = 1; round <= UNPAUSE_ROUNDS; round++)); do
-        states="$(bounded docker ps -a --no-trunc --format '{{.ID}} {{.State}}')" || { say "Docker gave no answer: containers may still be paused, run backup.sh $UNPAUSE_FLAG"; return 1; }
+        states="$(bounded docker ps -a --no-trunc --format '{{.ID}} {{.State}}')" || { say "Docker gave no answer: containers may still be paused, run backup.sh $UNPAUSE_FLAG: ${ids[*]:0:5}"; return 1; }
         paused=()
         for id in "${ids[@]}"; do
             state="$(awk -v id="$id" '$1 == id {print $2}' <<<"$states")"
@@ -243,14 +251,38 @@ end_pause() {
                 say "container ${id:0:12} of the list is ${state:-gone}, not paused: skipped"
             fi
         done
-        if [ "${#paused[@]}" -eq 0 ]; then
+        if [ "${#paused[@]}" -gt 0 ]; then
+            quiet=0
+            still=("${paused[@]}")
+            bounded docker unpause "${paused[@]}" >/dev/null || true
+            continue
+        fi
+        quiet=$((quiet + 1))
+        if [ "$quiet" -ge "$needed" ]; then
             rm -f -- "$PAUSED_FILE"
             return
         fi
-        bounded docker unpause "${paused[@]}" >/dev/null || true
+        sleep 1
     done
-    say "container(s) still paused, run backup.sh $UNPAUSE_FLAG: ${paused[*]:0:5}"
+    say "container(s) still paused, or paused again, run backup.sh $UNPAUSE_FLAG: ${still[*]:0:5}"
     return 1
+}
+
+# users_of_saved_volumes <docker ps argument>...
+users_of_saved_volumes() {
+    local name
+    local -a filters=()
+    for name in "${SAVED_VOLUMES[@]}"; do
+        filters+=(--filter "volume=ostyr_$name")
+    done
+    bounded docker ps "$@" "${filters[@]}"
+}
+
+# refuse_other_pause: after end_pause, a paused container was paused by someone else. It is named and left as it is.
+refuse_other_pause() {
+    local names
+    names="$(users_of_saved_volumes --format '{{.Names}}' --filter status=paused)" || failed $? "Docker gave no answer"
+    [ -z "$names" ] || fail "paused, but not by this script, which does not wake them (docker unpause does): $(tr '\n' ' ' <<<"$names")"
 }
 
 # clean_up: at every end of the script but SIGKILL. The clear copies go even when Docker is silent.
@@ -265,7 +297,6 @@ clean_up() {
         child=""
     fi
     phase clean-up "$UNPAUSE_SECONDS"
-    [ "$pausing" -eq 0 ] || sleep "$SETTLE_SECONDS"
     end_pause || status=1
     empty_work || { say "error: $WORK_DIR could not be emptied: it holds secrets in clear"; status=1; }
     if [ -n "$part" ]; then
@@ -291,6 +322,14 @@ read_settings() {
     [[ $directory =~ $SETTING_PATH_RE ]] || fail "directory must be an absolute path of letters, digits, '.', '_' and '-', with no part that starts with a dot"
     [[ "$directory/" != "$WORK_DIR/"* && "$WORK_DIR/" != "$directory/"* ]] || fail "directory and $WORK_DIR must not hold one another"
     [[ "$directory/" != "$COMPOSE_DIR/"* ]] || fail "directory must not be inside $COMPOSE_DIR, which is saved"
+}
+
+# check_settings_files: an archive keeps a link, not the file it points to.
+check_settings_files() {
+    local link
+    link="$(find "$COMPOSE_DIR/config" -type l -print -quit)" || fail "$COMPOSE_DIR/config cannot be read"
+    [ -z "$link" ] || fail "$(printf '%q' "$link") is a link, and what it points to would not be saved: put the file itself there"
+    require_present "$COMPOSE_DIR/compose.yaml" && refuse_unsafe_destination "$COMPOSE_DIR/compose.yaml" || fail "compose.yaml cannot be saved"
 }
 
 check_directory() {
@@ -340,6 +379,38 @@ left_out() {
     printf 'left_out %s\n' "$1" >>"$WORK_DIR/facts"
 }
 
+# compose_config <argument>...: the error of Compose quotes the line of .env it could not read, and that line may hold a secret: it is never shown.
+compose_config() {
+    local status=0
+    bounded docker compose --profile '*' config "$@" || status=$?
+    : >"$ERRORS_FILE"
+    return "$status"
+}
+
+# check_mounts <names of the volumes known or said>: every place a container of the project writes to is one of them, or in config/ or secrets/. A volume that an override gave another name, or a directory of the host in its place, would be lost without a word.
+check_mounts() {
+    local ids mounts service type name destination source
+    ids="$(bounded docker ps -a -q --no-trunc --filter label=com.docker.compose.project=ostyr)" || failed $? "Docker gave no answer"
+    mounts="$(bounded docker inspect --type container --format '{{$service := index .Config.Labels "com.docker.compose.service"}}{{range .Mounts}}{{if .RW}}{{printf "%s\t%s\t%s\t%q\t%q\n" $service .Type (or .Name "-") .Destination .Source}}{{end}}{{end}}' $ids)" \
+        || failed $? "the mounts of the containers cannot be read"
+    while IFS=$'\t' read -r service type name destination source; do
+        destination="${destination//\"/}"
+        source="${source//\"/}"
+        case "$type" in
+        "" | tmpfs) continue ;;
+        volume)
+            [[ $name != ostyr_* || $1 != *" ${name#ostyr_} "* ]] || continue
+            [[ ! $name =~ $DIGEST_RE || $IMAGE_VOLUMES != *" $destination "* ]] || continue
+            ;;
+        bind)
+            source="$(realpath -m -- "$source")"
+            [[ $source/ != "$COMPOSE_DIR/config/"* && $source/ != "$COMPOSE_DIR/secrets/"* ]] || continue
+            ;;
+        esac
+        fail "$service writes to $destination in the $type $name ($source), which this script does not save: give it back the volume of compose.yaml"
+    done <<<"$mounts"
+}
+
 # check_volumes: where each saved volume is, and how much it holds. A file that goes away while it is measured is no error: the archives are made later, in the pause.
 check_volumes() {
     local name facts path size known listed
@@ -355,10 +426,11 @@ check_volumes() {
         volume_paths[$name]="$path"
     done
     known=" ${SAVED_VOLUMES[*]} $(printf '%s\n' "${LEFT_OUT_VOLUMES[@]}" | cut -d' ' -f1 | tr '\n' ' ')"
-    listed="$(bounded docker compose --profile '*' config --volumes)" || failed $? "docker compose refuses compose.yaml"
+    listed="$(compose_config --volumes)" || failed $? "$COMPOSE_REFUSED"
     for name in $listed; do
         [[ $known == *" $name "* ]] || left_out "the volume $name: this script does not know it"
     done
+    check_mounts "$known $(tr '\n' ' ' <<<"$listed") "
 }
 
 require_space() {
@@ -400,7 +472,7 @@ check_images() {
     if [ -f "$COMPOSE_DIR/.env" ] && grep -qE '^[[:space:]]*(export[[:space:]]+)?COMPOSE_(FILE|PROJECT_NAME)' "$COMPOSE_DIR/.env"; then
         fail ".env names other compose files or another project: this script does not save them"
     fi
-    config="$(bounded docker compose --profile '*' config)" || failed $? "docker compose refuses compose.yaml"
+    config="$(compose_config)" || failed $? "$COMPOSE_REFUSED"
     config="$(awk '/^[^ ]/ {inside = ($0 == "services:")} inside && /^  [^ ].*:$/ {name = $1; sub(/:$/, "", name)} inside && /^    image: / {print name, $2}' <<<"$config")"
     while read -r service image reference; do
         printf 'image %s %s %s\n' "$service" "$image" "$reference" >>"$WORK_DIR/facts"
@@ -421,12 +493,7 @@ save_databases() {
 }
 
 running_writers() {
-    local name
-    local -a filters=()
-    for name in "${SAVED_VOLUMES[@]}"; do
-        filters+=(--filter "volume=ostyr_$name")
-    done
-    bounded docker ps -q --no-trunc --filter status=running --filter status=restarting "${filters[@]}"
+    users_of_saved_volumes -q --no-trunc --filter status=running --filter status=restarting
 }
 
 # make_archive <member> <tar argument>...: keeps the size tar announced, because tar lists an archive cut between two entries without an error.
@@ -451,9 +518,8 @@ save_volumes() {
     printf '%s\n' "$ids" >"$PAUSED_FILE.new"
     mv -T -- "$PAUSED_FILE.new" "$PAUSED_FILE"
     read -r began _ <"$UPTIME_FILE"
-    pausing=1
     bounded docker pause $ids >/dev/null || failed $? "the services cannot be paused"
-    pausing=0
+    echo "$PAUSE_RETURNED" >>"$PAUSED_FILE"
     require_quiet
     for name in "${SAVED_VOLUMES[@]}"; do
         make_archive "volume-$name.tar" -C "${volume_paths[$name]}" . || failed $? "the archive of the volume $name failed"
@@ -549,6 +615,7 @@ publish() {
     part="$(mktemp -u ./.ostyr-XXXXXXXXXX.part)"
     printf '%s  %s\n' "$stream_digest" "$name" | bounded dd of="$part" conv=excl,fsync status=none && bounded mv -T -- "$part" "./$name.sha256" || failed $? "the digest file cannot be written"
     part=""
+    bounded sync -- . || failed $? "$directory cannot be synced to its disk"
     backup_file="$name"
 }
 
@@ -570,6 +637,7 @@ phase preparation "$PREPARE_SECONDS"
 end_pause || fail "an earlier run left containers paused"
 empty_work || fail "$WORK_DIR cannot be emptied"
 if [ "$unpause_only" -eq 1 ]; then
+    refuse_other_pause
     say "nothing is paused by a backup, and $WORK_DIR is empty"
     exit 0
 fi
@@ -588,11 +656,13 @@ run_time="$(date -u +%Y%m%dT%H%M%SZ)"
 readonly run_time
 check_install
 check_clone || fail "refused: nothing was changed"
+check_settings_files
 read_settings
 check_recipient
 say "this run ends within $RUN_SECONDS s"
 check_directory
 check_commit
+refuse_other_pause
 check_databases
 check_volumes
 check_images
@@ -616,7 +686,9 @@ encrypt
 phase "end of the run" "$FINISH_SECONDS"
 publish
 printf '%s %s %s\n' "$run_time" "$backup_file" "$stream_digest" >"$STAMP_FILE.new"
+bounded sync -- "$STAMP_FILE.new" || failed $? "the stamp cannot be synced to its disk"
 mv -T -- "$STAMP_FILE.new" "$STAMP_FILE"
+bounded sync -- "$STATE_DIR" || failed $? "the stamp cannot be synced to its disk"
 if [ "$(stat -c %d .)" = "$(stat -c %d "$WORK_DIR")" ]; then
     say "on the disk of the server: copy it elsewhere"
 fi

@@ -514,6 +514,12 @@ docker compose exec postgres pg_dump -U postgres ostyr >ostyr.sql
 docker run --rm -v ostyr_state:/state -v "$PWD":/backup busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec tar -C /state -czf /backup/state.tar.gz .
 ```
 
+While `backup.sh` runs:
+
+- It pauses the services that write to a saved volume for some seconds. `docker compose up -d` in that time fails with "cannot start a paused container" and does no harm: run it again after the backup.
+- After a run that was killed, `backup.sh --unpause` ends the pause. It can take 10 s more, because Docker may still be pausing.
+- It fails and names a container that someone else paused, a link in `config/`, and a service that writes somewhere other than the volumes of `compose.yaml`.
+
 Back up `secrets/` too, outside this host's Git checkout: the Zitadel master key (`zitadel_masterkey`) and the machine keys under `zitadel-out/` cannot be recreated.
 
 ## Operations
