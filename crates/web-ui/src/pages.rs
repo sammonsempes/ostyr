@@ -11,14 +11,14 @@ use crate::api::{
 use crate::error::ApiFailure;
 use crate::model::{
     Alert, AlertDetailView, AlertPage, AssetDetailView, AssetPageView, AssetSummaryView, AttackListView, AttackReportItem, AttackReportView,
-    BackupItem, BackupListView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, DesktopFacts,
-    DesktopListView, DesktopRowView, EventRowView, EventsPageView, EventsQuery, FindingView, FindingsView, GrcListView, GrcReportItem, GrcReportView,
-    GroupListView, GroupView, HostCell, HostOs, HostRow, HostSeen, InterfacesCell, Language, LeaseView, LinksPanel, LookupView, NetworkDetail,
-    NetworkHostRow, NetworkRow, NetworkSeen, NetworkView, ObservableView, ObservablesPanel, OncallAction, OncallAlertView, OncallListView,
-    PlaybookListView, PlaybookRunItem, PlaybookRunView, PlaybookTrace, PostureFindingView, PostureRunView, PostureView, RiskDetailView,
-    RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView, SlaLineView, SlaListView,
-    SlaReportItem, SlaReportView, StateAssetView, StateListView, StateView, StatusIncidentView, TraceStepView, TrafficCell, TriageView,
-    VulnAssetView, VulnCell, VulnListView, VulnView, WorkstationRow,
+    BackupItem, BackupListView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, DeploymentDetail,
+    DeploymentDevice, DeploymentSummary, DesktopFacts, DesktopListView, DesktopRowView, EventRowView, EventsPageView, EventsQuery, FindingView,
+    FindingsView, GrcListView, GrcReportItem, GrcReportView, GroupListView, GroupView, HostCell, HostOs, HostRow, HostSeen, InterfacesCell, Language,
+    LeaseView, LinksPanel, LookupView, NetworkDetail, NetworkHostRow, NetworkRow, NetworkSeen, NetworkView, ObservableView, ObservablesPanel,
+    OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunView, PlaybookTrace, PostureFindingView,
+    PostureRunView, PostureView, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery,
+    ShellSessionView, SlaLineView, SlaListView, SlaReportItem, SlaReportView, StateAssetView, StateListView, StateView, StatusIncidentView,
+    TraceStepView, TrafficCell, TriageView, VulnAssetView, VulnCell, VulnListView, VulnView, WorkstationRow,
 };
 use crate::step_up::{StepUpSummary, DEPLOYMENT_KIND, STEP_UP_ROWS_MAX, STEP_UP_VALUE_CHARS};
 use crate::strings::{
@@ -220,6 +220,7 @@ pub fn layout_with(language: Language, title_key: &str, csrf: Option<&str>, swit
                         (go("/attack-paths", text(language, "nav_attack_paths")))
                         (go("/remote-shell", text(language, "nav_shell")))
                         (go("/remote-desktop", text(language, "nav_desktop")))
+                        (go("/deployments", text(language, "nav_deployments")))
                         (go("/status-incidents", text(language, "nav_status")))
                         form method="post" action="/logout" {
                             input type="hidden" name="csrf" value=(token);
@@ -3960,6 +3961,125 @@ pub fn attack_report_page(language: Language, csrf: &str, report: &AttackReportV
                 }
             }
             (go("/attack-paths", text(language, "report_back_attack")))
+        },
+    )
+}
+
+
+pub const DEPLOYMENT_COLUMNS: [&str; 8] = [
+    "col_name",
+    "deployment_digest",
+    "deployment_state_not_issued",
+    "deployment_state_issuing",
+    "deployment_state_issued",
+    "deployment_state_succeeded",
+    "deployment_state_failed",
+    "deployment_stopped",
+];
+
+
+pub const DEPLOYMENT_DEVICE_COLUMNS: [&str; 3] = ["deployment_device", "col_state", "deployment_reason"];
+
+
+pub fn head_of(language: Language, keys: &[&str]) -> Markup {
+    html! {
+        thead { tr { @for key in keys { th { (text(language, key)) } } } }
+    }
+}
+
+
+pub fn deployment_unreadable(language: Language, columns: usize) -> Markup {
+    html! {
+        tr { td colspan=(columns) { (text(language, "deployment_unreadable")) } }
+    }
+}
+
+
+pub fn deployment_summary_row(language: Language, line: Option<&DeploymentSummary>) -> Markup {
+    match line {
+        Some(found) => html! {
+            tr {
+                td { (go(&format!("/deployments/{}", found.name), &found.name)) }
+                td { (found.digest) }
+                td { (found.counts.not_issued) }
+                td { (found.counts.issuing) }
+                td { (found.counts.issued) }
+                td { (found.counts.succeeded) }
+                td { (found.counts.failed) }
+                td { (found.stop_key.map_or(NO_TIME, |key| text(language, key))) }
+            }
+        },
+        None => deployment_unreadable(language, DEPLOYMENT_COLUMNS.len()),
+    }
+}
+
+
+pub fn deployments_page(language: Language, csrf: &str, list: &[Option<DeploymentSummary>]) -> Markup {
+    layout(
+        language,
+        "title_deployments",
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_deployments")) }
+            @if list.is_empty() {
+                div { (text(language, "deployments_empty")) }
+            } @else {
+                table {
+                    (head_of(language, &DEPLOYMENT_COLUMNS))
+                    tbody { @for line in list { (deployment_summary_row(language, line.as_ref())) } }
+                }
+            }
+        },
+    )
+}
+
+
+pub fn deployment_device_row(language: Language, row: Option<&DeploymentDevice>) -> Markup {
+    match row {
+        Some(found) => html! {
+            tr {
+                td { (clip_identity(language, &found.device, MAX_FIELD_CHARS)) }
+                td { (text(language, found.state_key)) }
+                td { (found.reason.as_ref().map_or_else(|| NO_TIME.to_owned(), |word| clip_identity(language, word, MAX_FIELD_CHARS))) }
+            }
+        },
+        None => deployment_unreadable(language, DEPLOYMENT_DEVICE_COLUMNS.len()),
+    }
+}
+
+
+/// One deployment and its waves in file order: no form, no script; every text of the reply is clipped and escaped.
+pub fn deployment_page(language: Language, csrf: &str, detail: &DeploymentDetail) -> Markup {
+    let identity = |value: &str| clip_identity(language, value, MAX_FIELD_CHARS);
+    layout(
+        language,
+        "title_deployment",
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_deployment")) " " (identity(&detail.name)) }
+            @if let Some(key) = detail.stop_key {
+                div class="notice" { (text(language, "deployment_stopped")) ": " (text(language, key)) }
+            }
+            table {
+                tbody {
+                    tr { th { (text(language, "deployment_digest")) } td { (detail.digest.as_deref().unwrap_or(text(language, "deployment_no_digest"))) } }
+                    tr { th { (text(language, "deployment_manager")) } td { (identity(&detail.manager)) } }
+                    tr { th { (text(language, "col_package")) } td { (identity(&detail.package)) } }
+                    tr { th { (text(language, "col_version")) } td { (identity(&detail.version)) } }
+                    tr { th { (text(language, "deployment_service")) } td { (optional_identity(language, detail.service.as_ref())) } }
+                    tr { th { (text(language, "deployment_settle")) } td { (detail.settle_seconds) } }
+                    tr { th { (text(language, "deployment_stop_after")) } td { (detail.stop_after_failures) } }
+                }
+            }
+            @for (index, wave) in detail.waves.iter().enumerate() {
+                h2 { (text(language, "deployment_wave")) " " (index + 1) }
+                div { (text(language, "deployment_soak")) ": " (wave.soak_seconds) }
+                table {
+                    (head_of(language, &DEPLOYMENT_DEVICE_COLUMNS))
+                    tbody { @for row in &wave.devices { (deployment_device_row(language, row.as_ref())) } }
+                }
+            }
+            (go("/deployments", text(language, "deployment_back")))
         },
     )
 }

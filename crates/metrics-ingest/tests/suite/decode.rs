@@ -601,6 +601,7 @@ fn reasons_have_stable_names() -> TestResult {
         DropReason::UnsupportedExponentialHistogram,
         DropReason::UnsupportedSummary,
         DropReason::SeriesCap,
+        DropReason::HostValueCap,
         DropReason::LabelValueCap,
         DropReason::LabelKeyCap,
         DropReason::StateBytesCap,
@@ -946,6 +947,7 @@ fn allocations_round_to_the_allocator_chunk() -> TestResult {
 fn reserved_names_are_dropped_alone() -> TestResult {
     let metrics = vec![
         one_gauge("ostyr.synthetic.check.up", Vec::new()),
+        one_gauge("ostyr.agent.metrics_refused", vec![text("host.id", "victim")]),
         one_gauge("OSTYR.agent.x", Vec::new()),
         one_gauge("cpu.load", Vec::new()),
         one_gauge("ostyrx.y", Vec::new()),
@@ -954,6 +956,6 @@ fn reserved_names_are_dropped_alone() -> TestResult {
     let outcome = run(&encode(Vec::new(), metrics), &Limits::default());
     let kept: Vec<&str> = outcome.rows.iter().map(|row| row.name.as_str()).collect();
     assert_eq!(kept, vec!["cpu.load", "ostyrx.y", "ostyr"]);
-    assert_eq!(dropped(&outcome, DropReason::ReservedName), Some(COUNT_TWO));
+    assert_eq!(dropped(&outcome, DropReason::ReservedName), Some(COUNT_THREE));
     Ok(())
 }

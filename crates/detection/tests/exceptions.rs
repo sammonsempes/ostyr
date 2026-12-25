@@ -20,7 +20,7 @@ use core_pg::scope::TenantScope;
 use detection::detect::{commit_in_place, detect_batch, is_permanent, new_detector, report_due, report_suppressed, suppressed_counts};
 use detection::error::SinkError;
 use detection::model::{AlertRecord, AlertStore, CommitPolicy, Detector, RuleSource, MAX_ALERTS_PER_BATCH, MODULE};
-use detection::pg::{commit_with, dedupe_input, report_dedupe};
+use detection::pg::{add_reports, commit_with, dedupe_input, report_dedupe};
 use detection::run::watch_source;
 use detection::settings::{
     attach_exceptions, check_exceptions_apply, fixed_paths, heartbeat_others, load_detection_file, open_ingest, open_rules_engine,
@@ -111,6 +111,9 @@ const FOLDED: u64 = 7;
 
 
 const UNCAPPED: u64 = 9;
+
+
+const REFUSED: u64 = 4;
 
 
 const REWRITE_EVERY: usize = 40;
@@ -905,6 +908,7 @@ fn the_folded_and_uncapped_counts_are_logged_with_counts_only() -> TestResult {
             inserted: 1,
             folded: FOLDED,
             uncapped: UNCAPPED,
+            agent_refused: 0,
         })
     })?;
     assert!(
@@ -916,6 +920,7 @@ fn the_folded_and_uncapped_counts_are_logged_with_counts_only() -> TestResult {
             inserted: 1,
             folded: 0,
             uncapped: 0,
+            agent_refused: 0,
         })
     })?;
     assert!(none.is_empty(), "{none}");
@@ -924,6 +929,7 @@ fn the_folded_and_uncapped_counts_are_logged_with_counts_only() -> TestResult {
             inserted: 0,
             folded: 1,
             uncapped: 0,
+            agent_refused: 0,
         })
     })?;
     assert!(folded_only.contains("folded=1") && !folded_only.contains("uncapped"), "{folded_only}");
@@ -932,11 +938,45 @@ fn the_folded_and_uncapped_counts_are_logged_with_counts_only() -> TestResult {
             inserted: 0,
             folded: 0,
             uncapped: 1,
+            agent_refused: 0,
         })
     })?;
     assert!(
-        uncapped_only.contains("uncapped=1") && !uncapped_only.contains("folded"),
+        uncapped_only.contains(" WARN ") && uncapped_only.contains("uncapped=1") && !uncapped_only.contains("folded"),
         "{uncapped_only}"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_agent_id_is_logged_as_a_count_only() -> TestResult {
+    let logs = captured_logs(|| {
+        report_dedupe(&DedupeReport {
+            agent_refused: 1,
+            ..DedupeReport::default()
+        })
+    })?;
+    assert!(
+        logs.contains(" WARN ") && logs.contains("agent_refused=1") && !logs.contains("folded") && !logs.contains("uncapped"),
+        "{logs}"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn two_reports_are_added_count_by_count() -> TestResult {
+    let first = DedupeReport {
+        inserted: 1,
+        folded: FOLDED,
+        uncapped: UNCAPPED,
+        agent_refused: REFUSED,
+    };
+    let sum = add_reports(&first, &first);
+    assert_eq!(
+        (sum.inserted, sum.folded, sum.uncapped, sum.agent_refused),
+        (1 + 1, FOLDED + FOLDED, UNCAPPED + UNCAPPED, REFUSED + REFUSED)
     );
     Ok(())
 }

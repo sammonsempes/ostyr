@@ -2,7 +2,9 @@ mod captured;
 mod classify;
 mod cli;
 mod content;
+mod deployed;
 mod events;
+mod flood;
 mod identity;
 #[cfg(target_os = "linux")]
 mod install;

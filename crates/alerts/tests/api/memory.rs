@@ -1,5 +1,5 @@
 use crate::types::{Table, TriageKey, TriageRow};
-use alerts::store::{FOLD_COUNT_COLUMN, FOLD_GET_SQL, GET_SQL, INSERT_SQL, NEXT_SQL, TRIAGE_GET_SQL, TRIAGE_INSERT_SQL, TRIAGE_UPDATE_SQL};
+use alerts::store::{FOLD_GET_SQL, GET_SQL, INSERT_SQL, NEXT_SQL, TRIAGE_GET_SQL, TRIAGE_INSERT_SQL, TRIAGE_UPDATE_SQL};
 use alerts::types::Row;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
@@ -35,6 +35,7 @@ pub struct Db {
     pub tenants: Mutex<BTreeMap<String, Table>>,
     pub triage: Mutex<BTreeMap<TriageKey, TriageRow>>,
     pub folds: Mutex<BTreeMap<TriageKey, (u64, u64)>>,
+    pub agents: Mutex<BTreeMap<TriageKey, String>>,
     pub forced: Mutex<VecDeque<Forced>>,
     pub statements: Mutex<Vec<(String, &'static str)>>,
 }
@@ -76,8 +77,6 @@ pub fn row_of(doc: &Value) -> Result<(u64, Row), PgError> {
         text(doc, "summary")?,
         flag.to_string(),
         original.to_string(),
-        String::new(),
-        String::new(),
     ];
     Ok((created, row))
 }
@@ -189,13 +188,25 @@ pub fn triage_statement(
 }
 
 
-pub fn with_fold(db: &Db, tenant: &str, mut row: Row) -> Row {
+pub fn agent_cell(db: &Db, tenant: &str, row: &Row) -> String {
+    row.first()
+        .and_then(|id| lock(&db.agents).get(&(tenant.to_owned(), id.clone())).cloned())
+        .into_iter()
+        .collect()
+}
+
+
+pub fn list_row(db: &Db, tenant: &str, mut row: Row) -> Row {
     let found = row.first().and_then(|id| lock(&db.folds).get(&(tenant.to_owned(), id.clone())).copied());
-    if let Some((hits, seen)) = found {
-        row.truncate(FOLD_COUNT_COLUMN);
-        row.push(hits.to_string());
-        row.push(seen.to_string());
-    }
+    let agent_id = agent_cell(db, tenant, &row);
+    row.extend(found.map_or([String::new(), String::new()], |(hits, seen)| [hits.to_string(), seen.to_string()]));
+    row.push(agent_id);
+    row
+}
+
+
+pub fn single_row(db: &Db, tenant: &str, mut row: Row) -> Row {
+    row.push(agent_cell(db, tenant, &row));
     row
 }
 
@@ -225,13 +236,13 @@ pub fn handle(db: &Db, scope: &TenantScope, sql: &'static str, params: &[String]
             } else if sql == GET_SQL {
                 Ok(table
                     .get(params.first().map_or("", String::as_str))
-                    .map(|(_created, row)| row.clone())
+                    .map(|(_created, row)| single_row(db, tenant_of(scope), row.clone()))
                     .into_iter()
                     .collect())
             } else {
                 Ok(select(table, sql, params)?
                     .into_iter()
-                    .map(|row| with_fold(db, tenant_of(scope), row))
+                    .map(|row| list_row(db, tenant_of(scope), row))
                     .collect())
             }
         }

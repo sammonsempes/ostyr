@@ -400,7 +400,7 @@ pub fn valid_apt_version(text: &str) -> bool {
 }
 
 
-/// Two to four dot-separated parts of `[A-Za-z0-9][A-Za-z0-9_-]*`, at most `MAX_WINGET_ID_BYTES` in all.
+/// Two to four dot-separated parts of `[A-Za-z0-9][A-Za-z0-9_+-]*`, at most `MAX_WINGET_ID_BYTES` in all.
 pub fn valid_winget_id(text: &str) -> bool {
     text.len() <= MAX_WINGET_ID_BYTES
         && (MIN_WINGET_ID_PARTS..=MAX_WINGET_ID_PARTS).contains(&text.split('.').count())

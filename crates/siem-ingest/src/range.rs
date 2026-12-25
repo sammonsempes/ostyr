@@ -4,7 +4,8 @@ use siem_schema::schema::default_columns;
 use std::sync::LazyLock;
 
 
-static COLUMNS: LazyLock<Vec<Column>> = LazyLock::new(default_columns);
+/// The columns of the events table, one copy for the range check and the repair.
+pub static COLUMNS: LazyLock<Vec<Column>> = LazyLock::new(default_columns);
 
 
 /// True when the JSON value is one ClickHouse stores exactly in a column of this type; `null` is the column default.

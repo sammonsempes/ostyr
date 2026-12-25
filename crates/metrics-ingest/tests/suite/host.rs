@@ -35,13 +35,13 @@ const ZERO_F: f64 = 0.0;
 const COUNT_THREE: u64 = 3;
 
 
-const THREE: usize = 3;
+const FOUR: usize = 4;
 
 
 const MANY_ENTRIES: usize = 10_000;
 
 
-const FULL_EVENT_ROWS: usize = 18;
+const FULL_EVENT_ROWS: usize = 19;
 
 
 const BYTES_VALUE: f64 = 8_589_934_592.0;
@@ -156,10 +156,11 @@ fn boot_id_and_an_agent_tenant_never_become_labels() -> TestResult {
 
 
 #[test]
-fn a_missing_metrics_block_still_gives_the_two_gap_gauges() -> TestResult {
+fn a_missing_metrics_block_still_gives_the_gauge_of_refused_mounts() -> TestResult {
     let text = r#"{"@timestamp":"2023-11-14T22:13:20Z","event":{"dataset":"ostyr.host_metrics"},"host":{"name":"h"}}"#;
     let outcome = convert(text, &Limits::default(), &mut CardinalityState::default());
-    assert!(outcome.rows.is_empty());
+    let names: Vec<&str> = outcome.rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, vec!["ostyr.agent.metrics_refused"]);
     assert_eq!(outcome.refusal, None);
     Ok(())
 }
@@ -180,8 +181,8 @@ fn each_malformed_value_drops_only_its_row() -> TestResult {
 
 #[test]
 fn a_ratio_of_exactly_one_and_zero_are_kept() -> TestResult {
-    assert_eq!(simple(r#"{"system.cpu.utilization":1}"#).rows.len(), THREE);
-    assert_eq!(simple(r#"{"system.cpu.utilization":0}"#).rows.len(), THREE);
+    assert_eq!(simple(r#"{"system.cpu.utilization":1}"#).rows.len(), FOUR);
+    assert_eq!(simple(r#"{"system.cpu.utilization":0}"#).rows.len(), FOUR);
     Ok(())
 }
 
@@ -248,7 +249,7 @@ fn a_tenant_at_its_series_cap_drops_new_series_named() -> TestResult {
         &mut state,
     );
     assert_eq!(outcome.rows.len(), TWO);
-    assert_eq!(dropped(&outcome, DropReason::SeriesCap), COUNT_THREE);
+    assert_eq!(dropped(&outcome, DropReason::SeriesCap), COUNT_FOUR);
     Ok(())
 }
 
@@ -269,7 +270,7 @@ fn a_rotating_agent_id_hits_the_value_cap() -> TestResult {
         })
         .collect();
     let last = outcomes.last().map(|outcome| dropped(outcome, DropReason::LabelValueCap));
-    assert_eq!(last, Some(COUNT_THREE));
+    assert_eq!(last, Some(COUNT_FOUR));
     Ok(())
 }
 
@@ -284,7 +285,7 @@ fn a_payload_host_and_time_never_reach_a_row() -> TestResult {
     let seen = [(nested, COUNT_TWO), (flat, COUNT_TWO)].map(|(text, count)| (convert(text, &limits, &mut CardinalityState::default()), count));
     seen.iter().for_each(|(outcome, count)| {
         assert_eq!(dropped(outcome, DropReason::PayloadIdentityIgnored), *count);
-        assert_eq!(outcome.rows.len(), 1);
+        assert_eq!(outcome.rows.len(), TWO);
         assert!(outcome
             .rows
             .iter()
@@ -378,7 +379,7 @@ fn a_host_event_without_rows_is_converted_for_the_caller_and_sends_nothing() -> 
     let settings = dir.path().join("settings.yaml");
     std::fs::write(
         &settings,
-        "url: http://127.0.0.1:1\nuser: ostyr\npassword_file: password\ndatabase: ostyr\ntable: t\n",
+        "url: http://127.0.0.1:1\nuser: ostyr\npassword_file: password\ndatabase: ostyr\ntable: t\nlimits:\n  max_state_bytes_per_tenant: 1\n",
     )?;
     let event = r#"{"event":{"dataset":"ostyr.host_metrics"},"host":{"id":"spoof"}}"#;
     let elapsed = || Duration::ZERO;
@@ -431,7 +432,7 @@ const NETWORK_KEYS: [(&str, &str, MetricKind, bool); 4] = [
 ];
 
 
-const OLD_EVENT_ROWS: usize = 14;
+const OLD_EVENT_ROWS: usize = 15;
 
 
 const HUGE_VALUE: f64 = 1e300;

@@ -2,6 +2,8 @@
 
 #[cfg(unix)]
 pub mod app;
+#[cfg(target_os = "linux")]
+pub mod av_scan;
 #[cfg(unix)]
 pub mod blocking;
 #[cfg(unix)]

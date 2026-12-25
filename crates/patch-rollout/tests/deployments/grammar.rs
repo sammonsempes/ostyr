@@ -324,6 +324,13 @@ fn every_agent_validator_decides_the_file() -> TestResult {
 
 
 #[test]
+fn a_winget_id_with_a_plus_loads() -> TestResult {
+    parse_deployments(with("package: 7zip.7zip", "package: \"Notepad++.Notepad++\"")?.as_bytes())?;
+    Ok(())
+}
+
+
+#[test]
 fn a_validator_refusal_is_the_validators_own_text() -> TestResult {
     let cases = [
         ("package: nginx", "package: nginx-", ("nginx-", "1", None)),

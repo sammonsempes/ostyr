@@ -1,13 +1,13 @@
-use crate::cardinality::CardinalityState;
+use crate::cardinality::{value_cap_hit, CardinalityState};
 use crate::decode::{admit_point, count_drop, resource_labels, Point, Series};
-use crate::model::{DropReason, HostCaller, Limits, MetricKind, Outcome, Refusal, Spec};
+use crate::model::{DropReason, HostCaller, HostMount, Limits, MetricKind, Outcome, Refusal, Spec};
 use crate::types::{KeySet, RawField, ResourceLabels};
 use opentelemetry_proto::tonic::common::v1::{any_value::Value as AnyKind, AnyValue, KeyValue};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use siem_ingest::parse::{is_host_metrics, HOST_DATASET};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 
 pub const MAX_HOST_EVENT_BYTES: usize = 262_144;
@@ -190,6 +190,16 @@ pub const METRICS_FAILED: Spec = Spec {
 };
 
 
+/// Written by us for every host event, 0 included; no payload can send it.
+pub const METRICS_REFUSED: Spec = Spec {
+    name: "ostyr.agent.metrics_refused",
+    unit: UNIT_MOUNTS,
+    kind: MetricKind::Gauge,
+    monotonic: false,
+    ratio: false,
+};
+
+
 pub const NETWORK_INTERFACES_UP: Spec = Spec {
     name: "system.network.interfaces_up",
     unit: UNIT_INTERFACES,
@@ -324,6 +334,7 @@ pub struct Mount {
 
 
 pub struct Stamp<'a> {
+    pub agent_id: &'a str,
     pub nanos: u64,
     pub resource: &'a ResourceLabels,
 }
@@ -345,6 +356,7 @@ pub fn host_rows(event: &[u8], caller: &HostCaller, limits: &Limits, state: &mut
             emit(
                 &parsed,
                 &Stamp {
+                    agent_id: caller.agent_id,
                     nanos: caller.received_nanos,
                     resource: &resource,
                 },
@@ -465,6 +477,7 @@ pub fn row_value(raw: &RawValue, ratio: bool) -> Result<f64, DropReason> {
 }
 
 
+/// The rows of one event, then the number of different mount names that gave a refused point in it.
 pub fn emit(event: &HostEvent, stamp: &Stamp, limits: &Limits, state: &mut CardinalityState, outcome: &mut Outcome) {
     let metrics = &event.metrics;
     [
@@ -487,32 +500,31 @@ pub fn emit(event: &HostEvent, stamp: &Stamp, limits: &Limits, state: &mut Cardi
     ]
     .iter()
     .for_each(|(spec, field)| field.iter().for_each(|raw| scalar_row(spec, raw, stamp, limits, state, outcome)));
-    [
+    let refused: BTreeSet<String> = [
         (&FILESYSTEM_LIMIT, &metrics.filesystem_limit),
         (&FILESYSTEM_FREE, &metrics.filesystem_free),
     ]
     .iter()
-    .for_each(|(spec, field)| field.iter().for_each(|raw| mounts_rows(spec, raw, stamp, limits, state, outcome)));
+    .flat_map(|(spec, field)| {
+        field
+            .iter()
+            .flat_map(|raw| mounts_rows(spec, raw, stamp, limits, state, outcome))
+            .collect::<Vec<_>>()
+    })
+    .collect();
+    point_row(&METRICS_REFUSED, refused.len() as f64, None, stamp, limits, state, outcome);
 }
 
 
 pub fn scalar_row(spec: &Spec, raw: &RawValue, stamp: &Stamp, limits: &Limits, state: &mut CardinalityState, outcome: &mut Outcome) {
     match row_value(raw, spec.ratio) {
-        Ok(value) => point_row(spec, value, &[], stamp, limits, state, outcome),
+        Ok(value) => point_row(spec, value, None, stamp, limits, state, outcome),
         Err(reason) => count_drop(outcome, reason, 1),
     }
 }
 
 
-pub fn point_row(
-    spec: &Spec,
-    value: f64,
-    attributes: &[KeyValue],
-    stamp: &Stamp,
-    limits: &Limits,
-    state: &mut CardinalityState,
-    outcome: &mut Outcome,
-) {
+pub fn point_row(spec: &Spec, value: f64, mount: Option<&str>, stamp: &Stamp, limits: &Limits, state: &mut CardinalityState, outcome: &mut Outcome) {
     let series = Series {
         name: spec.name,
         unit: spec.unit,
@@ -520,11 +532,16 @@ pub fn point_row(
         monotonic: spec.monotonic,
         resource: stamp.resource,
     };
+    let attributes: Vec<KeyValue> = mount.iter().map(|name| string_pair(MOUNT_LABEL, name)).collect();
     let point = Point {
-        attributes,
+        attributes: &attributes,
         timestamp_nanos: stamp.nanos,
         value,
         buckets: Vec::new(),
+        mount: mount.map(|name| HostMount {
+            agent_id: stamp.agent_id,
+            name,
+        }),
     };
     admit_point(&series, point, limits, state, outcome);
 }
@@ -551,12 +568,51 @@ pub fn mount_value(entry: &RawValue) -> Result<(String, f64), DropReason> {
 }
 
 
-pub fn mounts_rows(spec: &Spec, raw: &RawValue, stamp: &Stamp, limits: &Limits, state: &mut CardinalityState, outcome: &mut Outcome) {
+/// True when the point gave no row, whatever refused it.
+pub fn mount_refused(
+    spec: &Spec,
+    (path, value): (&str, f64),
+    stamp: &Stamp,
+    limits: &Limits,
+    state: &mut CardinalityState,
+    outcome: &mut Outcome,
+) -> bool {
+    let before = outcome.rows.len();
+    point_row(spec, value, Some(path), stamp, limits, state, outcome);
+    outcome.rows.len() == before
+}
+
+
+/// The names whose point was refused; an entry without a usable name or value is only counted.
+pub fn mounts_rows(spec: &Spec, raw: &RawValue, stamp: &Stamp, limits: &Limits, state: &mut CardinalityState, outcome: &mut Outcome) -> Vec<String> {
     match mount_entries(raw) {
-        Ok(entries) => entries.iter().for_each(|entry| match mount_value(entry) {
-            Ok((path, value)) => point_row(spec, value, &[string_pair(MOUNT_LABEL, &path)], stamp, limits, state, outcome),
-            Err(reason) => count_drop(outcome, reason, 1),
-        }),
-        Err(reason) => count_drop(outcome, reason, 1),
+        Ok(entries) => entries
+            .iter()
+            .filter_map(|entry| match mount_value(entry) {
+                Ok((path, value)) => mount_refused(spec, (&path, value), stamp, limits, state, outcome).then_some(path),
+                Err(reason) => {
+                    count_drop(outcome, reason, 1);
+                    None
+                }
+            })
+            .collect(),
+        Err(reason) => {
+            count_drop(outcome, reason, 1);
+            Vec::new()
+        }
+    }
+}
+
+
+/// The label a tenant's value cap was reached on for this machine: its own id when it is new and refused, else the mount name.
+pub fn capped_label(state: &CardinalityState, caller: &HostCaller, limits: &Limits) -> &'static str {
+    let new_host = state
+        .tenants
+        .get(caller.tenant)
+        .is_some_and(|entry| value_cap_hit(entry, HOST_LABEL, caller.agent_id, limits));
+    if new_host {
+        HOST_LABEL
+    } else {
+        MOUNT_LABEL
     }
 }
