@@ -3018,9 +3018,14 @@ clickhouse_allow_list_is_loopback() {
 clickhouse_masks_the_searched_text() {
     [[ "$(grep -c 'query_masking_rules' "$CH_CONFIG_FILE")" -eq 2 && "$(clickhouse_config_section query_masking_rules)" == '    <query_masking_rules>
         <rule>
+            <name>searched text that cannot be parsed</name>
+            <regexp>(?s)[Vv]alue .* cannot be parsed as String for query parameter '"'"'text'"'"'.*</regexp>
+            <replace>value '"'"'***'"'"' cannot be parsed as String for query parameter '"'"'text'"'"' ***</replace>
+        </rule>
+        <rule>
             <name>searched text of the events page</name>
-            <regexp>(?s)positionCaseInsensitive\(message, '"'(?:[^'\\\\]|\\\\.)*'"'</regexp>
-            <replace>positionCaseInsensitive(message, '"'***'"'</replace>
+            <regexp>(?s)positionCaseInsensitive\(.*</regexp>
+            <replace>positionCaseInsensitive(***</replace>
         </rule>
     </query_masking_rules>' ]]
 }
