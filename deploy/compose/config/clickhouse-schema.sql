@@ -219,7 +219,8 @@ CREATE TABLE IF NOT EXISTS `events`
     `agent.update.reason` LowCardinality(String),
     `agent.update.detail` LowCardinality(String),
     `agent.update.version` String,
-    `agent.update.sha256` String
+    `agent.update.sha256` String,
+    `ostyr.sent_at` DateTime64(3, 'UTC')
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)
@@ -446,7 +447,8 @@ ALTER TABLE `events`
     ADD COLUMN IF NOT EXISTS `agent.update.reason` LowCardinality(String),
     ADD COLUMN IF NOT EXISTS `agent.update.detail` LowCardinality(String),
     ADD COLUMN IF NOT EXISTS `agent.update.version` String,
-    ADD COLUMN IF NOT EXISTS `agent.update.sha256` String
+    ADD COLUMN IF NOT EXISTS `agent.update.sha256` String,
+    ADD COLUMN IF NOT EXISTS `ostyr.sent_at` DateTime64(3, 'UTC')
 ;
 SELECT
     throwIf(countIf(name = '@timestamp' AND type = 'DateTime64(3, \'UTC\')') != 1, 'events column @timestamp is missing or not DateTime64(3, \'UTC\')'),
@@ -668,7 +670,8 @@ SELECT
     throwIf(countIf(name = 'agent.update.reason' AND type = 'LowCardinality(String)') != 1, 'events column agent.update.reason is missing or not LowCardinality(String)'),
     throwIf(countIf(name = 'agent.update.detail' AND type = 'LowCardinality(String)') != 1, 'events column agent.update.detail is missing or not LowCardinality(String)'),
     throwIf(countIf(name = 'agent.update.version' AND type = 'String') != 1, 'events column agent.update.version is missing or not String'),
-    throwIf(countIf(name = 'agent.update.sha256' AND type = 'String') != 1, 'events column agent.update.sha256 is missing or not String')
+    throwIf(countIf(name = 'agent.update.sha256' AND type = 'String') != 1, 'events column agent.update.sha256 is missing or not String'),
+    throwIf(countIf(name = 'ostyr.sent_at' AND type = 'DateTime64(3, \'UTC\')') != 1, 'events column ostyr.sent_at is missing or not DateTime64(3, \'UTC\')')
 FROM system.columns WHERE database = currentDatabase() AND table = 'events' FORMAT Null
 ;
 CREATE TABLE IF NOT EXISTS `metric_samples`

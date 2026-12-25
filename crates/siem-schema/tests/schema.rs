@@ -393,7 +393,7 @@ fn migration_adds_columns() -> Result<(), SchemaError> {
 
 #[test]
 fn migration_from_the_41_column_list_adds_event_code_and_provider() -> Result<(), SchemaError> {
-    let newer = default_columns();
+    let newer = columns_before_the_sender_date();
     let old: Vec<Column> = newer.iter().take(OLD_COLUMN_COUNT).cloned().collect();
     assert_eq!(old.len(), OLD_COLUMN_COUNT);
     assert_eq!(
@@ -406,7 +406,7 @@ fn migration_from_the_41_column_list_adds_event_code_and_provider() -> Result<()
 
 #[test]
 fn migration_from_the_43_column_list_adds_the_exec_probe_counts() -> Result<(), SchemaError> {
-    let newer = default_columns();
+    let newer = columns_before_the_sender_date();
     let old: Vec<Column> = newer.iter().take(PRE_PROBE_COLUMN_COUNT).cloned().collect();
     assert_eq!(old.len(), PRE_PROBE_COLUMN_COUNT);
     assert_eq!(
@@ -660,7 +660,7 @@ fn agent_fields_have_their_columns() -> Result<(), SchemaError> {
 
 #[test]
 fn migration_from_the_50_column_list_adds_the_agent_fields() -> Result<(), SchemaError> {
-    let newer = default_columns();
+    let newer = columns_before_the_sender_date();
     let old: Vec<Column> = newer
         .iter()
         .take(newer.len() - AGENT_FIELDS.len() - WINDOWS_OWN_COLUMNS.len())
@@ -676,7 +676,7 @@ fn migration_from_the_50_column_list_adds_the_agent_fields() -> Result<(), Schem
 
 #[test]
 fn migration_from_the_74_field_list_adds_the_command_outcome_and_software_columns() -> Result<(), SchemaError> {
-    let newer = default_columns();
+    let newer = columns_before_the_sender_date();
     let old: Vec<Column> = newer
         .iter()
         .take(
@@ -705,7 +705,7 @@ fn migration_from_the_74_field_list_adds_the_command_outcome_and_software_column
 
 #[test]
 fn migration_from_the_89_field_list_adds_only_the_software_columns() -> Result<(), SchemaError> {
-    let newer = default_columns();
+    let newer = columns_before_the_sender_date();
     let old: Vec<Column> = newer
         .iter()
         .take(newer.len() - SOFTWARE_COLUMN_COUNT - SURICATA_COLUMN_COUNT - EXEC_CONTAINER_COLUMN_COUNT - WINDOWS_OWN_COLUMNS.len())
@@ -748,8 +748,8 @@ const MALWARE_COLUMNS: [(&str, &str); 13] = [
 
 
 #[test]
-fn event_ingested_is_a_millisecond_timestamp_followed_only_by_the_malware_and_windows_columns() -> Result<(), SchemaError> {
-    let columns = default_columns();
+fn event_ingested_is_a_millisecond_timestamp_followed_by_the_malware_and_windows_columns() -> Result<(), SchemaError> {
+    let columns = columns_before_the_sender_date();
     let position = columns
         .iter()
         .position(|candidate| candidate.name == "event.ingested")
@@ -765,7 +765,7 @@ fn event_ingested_is_a_millisecond_timestamp_followed_only_by_the_malware_and_wi
 
 #[test]
 fn the_malware_columns_come_just_before_the_windows_ones_in_order_with_their_types() -> Result<(), SchemaError> {
-    let columns = default_columns();
+    let columns = columns_before_the_sender_date();
     let tail: Vec<(String, String)> = columns
         .iter()
         .skip(columns.len() - WINDOWS_OWN_COLUMNS.len() - MALWARE_COLUMNS.len())
@@ -786,7 +786,7 @@ fn the_malware_columns_come_just_before_the_windows_ones_in_order_with_their_typ
 
 #[test]
 fn migration_from_before_the_malware_columns_adds_exactly_those_columns() -> Result<(), SchemaError> {
-    let current = default_columns();
+    let current = columns_before_the_sender_date();
     let newer: Vec<Column> = current.iter().take(current.len() - WINDOWS_OWN_COLUMNS.len()).cloned().collect();
     let old: Vec<Column> = newer.iter().take(newer.len() - MALWARE_COLUMNS.len()).cloned().collect();
     let migration = render_migration("events", &old, &newer)?;
@@ -794,6 +794,42 @@ fn migration_from_before_the_malware_columns_adds_exactly_those_columns() -> Res
     MALWARE_COLUMNS
         .iter()
         .for_each(|(name, type_sql)| assert!(migration.contains(&format!("ADD COLUMN `{name}` {type_sql}")), "{name}"));
+    Ok(())
+}
+
+
+const SENT_AT: (&str, &str) = ("ostyr.sent_at", "DateTime64(3, 'UTC')");
+
+
+const COLUMNS_BEFORE_THE_SENDER_DATE: usize = 220;
+
+
+/// The table as it was before the sender's date was appended.
+fn columns_before_the_sender_date() -> Vec<Column> {
+    default_columns().into_iter().take(COLUMNS_BEFORE_THE_SENDER_DATE).collect()
+}
+
+
+#[test]
+fn the_last_column_is_the_date_of_the_sender() -> Result<(), SchemaError> {
+    let columns = default_columns();
+    let last = columns.last().ok_or(SchemaError::NoColumns)?;
+    assert_eq!(SENT_AT, (last.name.as_str(), last.column_type.to_string().as_str()));
+    assert_eq!(ColumnType::Timestamp, last.column_type);
+    assert_eq!(COLUMNS_BEFORE_THE_SENDER_DATE + 1, columns.len());
+    assert_eq!(1, columns.iter().filter(|candidate| candidate.name == SENT_AT.0).count());
+    Ok(())
+}
+
+
+#[test]
+fn migration_from_the_220_column_list_adds_only_the_date_of_the_sender() -> Result<(), SchemaError> {
+    let old = columns_before_the_sender_date();
+    assert_eq!(Some("agent.update.sha256"), old.last().map(|column| column.name.as_str()));
+    assert_eq!(
+        format!("ALTER TABLE `events` ADD COLUMN `{}` {}\n", SENT_AT.0, SENT_AT.1),
+        render_migration("events", &old, &default_columns())?
+    );
     Ok(())
 }
 
@@ -861,8 +897,8 @@ const ARRAY_COLUMNS: [&str; 6] = [
 
 
 #[test]
-fn the_windows_own_columns_come_last_in_order_with_their_types() -> Result<(), SchemaError> {
-    let columns = default_columns();
+fn the_windows_own_columns_come_just_before_the_sender_date_in_order_with_their_types() -> Result<(), SchemaError> {
+    let columns = columns_before_the_sender_date();
     let tail: Vec<(String, String)> = columns
         .iter()
         .skip(COLUMNS_BEFORE_THE_WINDOWS_ONES)
@@ -882,7 +918,7 @@ fn the_windows_own_columns_come_last_in_order_with_their_types() -> Result<(), S
 
 #[test]
 fn migration_from_the_178_column_list_adds_exactly_the_windows_own_columns() -> Result<(), SchemaError> {
-    let newer = default_columns();
+    let newer = columns_before_the_sender_date();
     let old: Vec<Column> = newer.iter().take(COLUMNS_BEFORE_THE_WINDOWS_ONES).cloned().collect();
     assert_eq!(Some("file.hash.sha256"), old.last().map(|column| column.name.as_str()));
     let additions: Vec<String> = WINDOWS_OWN_COLUMNS
