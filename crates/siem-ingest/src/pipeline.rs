@@ -250,7 +250,7 @@ pub fn split_insert(
 }
 
 
-/// The rows still pending by sender, in the order of the ids; the rows without an id are a group of their own.
+/// The rows still pending by sender, each sender's in the order of the stream; the rows without an id are a group of their own.
 pub fn groups_by_sender(pipeline: &Pipeline, tokens: &[AckToken]) -> BTreeMap<SenderKey, Vec<AckToken>> {
     let mut groups: BTreeMap<SenderKey, Vec<AckToken>> = BTreeMap::new();
     for message in tokens.iter().filter_map(|token| pipeline.pending.get(token)) {
@@ -282,7 +282,7 @@ pub fn insert_chunks(
 }
 
 
-/// Tries each sender's group of the refused ranges once, whole, before any is halved; a range of one sender is known refused and not sent again.
+/// Tries each sender's group once, whole, the one with the oldest row first, before any is halved; a range of one sender is not sent again.
 pub fn insert_groups(
     pipeline: &mut Pipeline,
     ranges: &[Vec<AckToken>],
@@ -294,7 +294,9 @@ pub fn insert_groups(
     for range in ranges {
         let groups = groups_by_sender(pipeline, range);
         let alone = groups.len() == 1;
-        for (sender, rows) in groups {
+        let mut oldest: Vec<(SenderKey, Vec<AckToken>)> = groups.into_iter().collect();
+        oldest.sort_by_cached_key(|(_, rows)| range.iter().position(|token| rows.first() == Some(token)));
+        for (sender, rows) in oldest {
             let least = allowance(rows.len());
             if alone {
                 refused.push(SenderGroup {

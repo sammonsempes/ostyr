@@ -336,8 +336,8 @@ pub fn delivery_of(id: u64, row: &SentRow) -> Delivery {
         payload: body.into_bytes(),
         token: id,
         message_ids,
-        stored_nanos: None,
-        stream_sequence: None,
+        stored_nanos: Some(id),
+        stream_sequence: Some(id),
     }
 }
 

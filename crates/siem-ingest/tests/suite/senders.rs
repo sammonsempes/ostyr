@@ -4,7 +4,7 @@ use siem_ingest::model::LoopReport;
 use siem_ingest::pipeline::{allowance, run_loop_capped, CHUNK_INSERTS, GROUP_INSERTS, PARTITION_CHUNK, SPLIT_INSERTS};
 use siem_ingest::settings::LIMIT_MAX_BATCH_MESSAGES;
 use siem_ingest::types::CutSenders;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::{self, Write};
 use std::sync::atomic::Ordering;
@@ -72,6 +72,28 @@ const CUT_TENANTS: usize = 4;
 const MANY_CYCLES: u64 = 60;
 
 
+const FAIR_PASSES: u64 = 40;
+
+
+const REFUSED_ONCE_AT: u64 = 5;
+
+
+const FORTY: usize = 40;
+
+
+const SIX: usize = 6;
+
+
+const TWENTY_FIVE: usize = 25;
+
+
+/// The oldest day of a row an attacker writes itself; its place in the stream is what counts.
+const CLAIMED_DAY: &str = "2025-12-30";
+
+
+const DAY: &str = "2026-01-01";
+
+
 const GIVEN_SECONDS: i64 = 5;
 
 
@@ -113,6 +135,24 @@ impl Write for Capture {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+
+/// Honest senders with rows each a pass, attackers with bad rows each a pass, and whether the last honest one is refused once.
+struct Scene {
+    honest: usize,
+    honest_rows: usize,
+    evils: usize,
+    evil_rows: usize,
+    refused_once: bool,
+}
+
+
+/// The passes an honest row waited at most, settled or not, and the inserts of the longest pass.
+#[derive(Debug, PartialEq, Eq)]
+struct Waits {
+    passes: u64,
+    inserts: usize,
 }
 
 
@@ -285,6 +325,7 @@ fn a_sender_with_one_bad_row_in_ten_is_given_up_with_the_exact_count() -> Result
     let given = copied(&rig.state.given)?;
     assert_eq!(seen.calls, 1 + allowance(FULL));
     assert!(!given.is_empty());
+    assert!(given.is_sorted(), "{given:?}");
     assert!(seen.naked.is_empty());
     assert_eq!(seen.stored.len() + seen.dead.len() + given.len(), FULL);
     assert_eq!(report.dead_lettered, (seen.dead.len() + given.len()) as u64);
@@ -756,4 +797,178 @@ fn the_inserts_are_those_measured_on_the_real_store() -> Result<(), Box<dyn Erro
             assert!(seen.naked.is_empty());
             Ok(())
         })
+}
+
+
+/// One pass of a scene's senders: honest rows first, then the attackers', whose ids sort before every honest one.
+fn arrivals(scene: &Scene, pass: u64) -> Vec<Row> {
+    let honest = (0..scene.honest_rows * scene.honest).map(|index| {
+        let bad = scene.refused_once && pass == REFUSED_ONCE_AT && index + 1 == scene.honest;
+        row(&format!("pc{:03}", index % scene.honest), bad)
+    });
+    let evils = (0..scene.evil_rows * scene.evils).map(|index| row(&format!("a-evil{:02}", index % scene.evils), true));
+    honest.chain(evils).collect()
+}
+
+
+/// New rows go behind the ones handed back, as the bus delivers them; returns the numbers of the honest ones.
+fn send_more(rig: &Rig, rows: &[Row], first: u64) -> Result<Vec<u64>, Box<dyn Error>> {
+    let mut sent = rig.state.sent.lock().map_err(|_| "poisoned")?;
+    let mut queue = rig.state.queue.lock().map_err(|_| "poisoned")?;
+    let mut honest_ids = Vec::new();
+    for (id, item) in (first..).zip(rows) {
+        let mark = if item.bad { "BAD" } else { "ok" };
+        let agent = item.agent.as_deref().unwrap_or("nobody");
+        let evil = agent.starts_with("a-evil");
+        let day = if evil { CLAIMED_DAY } else { DAY };
+        let body = format!(
+            r#"{{"@timestamp":"{day}T00:00:00Z","ecs":{{"version":"8.11"}},"event":{{"kind":"event"}},"message":"row-{id}-{mark} {}"}}"#,
+            from_text(item.agent.as_deref())
+        );
+        sent.insert(id, (format!("events.{TENANT}"), body, vec![format!("{TENANT}:{agent}:{id}:0")]));
+        queue.push_back(id);
+        if !evil {
+            honest_ids.push(id);
+        }
+    }
+    Ok(honest_ids)
+}
+
+
+fn waits(scene: &Scene) -> Result<Waits, Box<dyn Error>> {
+    let mut rig = rig(&plain(FULL as u64), parse_when_bad)?;
+    let mut born: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut seen = Waits { passes: 0, inserts: 0 };
+    let mut first = 1;
+    for pass in 0..FAIR_PASSES {
+        let rows = arrivals(scene, pass);
+        born.extend(send_more(&rig, &rows, first)?.into_iter().map(|id| (id, pass)));
+        first += rows.len() as u64;
+        let before = outcome(&rig)?.calls;
+        run(&mut rig, 1);
+        let after = outcome(&rig)?;
+        seen.inserts = seen.inserts.max(after.calls - before);
+        born.retain(|id, _| !after.acked.contains(id));
+        let oldest = born.values().min().map_or(0, |at| pass + 1 - at);
+        seen.passes = seen.passes.max(oldest);
+    }
+    Ok(seen)
+}
+
+
+#[test]
+fn an_honest_row_waits_a_few_passes_whatever_the_ids() -> Result<(), Box<dyn Error>> {
+    const SCENES: [(usize, usize, usize, usize, bool, u64); 6] = [
+        (FORTY, TEN, 1, 1, false, 3),
+        (FORTY, 1, 1, 1, false, 3),
+        (HUNDRED, 1, 1, 1, false, 7),
+        (TEN, TEN, SIX, TWENTY_FIVE, true, 1),
+        (TEN, TEN, TEN, TEN, true, 3),
+        (TEN, TEN, GROUP_INSERTS, PAIR, false, 3),
+    ];
+    SCENES.iter().try_for_each(
+        |(honest, honest_rows, evils, evil_rows, refused_once, bound)| -> Result<(), Box<dyn Error>> {
+            let scene = Scene {
+                honest: *honest,
+                honest_rows: *honest_rows,
+                evils: *evils,
+                evil_rows: *evil_rows,
+                refused_once: *refused_once,
+            };
+            let seen = waits(&scene)?;
+            assert!(seen.passes <= *bound, "{honest} honest, {evils} bad of {evil_rows}: {seen:?}");
+            assert!(seen.inserts <= 1 + SPLIT_INSERTS, "{seen:?}");
+            Ok(())
+        },
+    )
+}
+
+
+#[test]
+fn the_thirty_senders_with_the_oldest_rows_are_tried_first_whatever_the_order_of_arrival() -> Result<(), Box<dyn Error>> {
+    let mut rows: Vec<Row> = (0..FORTY).rev().map(|index| row(&format!("pc{index:02}"), false)).collect();
+    rows.extend(all_bad("a-evil", PAIR));
+    let mut rig = rig(&plain(rows.len() as u64), parse_when_bad)?;
+    send(&rig, &rows)?;
+    rig.state.queue.lock().map_err(|_| "poisoned")?.make_contiguous().reverse();
+    run(&mut rig, 1);
+    let seen = outcome(&rig)?;
+    let tried: Vec<u64> = (1..=GROUP_INSERTS as u64).collect();
+    assert_eq!(seen.stored, tried);
+    assert_eq!(seen.calls, 1 + GROUP_INSERTS);
+    assert_eq!(seen.naked.len(), rows.len() - GROUP_INSERTS);
+    Ok(())
+}
+
+
+#[test]
+fn a_stored_group_counts_among_the_thirty() -> Result<(), Box<dyn Error>> {
+    let mut rows = all_bad("evil", PAIR);
+    rows.extend((0..FORTY).map(|index| row(&format!("pc{index:02}"), false)));
+    let mut rig = rig(&plain(rows.len() as u64), parse_when_bad)?;
+    send(&rig, &rows)?;
+    run(&mut rig, 1);
+    let seen = outcome(&rig)?;
+    assert_eq!(seen.calls, 1 + GROUP_INSERTS + allowance(PAIR));
+    assert_eq!(seen.stored.len(), GROUP_INSERTS - 1);
+    assert_eq!(seen.dead.len(), PAIR);
+    Ok(())
+}
+
+
+#[test]
+fn the_chunks_of_a_batch_share_the_thirty_groups() -> Result<(), Box<dyn Error>> {
+    let rows: Vec<Row> = (0..FULL).map(|index| row(&format!("evil{}", index % SIX), true)).collect();
+    let mut rig = rig(&yaml(rows.len() as u64, 1, ACK_WAIT_MS, 1), parts_over_chunk)?;
+    send(&rig, &rows)?;
+    run(&mut rig, 1);
+    let seen = outcome(&rig)?;
+    let least = PARTITION_CHUNK / SIX;
+    let whole = sizes(&rig)?.iter().skip(1 + TEN).filter(|size| **size >= least).count();
+    assert_eq!(whole, GROUP_INSERTS);
+    assert_eq!(seen.calls, 1 + SPLIT_INSERTS);
+    assert!(seen.acked.len() >= least, "{}", seen.acked.len());
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_chunk_of_one_sender_is_not_sent_again() -> Result<(), Box<dyn Error>> {
+    let rows: Vec<Row> = (0..EVIL_TOTAL).map(|index| row("pc01", index == 0)).collect();
+    let mut rig = rig(&yaml(rows.len() as u64, 1, ACK_WAIT_MS, 1), parts_over_chunk)?;
+    send(&rig, &rows)?;
+    run(&mut rig, 1);
+    let seen = outcome(&rig)?;
+    let tried = sizes(&rig)?;
+    assert_eq!(tried.iter().filter(|size| **size == PARTITION_CHUNK).count(), PAIR, "{tried:?}");
+    assert_eq!(seen.dead, [1]);
+    assert_eq!(seen.stored.len(), rows.len() - 1);
+    Ok(())
+}
+
+
+/// Two tenants cut in one pass, one from the carried messages and one by the age check, share the sixteen lines.
+#[test]
+fn the_senders_cut_before_and_at_the_age_check_are_one_report() -> Result<(), Box<dyn Error>> {
+    let of = |tenant: &str, agent: String, bad: bool| Row {
+        tenant: tenant.to_owned(),
+        agent: Some(agent),
+        bad,
+    };
+    let bad_rows = CUT_SENDERS / PAIR * PAIR * PAIR;
+    let evil = |tenant: &str, index: usize| of(tenant, format!("evil{:02}", index % (CUT_SENDERS / PAIR)), true);
+    let mut rows = vec![of("t1", "pc01".to_owned(), false), of("t2", "pc01".to_owned(), false)];
+    rows.extend((0..bad_rows).flat_map(|index| [of("t1", "pc01".to_owned(), false), evil("t2", index)]));
+    rows.extend((0..bad_rows).map(|index| evil("t1", index)));
+    let mut rig = rig(&plain(FULL as u64), parse_when_bad)?;
+    send(&rig, &rows)?;
+    let (_, before) = run_logged(&mut rig, 1)?;
+    assert!(lines_with(&before, LINE_CUT).is_empty(), "{before}");
+    let (_, log) = run_logged(&mut rig, 1)?;
+    assert_eq!(lines_with(&log, LINE_CUT).len(), MAX_DEAD_LETTER_GROUPS, "{log}");
+    let others = lines_with(&log, LINE_OTHERS);
+    let expected = format!("other_senders={}", CUT_SENDERS - MAX_DEAD_LETTER_GROUPS);
+    assert_eq!(others.len(), 1, "{log}");
+    assert!(others.iter().all(|line| line.contains(&expected)), "{others:?}");
+    Ok(())
 }
