@@ -6,8 +6,8 @@ use core_api::types::{TokenFn, ZitadelHttpFn};
 use core_api::zitadel_login::ZitadelError;
 use openidconnect::http::{Request, Response, StatusCode};
 use passkey_enrol::selfcheck::{
-    enrolment_open, fetch_replies, identity_of, micros_of, new_selfcheck, parse_listing, parse_user, reason_word, search_call, user_call, verdict_of,
-    Checked, Identity, Listed, Reason, Recorded, Replies, Verdict, VERDICT_MAX_AGE_MICROS,
+    enrolment_open, fetch_replies, identity_of, micros_of, new_selfcheck, parse_listing, parse_user, reason_word, search_call, status_reason,
+    transport_reason, user_call, verdict_of, Checked, Identity, Listed, Reason, Recorded, Replies, Verdict, VERDICT_MAX_AGE_MICROS,
 };
 use passkey_enrol::settings::load_enrol_settings;
 use passkey_enrol::zitadel::{ZitadelTarget, USER_STATE_ACTIVE};
@@ -108,9 +108,9 @@ fn good_user() -> Vec<u8> {
 
 fn replies(pats: Vec<u8>, keys: Vec<u8>, user_body: Vec<u8>) -> Replies {
     Replies {
-        pats: Some(pats),
-        keys: Some(keys),
-        user: Some(user_body),
+        pats: Ok(pats),
+        keys: Ok(keys),
+        user: Ok(user_body),
     }
 }
 
@@ -148,6 +148,8 @@ fn the_count_is_the_result_array_and_never_total_result() -> Result<(), Box<dyn 
 fn every_reason_has_its_own_fixed_word() -> Result<(), Box<dyn Error>> {
     let words: Vec<&str> = [
         Reason::Unavailable,
+        Reason::Refused,
+        Reason::FilesUnreadable,
         Reason::UserMismatch,
         Reason::SecretPresent,
         Reason::KeyPresent,
@@ -162,6 +164,8 @@ fn every_reason_has_its_own_fixed_word() -> Result<(), Box<dyn Error>> {
         words,
         [
             "unavailable",
+            "refused",
+            "files_unreadable",
             "user_mismatch",
             "secret_present",
             "key_present",
@@ -252,26 +256,122 @@ fn a_user_that_is_not_the_recorded_machine_user_is_a_mismatch() -> Result<(), Bo
 }
 
 
-#[test]
-fn a_reply_that_is_absent_or_not_the_expected_shape_is_unavailable() -> Result<(), Box<dyn Error>> {
-    let unavailable = Verdict::Drift(Reason::Unavailable);
-    assert_eq!(verdict_of(&Replies::default(), &recorded(), CLOCK_SECONDS), unavailable);
-    for missing in 0..CHECK_REPLIES {
-        let mut some = replies(good_pats(), good_keys(), good_user());
-        match missing {
-            0 => some.pats = None,
-            1 => some.keys = None,
-            _ => some.user = None,
-        }
-        assert_eq!(verdict_of(&some, &recorded(), CLOCK_SECONDS), unavailable, "{missing}");
+/// Three replies, healthy but for the ones that a reason replaces.
+fn with_gaps(gaps: [Option<Reason>; CHECK_REPLIES]) -> Replies {
+    let [pats, keys, user_gap] = gaps;
+    Replies {
+        pats: pats.map_or(Ok(good_pats()), Err),
+        keys: keys.map_or(Ok(good_keys()), Err),
+        user: user_gap.map_or(Ok(good_user()), Err),
     }
+}
+
+
+#[test]
+fn one_missing_reply_is_an_outage_and_one_refused_reply_is_a_refusal_whatever_the_others() -> Result<(), Box<dyn Error>> {
+    let (absent, refused) = (Some(Reason::Unavailable), Some(Reason::Refused));
+    let cases = [
+        ([absent, None, None], Reason::Unavailable),
+        ([None, absent, None], Reason::Unavailable),
+        ([None, None, absent], Reason::Unavailable),
+        ([absent, absent, absent], Reason::Unavailable),
+        ([refused, absent, absent], Reason::Refused),
+        ([absent, refused, None], Reason::Refused),
+        ([None, absent, refused], Reason::Refused),
+    ];
+    for (gaps, expected) in cases {
+        assert_eq!(
+            verdict_of(&with_gaps(gaps), &recorded(), CLOCK_SECONDS),
+            Verdict::Drift(expected),
+            "{gaps:?}"
+        );
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_secret_a_key_or_an_extra_token_is_seen_although_another_reply_is_missing() -> Result<(), Box<dyn Error>> {
+    let two = list(&[entry(ENROL_PAT, ENROL_USER, Some(FUTURE)), entry(OTHER_PAT, ENROL_USER, Some(FUTURE))]);
+    let key = list(&[entry("500", ENROL_USER, Some(FUTURE))]);
+    let secret = user(&json!({"hasSecret": true}));
+    let over = list(&(0..=LIST_CAP).map(|_| json!({})).collect::<Vec<Value>>());
+    for gap in [Reason::Unavailable, Reason::Refused] {
+        let verdict_with = |change: &dyn Fn(&mut Replies), gaps| {
+            let mut made = with_gaps(gaps);
+            change(&mut made);
+            verdict_of(&made, &recorded(), CLOCK_SECONDS)
+        };
+        let missing_user = [None, None, Some(gap)];
+        let missing_pats = [Some(gap), None, None];
+        assert_eq!(
+            verdict_with(&|made| made.pats = Ok(two.clone()), missing_user),
+            Verdict::Drift(Reason::ExtraToken)
+        );
+        assert_eq!(
+            verdict_with(&|made| made.pats = Ok(over.clone()), missing_user),
+            Verdict::Drift(Reason::ExtraToken)
+        );
+        assert_eq!(
+            verdict_with(&|made| made.keys = Ok(key.clone()), missing_pats),
+            Verdict::Drift(Reason::KeyPresent)
+        );
+        assert_eq!(
+            verdict_with(&|made| made.user = Ok(secret.clone()), missing_pats),
+            Verdict::Drift(Reason::SecretPresent)
+        );
+    }
+    Ok(())
+}
+
+
+#[test]
+fn only_a_stopped_server_gives_an_outage() -> Result<(), Box<dyn Error>> {
+    for status in [
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::GATEWAY_TIMEOUT,
+    ] {
+        assert_eq!(status_reason(status), Reason::Unavailable, "{status}");
+    }
+    for status in [
+        StatusCode::FOUND,
+        StatusCode::BAD_REQUEST,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
+        StatusCode::REQUEST_TIMEOUT,
+        StatusCode::PRECONDITION_FAILED,
+    ] {
+        assert_eq!(status_reason(status), Reason::Refused, "{status}");
+    }
+    for kind in [
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::ConnectionRefused,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::TimedOut,
+    ] {
+        assert_eq!(transport_reason(kind), Reason::Unavailable, "{kind:?}");
+    }
+    for kind in [io::ErrorKind::InvalidData, io::ErrorKind::UnexpectedEof, io::ErrorKind::InvalidInput] {
+        assert_eq!(transport_reason(kind), Reason::Refused, "{kind:?}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_reply_that_is_not_the_expected_shape_is_a_refusal() -> Result<(), Box<dyn Error>> {
+    let refused = Verdict::Drift(Reason::Refused);
     for array in [b"[]".to_vec(), br#"{"result": [[1]]}"#.to_vec()] {
-        assert_eq!(verdict(array, good_keys(), good_user()), Verdict::Drift(Reason::Unavailable));
+        assert_eq!(verdict(array, good_keys(), good_user()), refused);
     }
     let junk: [&[u8]; JUNK_BODIES] = [b"not json", NOT_UTF8, br#"{"result": 5}"#, br#"{"result": [{"id": "1"}]}"#];
     for body in junk {
-        assert_eq!(verdict(body.to_vec(), good_keys(), good_user()), unavailable, "{body:?}");
-        assert_eq!(verdict(good_pats(), body.to_vec(), good_user()), unavailable, "{body:?}");
+        assert_eq!(verdict(body.to_vec(), good_keys(), good_user()), refused, "{body:?}");
+        assert_eq!(verdict(good_pats(), body.to_vec(), good_user()), refused, "{body:?}");
     }
     let bad_users: [&[u8]; JUNK_BODIES] = [
         b"{}",
@@ -280,7 +380,7 @@ fn a_reply_that_is_absent_or_not_the_expected_shape_is_unavailable() -> Result<(
         br#"{"user": {"userId": "1", "machine": {"hasSecret": "yes"}}}"#,
     ];
     for body in bad_users {
-        assert_eq!(verdict(good_pats(), good_keys(), body.to_vec()), unavailable, "{body:?}");
+        assert_eq!(verdict(good_pats(), good_keys(), body.to_vec()), refused, "{body:?}");
     }
     Ok(())
 }
@@ -417,14 +517,16 @@ fn the_three_calls_carry_the_enrolment_token_and_a_failure_of_one_leaves_only_th
         token: &token_fn,
     };
     let broken = fetch_replies(&broken_target, &recorded());
-    assert!(broken.pats.is_none() && broken.keys.is_none() && broken.user.is_none());
-    assert_eq!(verdict_of(&broken, &recorded(), CLOCK_SECONDS), Verdict::Drift(Reason::Unavailable));
+    assert_eq!(broken.pats, Err(Reason::Unavailable));
+    assert_eq!(broken.keys, Err(Reason::Unavailable));
+    assert_eq!(broken.user, Err(Reason::Refused));
+    assert_eq!(verdict_of(&broken, &recorded(), CLOCK_SECONDS), Verdict::Drift(Reason::Refused));
     Ok(())
 }
 
 
 #[test]
-fn no_token_means_no_call_and_three_absent_replies() -> Result<(), Box<dyn Error>> {
+fn no_token_means_no_call_and_a_file_of_this_service_that_cannot_be_read() -> Result<(), Box<dyn Error>> {
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let http = answering(&log, healthy_answer);
     let missing = no_token();
@@ -435,7 +537,8 @@ fn no_token_means_no_call_and_three_absent_replies() -> Result<(), Box<dyn Error
         token: &missing,
     };
     let none = fetch_replies(&target, &recorded());
-    assert!(none.pats.is_none() && none.keys.is_none() && none.user.is_none());
+    assert_eq!(verdict_of(&none, &recorded(), CLOCK_SECONDS), Verdict::Drift(Reason::FilesUnreadable));
+    assert_eq!([none.pats, none.keys, none.user], [const { Err(Reason::FilesUnreadable) }; CHECK_REPLIES]);
     assert!(locked(&log).is_empty());
     Ok(())
 }
