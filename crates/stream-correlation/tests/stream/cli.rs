@@ -136,6 +136,25 @@ fn event_ids_come_from_the_event_or_the_line_number() -> TestResult {
 
 
 #[test]
+fn a_repeated_id_or_line_number_counts_as_another_event() -> TestResult {
+    let bench = bench(&[LOGIN, BRUTE_FORCE])?;
+    let same = failed_login(0, "a", "h1");
+    let mut unnamed = failed_login(1, "x", "h1");
+    unnamed.get_mut("event").and_then(Value::as_object_mut).ok_or("no event")?.remove("id");
+    let runs = [lines(&[unnamed.clone(), same.clone()]), lines(&[unnamed])];
+    let alerts = runs.iter().try_fold(0, |total, text| -> Result<u64, CorrelationError> {
+        let summary = run_stream(&bench.engine, &mut text.as_bytes(), &mut Vec::new(), &bench.checkpoint, CHECKPOINT_EVERY)?;
+        Ok(total + summary.alerts)
+    })?;
+    assert_eq!(alerts, 1);
+    let again = lines(&[same.clone(), same.clone(), same]);
+    let summary = run_stream(&bench.engine, &mut again.as_bytes(), &mut Vec::new(), &bench.checkpoint, CHECKPOINT_EVERY)?;
+    assert_eq!(summary.alerts, 1);
+    Ok(())
+}
+
+
+#[test]
 fn several_rules_share_one_stream() -> TestResult {
     let bench = bench(&[LOGIN, BEACON, BRUTE_FORCE, DISTINCT_DESTINATIONS])?;
     let mut events = burst();

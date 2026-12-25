@@ -19,6 +19,7 @@ use core_config::watch::stop_watcher;
 use core_pg::scope::TenantScope;
 use detection::detect::{commit_in_place, detect_batch, is_permanent, new_detector, report_due, report_suppressed, suppressed_counts};
 use detection::error::SinkError;
+use detection::events_lost::LOSS_TIMING;
 use detection::model::{AlertRecord, AlertStore, CommitPolicy, Detector, RuleSource, MAX_ALERTS_PER_BATCH, MODULE};
 use detection::pg::{add_reports, commit_with, dedupe_input, report_dedupe};
 use detection::run::watch_source;
@@ -486,6 +487,7 @@ fn gear(rig: &Rig) -> Gear {
         (MAX_ALERTS_PER_BATCH, TENANTS),
         rig.dir.path().join("checkpoints"),
         policy,
+        (Default::default(), LOSS_TIMING),
     );
     Gear { detector, output, fail }
 }

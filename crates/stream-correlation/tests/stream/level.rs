@@ -1,9 +1,10 @@
-use crate::support::{bench, failed_login, feed, ruleset, BRUTE_FORCE, LOGIN, SEC_2};
+use crate::support::{bench, failed_login, feed, restart, ruleset, BRUTE_FORCE, LOGIN, SEC_2};
 use crate::types::TestResult;
 use std::fs;
 use stream_correlation::checkpoint::load_checkpoint;
 use stream_correlation::error::CorrelationError;
 use stream_correlation::level::{check_title, highest, parse_level, Level, DEFAULT_LEVEL, LEVELS, MAX_TITLE_CHARS};
+use stream_correlation::window::{Counters, State};
 
 
 const BASE_WITH_LEVEL: &str = "title: Leveled
@@ -30,9 +31,6 @@ correlation:
 
 
 const LEVEL_COUNT: usize = 5;
-
-
-const CHECKPOINT_WATERMARK: i64 = 7;
 
 
 const OLD_CHECKPOINT: &str = r#"{"version":1,"state":{"watermark_ms":7,"counters":{"processed":1,"invalid":0,"late":0,"dropped_events":0,"dropped_groups":0,"alerts":0},"rules":{}}}"#;
@@ -184,6 +182,16 @@ fn an_old_checkpoint_still_loads() -> TestResult {
     let bench = bench(&[LOGIN, BRUTE_FORCE])?;
     fs::write(&bench.checkpoint, OLD_CHECKPOINT)?;
     let state = load_checkpoint(&bench.checkpoint)?.ok_or("no state")?;
-    assert_eq!(state.watermark_ms, Some(CHECKPOINT_WATERMARK));
+    let expected = State {
+        counters: Counters {
+            processed: 1,
+            ..Counters::default()
+        },
+        ..State::default()
+    };
+    assert_eq!(state, expected);
+    let revived = restart(&bench)?;
+    let ids = ["a", "b", "c"].iter().flat_map(|id| feed(&revived, &failed_login(0, id, "h1"))).count();
+    assert_eq!(ids, 1);
     Ok(())
 }

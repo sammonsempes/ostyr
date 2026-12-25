@@ -95,6 +95,15 @@ fn a_late_event_that_one_hit_rules_judged_alone_does_not_refuse_the_case() -> Te
 
 
 #[test]
+fn a_host_behind_another_one_does_not_refuse_the_case() -> TestResult {
+    let events = format!("{}{}", lines(&[failed_login(SEC_400, "a", "h9")]), brute_events());
+    let dir = pack_with(GOOD_MANIFEST, &[("brute.jsonl", &events)])?;
+    assert_eq!(build_pack(dir.path())?.cases.first().map(|case| case.alerts), Some(1));
+    Ok(())
+}
+
+
+#[test]
 fn a_late_event_and_a_missing_timestamp_refuse_the_case_with_its_line() -> TestResult {
     let late = lines(&[failed_login(SEC_400, "a", "h1"), failed_login(0, "b", "h1")]);
     let dir = pack_with(GOOD_MANIFEST, &[("brute.jsonl", &late)])?;
@@ -104,6 +113,22 @@ fn a_late_event_and_a_missing_timestamp_refuse_the_case_with_its_line() -> TestR
     put(dir.path(), "brute.jsonl", &missing)?;
     let missing_text = refusal_text(dir.path())?;
     assert!(missing_text.contains("line 4: no usable timestamp"), "{missing_text}");
+    Ok(())
+}
+
+
+#[test]
+fn a_late_event_of_the_second_rule_alone_refuses_the_case() -> TestResult {
+    let late = lines(&[failed_login(SEC_400, "a", "h1"), failed_login(0, "b", "h1")]);
+    let first = BRUTE_FORCE.replace("id: brute-force", "id: a-first").replace("gte: 3", "gte: 1");
+    let expect = "      - rule: brute-force\n        count: 1\n      - rule: a-first\n        count: 2\n";
+    let manifest = replaced_manifest("      - rule: brute-force\n        count: 1\n", expect);
+    let dir = pack_with(
+        &manifest,
+        &[("brute.jsonl", &late), ("rules.yml", &[LOGIN, BRUTE_FORCE, &first].join("\n---\n"))],
+    )?;
+    let text = refusal_text(dir.path())?;
+    assert!(text.contains("line 2: late event"), "{text}");
     Ok(())
 }
 

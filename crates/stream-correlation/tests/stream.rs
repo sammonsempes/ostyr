@@ -1,5 +1,7 @@
 #[path = "stream/base.rs"]
 mod base;
+#[path = "stream/bounds.rs"]
+mod bounds;
 #[path = "stream/checkpoint.rs"]
 mod checkpoint;
 #[path = "stream/cli.rs"]
@@ -35,10 +37,18 @@ mod pack_reload;
 #[cfg(unix)]
 #[path = "stream/pack_support.rs"]
 mod pack_support;
+#[path = "stream/received.rs"]
+mod received;
 #[path = "stream/reload.rs"]
 mod reload;
+#[path = "stream/repeated.rs"]
+mod repeated;
 #[path = "stream/support.rs"]
 mod support;
+#[path = "stream/sweep.rs"]
+mod sweep;
+#[path = "stream/trim.rs"]
+mod trim;
 #[path = "stream/types.rs"]
 mod types;
 #[path = "stream/windows.rs"]

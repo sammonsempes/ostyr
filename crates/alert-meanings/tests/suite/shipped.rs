@@ -74,6 +74,7 @@ const CODE_RULES: [(&str, &str); 29] = [
     ("cmdb", "cmdb.retired_asset_reappeared.flood"),
     ("compliance", "compliance."),
     ("compliance", "compliance.state_full"),
+    ("detection", "detection.events-lost"),
     ("detection", "retro:"),
     ("detection", "retro.loss:"),
     ("dhcp-kea", "dhcp.unknown_device"),

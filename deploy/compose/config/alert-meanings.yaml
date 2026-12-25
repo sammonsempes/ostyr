@@ -198,6 +198,14 @@ entries:
     fr:
       meaning: "Une règle a produit trop d'alertes en peu de temps. Ses alertes suivantes ne sont pas gardées pendant un moment."
       action: "Ouvrez l'alerte : elle montre la règle. Traitez d'abord la cause de ses alertes, sinon vous risquez d'en manquer de nouvelles."
+  - rule: detection.events-lost
+    keep_title: true
+    en:
+      meaning: "Too many events came at once, or a part of Ostyr was stopped for a long time. Ostyr did not check them: an alert may be missing."
+      action: "On the “Events” page, look for the machine that is on almost every line. If you do not know why it sends so much, unplug it from the network."
+    fr:
+      meaning: "Trop d'événements sont arrivés d'un coup, ou une partie d'Ostyr est restée longtemps arrêtée. Ostyr ne les a pas vérifiés : une alerte peut manquer."
+      action: "Sur la page « Événements », cherchez la machine présente à presque chaque ligne. Si vous ne savez pas pourquoi elle envoie autant, débranchez-la du réseau."
   - rule: cert.expiry
     keep_title: true
     en:
