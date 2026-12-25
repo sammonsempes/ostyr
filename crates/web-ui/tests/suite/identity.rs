@@ -2,12 +2,12 @@ use crate::types::TestResult;
 use serde_json::{json, Map};
 use web_ui::model::{
     Alert, AlertDetailView, AlertPage, AssetAttributeView, AssetCountsView, AssetDetailView, AssetKeyView, AssetPageView, AssetSummaryView,
-    CaseCountsView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, Language, Severity,
-    SightingView,
+    CaseCountsView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, Language, LinksPanel, ObservablesPanel,
+    Severity, SightingView,
 };
 use web_ui::pages::{
-    alert_page, alerts_page, asset_page, assets_page, case_page_with, cases_page, cert_page, certs_page, clip_dns, clip_identity, comment_notice,
-    display_identity, display_value, optional, optional_identity,
+    alert_page, alerts_page, asset_page, assets_page, case_page, cases_page, cert_page, certs_page, clip_dns, clip_identity, display_identity,
+    display_value, optional, optional_identity,
 };
 
 
@@ -89,6 +89,7 @@ fn alert_pages(value: &str) -> Vec<String> {
                 alert: alert_with(value, other, other, other, other, other),
                 triage: None,
             },
+            None,
         )
         .into_string(),
         alert_page(
@@ -98,6 +99,7 @@ fn alert_pages(value: &str) -> Vec<String> {
                 alert: alert_with(other, value, other, other, other, other),
                 triage: None,
             },
+            None,
         )
         .into_string(),
         alert_page(
@@ -107,6 +109,7 @@ fn alert_pages(value: &str) -> Vec<String> {
                 alert: alert_with(other, other, value, other, other, other),
                 triage: None,
             },
+            None,
         )
         .into_string(),
         alert_page(
@@ -116,6 +119,7 @@ fn alert_pages(value: &str) -> Vec<String> {
                 alert: alert_with(other, other, other, value, other, other),
                 triage: None,
             },
+            None,
         )
         .into_string(),
         alert_page(
@@ -125,6 +129,7 @@ fn alert_pages(value: &str) -> Vec<String> {
                 alert: alert_with(other, other, other, other, value, other),
                 triage: None,
             },
+            None,
         )
         .into_string(),
         alert_page(
@@ -134,6 +139,7 @@ fn alert_pages(value: &str) -> Vec<String> {
                 alert: alert_with(other, other, other, other, other, value),
                 triage: None,
             },
+            None,
         )
         .into_string(),
         alert_list(alert_with(value, other, other, other, other, other)),
@@ -186,15 +192,9 @@ fn case_pages(value: &str) -> Vec<String> {
         template: None,
         tasks: Vec::new(),
     };
-    let comment = CommentView {
-        author: value.to_owned(),
-        at: 0,
-        text: "note".to_owned(),
-    };
     vec![
         case_list(case_summary(value, "t")),
-        case_page_with(language, "t", &detail, None).into_string(),
-        comment_notice(language, &comment).into_string(),
+        case_page(language, "t", &detail, (&LinksPanel::Absent, &ObservablesPanel::Absent), None).into_string(),
     ]
 }
 
@@ -429,7 +429,7 @@ fn free_text_keeps_a_no_break_space_before_a_colon() -> TestResult {
         template: None,
         tasks: Vec::new(),
     };
-    let page = case_page_with(language, "t", &detail, None).into_string();
+    let page = case_page(language, "t", &detail, (&LinksPanel::Absent, &ObservablesPanel::Absent), None).into_string();
     assert!(page.contains("Note\u{a0}: texte"));
     assert!(!page.contains("Note\u{fffd}"));
     assert!(case_list(case_summary("alice", "Note\u{a0}: texte")).contains("Note\u{a0}: texte"));

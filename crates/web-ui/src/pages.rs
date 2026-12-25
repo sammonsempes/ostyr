@@ -2,16 +2,17 @@ use crate::api::{
     encode_asset_id, host_of_asset, oncall_action_name, oncall_action_states, parse_dhcp_address, parse_dhcp_mac, risk_kind, valid_asset_id,
     valid_case_id, valid_desktop_id, valid_dhcp_hostname, valid_id, valid_oncall_text, valid_pack_id, valid_shell_hash, valid_shell_reference,
     valid_shell_subject, valid_sla_report_id, valid_state_asset, valid_state_id, valid_vuln_asset, valid_vuln_field, vuln_score, CERT_FILTERS,
-    EVENTS_WINDOWS, ID_LENGTH, MAX_COMMENT_CHARS, MAX_EVENTS_HOST_BYTES, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES,
-    MAX_RISK_VALUE, MAX_SHELL_REFERENCE_BYTES, MAX_SHELL_SUBJECT_BYTES, MAX_SOURCE_CHARS, MAX_STATE_ID_CHARS, MAX_STATUS_NOTE_CHARS,
-    MAX_STATUS_SERVICE_CHARS, MAX_STATUS_TITLE_CHARS, MIN_SHELL_FRAMES, NETWORK_ASSET_PAGE, NETWORK_KIND, NETWORK_MAX_ASSET_PAGES,
-    NETWORK_MAX_DEVICES, OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, RUN_CHANGED_KEY, SHELL_OPEN_ONLY,
-    STATE_VERDICTS, VERDICT_ALL, VULN_CVSS_MAX, VULN_EPSS_MAX,
+    MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES, MAX_RISK_VALUE, MIN_SHELL_FRAMES, NETWORK_ASSET_PAGE, NETWORK_KIND, NETWORK_MAX_ASSET_PAGES,
+    NETWORK_MAX_DEVICES, OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, VULN_CVSS_MAX, VULN_EPSS_MAX,
 };
 use crate::error::ApiFailure;
+use crate::forms::{
+    action_spec, form_markup, values_of, COMMENT_FORM, DESKTOP_FORM, EVENTS_FORM, LEASE_AT_FORM, LEASE_MAC_FORM, LINK_FORM, OBSERVABLE_FORM,
+    POSTURE_FORM, REPORT_FORM, SHELL_FORM, STATE_FORM, STATUS_FORM, TRIAGE_FORM,
+};
 use crate::model::{
     Alert, AlertDetailView, AlertPage, AssetDetailView, AssetPageView, AssetSummaryView, AttackListView, AttackReportItem, AttackReportView,
-    BackupItem, BackupListView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, DeploymentDetail,
+    BackupItem, BackupListView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, DeploymentDetail,
     DeploymentDevice, DeploymentSummary, DesktopFacts, DesktopListView, DesktopRowView, EventRowView, EventsPageView, EventsQuery, FindingView,
     FindingsView, GrcListView, GrcReportItem, GrcReportView, GroupListView, GroupView, HostCell, HostOs, HostRow, HostSeen, InterfacesCell, Language,
     LeaseView, LinksPanel, LookupView, NetworkDetail, NetworkHostRow, NetworkRow, NetworkSeen, NetworkView, ObservableView, ObservablesPanel,
@@ -22,10 +23,11 @@ use crate::model::{
 };
 use crate::step_up::{StepUpSummary, DEPLOYMENT_KIND, STEP_UP_ROWS_MAX, STEP_UP_VALUE_CHARS};
 use crate::strings::{
-    action_key, allowed_actions, case_severity_class, case_severity_key, desktop_state_key, dhcp_action_key, language_tag, posture_severity_key,
-    posture_status_key, resolution_key, severity_class, severity_key, shell_reason_key, status_key, task_status_key, text, triage_key, CLOSE_ACTION,
-    MISSING_TEXT, RESOLUTIONS, TRIAGE_STATUSES,
+    allowed_actions, case_severity_class, case_severity_key, desktop_state_key, dhcp_action_key, language_tag, posture_severity_key,
+    posture_status_key, resolution_key, severity_class, severity_key, shell_reason_key, status_key, task_status_key, text, triage_key, MISSING_TEXT,
 };
+use crate::types::Form;
+use crate::way_out::{HOME_PATH, LOGIN_PATH};
 use ecs_normalise::suricata::{is_unsafe, REPLACEMENT};
 use maud::{html, Markup, DOCTYPE};
 use serde_json::{Map, Value};
@@ -46,9 +48,6 @@ pub const MAX_EVENT_IDS: usize = 50;
 
 
 pub const MAX_TEXT_CHARS: usize = 4096;
-
-
-pub const MAX_COMMENT_LINES: usize = 64;
 
 
 pub const MAX_TASKS: usize = 64;
@@ -179,6 +178,36 @@ pub fn switch_form(code: &str, label: &str, token: &str) -> Markup {
 }
 
 
+/// The lists of the interface, in the order of the bar: also what a page can go back to.
+pub const NAV: [(&str, &str); 25] = [
+    ("/alerts", "nav_alerts"),
+    ("/cases", "nav_cases"),
+    ("/assets", "nav_assets"),
+    ("/hosts", "nav_hosts"),
+    ("/workstations", "nav_workstations"),
+    ("/network", "nav_network"),
+    ("/risk", "nav_risk"),
+    ("/certificates", "nav_certs"),
+    ("/alert-groups", "nav_groups"),
+    ("/hunts", "nav_hunts"),
+    ("/events", "nav_events"),
+    ("/compliance", "nav_compliance"),
+    ("/vulnerabilities", "nav_vulns"),
+    ("/dhcp", "nav_dhcp"),
+    ("/posture", "nav_posture"),
+    ("/oncall", "nav_oncall"),
+    ("/grc", "nav_grc"),
+    ("/sla", "nav_sla"),
+    ("/playbooks", "nav_playbooks"),
+    ("/backups", "nav_backups"),
+    ("/attack-paths", "nav_attack_paths"),
+    ("/remote-shell", "nav_shell"),
+    ("/remote-desktop", "nav_desktop"),
+    ("/deployments", "nav_deployments"),
+    ("/status-incidents", "nav_status"),
+];
+
+
 pub fn layout(language: Language, title_key: &str, csrf: Option<&str>, body: Markup) -> Markup {
     layout_with(language, title_key, csrf, csrf, body)
 }
@@ -198,31 +227,7 @@ pub fn layout_with(language: Language, title_key: &str, csrf: Option<&str>, swit
                 header {
                     strong { (text(language, "app_name")) }
                     @if let Some(token) = csrf {
-                        (go("/alerts", text(language, "nav_alerts")))
-                        (go("/cases", text(language, "nav_cases")))
-                        (go("/assets", text(language, "nav_assets")))
-                        (go("/hosts", text(language, "nav_hosts")))
-                        (go("/workstations", text(language, "nav_workstations")))
-                        (go("/network", text(language, "nav_network")))
-                        (go("/risk", text(language, "nav_risk")))
-                        (go("/certificates", text(language, "nav_certs")))
-                        (go("/alert-groups", text(language, "nav_groups")))
-                        (go("/hunts", text(language, "nav_hunts")))
-                        (go("/events", text(language, "nav_events")))
-                        (go("/compliance", text(language, "nav_compliance")))
-                        (go("/vulnerabilities", text(language, "nav_vulns")))
-                        (go("/dhcp", text(language, "nav_dhcp")))
-                        (go("/posture", text(language, "nav_posture")))
-                        (go("/oncall", text(language, "nav_oncall")))
-                        (go("/grc", text(language, "nav_grc")))
-                        (go("/sla", text(language, "nav_sla")))
-                        (go("/playbooks", text(language, "nav_playbooks")))
-                        (go("/backups", text(language, "nav_backups")))
-                        (go("/attack-paths", text(language, "nav_attack_paths")))
-                        (go("/remote-shell", text(language, "nav_shell")))
-                        (go("/remote-desktop", text(language, "nav_desktop")))
-                        (go("/deployments", text(language, "nav_deployments")))
-                        (go("/status-incidents", text(language, "nav_status")))
+                        @for (path, label) in &NAV { (go(path, text(language, label))) }
                         form method="post" action="/logout" {
                             input type="hidden" name="csrf" value=(token);
                             button type="submit" { (text(language, "nav_logout")) }
@@ -240,7 +245,8 @@ pub fn layout_with(language: Language, title_key: &str, csrf: Option<&str>, swit
 }
 
 
-pub fn login_page(language: Language, csrf: &str, failed: bool) -> Markup {
+/// The password form; `note` is one of our own texts, the same for every refusal of the server.
+pub fn login_page(language: Language, csrf: &str, note: Option<&'static str>) -> Markup {
     layout_with(
         language,
         "title_login",
@@ -248,9 +254,7 @@ pub fn login_page(language: Language, csrf: &str, failed: bool) -> Markup {
         Some(csrf),
         html! {
             h1 { (text(language, "title_login")) }
-            @if failed {
-                div class="notice" { (text(language, "login_failed")) }
-            }
+            @if let Some(key) = note { div class="notice" { (text(language, key)) } }
             form method="post" action="/login" {
                 input type="hidden" name="csrf" value=(csrf);
                 label { (text(language, "login_username")) input type="text" name="username" autocomplete="username" required maxlength="256"; }
@@ -266,7 +270,20 @@ pub fn login_page(language: Language, csrf: &str, failed: bool) -> Markup {
 pub const PASSKEY_SCRIPT: &str = include_str!("../static/passkey.js");
 
 
-pub fn passkey_login_page(language: Language, csrf: &str) -> Markup {
+/// One hidden line per cause the script can tell apart: the statuses of our own answers and the names of the browser's errors.
+pub const PASSKEY_OUTCOMES: [(&str, &str); 8] = [
+    ("400 401", "passkey_refused"),
+    ("403", "passkey_expired"),
+    ("429", "passkey_throttled"),
+    ("502 503", "passkey_unavailable"),
+    ("network", "passkey_no_answer"),
+    ("unsupported", "passkey_unsupported"),
+    ("SecurityError", "passkey_address"),
+    ("NotAllowedError", "passkey_cancelled"),
+];
+
+
+pub fn passkey_login_page(language: Language, csrf: &str, note: Option<&'static str>) -> Markup {
     layout_with(
         language,
         "title_login",
@@ -274,7 +291,11 @@ pub fn passkey_login_page(language: Language, csrf: &str) -> Markup {
         Some(csrf),
         html! {
             h1 { (text(language, "title_login")) }
-            div class="notice" id="passkey-error" hidden { (text(language, "login_passkey_failed")) }
+            @if let Some(key) = note { div class="notice" { (text(language, key)) } }
+            @for (causes, key) in &PASSKEY_OUTCOMES {
+                div class="notice" data-causes=(causes) hidden { (text(language, key)) }
+            }
+            div class="notice" id="passkey-error" hidden { (text(language, "passkey_failed")) }
             form id="passkey-form" method="post" action="/login" data-csrf=(csrf) {
                 label { (text(language, "login_username")) input type="text" name="username" autocomplete="username webauthn" required maxlength="256"; }
                 button type="submit" { (text(language, "login_passkey_submit")) }
@@ -375,16 +396,35 @@ pub fn step_up_page(language: Language, csrf: &str, summary: &StepUpSummary) -> 
 }
 
 
-pub fn error_page(language: Language, csrf: Option<&str>, message_key: &str) -> Markup {
-    layout(
-        language,
-        "title_error",
-        csrf,
-        html! {
-            h1 { (text(language, "title_error")) }
-            div { (text(language, message_key)) }
-        },
-    )
+/// The text of a refusal, before its ways out.
+pub fn error_body(language: Language, message_key: &str) -> Markup {
+    html! {
+        h1 { (text(language, "title_error")) }
+        div { (text(language, message_key)) }
+    }
+}
+
+
+/// What a refused page ends with: the note of a write that worked, then the page above and the home page, or the sign-in page without a session.
+pub fn way_out(language: Language, signed_in: bool, done: Option<&str>, body: &Markup, back: Option<&(String, &'static str)>) -> Markup {
+    html! {
+        @if let Some(note) = done { div class="done" { (note) } }
+        (body)
+        @if signed_in {
+            @if let Some((address, label)) = back { (go(address, &text(language, "back_to").replace("{page}", text(language, label)))) }
+            (go(HOME_PATH, text(language, "nav_home")))
+        } @else {
+            (go(LOGIN_PATH, text(language, "title_login")))
+        }
+    }
+}
+
+
+/// The one line after a write that worked, our own text.
+pub fn done_note(language: Language, note: Option<&'static str>) -> Markup {
+    html! {
+        @if let Some(key) = note { div class="done" { (text(language, key)) } }
+    }
 }
 
 
@@ -498,29 +538,18 @@ pub fn triage_summary(language: Language, triage: Option<&TriageView>) -> Markup
 
 /// The triage form: the version read with the page rides along as a hidden field, absent while the alert is new.
 pub fn triage_form(language: Language, csrf: &str, id: &str, triage: Option<&TriageView>) -> Markup {
-    html! {
-        form method="post" action=(format!("/alerts/{id}/triage")) {
-            input type="hidden" name="csrf" value=(csrf);
-            @if let Some(current) = triage {
-                input type="hidden" name="version" value=(current.version);
-            }
-            label {
-                (text(language, "triage_status"))
-                select name="status" required {
-                    @for status in TRIAGE_STATUSES { option value=(status) { (text(language, triage_key(status))) } }
-                }
-            }
-            label {
-                (text(language, "triage_note_label"))
-                textarea name="note" maxlength=(MAX_NOTE_CHARS) {}
-            }
-            button type="submit" { (text(language, "triage_submit")) }
-        }
-    }
+    let version = triage.map(|current| ("version".to_owned(), current.version.to_string()));
+    form_markup(
+        language,
+        csrf,
+        &TRIAGE_FORM,
+        &format!("/alerts/{id}/triage"),
+        &version.into_iter().collect(),
+    )
 }
 
 
-pub fn alert_page(language: Language, csrf: &str, detail: &AlertDetailView) -> Markup {
+pub fn alert_page(language: Language, csrf: &str, detail: &AlertDetailView, note: Option<&'static str>) -> Markup {
     let alert = &detail.alert;
     layout(
         language,
@@ -528,6 +557,7 @@ pub fn alert_page(language: Language, csrf: &str, detail: &AlertDetailView) -> M
         Some(csrf),
         html! {
             h1 { (clip(language, &alert.rule_title, MAX_FIELD_CHARS)) }
+            (done_note(language, note))
             dl {
                 dt { (text(language, "col_severity")) }
                 dd class=(severity_class(alert.severity)) { (text(language, severity_key(alert.severity))) }
@@ -1259,50 +1289,13 @@ pub fn description_text(language: Language, description: Option<&String>) -> Str
 
 /// One POST form per action the status allows; `close` carries the resolution list of the fixed table.
 pub fn action_form(language: Language, csrf: &str, id: &str, action: &str) -> Markup {
-    html! {
-        form method="post" action=(format!("/cases/{id}/action")) {
-            input type="hidden" name="csrf" value=(csrf);
-            input type="hidden" name="action" value=(action);
-            @if action == CLOSE_ACTION {
-                label {
-                    (text(language, "case_resolution"))
-                    select name="resolution" required {
-                        @for resolution in RESOLUTIONS { option value=(resolution) { (text(language, resolution_key(resolution))) } }
-                    }
-                }
-            }
-            button type="submit" { (text(language, action_key(action))) }
-        }
-    }
-}
-
-
-pub fn comment_form(language: Language, csrf: &str, id: &str) -> Markup {
-    html! {
-        form method="post" action=(format!("/cases/{id}/comment")) {
-            input type="hidden" name="csrf" value=(csrf);
-            label {
-                (text(language, "comment_label"))
-                textarea name="text" required maxlength=(MAX_COMMENT_CHARS) {}
-            }
-            button type="submit" { (text(language, "comment_submit")) }
-        }
-    }
-}
-
-
-/// The link form: one text field for the alert id, checked again by the handler.
-pub fn link_form(language: Language, csrf: &str, id: &str) -> Markup {
-    html! {
-        form method="post" action=(format!("/cases/{id}/alerts")) {
-            input type="hidden" name="csrf" value=(csrf);
-            label {
-                (text(language, "link_label"))
-                input type="text" name="alert_id" required maxlength=(ID_LENGTH) pattern="[0-9a-f]{64}";
-            }
-            button type="submit" { (text(language, "link_submit")) }
-        }
-    }
+    form_markup(
+        language,
+        csrf,
+        action_spec(action),
+        &format!("/cases/{id}/action"),
+        &values_of(&[("action", action)]),
+    )
 }
 
 
@@ -1406,50 +1399,6 @@ pub fn observable_row(language: Language, item: &ObservableView) -> Markup {
 }
 
 
-pub fn select_options(language: Language, table: &'static [(&'static str, &'static str)], chosen: &str, translated: bool) -> Markup {
-    html! {
-        @for (name, label) in table {
-            option value=(name) selected[*name == chosen] { (if translated { text(language, label) } else { label }) }
-        }
-    }
-}
-
-
-/// The add form: four fixed selects and two text fields; the handler checks every one again.
-pub fn observable_form(language: Language, csrf: &str, id: &str) -> Markup {
-    html! {
-        form method="post" action=(format!("/cases/{id}/observables")) {
-            input type="hidden" name="csrf" value=(csrf);
-            label {
-                (text(language, "obs_f_kind"))
-                select name="kind" { (select_options(language, &OBSERVABLE_KINDS, "ip", true)) }
-            }
-            label {
-                (text(language, "obs_f_value"))
-                input type="text" name="value" required maxlength=(MAX_OBSERVABLE_CHARS);
-            }
-            label {
-                "TLP"
-                select name="tlp" { (select_options(language, &OBSERVABLE_TLPS, "amber", false)) }
-            }
-            label {
-                "PAP"
-                select name="pap" { (select_options(language, &OBSERVABLE_PAPS, "amber", false)) }
-            }
-            label {
-                (text(language, "obs_f_ioc"))
-                select name="ioc" { (select_options(language, &OBSERVABLE_IOCS, "suspected", true)) }
-            }
-            label {
-                (text(language, "obs_f_source"))
-                input type="text" name="source" required maxlength=(MAX_SOURCE_CHARS);
-            }
-            button type="submit" { (text(language, "obs_submit")) }
-        }
-    }
-}
-
-
 /// The write forms exist only for an id inside the case grammar, because the id becomes part of their action.
 pub fn case_forms(language: Language, csrf: &str, case: &CaseDetailView) -> Markup {
     let id = &case.summary.id;
@@ -1457,78 +1406,21 @@ pub fn case_forms(language: Language, csrf: &str, case: &CaseDetailView) -> Mark
         @if valid_case_id(id) {
             h2 { (text(language, "case_actions")) }
             @for action in allowed_actions(&case.summary.status) { (action_form(language, csrf, id, action)) }
-            (comment_form(language, csrf, id))
-            (link_form(language, csrf, id))
-            (observable_form(language, csrf, id))
+            (form_markup(language, csrf, &COMMENT_FORM, &format!("/cases/{id}/comment"), &Form::new()))
+            (form_markup(language, csrf, &LINK_FORM, &format!("/cases/{id}/alerts"), &Form::new()))
+            (form_markup(language, csrf, &OBSERVABLE_FORM, &format!("/cases/{id}/observables"), &Form::new()))
         }
     }
 }
 
 
-/// The comment as the API stored it, shown after a successful post.
-pub fn comment_notice(language: Language, comment: &CommentView) -> Markup {
-    let omitted_lines = comment.text.lines().count().saturating_sub(MAX_COMMENT_LINES);
-    html! {
-        div class="comment" {
-            strong { (text(language, "comment_added")) }
-            " " (clip_identity(language, &comment.author, MAX_FIELD_CHARS)) " " (format_time(language, comment.at))
-            div {
-                @for line in comment.text.lines().take(MAX_COMMENT_LINES) {
-                    (clip(language, line, MAX_TEXT_CHARS)) br;
-                }
-                @if omitted_lines > 0 {
-                    (format!("... [{omitted_lines} {}]", text(language, "omitted")))
-                }
-            }
-        }
-    }
-}
-
-
-/// The page after a stored comment whose case could not be read again: the stored comment, our own text and a GET form to `target`.
-pub fn comment_unloaded_page(
-    language: Language,
-    csrf: Option<&str>,
-    comment: &CommentView,
-    target: &str,
-    message_key: &str,
-    label_key: &str,
-) -> Markup {
-    layout(
-        language,
-        "title_case",
-        csrf,
-        html! {
-            div { (text(language, message_key)) }
-            (comment_notice(language, comment))
-            (go(target, text(language, label_key)))
-        },
-    )
-}
-
-
-pub fn case_page(language: Language, csrf: &str, case: &CaseDetailView) -> Markup {
-    case_page_with(language, csrf, case, None)
-}
-
-
-pub fn case_page_with(language: Language, csrf: &str, case: &CaseDetailView, comment: Option<&CommentView>) -> Markup {
-    case_page_full(language, csrf, case, comment, &LinksPanel::Absent)
-}
-
-
-pub fn case_page_full(language: Language, csrf: &str, case: &CaseDetailView, comment: Option<&CommentView>, panel: &LinksPanel) -> Markup {
-    case_page_all(language, csrf, case, comment, (panel, &ObservablesPanel::Absent, false))
-}
-
-
-/// The case page with both panels; `already` adds the note that the submitted observable was already held.
-pub fn case_page_all(
+/// The case page with both panels, and the note of the write that led to it.
+pub fn case_page(
     language: Language,
     csrf: &str,
     case: &CaseDetailView,
-    comment: Option<&CommentView>,
-    (panel, observables, already): (&LinksPanel, &ObservablesPanel, bool),
+    (panel, observables): (&LinksPanel, &ObservablesPanel),
+    note: Option<&'static str>,
 ) -> Markup {
     let summary = &case.summary;
     layout(
@@ -1537,6 +1429,7 @@ pub fn case_page_all(
         Some(csrf),
         html! {
             h1 { (clip(language, &summary.title, MAX_FIELD_CHARS)) }
+            (done_note(language, note))
             dl {
                 dt { (text(language, "col_severity")) }
                 dd class=(case_severity_class(&summary.severity)) { (text(language, case_severity_key(&summary.severity))) }
@@ -1561,8 +1454,6 @@ pub fn case_page_all(
             (case_tasks(language, case))
             h2 { (text(language, "case_counts")) }
             (case_counts(language, case))
-            @if let Some(stored) = comment { (comment_notice(language, stored)) }
-            @if already { div class="notice" { (text(language, "obs_already")) } }
             (links_panel(language, &summary.id, panel))
             (observables_panel(language, observables))
             (case_forms(language, csrf, case))
@@ -2227,24 +2118,8 @@ pub fn event_message_row(language: Language, event: &EventRowView) -> Markup {
 
 
 pub fn events_filter_form(language: Language, query: &EventsQuery) -> Markup {
-    html! {
-        form method="get" action="/events" {
-            label {
-                (text(language, "events_window_label")) " "
-                select name="window" {
-                    @for (name, key) in EVENTS_WINDOWS.iter() {
-                        option value=(name) selected[*name == query.window] { (text(language, key)) }
-                    }
-                }
-            }
-            label {
-                (text(language, "events_col_host")) " "
-                input type="text" name="host" maxlength=(MAX_EVENTS_HOST_BYTES) value=(query.host.as_deref().unwrap_or(""));
-            }
-            div { (text(language, "events_host_hint")) }
-            button type="submit" { (text(language, "events_filter")) }
-        }
-    }
+    let values = values_of(&[("window", query.window), ("host", query.host.as_deref().unwrap_or(""))]);
+    form_markup(language, "", &EVENTS_FORM, "/events", &values)
 }
 
 
@@ -2368,25 +2243,8 @@ pub fn state_head(language: Language, with_asset: bool) -> Markup {
 
 
 pub fn state_filter_form(language: Language, verdict: &str, baseline: Option<&str>) -> Markup {
-    html! {
-        form method="get" action="/compliance" {
-            label {
-                (text(language, "compliance_verdict_label")) " "
-                select name="verdict" {
-                    @for option in STATE_VERDICTS.iter().chain([&VERDICT_ALL]) {
-                        option value=(option) selected[*option == verdict] {
-                            (text(language, verdict_key(option).unwrap_or("verdict_all")))
-                        }
-                    }
-                }
-            }
-            label {
-                (text(language, "compliance_baseline_label")) " "
-                input type="text" name="baseline" maxlength=(MAX_STATE_ID_CHARS) value=(baseline.unwrap_or(""));
-            }
-            button type="submit" { (text(language, "compliance_filter")) }
-        }
-    }
+    let values = values_of(&[("verdict", verdict), ("baseline", baseline.unwrap_or(""))]);
+    form_markup(language, "", &STATE_FORM, "/compliance", &values)
 }
 
 
@@ -2682,27 +2540,7 @@ pub fn status_incident_page(language: Language, csrf: &str) -> Markup {
         Some(csrf),
         html! {
             h1 { (text(language, "title_status_incident")) }
-            form method="post" action="/status-incidents" {
-                input type="hidden" name="csrf" value=(csrf);
-                label {
-                    (text(language, "status_f_service"))
-                    input type="text" name="service" required maxlength=(MAX_STATUS_SERVICE_CHARS);
-                }
-                label {
-                    (text(language, "status_f_title"))
-                    input type="text" name="title" required maxlength=(MAX_STATUS_TITLE_CHARS);
-                }
-                label {
-                    input type="checkbox" name="published";
-                    (text(language, "status_f_published"))
-                }
-                div class="notice" { (text(language, "status_public_warning")) }
-                label {
-                    (text(language, "status_f_note"))
-                    textarea name="internal_note" maxlength=(MAX_STATUS_NOTE_CHARS) {}
-                }
-                button type="submit" { (text(language, "status_submit")) }
-            }
+            (form_markup(language, csrf, &STATUS_FORM, "/status-incidents", &Form::new()))
         },
     )
 }
@@ -2750,13 +2588,14 @@ pub fn oncall_page(language: Language, csrf: &str, list: &OncallListView) -> Mar
 }
 
 
-pub fn oncall_alert_page(language: Language, csrf: &str, alert: &OncallAlertView) -> Markup {
+pub fn oncall_alert_page(language: Language, csrf: &str, alert: &OncallAlertView, note: Option<&'static str>) -> Markup {
     layout(
         language,
         "title_oncall_alert",
         Some(csrf),
         html! {
             h1 { (text(language, "title_oncall_alert")) " " (alert.id) }
+            (done_note(language, note))
             table {
                 (oncall_head(language))
                 tbody { (oncall_row(language, alert, false)) }
@@ -2868,13 +2707,6 @@ pub fn lease_head(language: Language) -> Markup {
 }
 
 
-pub fn dhcp_field(language: Language, name: &str, label_key: &str) -> Markup {
-    html! {
-        label { (text(language, label_key)) " " input type="text" name=(name) required; }
-    }
-}
-
-
 pub fn dhcp_result(language: Language, found: &LookupView) -> Markup {
     html! {
         @if found.skipped > 0 {
@@ -2905,18 +2737,9 @@ pub fn dhcp_page(language: Language, csrf: &str, found: Option<&LookupView>) -> 
         html! {
             h1 { (text(language, "title_dhcp")) }
             h2 { (text(language, "dhcp_at_title")) }
-            form method="get" action="/dhcp" {
-                (dhcp_field(language, "address", "label_address"))
-                (dhcp_field(language, "at", "label_at"))
-                button type="submit" { (text(language, "dhcp_search")) }
-            }
+            (form_markup(language, csrf, &LEASE_AT_FORM, "/dhcp", &Form::new()))
             h2 { (text(language, "dhcp_mac_title")) }
-            form method="get" action="/dhcp" {
-                (dhcp_field(language, "mac", "label_mac"))
-                (dhcp_field(language, "from", "label_from"))
-                (dhcp_field(language, "to", "label_to"))
-                button type="submit" { (text(language, "dhcp_search")) }
-            }
+            (form_markup(language, csrf, &LEASE_MAC_FORM, "/dhcp", &Form::new()))
             @if let Some(result) = found {
                 (dhcp_result(language, result))
             }
@@ -3007,18 +2830,6 @@ pub fn posture_row(language: Language, finding: &PostureFindingView) -> Markup {
 }
 
 
-pub fn groups_too_large_page(language: Language, csrf: &str) -> Markup {
-    layout(
-        language,
-        "title_groups",
-        Some(csrf),
-        html! {
-            div class="notice" { (text(language, "groups_too_large")) }
-        },
-    )
-}
-
-
 pub fn posture_head(language: Language) -> Markup {
     html! {
         thead {
@@ -3043,10 +2854,7 @@ pub fn posture_form_page(language: Language, csrf: &str) -> Markup {
         Some(csrf),
         html! {
             h1 { (text(language, "title_posture")) }
-            form method="get" action="/posture" {
-                label { (text(language, "label_account")) " " input type="text" name="account" required; }
-                button type="submit" { (text(language, "posture_search")) }
-            }
+            (form_markup(language, csrf, &POSTURE_FORM, "/posture", &Form::new()))
         },
     )
 }
@@ -3084,33 +2892,13 @@ pub fn posture_page(language: Language, csrf: &str, account: &str, view: &Postur
 }
 
 
-/// The 409 page: the run was replaced between two pages, so the cursor is dead; a link restarts from the first page.
-pub fn posture_changed_page(language: Language, csrf: &str, account: &str) -> Markup {
-    layout(
-        language,
-        "title_posture",
-        Some(csrf),
-        html! {
-            h1 { (text(language, "title_posture")) }
-            div class="notice" { (text(language, RUN_CHANGED_KEY)) }
-            (go(&format!("/posture/{}", encode_asset_id(account)), text(language, "posture_first")))
-        },
-    )
-}
-
-
-/// The named page for a findings page over the body cap: our text and a link to the first page.
-pub fn posture_too_large_page(language: Language, csrf: &str, account: &str) -> Markup {
-    layout(
-        language,
-        "title_posture",
-        Some(csrf),
-        html! {
-            h1 { (text(language, "title_posture")) }
-            div class="notice" { (text(language, "posture_too_large")) }
-            (go(&format!("/posture/{}", encode_asset_id(account)), text(language, "posture_first")))
-        },
-    )
+/// Why a findings page cannot be shown (the run was replaced between two pages, or the page is over the body cap) and a link to the first page.
+pub fn posture_refused_body(language: Language, account: &str, message_key: &str) -> Markup {
+    html! {
+        h1 { (text(language, "title_posture")) }
+        div class="notice" { (text(language, message_key)) }
+        (go(&format!("/posture/{}", encode_asset_id(account)), text(language, "posture_first")))
+    }
 }
 
 
@@ -3191,25 +2979,15 @@ pub fn desktop_head(language: Language) -> Markup {
 }
 
 
-pub fn desktop_page(language: Language, csrf: &str, list: &DesktopListView) -> Markup {
+pub fn desktop_page(language: Language, csrf: &str, list: &DesktopListView, note: Option<&'static str>) -> Markup {
     layout(
         language,
         "title_desktop",
         Some(csrf),
         html! {
             h1 { (text(language, "title_desktop")) }
-            form method="post" action="/remote-desktop/requests" {
-                input type="hidden" name="csrf" value=(csrf);
-                label {
-                    (text(language, "desktop_f_asset"))
-                    input type="text" name="asset" required maxlength=(MAX_SHELL_REFERENCE_BYTES);
-                }
-                label {
-                    (text(language, "desktop_f_ticket"))
-                    input type="text" name="ticket" required maxlength=(MAX_SHELL_REFERENCE_BYTES);
-                }
-                button type="submit" { (text(language, "desktop_request_submit")) }
-            }
+            (done_note(language, note))
+            (form_markup(language, csrf, &DESKTOP_FORM, "/remote-desktop/requests", &Form::new()))
             div { (text(language, "desktop_no_link")) }
             @if list.skipped > 0 {
                 div class="notice" { (counted_notice(language, "desktop_skipped_one", "desktop_skipped", list.skipped)) }
@@ -3353,26 +3131,12 @@ pub fn shell_head(language: Language) -> Markup {
 
 
 pub fn shell_filter_form(language: Language, query: &ShellQuery) -> Markup {
-    html! {
-        form method="get" action="/remote-shell" {
-            label {
-                (text(language, "col_asset")) " "
-                input type="text" name="asset" maxlength=(MAX_SHELL_REFERENCE_BYTES) value=(query.asset.as_deref().unwrap_or(""));
-            }
-            label {
-                (text(language, "col_requester")) " "
-                input type="text" name="requester" maxlength=(MAX_SHELL_SUBJECT_BYTES) value=(query.requester.as_deref().unwrap_or(""));
-            }
-            label {
-                (text(language, "shell_open_label")) " "
-                select name="open" {
-                    option value="" selected[query.open.is_none()] { (text(language, "shell_open_any")) }
-                    option value=(SHELL_OPEN_ONLY) selected[query.open == Some(SHELL_OPEN_ONLY)] { (text(language, "shell_open_only")) }
-                }
-            }
-            button type="submit" { (text(language, "shell_filter")) }
-        }
-    }
+    let values = values_of(&[
+        ("asset", query.asset.as_deref().unwrap_or("")),
+        ("requester", query.requester.as_deref().unwrap_or("")),
+        ("open", query.open.unwrap_or("")),
+    ]);
+    form_markup(language, "", &SHELL_FORM, "/remote-shell", &values)
 }
 
 
@@ -3567,10 +3331,7 @@ pub fn grc_page(language: Language, csrf: &str, list: &GrcListView, framework: O
         Some(csrf),
         html! {
             h1 { (text(language, "title_grc")) }
-            form method="get" action="/grc" {
-                label { (text(language, "report_framework")) input type="text" name="framework" value=(framework.unwrap_or("")) maxlength="64"; }
-                button type="submit" { (text(language, "report_filter")) }
-            }
+            (form_markup(language, csrf, &REPORT_FORM, "/grc", &values_of(&[("framework", framework.unwrap_or(""))])))
             @if list.items.is_empty() {
                 div { (text(language, "report_empty")) }
             } @else {

@@ -4,12 +4,12 @@ use std::collections::BTreeSet;
 use web_ui::api::{valid_asset_id, valid_case_id};
 use web_ui::model::{
     Alert, AlertDetailView, AlertPage, AssetAttributeView, AssetCountsView, AssetDetailView, AssetKeyView, AssetPageView, AssetSummaryView,
-    CaseCountsView, CaseDetailView, CasePageView, CaseSummaryView, CaseTaskView, CommentView, Language, RiskDetailView, RiskEntityView, RiskListView,
-    RiskTruncatedView, Severity, TriageView,
+    CaseCountsView, CaseDetailView, CasePageView, CaseSummaryView, CaseTaskView, Language, LinksPanel, ObservablesPanel, RiskDetailView,
+    RiskEntityView, RiskListView, RiskTruncatedView, Severity, TriageView,
 };
 use web_ui::pages::{
-    alert_page, alerts_page, asset_page, assets_page, case_page, case_page_with, cases_page, clip, comment_notice, display_value, error_page,
-    format_time, login_page, optional, posture_time, risk_entity_page, risk_page, risk_row, MAX_COMMENT_LINES, MAX_FIELD_CHARS,
+    alert_page, alerts_page, asset_page, assets_page, case_page, cases_page, clip, display_value, error_body, format_time, layout, login_page,
+    optional, passkey_login_page, posture_time, risk_entity_page, risk_page, risk_row, way_out, MAX_FIELD_CHARS,
 };
 use web_ui::strings::{
     action_key, allowed_actions, case_severity_class, case_severity_key, checked_action, dhcp_action_key, language_tag, posture_severity_key,
@@ -19,9 +19,6 @@ use web_ui::strings::{
 
 
 const LONG_ID_FILLER: usize = 300;
-
-
-const EXTRA_LINES: usize = 3;
 
 
 const LANGUAGES: [Language; 2] = [Language::English, Language::French];
@@ -138,8 +135,9 @@ fn every_page_renders_in_both_languages_without_a_missing_text() -> TestResult {
     };
     for language in LANGUAGES {
         let mut rendered = vec![
-            login_page(language, "token", false),
-            login_page(language, "token", true),
+            login_page(language, "token", None),
+            login_page(language, "token", Some("login_failed")),
+            passkey_login_page(language, "token", Some("done_stored")),
             alerts_page(language, "token", &page),
             alerts_page(language, "token", &empty),
             assets_page(language, "token", &asset_page_view(Some("cursor")), Some(KEPT_LIMIT)),
@@ -156,13 +154,14 @@ fn every_page_renders_in_both_languages_without_a_missing_text() -> TestResult {
             ),
             asset_page(language, "token", &asset_detail_view(true)),
             asset_page(language, "token", &asset_detail_view(false)),
-            alert_page(language, "token", &detail(sample(Severity::Low, None), None)),
+            alert_page(language, "token", &detail(sample(Severity::Low, None), None), None),
             alert_page(
                 language,
                 "token",
                 &detail(sample(Severity::Low, None), Some(triage("closed", Some("why")))),
+                Some("done_saved"),
             ),
-            alert_page(language, "token", &detail(sample(Severity::Low, None), Some(triage("other", None)))),
+            alert_page(language, "token", &detail(sample(Severity::Low, None), Some(triage("other", None))), None),
             cases_page(language, "token", &case_page_view(), Some(KEPT_LIMIT)),
             cases_page(language, "token", &case_page_view(), None),
             cases_page(
@@ -174,14 +173,51 @@ fn every_page_renders_in_both_languages_without_a_missing_text() -> TestResult {
                 },
                 None,
             ),
-            case_page(language, "token", &case_detail_view("critical", "closed", Some("duplicate"))),
-            case_page(language, "token", &case_detail_view("x", "y", None)),
-            case_page(language, "token", &case_detail_view("low", "new", None)),
-            case_page_with(language, "token", &case_detail_view("low", "in_progress", None), Some(&stored_comment())),
-            case_page_with(language, "token", &case_detail_view("low", "closed", Some("benign")), None),
+            case_page(
+                language,
+                "token",
+                &case_detail_view("critical", "closed", Some("duplicate")),
+                (&LinksPanel::Absent, &ObservablesPanel::Absent),
+                Some("done_commented"),
+            ),
+            case_page(
+                language,
+                "token",
+                &case_detail_view("x", "y", None),
+                (&LinksPanel::Absent, &ObservablesPanel::Absent),
+                Some("done_commented"),
+            ),
+            case_page(
+                language,
+                "token",
+                &case_detail_view("low", "new", None),
+                (&LinksPanel::Absent, &ObservablesPanel::Absent),
+                Some("done_commented"),
+            ),
+            case_page(
+                language,
+                "token",
+                &case_detail_view("low", "in_progress", None),
+                (&LinksPanel::Absent, &ObservablesPanel::Absent),
+                Some("done_commented"),
+            ),
+            case_page(
+                language,
+                "token",
+                &case_detail_view("low", "closed", Some("benign")),
+                (&LinksPanel::Absent, &ObservablesPanel::Absent),
+                Some("done_commented"),
+            ),
         ];
-        rendered.extend(ERROR_KEYS.iter().map(|key| error_page(language, Some("token"), key)));
-        rendered.extend(ERROR_KEYS.iter().map(|key| error_page(language, None, key)));
+        let back = ("/cases".to_owned(), "nav_cases");
+        rendered.extend(ERROR_KEYS.iter().map(|key| {
+            let body = way_out(language, true, Some("note"), &error_body(language, key), Some(&back));
+            layout(language, "title_error", Some("token"), body)
+        }));
+        rendered.extend(ERROR_KEYS.iter().map(|key| {
+            let body = way_out(language, false, None, &error_body(language, key), None);
+            layout(language, "title_error", None, body)
+        }));
         for markup in rendered {
             assert!(!markup.0.contains(MISSING_TEXT), "{}", markup.0);
             assert!(markup.0.contains("<!DOCTYPE html>"));
@@ -223,7 +259,7 @@ fn the_count_is_the_folded_hits_or_one_in_every_language() -> TestResult {
             assert!(list.contains(&format!("<th>{label}</th></tr></thead>")), "{list}");
             assert!(list.contains(&format!("<td>{shown}</td></tr>")), "{list}");
             assert_eq!(list.matches("<th>").count(), list.matches("<td").count(), "{list}");
-            let page = alert_page(language, "token", &detail(alert, None)).into_string();
+            let page = alert_page(language, "token", &detail(alert, None), None).into_string();
             assert!(page.contains(&format!("<dt>{label}</dt><dd>{shown}</dd></dl>")), "{page}");
         }
     }
@@ -239,7 +275,7 @@ fn the_last_time_is_shown_only_when_present_cut_and_escaped() -> TestResult {
         (Language::English, "Last seen", text(Language::English, "omitted")),
         (Language::French, "Dernière observation", text(Language::French, "omitted")),
     ] {
-        let shown = |last_seen: Option<&str>| alert_page(language, "token", &detail(folded(Some(TWICE), last_seen), None)).into_string();
+        let shown = |last_seen: Option<&str>| alert_page(language, "token", &detail(folded(Some(TWICE), last_seen), None), None).into_string();
         assert!(!shown(None).contains(label));
         assert!(shown(Some("2026-12-23T11:18:22Z")).contains(&format!("<dt>{label}</dt><dd>2026-12-23T11:18:22Z</dd></dl>")));
         assert!(shown(Some(&long)).contains(&format!("<dt>{label}</dt><dd>{cut}... [{EXTRA_CHARS} {omitted}]</dd></dl>")));
@@ -351,20 +387,11 @@ fn case_detail_view(severity: &str, status: &str, resolution: Option<&str>) -> C
 }
 
 
-fn stored_comment() -> CommentView {
-    CommentView {
-        author: "alice".to_owned(),
-        at: 0,
-        text: "note".to_owned(),
-    }
-}
-
-
 #[test]
 fn a_case_id_outside_the_grammar_gets_no_write_form() -> TestResult {
     let mut case = case_detail_view("low", "new", None);
     case.summary.id = "../x".to_owned();
-    let page = case_page(Language::English, "token", &case).0;
+    let page = case_page(Language::English, "token", &case, (&LinksPanel::Absent, &ObservablesPanel::Absent), None).0;
     assert!(!page.contains("method=\"post\" action=\"/cases/") && !page.contains("<textarea") && !page.contains("../x"));
     Ok(())
 }
@@ -459,23 +486,6 @@ fn case_enums_map_to_fixed_texts() -> TestResult {
         assert_eq!(case_severity_key(value), key);
         assert_eq!(case_severity_class(value), class);
     }
-    Ok(())
-}
-
-
-#[test]
-fn a_comment_keeps_its_line_breaks_and_cuts_long_ones() -> TestResult {
-    let many = "x\n".repeat(MAX_COMMENT_LINES + EXTRA_LINES);
-    let comment = |text: &str| CommentView {
-        author: "a".to_owned(),
-        at: 0,
-        text: text.to_owned(),
-    };
-    let short = comment_notice(Language::English, &comment("one\n<b>two</b>")).0;
-    assert!(short.contains("one<br>&lt;b&gt;two&lt;/b&gt;<br>") && !short.contains("omitted"));
-    let long = comment_notice(Language::English, &comment(&many)).0;
-    assert_eq!(long.matches("<br>").count(), MAX_COMMENT_LINES);
-    assert!(long.contains("... [3 omitted]"));
     Ok(())
 }
 

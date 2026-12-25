@@ -41,6 +41,8 @@ mod status_flows;
 mod triage_flows;
 #[path = "../support/vuln_flows.rs"]
 mod vuln_flows;
+#[path = "../support/way_out_flows.rs"]
+mod way_out_flows;
 #[path = "../support/workstation_flows.rs"]
 mod workstation_flows;
 
@@ -763,7 +765,7 @@ fn an_invalid_cookie_becomes_an_empty_header() -> TestResult {
 
 #[test]
 fn every_failure_class_has_a_page() -> TestResult {
-    let unauthorised = api_refusal(Language::English, None, &ApiFailure::Unauthorized);
+    let unauthorised = api_refusal(Language::English, &ApiFailure::Unauthorized);
     assert_eq!(unauthorised.status(), StatusCode::FORBIDDEN);
     Ok(())
 }
@@ -1412,6 +1414,16 @@ async fn write_form(rig: &Harness, session: &str, path: &str, fields: &[(&str, &
 }
 
 
+/// A write that worked: the redirect to its page, then that page as the browser reads it.
+async fn written(rig: &Harness, session: &str, path: &str, fields: &[(&str, &str)]) -> Result<Reply, TestError> {
+    let reply = write_form(rig, session, path, fields).await?;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER, "{path}: {}", reply.body);
+    let target = location_of(&reply).ok_or("no target")?;
+    assert!(target.contains("?done="), "{target}");
+    fire(rig, get_with(&target, session)).await
+}
+
+
 #[tokio::test]
 async fn case_pages_offer_the_forms_of_their_status() -> TestResult {
     let rig = harness(Mode::Normal).await?;
@@ -1458,11 +1470,11 @@ async fn case_pages_offer_the_forms_of_their_status() -> TestResult {
 async fn every_action_runs_from_its_status() -> TestResult {
     let rig = harness(Mode::Normal).await?;
     let session = sign_in(&rig).await?;
-    let started = write_form(&rig, &session, "/cases/case-new/action", &[("action", "start")]).await?;
+    let started = written(&rig, &session, "/cases/case-new/action", &[("action", "start")]).await?;
     assert_eq!(started.status, StatusCode::OK);
     assert_hardened(&started);
-    assert!(started.body.contains("In progress") && started.body.contains("Phishing wave") && location_of(&started).is_none());
-    let closed = write_form(
+    assert!(started.body.contains("In progress") && started.body.contains("Phishing wave"));
+    let closed = written(
         &rig,
         &session,
         "/cases/case-1/action",
@@ -1471,10 +1483,10 @@ async fn every_action_runs_from_its_status() -> TestResult {
     .await?;
     assert_eq!(closed.status, StatusCode::OK);
     assert!(closed.body.contains("Closed") && closed.body.contains("False positive"));
-    let reopened = write_form(&rig, &session, "/cases/case-closed/action", &[("action", "reopen")]).await?;
+    let reopened = written(&rig, &session, "/cases/case-closed/action", &[("action", "reopen")]).await?;
     assert_eq!(reopened.status, StatusCode::OK);
     assert!(reopened.body.contains("In progress"));
-    let from_new = write_form(&rig, &session, "/cases/case-new/action", &[("action", "close"), ("resolution", "other")]).await?;
+    let from_new = written(&rig, &session, "/cases/case-new/action", &[("action", "close"), ("resolution", "other")]).await?;
     assert_eq!(from_new.status, StatusCode::OK);
     assert_eq!(
         writes_of(&rig)?,
@@ -1485,19 +1497,6 @@ async fn every_action_runs_from_its_status() -> TestResult {
             "/cases/case-new/actions {\"action\":\"close\",\"resolution\":\"other\"}".to_owned(),
         ]
     );
-    let french = fire(
-        &rig,
-        Req {
-            language: Some("fr".to_owned()),
-            ..post_form(
-                "/cases/case-1/action",
-                vec![format!("{SESSION_COOKIE}={session}")],
-                &encoded(&[("csrf", &csrf_of(&rig, &session).await?), ("action", "close"), ("resolution", "benign")]),
-            )
-        },
-    )
-    .await?;
-    assert!(french.body.contains("Clos"));
     Ok(())
 }
 
@@ -1568,7 +1567,7 @@ async fn an_action_outside_the_fixed_tables_is_refused_before_any_call() -> Test
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{fields:?}");
     }
     assert!(writes_of(&rig)?.is_empty());
-    let started = write_form(&rig, &session, "/cases/case-new/action", &[("action", "start"), ("resolution", "")]).await?;
+    let started = written(&rig, &session, "/cases/case-new/action", &[("action", "start"), ("resolution", "")]).await?;
     assert_eq!(started.status, StatusCode::OK);
     assert_eq!(writes_of(&rig)?.len(), 1);
     Ok(())
@@ -1591,11 +1590,11 @@ async fn a_comment_is_bounded_in_characters_before_any_call() -> TestResult {
     assert_eq!(too_large.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert!(writes_of(&rig)?.is_empty());
     let exact = "é".repeat(COMMENT_CAP);
-    let accepted = write_form(&rig, &session, "/cases/case-1/comment", &[("text", &exact)]).await?;
+    let accepted = written(&rig, &session, "/cases/case-1/comment", &[("text", &exact)]).await?;
     assert_eq!(accepted.status, StatusCode::OK);
     assert_eq!(writes_of(&rig)?.len(), 1);
-    assert!(accepted.body.contains("Comment added") && accepted.body.contains("... ["));
-    let blank = write_form(&rig, &session, "/cases/case-1/comment", &[("text", "  ")]).await?;
+    assert!(accepted.body.contains("Your comment was stored.") && !accepted.body.contains("éé"));
+    let blank = written(&rig, &session, "/cases/case-1/comment", &[("text", "  ")]).await?;
     assert_eq!(blank.status, StatusCode::OK);
     assert_eq!(writes_of(&rig)?.len(), WRITES_AFTER_BLANK);
     Ok(())
@@ -1603,34 +1602,18 @@ async fn a_comment_is_bounded_in_characters_before_any_call() -> TestResult {
 
 
 #[tokio::test]
-async fn a_comment_is_shown_as_the_api_stored_it() -> TestResult {
+async fn a_stored_comment_is_announced_and_never_echoed() -> TestResult {
     let rig = harness(Mode::Normal).await?;
     let session = sign_in(&rig).await?;
-    let reply = write_form(&rig, &session, "/cases/case-1/comment", &[("text", "first note\nsecond")]).await?;
+    let reply = written(&rig, &session, "/cases/case-1/comment", &[("text", "first note\nsecond")]).await?;
     assert_eq!(reply.status, StatusCode::OK);
     assert_hardened(&reply);
-    assert!(reply.body.contains("first note<br>second<br>"));
-    assert!(reply.body.contains("Comment added") && reply.body.contains("alice") && reply.body.contains("2023-11-14T22:13:20Z"));
+    assert!(reply.body.contains("Your comment was stored.") && !reply.body.contains("first note"));
     assert!(reply.body.contains("Phishing wave") && reply.body.contains("action=\"/cases/case-1/comment\""));
     assert_eq!(
         writes_of(&rig)?,
         vec!["/cases/case-1/comments {\"text\":\"first note\\nsecond\"}".to_owned()]
     );
-    Ok(())
-}
-
-
-#[tokio::test]
-async fn a_hostile_comment_from_the_api_is_rendered_escaped() -> TestResult {
-    let rig = harness(Mode::Normal).await?;
-    let session = sign_in(&rig).await?;
-    set_mode(&rig, Mode::Hostile)?;
-    let reply = write_form(&rig, &session, "/cases/case-1/comment", &[("text", "<script>alert(2)</script>\u{202e}")]).await?;
-    assert_eq!(reply.status, StatusCode::OK);
-    assert!(!reply.body.contains("<script>") && !reply.body.contains('\u{202e}') && !reply.body.contains("alert(2)"));
-    assert!(reply.body.contains("&lt;script&gt;alert(1)&lt;/script&gt;&quot;'&lt;/td&gt;&amp;amp;"));
-    assert!(!reply.body.contains("<img src=x>") && reply.body.contains("&quot;&gt;&lt;img src=x&gt;\u{fffd}aaa"));
-    assert!(reply.body.contains("... ["));
     Ok(())
 }
 
@@ -1660,87 +1643,59 @@ fn clear_read_fault(rig: &Harness) -> TestResult {
 }
 
 
-fn assert_stored_notice(reply: &Reply, language_text: &str) {
-    assert_eq!(reply.status, StatusCode::OK);
-    assert_hardened(reply);
-    assert!(reply.body.contains(language_text), "{}", reply.body);
-    assert!(reply.body.contains("Comment added") && reply.body.contains("STORED-REPLY") && reply.body.contains("alice"));
-    assert!(!reply.body.contains(LEAK) && !reply.body.contains("SUBMITTED-MARKER") && !reply.body.contains("Phishing wave"));
-}
-
-
+/// A comment stored, then its case page read with a fault: the rig, the session, the answer to the read.
 async fn failed_reread(fault: ReadFault) -> Result<(Harness, String, Reply), TestError> {
     let rig = harness(Mode::Normal).await?;
     let session = sign_in(&rig).await?;
     let token = csrf_of(&rig, &session).await?;
     set_read_fault(&rig, fault)?;
-    let body = encoded(&[("csrf", token.as_str()), ("text", "STORED-REPLY")]);
-    let reply = fire(
-        &rig,
-        post_form("/cases/case-1/comment", vec![format!("{SESSION_COOKIE}={session}")], &body),
-    )
-    .await?;
+    let body = encoded(&[("csrf", token.as_str()), ("text", "SUBMITTED-MARKER")]);
+    let cookies = vec![format!("{SESSION_COOKIE}={session}")];
+    let stored = fire(&rig, post_form("/cases/case-1/comment", cookies, &body)).await?;
+    let target = location_of(&stored).ok_or("no target")?;
+    let reply = fire(&rig, get_with(&target, &session)).await?;
+    assert!(!reply.body.contains(LEAK) && !reply.body.contains("SUBMITTED-MARKER"));
+    assert_eq!(writes_of(&rig)?.len(), 1);
     Ok((rig, session, reply))
 }
 
 
 #[tokio::test]
-async fn a_failed_reread_shows_the_stored_comment_and_our_text() -> TestResult {
-    for status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::BAD_GATEWAY, StatusCode::NOT_FOUND] {
+async fn a_failed_reread_still_says_that_the_comment_is_stored() -> TestResult {
+    for (status, shown) in [
+        (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::BAD_GATEWAY),
+        (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND),
+    ] {
         let (rig, session, reply) = failed_reread(ReadFault::Status(status)).await?;
-        assert_stored_notice(&reply, "Comment stored; the case could not be reloaded.");
-        assert!(reply.body.contains("action=\"/cases/case-1\"") && reply.body.contains("Reload the case"));
-        assert!(reply.body.contains("name=\"csrf\"") || reply.body.contains("/language/"));
-        assert_eq!(writes_of(&rig)?, vec!["/cases/case-1/comments {\"text\":\"STORED-REPLY\"}".to_owned()]);
+        assert_eq!(reply.status, shown);
+        assert!(reply.body.contains("Your comment was stored."), "{}", reply.body);
         clear_read_fault(&rig)?;
-        let next = fire(&rig, get_with("/cases/case-1", &session)).await?;
-        assert_eq!(next.status, StatusCode::OK);
+        assert_eq!(fire(&rig, get_with("/cases/case-1", &session)).await?.status, StatusCode::OK);
     }
     Ok(())
 }
 
 
 #[tokio::test(start_paused = true)]
-async fn a_timed_out_reread_shows_the_stored_comment_and_our_text() -> TestResult {
-    let (rig, _session, reply) = failed_reread(ReadFault::Hang).await?;
-    assert_stored_notice(&reply, "Comment stored; the case could not be reloaded.");
-    assert_eq!(writes_of(&rig)?.len(), 1);
+async fn a_timed_out_reread_still_says_that_the_comment_is_stored() -> TestResult {
+    let (_rig, _session, reply) = failed_reread(ReadFault::Hang).await?;
+    assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
+    assert!(reply.body.contains("Your comment was stored."));
     Ok(())
 }
 
 
 #[tokio::test]
-async fn an_unauthorised_reread_ends_the_session_after_the_stored_notice() -> TestResult {
+async fn a_session_that_ends_after_a_write_says_so_on_the_sign_in_page() -> TestResult {
     let (rig, session, reply) = failed_reread(ReadFault::Status(StatusCode::UNAUTHORIZED)).await?;
-    assert_stored_notice(&reply, "Comment stored; sign in again to continue.");
-    assert!(reply.body.contains("action=\"/login\"") && !reply.body.contains("action=\"/cases/case-1\""));
+    assert_eq!(location_of(&reply).as_deref(), Some("/login?done=stored"));
     let cleared = set_cookie_of(&reply, SESSION_COOKIE).ok_or("no cleared cookie")?;
     assert!(cleared.contains("Max-Age=0"), "{cleared}");
-    assert_eq!(writes_of(&rig)?.len(), 1);
+    let page = fire(&rig, get("/login?done=stored")).await?;
+    assert!(page.body.contains("What you sent was stored. Sign in to continue."));
     clear_read_fault(&rig)?;
     let next = fire(&rig, get_with("/cases/case-1", &session)).await?;
-    assert_eq!(next.status, StatusCode::SEE_OTHER);
-    Ok(())
-}
-
-
-#[tokio::test]
-async fn a_failed_reread_page_renders_the_stored_comment_escaped() -> TestResult {
-    let rig = harness(Mode::Normal).await?;
-    let session = sign_in(&rig).await?;
-    let token = csrf_of(&rig, &session).await?;
-    set_mode(&rig, Mode::Hostile)?;
-    set_read_fault(&rig, ReadFault::Status(StatusCode::BAD_GATEWAY))?;
-    let body = encoded(&[("csrf", token.as_str()), ("text", "SUBMITTED-MARKER")]);
-    let reply = fire(
-        &rig,
-        post_form("/cases/case-1/comment", vec![format!("{SESSION_COOKIE}={session}")], &body),
-    )
-    .await?;
-    assert_eq!(reply.status, StatusCode::OK);
-    assert!(!reply.body.contains("<script>") && !reply.body.contains("SUBMITTED-MARKER") && !reply.body.contains('\u{202e}'));
-    assert!(reply.body.contains("&lt;script&gt;alert(1)&lt;/script&gt;&quot;'&lt;/td&gt;&amp;amp;"));
-    assert!(reply.body.contains("&quot;&gt;&lt;img src=x&gt;\u{fffd}aaa"));
+    assert_eq!(location_of(&next).as_deref(), Some("/login"));
     Ok(())
 }
 
@@ -1813,7 +1768,11 @@ async fn api_failures_on_a_write_render_our_own_pages() -> TestResult {
             )
             .await?;
             let stored_then_unreadable = mode == Mode::BadId && path.ends_with("comment");
-            assert_eq!(reply.status, if stored_then_unreadable { StatusCode::OK } else { status }, "{path}");
+            assert_eq!(
+                reply.status,
+                if stored_then_unreadable { StatusCode::SEE_OTHER } else { status },
+                "{path}"
+            );
             assert!(!reply.body.contains(LEAK));
         }
         set_mode(&rig, Mode::Normal)?;

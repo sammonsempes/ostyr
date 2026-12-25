@@ -197,7 +197,7 @@ async fn every_text_bound_and_unsafe_character_is_a_400_with_no_api_call() -> Te
     for (name, value) in refused {
         let reply = submit(&rig, &session, &with_field(name, value.clone())).await?;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{name} {value:?}");
-        assert!(reply.body.contains("The request is not valid."));
+        assert!(reply.body.contains("class=\"notice\""));
     }
     assert!(writes_of(&rig)?.is_empty());
     let edges = [
@@ -280,7 +280,11 @@ async fn api_failures_render_our_own_pages() -> TestResult {
     let session = sign_in(&rig).await?;
     for (status, expected, text) in [
         (StatusCode::FORBIDDEN, StatusCode::FORBIDDEN, "permission"),
-        (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST, "The request is not valid."),
+        (
+            StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
+            "The platform refused one of the values.",
+        ),
         (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::BAD_GATEWAY, "not available"),
         (StatusCode::TOO_MANY_REQUESTS, StatusCode::TOO_MANY_REQUESTS, ""),
     ] {
@@ -335,7 +339,7 @@ async fn the_apis_readability_refusals_render_our_400() -> TestResult {
     for title in [combining, "...".to_owned()] {
         let reply = submit(&rig, &session, &with_field("title", title)).await?;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-        assert!(reply.body.contains("The request is not valid.") && !reply.body.contains(LEAK));
+        assert!(reply.body.contains("The platform refused one of the values.") && !reply.body.contains(LEAK));
     }
     assert_eq!(writes_of(&rig)?.len(), TWO_CALLS);
     Ok(())

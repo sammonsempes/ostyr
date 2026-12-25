@@ -1,9 +1,13 @@
-use super::{assert_hardened, csrf_of, encoded, requests_of, set_conflict, set_mode, write_form, writes_of, SESSION_COOKIE};
+use super::{assert_hardened, csrf_of, encoded, requests_of, set_conflict, set_mode, write_form, writes_of, written, SESSION_COOKIE};
 use crate::harness::{fire, get_with, harness, location_of, post_form, sign_in, without_tokens, Harness, Req};
 use crate::stub::{id_of, triage_view, Mode, ReadFault, LEAK};
 use crate::types::TestResult;
 use axum::http::StatusCode;
+use secrecy::SecretString;
 use serde_json::json;
+use std::net::{IpAddr, Ipv4Addr};
+use web_ui::api::post_alert_triage;
+use web_ui::error::ApiFailure;
 
 
 const NOTE_CAP: usize = 2048;
@@ -47,14 +51,14 @@ async fn each_status_is_posted_with_the_version_read_with_the_page() -> TestResu
     for status in ["acknowledged", "closed", "false_positive"] {
         assert!(new_page.body.contains(&format!("<option value=\"{status}\">")), "{status}");
     }
-    let first = write_form(&rig, &session, &triage_path(), &[("status", "acknowledged"), ("note", "looking")]).await?;
+    let first = written(&rig, &session, &triage_path(), &[("status", "acknowledged"), ("note", "looking")]).await?;
     assert_eq!(first.status, StatusCode::OK);
     assert_hardened(&first);
     assert!(first.body.contains("Acknowledged") && first.body.contains("looking") && first.body.contains("name=\"version\" value=\"1\""));
-    let second = write_form(&rig, &session, &triage_path(), &[("status", "closed"), ("version", "1"), ("note", "")]).await?;
+    let second = written(&rig, &session, &triage_path(), &[("status", "closed"), ("version", "1"), ("note", "")]).await?;
     assert_eq!(second.status, StatusCode::OK);
     assert!(second.body.contains("Closed") && second.body.contains("name=\"version\" value=\"2\""));
-    let third = write_form(
+    let third = written(
         &rig,
         &session,
         &triage_path(),
@@ -179,7 +183,7 @@ async fn a_bad_version_is_refused_before_any_call() -> TestResult {
     }
     assert!(writes_of(&rig)?.is_empty());
     assert_eq!(requests_of(&rig) - before, bad.len());
-    let forged = write_form(&rig, &session, &triage_path(), &[("status", "closed"), ("version", "9")]).await?;
+    let forged = written(&rig, &session, &triage_path(), &[("status", "closed"), ("version", "9")]).await?;
     assert_eq!(forged.status, StatusCode::OK);
     assert_eq!(writes_of(&rig)?.len(), 1);
     Ok(())
@@ -197,7 +201,7 @@ async fn a_note_is_bounded_in_characters_before_any_call() -> TestResult {
     assert!(writes_of(&rig)?.is_empty());
     assert_eq!(requests_of(&rig) - before, 1);
     let exact = "é".repeat(NOTE_CAP);
-    let accepted = write_form(&rig, &session, &triage_path(), &[("status", "closed"), ("note", &exact)]).await?;
+    let accepted = written(&rig, &session, &triage_path(), &[("status", "closed"), ("note", &exact)]).await?;
     assert_eq!(accepted.status, StatusCode::OK);
     assert_eq!(writes_of(&rig)?.len(), 1);
     Ok(())
@@ -306,7 +310,7 @@ async fn api_failures_on_a_triage_render_our_own_pages() -> TestResult {
         )
         .await?;
         let reread_failed = mode == Mode::BadId;
-        assert_eq!(reply.status, if reread_failed { StatusCode::BAD_GATEWAY } else { status });
+        assert_eq!(reply.status, if reread_failed { StatusCode::SEE_OTHER } else { status });
         assert!(!reply.body.contains(LEAK));
         set_mode(&rig, Mode::Normal)?;
     }
@@ -338,11 +342,26 @@ async fn a_401_on_the_reread_after_a_stored_triage_ends_the_session() -> TestRes
     let token = csrf_of(&rig, &session).await?;
     *rig.stub.state.read_fault.lock().map_err(|_| "poisoned")? = Some(ReadFault::Status(StatusCode::UNAUTHORIZED));
     let body = encoded(&[("csrf", &token), ("status", "closed"), ("note", "n")]);
-    let ended = fire(&rig, post_form(&triage_path(), vec![format!("{SESSION_COOKIE}={session}")], &body)).await?;
+    let stored = fire(&rig, post_form(&triage_path(), vec![format!("{SESSION_COOKIE}={session}")], &body)).await?;
+    let target = location_of(&stored).ok_or("no target")?;
+    let ended = fire(&rig, get_with(&target, &session)).await?;
     assert_eq!(ended.status, StatusCode::SEE_OTHER);
-    assert_eq!(location_of(&ended).as_deref(), Some("/login"));
+    assert_eq!(location_of(&ended).as_deref(), Some("/login?done=stored"));
     assert_eq!(writes_of(&rig)?.len(), 1);
     let gone = fire(&rig, get_with(&alert_path(), &session)).await?;
     assert_eq!(location_of(&gone).as_deref(), Some("/login"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_triage_call_checks_the_alert_id_first() -> TestResult {
+    let rig = harness(Mode::Normal).await?;
+    let client = rig.state.api.load_full();
+    let token = SecretString::from("tok-x".to_owned());
+    let source = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let refused = post_alert_triage(&client, source, &token, "../cases", "closed", None, None).await;
+    assert!(matches!(refused, Err(ApiFailure::NotFound)));
+    assert_eq!(requests_of(&rig), 0);
     Ok(())
 }

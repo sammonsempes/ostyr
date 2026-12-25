@@ -913,7 +913,7 @@ fn the_page_loads_its_one_script_after_everything_the_script_reads() -> TestResu
 
 fn assert_no_page(summary: &StepUpSummary, what: &str) -> TestResult {
     let failure = page_of(summary).err().ok_or(format!("a page was rendered: {what}"))?;
-    let answer = api_refusal(Language::English, None, &failure);
+    let answer = api_refusal(Language::English, &failure);
     assert_eq!(answer.status(), StatusCode::BAD_GATEWAY, "{what}");
     Ok(())
 }

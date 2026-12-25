@@ -1,4 +1,4 @@
-use super::{csrf_of, requests_of, set_conflict, set_mode, write_form, writes_of, SESSION_COOKIE};
+use super::{csrf_of, requests_of, set_conflict, set_mode, write_form, writes_of, written, SESSION_COOKIE};
 use crate::harness::{fire, get_with, harness, location_of, post_form, sign_in, Harness, Req};
 use crate::stub::{id_of, link_item, Mode, ReadFault, LEAK, TOKEN};
 use crate::types::{TestError, TestResult};
@@ -61,13 +61,13 @@ async fn the_case_page_lists_the_linked_alerts_and_offers_the_form() -> TestResu
     assert_eq!(empty.status, StatusCode::OK);
     assert!(empty.body.contains("Linked alerts") && empty.body.contains("No alert is linked to this case."));
     assert!(empty.body.contains(&format!("action=\"{LINK_PATH}\"")) && empty.body.contains("name=\"alert_id\""));
-    let first = write_form(&rig, &session, LINK_PATH, &[("alert_id", &id_of('a'))]).await?;
+    let first = written(&rig, &session, LINK_PATH, &[("alert_id", &id_of('a'))]).await?;
     assert_eq!(first.status, StatusCode::OK);
     assert!(first.body.contains(&open_form(&id_of('a'))) && !first.body.contains("No alert is linked"));
-    let again = write_form(&rig, &session, LINK_PATH, &[("alert_id", &id_of('a'))]).await?;
+    let again = written(&rig, &session, LINK_PATH, &[("alert_id", &id_of('a'))]).await?;
     assert_eq!(again.status, StatusCode::OK);
     assert!(again.body.contains(&open_form(&id_of('a'))));
-    let other = write_form(&rig, &session, LINK_PATH, &[("alert_id", &id_of('b'))]).await?;
+    let other = written(&rig, &session, LINK_PATH, &[("alert_id", &id_of('b'))]).await?;
     assert!(other.body.contains(&open_form(&id_of('a'))) && other.body.contains(&open_form(&id_of('b'))));
     let body = json!({"alert_id": id_of('a')}).to_string();
     assert_eq!(
@@ -218,8 +218,9 @@ async fn a_401_on_the_write_or_on_the_reread_ends_the_session() -> TestResult {
     let second_token = csrf_of(&rig, &second).await?;
     *rig.stub.state.read_fault.lock().map_err(|_| "poisoned")? = Some(ReadFault::Status(StatusCode::UNAUTHORIZED));
     let second_body = format!("csrf={second_token}&alert_id={}", id_of('a'));
-    let reread = fire(&rig, post_form(LINK_PATH, vec![format!("{SESSION_COOKIE}={second}")], &second_body)).await?;
-    assert_eq!(location_of(&reread).as_deref(), Some("/login"));
+    let stored = fire(&rig, post_form(LINK_PATH, vec![format!("{SESSION_COOKIE}={second}")], &second_body)).await?;
+    let reread = fire(&rig, get_with(&location_of(&stored).ok_or("no target")?, &second)).await?;
+    assert_eq!(location_of(&reread).as_deref(), Some("/login?done=stored"));
     assert_eq!(writes_of(&rig)?.len(), PAIR);
     Ok(())
 }
@@ -235,9 +236,9 @@ async fn a_failing_link_read_leaves_the_case_page_with_our_text() -> TestResult 
         assert_eq!(reply.status, StatusCode::OK);
         assert!(reply.body.contains("The linked alerts cannot be shown.") && !reply.body.contains(LEAK));
         assert!(reply.body.contains("Phishing wave"));
-        let written = write_form(&rig, &session, LINK_PATH, &[("alert_id", &id_of('c'))]).await?;
-        assert_eq!(written.status, StatusCode::OK);
-        assert!(written.body.contains("The linked alerts cannot be shown."));
+        let after = written(&rig, &session, LINK_PATH, &[("alert_id", &id_of('c'))]).await?;
+        assert_eq!(after.status, StatusCode::OK);
+        assert!(after.body.contains("The linked alerts cannot be shown."));
     }
     set_links_fault(&rig, Some(StatusCode::UNAUTHORIZED))?;
     let ended = fire(&rig, get_with(CASE_PATH, &session)).await?;

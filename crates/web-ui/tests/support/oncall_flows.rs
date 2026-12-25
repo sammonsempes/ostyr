@@ -1,9 +1,13 @@
-use super::{csrf_of, encoded, requests_of, set_conflict, set_mode, write_form, writes_of, SESSION_COOKIE};
+use super::{csrf_of, encoded, requests_of, set_conflict, set_mode, write_form, writes_of, written, SESSION_COOKIE};
 use crate::harness::{fire, get_with, harness, location_of, login_csrf, post_form, sign_in, Harness, Req};
 use crate::stub::{Mode, LEAK};
 use crate::types::TestResult;
 use axum::http::StatusCode;
-use web_ui::api::{ONCALL_ACKNOWLEDGE_STATES, ONCALL_RESOLVE_STATES, ONCALL_STATES};
+use secrecy::SecretString;
+use std::net::{IpAddr, Ipv4Addr};
+use web_ui::api::{post_oncall_change, ONCALL_ACKNOWLEDGE_STATES, ONCALL_RESOLVE_STATES, ONCALL_STATES};
+use web_ui::error::ApiFailure;
+use web_ui::model::OncallAction;
 
 
 const ACKNOWLEDGE_PATH: &str = "/oncall/7/acknowledge";
@@ -49,11 +53,11 @@ async fn acknowledge_then_resolve_show_the_new_state_and_send_an_empty_object() 
     set_state(&rig, "open")?;
     let page = fire(&rig, get_with("/oncall/7", &session)).await?;
     assert!(page.body.contains(ACKNOWLEDGE_FORM) && page.body.contains(RESOLVE_FORM));
-    let acknowledged = write_form(&rig, &session, ACKNOWLEDGE_PATH, &[("status", "resolved"), ("note", "x")]).await?;
+    let acknowledged = written(&rig, &session, ACKNOWLEDGE_PATH, &[("status", "resolved"), ("note", "x")]).await?;
     assert_eq!(acknowledged.status, StatusCode::OK);
     assert!(acknowledged.body.contains("<td>Acknowledged</td>") && acknowledged.body.contains("<td>2026-03-02T00:00:00Z</td>"));
     assert!(!acknowledged.body.contains(ACKNOWLEDGE_FORM) && acknowledged.body.contains(RESOLVE_FORM));
-    let resolved = write_form(&rig, &session, RESOLVE_PATH, &[]).await?;
+    let resolved = written(&rig, &session, RESOLVE_PATH, &[]).await?;
     assert_eq!(resolved.status, StatusCode::OK);
     assert!(resolved.body.contains("<td>Resolved</td>") && resolved.body.contains("<td>2026-03-03T00:00:00Z</td>"));
     assert!(!resolved.body.contains(ACKNOWLEDGE_FORM) && !resolved.body.contains(RESOLVE_FORM));
@@ -74,10 +78,10 @@ async fn the_forms_appear_exactly_where_the_api_accepts_the_action() -> TestResu
         assert_eq!(acknowledge_shown, ONCALL_ACKNOWLEDGE_STATES.contains(&state), "{state}");
         assert_eq!(resolve_shown, ONCALL_RESOLVE_STATES.contains(&state), "{state}");
         let acknowledge = write_form(&rig, &session, ACKNOWLEDGE_PATH, &[]).await?;
-        assert_eq!(acknowledge.status == StatusCode::OK, acknowledge_shown, "{state}");
+        assert_eq!(acknowledge.status == StatusCode::SEE_OTHER, acknowledge_shown, "{state}");
         set_state(&rig, state)?;
         let resolve = write_form(&rig, &session, RESOLVE_PATH, &[]).await?;
-        assert_eq!(resolve.status == StatusCode::OK, resolve_shown, "{state}");
+        assert_eq!(resolve.status == StatusCode::SEE_OTHER, resolve_shown, "{state}");
     }
     Ok(())
 }
@@ -150,7 +154,7 @@ async fn a_large_form_is_refused_before_any_api_call() -> TestResult {
     let padding = "x".repeat(OVERSIZED_FORM_BYTES);
     let body = encoded(&[("csrf", token.as_str()), ("pad", padding.as_str())]);
     let reply = fire(&rig, post_form(RESOLVE_PATH, vec![format!("{SESSION_COOKIE}={session}")], &body)).await?;
-    assert_ne!(reply.status, StatusCode::OK);
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert!(writes_of(&rig)?.is_empty());
     assert_eq!(requests_of(&rig) - before, 0);
     Ok(())
@@ -195,7 +199,7 @@ async fn a_replayed_post_after_the_state_changed_is_the_conflict_page() -> TestR
     let rig = harness(Mode::Normal).await?;
     let session = sign_in(&rig).await?;
     set_state(&rig, "open")?;
-    assert_eq!(write_form(&rig, &session, ACKNOWLEDGE_PATH, &[]).await?.status, StatusCode::OK);
+    assert_eq!(write_form(&rig, &session, ACKNOWLEDGE_PATH, &[]).await?.status, StatusCode::SEE_OTHER);
     let replay = write_form(&rig, &session, ACKNOWLEDGE_PATH, &[]).await?;
     assert_eq!(replay.status, StatusCode::CONFLICT);
     assert!(replay.body.contains("changed meanwhile"));
@@ -221,7 +225,7 @@ async fn the_french_pages_carry_the_french_texts() -> TestResult {
         language: Some("fr".to_owned()),
         ..post_form(ACKNOWLEDGE_PATH, vec![format!("{SESSION_COOKIE}={session}")], &body)
     };
-    assert_eq!(fire(&rig, post).await?.status, StatusCode::OK);
+    assert_eq!(fire(&rig, post).await?.status, StatusCode::SEE_OTHER);
     let again = Req {
         language: Some("fr".to_owned()),
         ..post_form(ACKNOWLEDGE_PATH, vec![format!("{SESSION_COOKIE}={session}")], &body)
@@ -229,5 +233,18 @@ async fn the_french_pages_carry_the_french_texts() -> TestResult {
     let conflict = fire(&rig, again).await?;
     assert_eq!(conflict.status, StatusCode::CONFLICT);
     assert!(conflict.body.contains("a changé entre-temps"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_change_call_checks_the_id_first() -> TestResult {
+    let rig = harness(Mode::Normal).await?;
+    let client = rig.state.api.load_full();
+    let token = SecretString::from("tok-x".to_owned());
+    let source = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let refused = post_oncall_change(&client, source, &token, "../7", OncallAction::Resolve).await;
+    assert!(matches!(refused, Err(ApiFailure::BadId)));
+    assert_eq!(requests_of(&rig), 0);
     Ok(())
 }

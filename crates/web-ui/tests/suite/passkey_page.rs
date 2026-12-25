@@ -127,6 +127,7 @@ fn the_script_follows_the_fixed_shape() -> TestResult {
         .all(|line| !line.trim_start().starts_with("//") && !line.contains("/*")));
     assert!(PASSKEY_SCRIPT.contains("\"/alerts\""));
     assert!(PASSKEY_SCRIPT.contains("form.dataset.csrf"));
+    assert!(!PASSKEY_SCRIPT.contains(".message") && !PASSKEY_SCRIPT.contains("statusText"));
     Ok(())
 }
 

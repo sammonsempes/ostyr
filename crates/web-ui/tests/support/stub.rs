@@ -6,6 +6,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -114,6 +115,7 @@ pub struct StubState {
     pub last_query: Mutex<String>,
     pub read_fault: Mutex<Option<ReadFault>>,
     pub stored: AtomicBool,
+    pub cases_after: Mutex<HashMap<String, Value>>,
     pub triage: Mutex<Option<Value>>,
     pub folded: Mutex<Value>,
     pub linked: Mutex<Vec<String>>,
@@ -221,6 +223,8 @@ pub fn login_reply(state: &StubState, source: &str, attempt: usize, username: &s
         ("Alice", "secret") => Json(json!({"token": format!("tok-upper-{attempt}"), "token_type": "bearer"})).into_response(),
         ("multi", "secret") => Json(json!({"token": format!("tok-multi-{attempt}"), "token_type": "bearer"})).into_response(),
         ("mfa", _) => error_reply(StatusCode::UNAUTHORIZED),
+        ("enrol", _) => error_reply(StatusCode::FORBIDDEN),
+        ("shape", _) => error_reply(StatusCode::BAD_REQUEST),
         ("limited", _) => error_reply(StatusCode::TOO_MANY_REQUESTS),
         ("broken", _) => error_reply(StatusCode::INTERNAL_SERVER_ERROR),
         ("spacey", _) => Json(json!({"token": "a b", "token_type": "bearer"})).into_response(),
@@ -497,7 +501,10 @@ pub async fn case_detail_handler(State(state): State<Arc<StubState>>, headers: H
             (Mode::Oversize, _) => "x".repeat(OVERSIZE_BYTES).into_response(),
             (Mode::BadId, _) => Json(case_detail("other", "t", "new")).into_response(),
             _ if id == "missing" => error_reply(StatusCode::NOT_FOUND),
-            _ => Json(case_detail(&id, "Phishing wave", status_of(&id))).into_response(),
+            _ => {
+                let after = state.cases_after.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned();
+                Json(after.unwrap_or_else(|| case_detail(&id, "Phishing wave", status_of(&id)))).into_response()
+            }
         }
     } else {
         error_reply(StatusCode::UNAUTHORIZED)
@@ -566,7 +573,13 @@ pub async fn case_action_handler(State(state): State<Arc<StubState>>, headers: H
         write_failure(&state).unwrap_or_else(|| {
             let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let reply_id = if mode_of(&state) == Mode::BadId { "other" } else { id.as_str() };
-            Json(action_reply(reply_id, &parsed)).into_response()
+            let after = action_reply(reply_id, &parsed);
+            state
+                .cases_after
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.clone(), after.clone());
+            Json(after).into_response()
         })
     } else {
         error_reply(StatusCode::UNAUTHORIZED)
@@ -2342,6 +2355,7 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         last_query: Mutex::new(String::new()),
         read_fault: Mutex::new(None),
         stored: AtomicBool::new(false),
+        cases_after: Mutex::new(HashMap::new()),
         triage: Mutex::new(None),
         folded: Mutex::new(json!({})),
         linked: Mutex::new(Vec::new()),

@@ -211,7 +211,7 @@ pub fn require_passkey_mode(state: &WebState, headers: &HeaderMap) -> Result<(),
     if state.passkey.load(Ordering::SeqCst) {
         Ok(())
     } else {
-        Err(Box::new(refusal(language_of(headers), None, StatusCode::NOT_FOUND, "error_not_found")))
+        Err(Box::new(refusal(language_of(headers), StatusCode::NOT_FOUND, "error_not_found")))
     }
 }
 

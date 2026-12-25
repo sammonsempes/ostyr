@@ -2,13 +2,13 @@ use crate::deployments::{is_read_path, read_refusal_failure};
 use crate::error::{unavailable, ApiFailure};
 use crate::model::{
     Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AssetSummaryView, AttackBodyScan,
-    AttackListView, AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, CommentView, DesktopListView,
-    DesktopListWire, DesktopRowView, DhcpQuery, EventsPageView, EventsQuery, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView,
-    HostCell, HostOs, HostRow, HostSeen, InterfacesCell, LookupView, NetworkDetail, NetworkHostRow, NetworkListing, NetworkRow, NetworkSeen,
-    NetworkView, NewObservable, NewStatusIncident, ObservableListView, OncallAction, OncallAlertView, OncallListView, PlaybookListView,
-    PlaybookRunItem, PlaybookRunScan, PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView, RiskListView, SeriesPointView, SeriesReplyView,
-    ShellListView, ShellQuery, ShellSessionView, SlaBodyScan, SlaListView, SlaReportView, StateAssetView, StateListView, StatusIncidentView,
-    TraceStepView, TrafficCell, VulnAssetView, VulnCell, VulnListView, WorkstationRow,
+    AttackListView, AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, DesktopListView, DesktopListWire,
+    DesktopRowView, DhcpQuery, EventsPageView, EventsQuery, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView, HostCell, HostOs,
+    HostRow, HostSeen, InterfacesCell, LookupView, NetworkDetail, NetworkHostRow, NetworkListing, NetworkRow, NetworkSeen, NetworkView,
+    NewObservable, NewStatusIncident, ObservableListView, OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem,
+    PlaybookRunScan, PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView, RiskListView, SeriesPointView, SeriesReplyView, ShellListView,
+    ShellQuery, ShellSessionView, SlaBodyScan, SlaListView, SlaReportView, StateAssetView, StateListView, StatusIncidentView, TraceStepView,
+    TrafficCell, VulnAssetView, VulnCell, VulnListView, WorkstationRow,
 };
 use crate::strings::checked_triage_status;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -1592,12 +1592,13 @@ pub async fn post_status_incident(
 }
 
 
-/// `POST /cases/{id}/comments`: the stored comment is the API's reply, never the submitted text.
-pub async fn post_case_comment(client: &ApiClient, source: IpAddr, token: &SecretString, id: &str, text: &str) -> Result<CommentView, ApiFailure> {
+/// `POST /cases/{id}/comments`: nothing of the answer is kept, so a stored comment is never called a failure.
+pub async fn post_case_comment(client: &ApiClient, source: IpAddr, token: &SecretString, id: &str, text: &str) -> Result<(), ApiFailure> {
     if valid_case_id(id) {
         let body = json!({ "text": text }).to_string();
-        let bytes = call(client, source, Method::POST, &format!("cases/{id}/comments"), Some(token), Some(body)).await?;
-        Ok(serde_json::from_slice(&bytes)?)
+        call(client, source, Method::POST, &format!("cases/{id}/comments"), Some(token), Some(body))
+            .await
+            .map(|_ignored| ())
     } else {
         Err(ApiFailure::NotFound)
     }
