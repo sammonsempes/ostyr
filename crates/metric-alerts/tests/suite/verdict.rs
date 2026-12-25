@@ -344,7 +344,7 @@ async fn every_postgresql_statement_result_is_recorded_whatever_the_answer() -> 
 #[test]
 fn every_clickhouse_fetch_result_is_recorded_and_passed_on_unchanged() -> TestResult {
     let record = Mutex::new(round_start());
-    let refused = note_fetch(&record, Err(FetchError::Stopped));
+    let refused = note_fetch::<SeriesData>(&record, Err(FetchError::Stopped));
     assert!(matches!(refused, Err(FetchError::Stopped)));
     let after_failure = *record.lock().map_err(|_poisoned| "poisoned")?;
     assert_eq!(

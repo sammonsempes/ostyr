@@ -9,9 +9,9 @@ use crate::spool_model::{
     LOW_WATER_DIVISOR, MAX_DIRECTORY_ENTRIES, MAX_FRAME_BYTES, MAX_SEGMENTS_IN_TOTAL, MAX_SEGMENT_BYTES, MAX_SEGMENT_FILES, MIN_SEGMENTS_IN_TOTAL,
     SEGMENT_NAME_DIGITS, SEGMENT_SUFFIX,
 };
-use crate::types::{DirHandle, DirSyncFn, FrameWriter, SegmentList};
+use crate::types::{DirHandle, DirSyncFn, FrameWriter, SegmentList, SegmentOpener};
 use std::fs::File;
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 
@@ -313,29 +313,68 @@ pub fn acknowledge(spool: &mut Spool, sequence: u64) -> Result<(), SpoolError> {
 }
 
 
-fn read_segment(spool: &Spool, segment: &Segment, from: u64, limit: usize, out: &mut Vec<Record>) -> Result<(), SpoolError> {
-    let mut reader = BufReader::new(open_read(&spool.dir, &segment_name(segment.first_sequence))?);
-    let mut position = 0;
-    for index in 0..segment.low_records + segment.high_records {
-        let (record, total) = match read_frame(&mut reader, segment.bytes - position)? {
-            FrameRead::Frame(record, total) => Ok((record, total)),
-            FrameRead::End | FrameRead::Torn => Err(SpoolError::Corrupt(segment.first_sequence + index)),
-        }?;
-        position += total;
-        if record.sequence >= from && out.len() < limit {
-            out.push(record);
-        }
-    }
-    Ok(())
+/// Reads a segment from its first frame until `out` holds `limit` records from `from` on; an error comes with the sequence it was met at.
+fn read_segment(
+    spool: &Spool,
+    segment: &Segment,
+    range: (u64, usize),
+    out: &mut Vec<Record>,
+    open: &mut SegmentOpener,
+) -> Result<(), (u64, SpoolError)> {
+    let (from, limit) = range;
+    let mut reader = open(&spool.dir, &segment_name(segment.first_sequence)).map_err(|error| (segment.first_sequence, error.into()))?;
+    (segment.first_sequence..end_sequence(segment))
+        .try_fold(0, |position, sequence| {
+            if out.len() < limit {
+                let (record, total) = match read_frame(&mut reader, segment.bytes - position).map_err(|error| (sequence, error))? {
+                    FrameRead::Frame(record, total) => Ok((record, total)),
+                    FrameRead::End | FrameRead::Torn => Err((sequence, SpoolError::Corrupt(sequence))),
+                }?;
+                out.extend(Some(record).filter(|read| read.sequence >= from));
+                Ok(position + total)
+            } else {
+                Ok(position)
+            }
+        })
+        .map(|_| ())
 }
 
 
+/// A segment opened for buffered reading.
+pub fn open_segment(dir: &DirHandle, name: &str) -> io::Result<Box<dyn Read>> {
+    Ok(Box::new(BufReader::new(open_read(dir, name)?)))
+}
+
+
+/// At most `max_records` records from `sequence` on; a fault behind sound records is logged and ends the list, a fault met first is the error.
 pub fn read_from(spool: &Spool, sequence: u64, max_records: usize) -> Result<Vec<Record>, SpoolError> {
+    read_from_with(spool, sequence, max_records, &mut open_segment)
+}
+
+
+/// `read_from` with the opening of a segment injected: once the limit is reached no segment is opened and no frame is read.
+pub fn read_from_with(spool: &Spool, sequence: u64, max_records: usize, open: &mut SegmentOpener) -> Result<Vec<Record>, SpoolError> {
     let mut records = Vec::new();
-    for segment in spool.segments.iter().filter(|segment| end_sequence(segment) > sequence) {
-        read_segment(spool, segment, sequence, max_records, &mut records)?;
+    let outcome = spool
+        .segments
+        .iter()
+        .filter(|segment| end_sequence(segment) > sequence)
+        .try_for_each(|segment| {
+            if records.len() < max_records {
+                read_segment(spool, segment, (sequence, max_records), &mut records, open)
+            } else {
+                Ok(())
+            }
+        });
+    let sound = records.len();
+    match outcome {
+        Err((_, error)) if sound == 0 => Err(error),
+        Err((fault, error)) => {
+            tracing::warn!(%error, "damaged frame at sequence {fault}, {sound} records before it are forwarded");
+            Ok(records)
+        }
+        Ok(()) => Ok(records),
     }
-    Ok(records)
 }
 
 

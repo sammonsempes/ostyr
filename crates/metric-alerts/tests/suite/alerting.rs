@@ -139,6 +139,16 @@ fn firing_maps_to_an_alert() -> TestResult {
 
 
 #[test]
+fn the_host_is_the_asset_label_else_the_host_id_label() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let host_named = |labels: &[(&str, &str)]| alert_of(&scope, &firing(&scope, "r", labels, SINCE), NOW).and_then(|alert| alert.host_name);
+    assert_eq!(host_named(&[("host.id", "pc01")]).as_deref(), Some("pc01"));
+    assert_eq!(host_named(&[("asset", "web-1"), ("host.id", "pc01")]).as_deref(), Some("web-1"));
+    Ok(())
+}
+
+
+#[test]
 fn no_asset_label_means_no_host() -> TestResult {
     let scope = tenant_scope("acme")?;
     let alert = alert_of(&scope, &firing(&scope, "r", &[], SINCE), NOW).ok_or("no alert")?;
@@ -247,6 +257,23 @@ fn a_label_name_outside_the_grammar_is_shown_as_a_digest() -> TestResult {
     assert_eq!(shown("not ok"), shown("not ok"));
     assert_ne!(shown("not ok"), shown("not  ok"));
     assert_eq!(shown("not ok").len(), DIGEST_LEN);
+    Ok(())
+}
+
+
+#[test]
+fn a_path_is_shown_and_no_other_text_is() -> TestResult {
+    let at = format!("/{}", "a".repeat(MAX_TOKEN_CHARS - 1));
+    let over = format!("/{}", "a".repeat(MAX_TOKEN_CHARS));
+    for path in ["/", "//", "/srv/data", "/srv/My-disk_1.0", at.as_str()] {
+        assert_eq!(shown(path), path);
+        assert!(!is_token(path));
+    }
+    for other in ["", " /", "/a b", "-x", "/<script>", "/a\nb", "/a\u{202e}b", "\\srv", over.as_str()] {
+        assert!(shown(other).starts_with('#') && shown(other).len() == DIGEST_LEN, "{other:?}");
+    }
+    let title = title_of("disk", &labels(&[("host.id", "pc01"), ("mountpoint", "/srv/data")]));
+    assert_eq!(title, "Metric alert disk host.id=pc01 mountpoint=/srv/data");
     Ok(())
 }
 

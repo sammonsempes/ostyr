@@ -153,7 +153,8 @@ fn row(time: i64) -> String {
         "out_outcome": "success", "out_outcome_omitted": "0", "out_dataset": "linux.exec", "out_dataset_omitted": "0",
         "out_user": "root", "out_user_omitted": "0", "out_source_ip": "10.0.0.1", "out_source_ip_omitted": "0",
         "out_destination_ip": "10.0.0.2", "out_destination_ip_omitted": "0", "out_destination_port": "0",
-        "out_process": "curl", "out_process_omitted": "0", "out_ingested": "0"
+        "out_process": "curl", "out_process_omitted": "0", "out_ingested": "0",
+        "out_message": "LINE-MARKER-41ae", "out_message_omitted": "0"
     })
     .to_string()
 }
@@ -543,6 +544,7 @@ async fn one_read_leaves_one_api_request_record_with_actor_and_route_only() -> T
     let record = records.first().ok_or("no record")?;
     assert!(record.contains("/events/search"), "{record}");
     assert!(!record.contains("secret-host") && !record.contains("window"), "{record}");
+    assert!(!audit.contains("LINE-MARKER-41ae"), "{audit}");
     Ok(())
 }
 
