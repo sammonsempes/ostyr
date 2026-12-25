@@ -4,7 +4,7 @@ use crate::types::{AckFn, AckToken, ClockFn, DeadLetterFn, FetchFn, PendingMap, 
 use core_config::reload::ReloadEngine;
 use serde::Deserialize;
 use serde_json::error::Category;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use time::OffsetDateTime;
@@ -136,6 +136,7 @@ pub struct CycleReport {
     pub ack_failures: usize,
     pub pull_byte_cap: u64,
     pub head_pulled_alone: u64,
+    pub lost: u64,
     pub identity: IdentityCounts,
 }
 
@@ -150,6 +151,7 @@ pub struct LoopReport {
     pub dead_letter_backoffs: u64,
     pub pull_byte_cap: u64,
     pub head_pulled_alone: u64,
+    pub lost: u64,
     pub identity: IdentityCounts,
 }
 
@@ -201,7 +203,7 @@ pub struct SessionTarget {
 }
 
 
-/// The runtime and the settings engine the three `Wiring` closures share; the session is replaced after any failure.
+/// What the `Wiring` closures share; the session is replaced after any failure, the position on the bus is kept.
 pub struct Link {
     pub runtime: tokio::runtime::Runtime,
     pub settings: Arc<ReloadEngine<IngestSettings>>,
@@ -210,6 +212,25 @@ pub struct Link {
     pub next_token: AtomicU64,
     pub refused_field: Mutex<Option<&'static str>>,
     pub pulls: Arc<PullCounts>,
+    pub position: Mutex<Position>,
+}
+
+
+/// Where the reader stands on the stream: the highest sequence seen (0: none) and the holes, as first and last sequence, not yet known to be losses.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Position {
+    pub highest: u64,
+    pub suspected: Vec<(u64, u64)>,
+    pub unsettled: Unsettled,
+}
+
+
+/// The messages read and not stored yet, by stream sequence: in flight (`given`, and `holders` for the latest token of each), or handed back to the bus.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Unsettled {
+    pub given: HashMap<AckToken, u64>,
+    pub holders: HashMap<u64, AckToken>,
+    pub handed_back: BTreeSet<u64>,
 }
 
 
@@ -233,11 +254,14 @@ pub struct DeadGroups {
 }
 
 
-/// Pulls the adapter counted since the pipeline last read them: ends at the byte cap, and heads fetched alone.
+/// What the adapter counted: byte-cap ends, heads fetched alone and lost events since the last read, all lost events, and the sequence after the last hole.
 #[derive(Debug, Default)]
 pub struct PullCounts {
     pub byte_cap: AtomicU64,
     pub head_alone: AtomicU64,
+    pub lost: AtomicU64,
+    pub lost_total: AtomicU64,
+    pub lost_before: AtomicU64,
 }
 
 
@@ -273,7 +297,7 @@ pub struct Flattening {
 }
 
 
-/// How many payload keys a render dropped: claims on the three authoritative columns, and ASCII-case variants of any other schema column.
+/// How many payload keys a render dropped (claims on the authoritative columns, ASCII-case variants of any other column), and what it repaired.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ClaimCounts {
     pub tenant: usize,
@@ -281,6 +305,16 @@ pub struct ClaimCounts {
     pub tenant_tier: usize,
     pub agent_id: usize,
     pub case_variants: usize,
+    pub repaired: RepairCounts,
+}
+
+
+/// What a render changed so that a row fits the table: lone values made lists, rows whose lists were filled, unreadable times removed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RepairCounts {
+    pub listed: usize,
+    pub padded: usize,
+    pub times_removed: usize,
 }
 
 

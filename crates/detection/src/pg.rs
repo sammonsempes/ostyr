@@ -247,14 +247,28 @@ pub fn dedupe_input_at(record: &AlertRecord, created_micros: u64) -> Option<Dedu
 }
 
 
-/// The two counts worth a line, counts only: repeats folded into open windows and alerts stored without a window because the tenant's table was full.
+/// Both reports added, count by count.
+pub fn add_reports(sum: &DedupeReport, more: &DedupeReport) -> DedupeReport {
+    DedupeReport {
+        inserted: sum.inserted + more.inserted,
+        folded: sum.folded + more.folded,
+        uncapped: sum.uncapped + more.uncapped,
+        agent_refused: sum.agent_refused + more.agent_refused,
+    }
+}
+
+
+/// The counts worth a line, counts only: repeats folded, alerts stored without a window (the tenant's table was full) and agent ids refused.
 pub fn report_dedupe(report: &DedupeReport) {
-    let (folded, uncapped) = (report.folded, report.uncapped);
+    let (folded, uncapped, agent_refused) = (report.folded, report.uncapped, report.agent_refused);
     if folded > 0 {
         info!(folded, "repeated alerts folded into open windows");
     }
     if uncapped > 0 {
         warn!(uncapped, "alerts stored without a dedupe window: the tenant's window table is full");
+    }
+    if agent_refused > 0 {
+        warn!(agent_refused, "alerts stored without an agent: the agent id is malformed");
     }
 }
 
@@ -275,11 +289,7 @@ pub fn commit_with(
     let total = mapped.chunks(MAX_ALERTS_PER_INSERT).try_fold(DedupeReport::default(), |sum, chunk| {
         runtime
             .block_on(insert_alerts_deduped(exec, &scope, chunk))
-            .map(|report| DedupeReport {
-                inserted: sum.inserted + report.inserted,
-                folded: sum.folded + report.folded,
-                uncapped: sum.uncapped + report.uncapped,
-            })
+            .map(|report| add_reports(&sum, &report))
             .map_err(SinkError::Store)
     })?;
     report_dedupe(&total);

@@ -9,13 +9,14 @@ use crate::error::PlatformError;
 use crate::model::Module;
 use crate::policies::{policy_path, read_policy, valid_policy_name};
 use crate::traces::context_of;
-use crate::types::{AppendFn, EncodeFn, StoreCommandFn, TenantCounters};
+use crate::types::{AppendFn, EncodeFn, GateNote, StoreCommandFn, TenantCounters};
 use agent_command::action::{validate_action, validate_change_policy};
 use agent_command::keys::{keys_loader, open_keys_engine};
 use agent_command::model::{Action, TrustedKeys, MAX_POLICY_BYTES, RELEASE_SIGNATURE_BYTES};
 use agent_command::types::BoxError;
 use alerts::backend::lease;
 use alerts::error::StoreError;
+use alerts::model::Lease;
 use alerts::settings::module_audit;
 use arc_swap::ArcSwap;
 use axum::body::Bytes;
@@ -44,6 +45,7 @@ use core_config::load::load_module;
 use core_config::reload::{current_config, open_engine, ReloadEngine};
 use core_config::types::{ConfigState, LoaderFn, SettingsMap};
 use core_pg::settings::PgSettings;
+use patch_rollout::deploy_file::{manager_word, NO_SERVICE};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -128,7 +130,7 @@ pub const ACTION_ISSUE: &str = "command.issue";
 pub const INVALID_TARGET: &str = "<invalid>";
 
 
-pub const AUDIT_DECLARED_KEYS: [&str; 15] = [
+pub const AUDIT_DECLARED_KEYS: [&str; 20] = [
     "agent",
     "action",
     "sequence",
@@ -141,9 +143,14 @@ pub const AUDIT_DECLARED_KEYS: [&str; 15] = [
     "approval_request",
     "approved_by",
     "criticality",
+    "criticality_source",
     "shell_id",
     "asset",
     "requester",
+    "manager",
+    "package",
+    "service",
+    "settle_seconds",
 ];
 
 
@@ -165,7 +172,7 @@ pub struct CommandsFiles {
 }
 
 
-/// An optional sensitive pair (release or policy): its live engine and the seed path it was opened from.
+/// An optional sensitive pair (release, policy, shell or deploy): its live engine and the seed path it was opened from.
 #[derive(Clone)]
 pub struct RolePair {
     pub engine: Arc<ReloadEngine<Pair>>,
@@ -182,6 +189,7 @@ pub struct CommandsRuntime {
     pub release: Option<RolePair>,
     pub policy: Option<RolePair>,
     pub shell: Option<RolePair>,
+    pub deploy: Option<RolePair>,
     pub policies_dir: Option<PathBuf>,
     pub counters: Arc<TenantCounters>,
     pub limits: Limits,
@@ -329,6 +337,20 @@ pub const KEY_UNUSABLE: Refusal = Refusal {
     status: StatusCode::SERVICE_UNAVAILABLE,
     code: "signing_key_unusable",
     message: "the signing key is unusable",
+};
+
+
+pub const NO_KEY: Refusal = Refusal {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "no_key",
+    message: "no signing key is configured for this action",
+};
+
+
+pub const DEPLOYMENT_ROUTE_ONLY: Refusal = Refusal {
+    status: StatusCode::FORBIDDEN,
+    code: "deployment_route_only",
+    message: "a package is deployed through its deployment only",
 };
 
 
@@ -553,6 +575,7 @@ pub fn open_commands(
         release: open_role(Role::Release)?,
         policy: open_role(Role::Policy)?,
         shell: open_role(Role::Shell)?,
+        deploy: open_role(Role::Deploy)?,
         policies_dir: settings.get(SETTING_POLICIES_DIR).map(PathBuf::from),
         counters: Arc::new(Mutex::new(BTreeMap::new())),
         limits: Limits::default(),
@@ -640,6 +663,7 @@ pub fn refusal_of(error: &IssueError) -> Refusal {
         IssueError::Publish { refusal, .. } => publish_refusal(*refusal),
         IssueError::SequenceGap => SEQUENCE_GAP,
         IssueError::AgentLimit => AGENT_LIMIT,
+        IssueError::NoKey => NO_KEY,
         _ => UNAVAILABLE,
     }
 }
@@ -729,7 +753,20 @@ pub fn action_parameters(action: &IssueAction) -> Vec<(&'static str, String)> {
             ("requester", requester.clone()),
             ("approved_by", approvers.join(",")),
         ],
-        _ => Vec::new(),
+        IssueAction::DeployPackage {
+            manager,
+            package,
+            version,
+            service,
+            settle_seconds,
+        } => vec![
+            ("manager", manager_word(*manager).to_owned()),
+            ("package", package.clone()),
+            ("version", version.clone()),
+            ("service", service.clone().unwrap_or_else(|| NO_SERVICE.to_owned())),
+            ("settle_seconds", settle_seconds.to_string()),
+        ],
+        IssueAction::Ping | IssueAction::CollectStatus | IssueAction::OpenDesktop { .. } => Vec::new(),
     }
 }
 
@@ -783,7 +820,16 @@ pub fn audit_record(caller: &Caller, action: &str, outcome: Outcome, target: &st
 
 /// A refusal is audited `denied` with its fixed reason; a failed append is logged and the refusal still answers.
 pub fn denied_record(caller: &Caller, action: &IssueAction, target: &str, refusal: Refusal) -> Refusal {
-    let parameters = vec![("reason", refusal.code.to_owned()), ("action", action_text(action).to_owned())];
+    noted_denial(caller, action, target, Vec::new(), refusal)
+}
+
+
+/// The same with the notes of the caller added: what the gate found out before an order that then failed.
+pub fn noted_denial(caller: &Caller, action: &IssueAction, target: &str, note: GateNote, refusal: Refusal) -> Refusal {
+    let parameters = [("reason", refusal.code.to_owned()), ("action", action_text(action).to_owned())]
+        .into_iter()
+        .chain(note)
+        .collect();
     if let Err(error) = audit_record(caller, ACTION_ISSUE, Outcome::Denied, target, parameters) {
         tracing::error!(%error, "command denial audit failed");
     }
@@ -826,7 +872,7 @@ pub fn audited_failure(caller: &Caller, action: &IssueAction, body: &IssueBody, 
     match (error, published) {
         (IssueError::Publish { issued, .. }, _) => audit_after_hook(caller, issued, error),
         (_, Some(issued)) => audit_after_hook(caller, &issued, error),
-        (_, None) => audited_denial(caller, action, body, refusal_of(error)),
+        (_, None) => noted_denial(caller, action, &target_of(&body.agent_id), caller.note.clone(), refusal_of(error)),
     }
 }
 
@@ -842,6 +888,75 @@ pub fn publisher_of(runtime: &CommandsRuntime) -> impl Fn(Order) -> PublishFutur
 }
 
 
+/// The optional pairs one issue may sign with, each the snapshot of that issue; an absent one refuses its actions as `no_key`.
+#[derive(Default)]
+pub struct IssueSlots {
+    pub release: Option<ArcSwap<Pair>>,
+    pub policy: Option<ArcSwap<Pair>>,
+    pub deploy: Option<ArcSwap<Pair>>,
+}
+
+
+pub fn slot_of(role: Option<&RolePair>) -> Option<ArcSwap<Pair>> {
+    role.map(|held| ArcSwap::new(current_config(&held.engine)))
+}
+
+
+/// Signs and publishes one order on a leased connection; the hook writes the `command.issue` record with the caller's notes before the publish. A failure carries the hook's record.
+pub async fn issue_leased(
+    caller: &Caller,
+    runtime: &CommandsRuntime,
+    held: &Lease,
+    slots: &IssueSlots,
+    request: &IssueRequest<'_>,
+) -> Result<Issued, (IssueError, Option<Box<Issued>>)> {
+    let keys = current_config(&runtime.keys);
+    let pairs = ArcSwap::new(current_config(&runtime.pair));
+    let slot = Arc::new(Mutex::new(None));
+    let recorder = Arc::clone(&slot);
+    let hook_caller = caller.clone();
+    let hook = move |issued: &Issued| -> Result<(), BoxError> {
+        let parameters = issued_parameters(issued).into_iter().chain(hook_caller.note.clone()).collect();
+        audit_record(&hook_caller, ACTION_ISSUE, Outcome::Success, &issued.agent_id, parameters)?;
+        *recorder.lock().unwrap_or_else(PoisonError::into_inner) = Some(issued.clone());
+        Ok(())
+    };
+    let counter = counter_for(&runtime.counters, request.tenant);
+    let clock = runtime.clock;
+    let now = move || clock();
+    let publish = publisher_of(runtime);
+    let issuer = OrderIssuer {
+        client: &held.client,
+        keys: &keys,
+        pairs: &pairs,
+        release: slots.release.as_ref(),
+        policy: slots.policy.as_ref(),
+        desktop: None,
+        shell: None,
+        deploy: slots.deploy.as_ref(),
+        limits: runtime.limits,
+        max_order_bytes: MAX_ORDER_BYTES,
+        deadline: held.deadline,
+        clock: &now,
+        before_publish: &hook,
+        publish: &publish,
+        agent_limit_refusals: &counter,
+    };
+    issue_order(&issuer, request)
+        .await
+        .map_err(|error| (error, take_issued(&slot).map(Box::new)))
+}
+
+
+/// A package never leaves through a generic command, whatever the criticality of the asset: its deployment decides the wave and the confirmation.
+pub fn check_generic(action: &IssueAction) -> Result<(), Refusal> {
+    match action {
+        IssueAction::DeployPackage { .. } => Err(DEPLOYMENT_ROUTE_ONLY),
+        _ => Ok(()),
+    }
+}
+
+
 /// Leases one connection, issues under it and drops it whatever the result, success included: a failed unlock never reaches another request.
 pub async fn run_issue(
     caller: &Caller,
@@ -850,6 +965,7 @@ pub async fn run_issue(
     body: &IssueBody,
     request_id: Option<&str>,
 ) -> Result<Issued, Refusal> {
+    check_generic(action).map_err(|refusal| audited_denial(caller, action, body, refusal))?;
     let held = lease(&commands.engine, &commands.permits)
         .await
         .map_err(|error| audited_denial(caller, action, body, pool_refusal(&error)))?;
@@ -863,48 +979,19 @@ pub async fn run_issue(
         ..caller.clone()
     };
     let runtime = &commands.runtime;
-    let keys = current_config(&runtime.keys);
-    let pairs = ArcSwap::new(current_config(&runtime.pair));
-    let slot = Arc::new(Mutex::new(None));
-    let recorder = Arc::clone(&slot);
-    let hook_caller = noted.clone();
-    let hook = move |issued: &Issued| -> Result<(), BoxError> {
-        let parameters = issued_parameters(issued).into_iter().chain(hook_caller.note.clone()).collect();
-        audit_record(&hook_caller, ACTION_ISSUE, Outcome::Success, &issued.agent_id, parameters)?;
-        *recorder.lock().unwrap_or_else(PoisonError::into_inner) = Some(issued.clone());
-        Ok(())
-    };
-    let counter = counter_for(&runtime.counters, &noted.identity.tenant);
-    let clock = runtime.clock;
-    let now = move || clock();
-    let publish = publisher_of(runtime);
-    let release = runtime.release.as_ref().map(|role| ArcSwap::new(current_config(&role.engine)));
-    let policy = runtime.policy.as_ref().map(|role| ArcSwap::new(current_config(&role.engine)));
-    let issuer = OrderIssuer {
-        client: &held.client,
-        keys: &keys,
-        pairs: &pairs,
-        release: release.as_ref(),
-        policy: policy.as_ref(),
-        desktop: None,
-        shell: None,
+    let slots = IssueSlots {
+        release: slot_of(runtime.release.as_ref()),
+        policy: slot_of(runtime.policy.as_ref()),
         deploy: None,
-        limits: runtime.limits,
-        max_order_bytes: MAX_ORDER_BYTES,
-        deadline: held.deadline,
-        clock: &now,
-        before_publish: &hook,
-        publish: &publish,
-        agent_limit_refusals: &counter,
     };
     let request = IssueRequest {
         tenant: &noted.identity.tenant,
         agent_id: &body.agent_id,
         action: action.clone(),
     };
-    issue_order(&issuer, &request)
+    issue_leased(noted, runtime, &held, &slots, &request)
         .await
-        .map_err(|error| audited_failure(noted, action, body, &error, take_issued(&slot)))
+        .map_err(|(error, hooked)| audited_failure(noted, action, body, &error, hooked.map(|issued| *issued)))
 }
 
 
@@ -1158,9 +1245,13 @@ pub async fn collect_status_endpoint(
     security(("bearer" = [])),
     responses(
         (status = 201, description = "The update order was signed and published; the platform does not know whether the package sha256 is in the package store", body = IssuedView),
-        (status = 400, description = "Malformed body, unknown field, bad agent id, bad payload or signature text, or a query string", body = ErrorBody),
+        (status = 400, description = "Malformed body, unknown field, bad agent id, bad request id, bad payload or signature text, or a query string", body = ErrorBody),
         (status = 401, description = "No valid session", body = ErrorBody),
-        (status = 403, description = "Permission denied", body = ErrorBody),
+        (
+            status = 403,
+            description = "Permission denied; `approval_required`: no valid `request_id`, or no approval where the class asks for one; `step_up_required`: no fresh passkey",
+            body = ErrorBody
+        ),
         (status = 409, description = "Sequence gap or agent limit", body = ErrorBody),
         (status = 413, description = "Body over 1 KiB", body = ErrorBody),
         (status = 429, description = "Agent queue full or pool full", body = ErrorBody),
@@ -1190,9 +1281,13 @@ pub async fn update_endpoint(
     security(("bearer" = [])),
     responses(
         (status = 201, description = "The policy order was signed and published; the policy text is read from the platform's policy tree", body = IssuedView),
-        (status = 400, description = "Malformed body, unknown field, bad agent id, bad policy name, or a query string", body = ErrorBody),
+        (status = 400, description = "Malformed body, unknown field, bad agent id, bad request id, bad policy name, or a query string", body = ErrorBody),
         (status = 401, description = "No valid session", body = ErrorBody),
-        (status = 403, description = "Permission denied", body = ErrorBody),
+        (
+            status = 403,
+            description = "Permission denied; `approval_required`: no valid `request_id`, or no approval where the class asks for one; `step_up_required`: no fresh passkey",
+            body = ErrorBody
+        ),
         (status = 404, description = "No such policy", body = ErrorBody),
         (status = 409, description = "Sequence gap or agent limit", body = ErrorBody),
         (status = 413, description = "Body over 1 KiB", body = ErrorBody),

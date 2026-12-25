@@ -36,14 +36,14 @@ pub const LIST_ABSENT: &[u8] = include_bytes!("../fixtures/winget-list-absent.bi
 
 
 /// 2.108.0 installed.
-const LIST_NEWER: &[u8] = include_bytes!("../fixtures/winget-list-current.bin");
+pub const LIST_NEWER: &[u8] = include_bytes!("../fixtures/winget-list-current.bin");
 
 
 /// 2.107.0 installed, the version `SHOW_WIX` resolves.
 pub const LIST_WANTED: &[u8] = include_bytes!("../fixtures/winget-list-old.bin");
 
 
-const GH: &str = "GitHub.cli";
+pub const GH: &str = "GitHub.cli";
 
 
 const WANTED: &str = "2.107.0";
@@ -52,31 +52,31 @@ const WANTED: &str = "2.107.0";
 pub const NO_PACKAGE: u32 = 0x8A15_0014;
 
 
-const NOT_AN_UPGRADE: u32 = 0x8A15_002B;
+pub const NOT_AN_UPGRADE: u32 = 0x8A15_002B;
 
 
 pub const STATE: &str = "deploy-state";
 
 
-const MARKER: &[u8] = b"PEERBYTES";
+pub const MARKER: &[u8] = b"PEERBYTES";
 
 
-const SETTLE_SECONDS: u32 = 300;
+pub const SETTLE_SECONDS: u32 = 300;
 
 
-const SETTLE_LOOKS: u64 = 3_000;
+pub const SETTLE_LOOKS: u64 = 3_000;
 
 
-const LOOK_MILLIS: u64 = 100;
+pub const LOOK_MILLIS: u64 = 100;
 
 
-const PROBE_SECONDS: u64 = 60;
+pub const PROBE_SECONDS: u64 = 60;
 
 
-const INSTALL_SECONDS: u64 = 900;
+pub const INSTALL_SECONDS: u64 = 900;
 
 
-const CAP: usize = 65_536;
+pub const CAP: usize = 65_536;
 
 
 const READ_SECONDS: u64 = 5;
@@ -113,12 +113,12 @@ pub fn says(exit: u32, output: &'static [u8]) -> Reply {
 }
 
 
-fn fails(error: DeployRunError) -> Reply {
+pub fn fails(error: DeployRunError) -> Reply {
     Box::new(move |_stop| Err(error))
 }
 
 
-fn job_error() -> DeployRunError {
+pub fn job_error() -> DeployRunError {
     DeployRunError::Job(ConsoleError::Windows { operation: "x", code: 1 })
 }
 
@@ -131,7 +131,7 @@ fn located() -> Result<Located, FindError> {
 }
 
 
-fn service_double(name: &str, wait: Duration) -> Result<ServiceInfo, SysmonReadError> {
+pub fn service_double(name: &str, wait: Duration) -> Result<ServiceInfo, SysmonReadError> {
     let state = match name {
         "running" => Ok(ServiceState::Running),
         "stopped" => Ok(ServiceState::Stopped),
@@ -218,7 +218,7 @@ pub fn records(made: &Site) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
 
 
 /// The reason of the only outcome line, the notes of the last audit record, and whether the state file is still there.
-fn ended(made: &Site) -> Result<(String, String, bool), Box<dyn std::error::Error>> {
+pub fn ended(made: &Site) -> Result<(String, String, bool), Box<dyn std::error::Error>> {
     assert_eq!(text_of(&made.spool).lines().count(), 1);
     let line = line_for(made, "deploy_package", FIRST).ok_or("no line")?;
     let text = |value: &Value, pointer: &str| value.pointer(pointer).and_then(Value::as_str).unwrap_or("none").to_owned();
@@ -301,7 +301,12 @@ fn a_first_install_writes_its_state_then_its_intent_then_installs_reads_back_and
 
 #[test]
 fn the_previous_version_is_in_the_state_and_in_the_intent() -> TestResult {
-    let (made, _asked) = scripted(vec![says(0, SHOW_WIX), says(0, LIST_NEWER), says(NOT_AN_UPGRADE, b"")])?;
+    let (made, _asked) = scripted(vec![
+        says(0, SHOW_WIX),
+        says(0, LIST_NEWER),
+        says(NOT_AN_UPGRADE, b""),
+        says(0, LIST_NEWER),
+    ])?;
     run_on(&made, &wanted());
     assert_eq!(ended(&made)?.0, "newer_installed");
     let started = records(&made)?.first().cloned().ok_or("no record")?;
@@ -415,16 +420,19 @@ fn an_unresolved_target_or_an_unreadable_machine_installs_nothing() -> TestResul
 
 
 #[test]
-fn a_failed_install_has_its_word_and_no_health_check() -> TestResult {
+fn a_failed_first_install_has_its_word_no_health_check_and_one_more_reading() -> TestResult {
     let cases: Vec<(Reply, &str, &str)> = vec![
         (says(NOT_AN_UPGRADE, b""), "newer_installed", "install=0x8A15002B"),
         (says(1, b""), "install_failed", "install=0x00000001"),
         (fails(job_error()), "install_failed", "install=no_exit_code"),
     ];
     cases.into_iter().try_for_each(|(install, word, note)| -> TestResult {
-        let (reason, notes, ran) = settled(vec![says(0, SHOW_WIX), says(NO_PACKAGE, LIST_ABSENT), install], &wanted())?;
-        assert_eq!((reason.as_str(), ran.as_str()), (word, "show list install"));
-        assert!(notes.ends_with(note), "{notes}");
+        let (reason, notes, ran) = settled(
+            vec![says(0, SHOW_WIX), says(NO_PACKAGE, LIST_ABSENT), install, says(NO_PACKAGE, LIST_ABSENT)],
+            &wanted(),
+        )?;
+        assert_eq!((reason.as_str(), ran.as_str()), (word, "show list install list"));
+        assert!(notes.ends_with(&format!("{note} list=0x8A150014 left_in_place=absent")), "{notes}");
         Ok(())
     })
 }
@@ -520,7 +528,17 @@ fn an_exit_0_is_a_success_only_when_the_machine_shows_the_version() -> TestResul
     ];
     cases.into_iter().try_for_each(|(installs, after, service, word)| -> TestResult {
         let (reason, _notes, ran) = run(installs, after, service)?;
-        assert_eq!((reason.as_str(), ran.as_str()), (word, "show list install list"));
+        assert_eq!(
+            (reason.as_str(), ran.as_str()),
+            (
+                word,
+                if word == "ok" {
+                    "show list install list"
+                } else {
+                    "show list install list list"
+                }
+            )
+        );
         Ok(())
     })
 }
@@ -889,7 +907,7 @@ fn a_deploy_is_busy_during_an_update_and_an_update_during_a_deploy() -> TestResu
 
 /// Keeps every log line of the thread that runs under it.
 #[derive(Clone)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
+pub struct Captured(pub Arc<Mutex<Vec<u8>>>);
 
 
 impl Write for Captured {

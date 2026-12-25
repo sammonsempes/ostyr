@@ -18,6 +18,10 @@ mod consumer_loop;
 mod decode;
 mod heartbeat;
 mod host;
+mod host_cap;
+#[path = "host_cap_support/types.rs"]
+mod host_cap_types;
+mod host_cap_warn;
 mod insert;
 mod limits;
 #[path = "limits/types.rs"]

@@ -7,6 +7,7 @@ mod confirm;
 mod deploy;
 mod deploy_executor;
 mod deploy_interrupted;
+mod deploy_rollback;
 mod deploy_wiring;
 mod desktop;
 mod dispatch;

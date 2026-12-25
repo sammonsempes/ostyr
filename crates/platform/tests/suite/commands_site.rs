@@ -125,7 +125,7 @@ pub fn commands_lines_for(dir: &Path, port: u16) -> Result<String, TestError> {
     fs::write(dir.join("approval-policy.yaml"), "dual_approval_from: critical\n")?;
     fs::write(
         dir.join("agents.yaml"),
-        "tenant: acme\nagents:\n  - agent_id: agent1\n    asset: web01\n  - agent_id: agent2\n    asset: web02\n",
+        "tenant: acme\nagents:\n  - agent_id: agent1\n    asset: web01\n    criticality: low\n  - agent_id: agent2\n    asset: web02\n    criticality: low\n",
     )?;
     Ok(format!(
         "  commands.nats_file: {}\n  commands.keys_file: {}\n  commands.routine_seed_file: {}\n  commands.key_id: {ROUTINE_KEY_ID}\n  commands.approval_policy_file: {}\n  commands.agent_map_file: {}\n",

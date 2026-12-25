@@ -1,4 +1,4 @@
-use crate::run::{check_profile, left_of, send_statement, RunError};
+use crate::run::{check_profile, left_of, post_statement, RunError};
 use core_pg::scope::{tenant_of, tenant_scope};
 use metric_alerts::fetch::{agent_for, load_fetch_settings, read_key, validate_fetch_settings};
 pub use metric_alerts::fetch::{FetchError, FetchSettings};
@@ -178,6 +178,14 @@ pub const LAZY_PINS: [(&str, u64); 2] = [
 ];
 
 
+/// Pinned for the read of one machine: its few rows come back in order from each part, with no block of every part read ahead.
+pub const HOST_PINS: [(&str, u64); 1] = [("read_in_order_use_buffering", 0)];
+
+
+/// The server sends its status once the whole reply is known, so a limit met late is an error code and never a cut 200.
+pub const WAIT_FOR_END: [(&str, &str); 1] = [("wait_end_of_query", "1")];
+
+
 pub const FORMAT_JSON: &str = " FORMAT JSONEachRow";
 
 
@@ -208,8 +216,14 @@ toString(greatest(length(`process.name`), 128) - 128) AS out_process_omitted,
 toString(if(`event.ingested` > fromUnixTimestamp64Milli(0, 'UTC') AND `event.ingested` <= fromUnixTimestamp64Milli(9999999999999, 'UTC'), toUnixTimestamp64Milli(`event.ingested`), 0)) AS out_ingested,
 toValidUTF8(substring(`message`, 1, 512)) AS out_message,
 toString(greatest(length(`message`), 512) - 512) AS out_message_omitted
-FROM events
-WHERE tenant = {tenant:String}
+FROM events";
+
+
+/// Read before any other column, so the others are read for the granules that hold the machine only.
+pub const HOST_PREWHERE: &str = "\nPREWHERE `host.name` = {host:String}";
+
+
+pub const WHERE_CLAUSE: &str = "\nWHERE tenant = {tenant:String}
 AND `@timestamp` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')";
 
 
@@ -221,9 +235,6 @@ pub const IP_UPPER_CLAUSE: &str = "\nAND `@timestamp` <= fromUnixTimestamp64Mill
 
 pub const IP_CLAUSE: &str = "\nAND has(`host.ip`, {ip:String})\nAND `event.ingested` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')\n\
 AND `event.ingested` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')";
-
-
-pub const HOST_CLAUSE: &str = "\nAND `host.name` = {host:String}";
 
 
 pub const IP_ORDER: &str = "`event.ingested` DESC, ";
@@ -397,11 +408,16 @@ pub fn limits() -> Vec<(&'static str, String)> {
 }
 
 
-/// The pins of the read: its cost limits, which a profile may change too, then the lazy reading of `message`, which it may not.
-pub fn read_pins() -> Vec<(&'static str, String)> {
+/// The pins of the read: its cost limits, which a profile may change too, then the lazy reading of `message` and those of a machine, which it may not.
+pub fn read_pins(filter: &Filter) -> Vec<(&'static str, String)> {
+    let of_machine: &[(&str, u64)] = match filter {
+        Filter::Host(_) => &HOST_PINS,
+        Filter::None | Filter::Ip(_) => &[],
+    };
     LIMITS
         .iter()
         .chain(LAZY_PINS.iter())
+        .chain(of_machine)
         .map(|(name, value)| (*name, value.to_string()))
         .collect()
 }
@@ -583,13 +599,15 @@ pub fn next_page(cursor: &Cursor, shown: &[i64], more: bool, tie_cap: u32) -> Pa
 
 /// The one statement: the tenant, the window and the filter as typed parameters (none of the filter's text is formatted in), only the typed skip, the pins before `FORMAT`.
 pub fn statement(filter: &Filter, skip: u32) -> String {
-    let (upper, clause, first_order) = match filter {
-        Filter::None => (UPPER_CLAUSE, "", ""),
-        Filter::Host(_) => (UPPER_CLAUSE, HOST_CLAUSE, ""),
-        Filter::Ip(_) => (IP_UPPER_CLAUSE, IP_CLAUSE, IP_ORDER),
+    let (prewhere, upper, clause, first_order) = match filter {
+        Filter::None => ("", UPPER_CLAUSE, "", ""),
+        Filter::Host(_) => (HOST_PREWHERE, UPPER_CLAUSE, "", ""),
+        Filter::Ip(_) => ("", IP_UPPER_CLAUSE, IP_CLAUSE, IP_ORDER),
     };
-    let pins = pin_clause(&read_pins(), FETCH_ROWS);
-    format!("{SELECT_LIST}{upper}{clause}\nORDER BY {first_order}{ORDER_LIST}\nLIMIT {FETCH_ROWS} OFFSET {skip}{pins}{FORMAT_JSON}")
+    let pins = pin_clause(&read_pins(filter), FETCH_ROWS);
+    format!(
+        "{SELECT_LIST}{prewhere}{WHERE_CLAUSE}{upper}{clause}\nORDER BY {first_order}{ORDER_LIST}\nLIMIT {FETCH_ROWS} OFFSET {skip}{pins}{FORMAT_JSON}"
+    )
 }
 
 
@@ -757,7 +775,7 @@ pub fn read_events(
     .chain(filter_params)
     .collect();
     let text = statement(&request.filter, request.cursor.skip);
-    let response = send_statement(agent, settings, password, &text, &params, left_of(budget)?)?;
+    let response = post_statement(agent, settings, password, &text, &params, &WAIT_FOR_END, left_of(budget)?)?;
     let code = exception_code(response.headers());
     let rows = match classify_reply(response.status(), code) {
         Some(class) => Err(failure_of(code, class)),

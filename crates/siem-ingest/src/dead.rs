@@ -100,4 +100,6 @@ pub fn log_summary(report: &LoopReport) {
     let pull_byte_cap = report.pull_byte_cap;
     let head_pulled_alone = report.head_pulled_alone;
     info!(pull_byte_cap, head_pulled_alone, "ingest pull summary");
+    let lost = report.lost;
+    info!(lost, "ingest loss summary");
 }

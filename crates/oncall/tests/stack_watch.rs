@@ -20,7 +20,7 @@ use oncall::error::{StackError, TransportError, TransportKind};
 use oncall::model::{Channel, ChannelKind, Message};
 use oncall::settings::TransportSettings;
 use oncall::stack_docker::{exit_failure, production_tools, run_capped};
-use oncall::stack_model::{ServiceRecord, StackSettings, StackState, Tools};
+use oncall::stack_model::{ServiceRecord, StackSettings, StackState, Tools, WatchedFile};
 use oncall::stack_run::{check_webhook, choose_settings, watch, watch_log, watch_transport};
 use oncall::stack_state::{load_state, new_state_path, read_state, store_state};
 use oncall::transport::send_discord;
@@ -36,6 +36,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::{tempdir, TempDir};
 use tracing::Level;
 use types::TestResult;
@@ -119,7 +120,7 @@ const ID_WIDTH: usize = 64;
 const MAX_IDS: usize = 128;
 
 
-const MAX_RECORDS: usize = 259;
+const MAX_RECORDS: usize = 267;
 
 
 const MAX_OUTPUT: usize = 65_536;
@@ -160,6 +161,29 @@ const STATUS_NO_CONTENT: u16 = 204;
 
 
 const STATUS_BAD_REQUEST: u16 = 400;
+
+
+const MAX_FILES: usize = 8;
+
+
+const MAX_FILE_PATH: usize = 256;
+
+
+const MIN_FILE_AGE: u64 = 3_600;
+
+
+const MAX_FILE_AGE: u64 = 2_678_400;
+
+
+const MAX_AHEAD: u64 = 300;
+
+
+/// The wall clock of every run: far from the uptime, and fixed.
+const WALL_SECONDS: u64 = 1_800_000_000;
+
+
+/// The end of a message that names a problem, as it is sent.
+const LAST_LINE: &str = "\nBefore any restart, read \"starting and unhealthy after an upgrade\" in deploy/compose/README\\.md";
 
 
 const SETTINGS: &str = "expected: []
@@ -269,6 +293,11 @@ fn host() -> Result<Host, Box<dyn Error>> {
 }
 
 
+fn wall() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(WALL_SECONDS)
+}
+
+
 /// Sixty-four hex digits made from a small number.
 fn id(number: usize) -> String {
     format!("{number:0>ID_WIDTH$x}")
@@ -344,7 +373,7 @@ fn arguments(host: &Host) -> Vec<String> {
 
 fn tick_with(host: &Host, now: u64, send: SendFn) -> Result<u8, Box<dyn Error>> {
     put(host, "clock", format!("{now}.99 12.34\n"))?;
-    Ok(watch(&arguments(host), &host.tools, &at(host, "clock"), send))
+    Ok(watch(&arguments(host), &host.tools, &at(host, "clock"), wall, send))
 }
 
 
@@ -772,6 +801,7 @@ fn without_an_accepted_settings_file_the_defaults_are_used() -> TestResult {
         settled_after_seconds: SETTLED_AFTER,
         repeat_after_seconds: REPEAT_AFTER,
         ca_file: None,
+        files: Vec::new(),
     };
     assert_eq!(choose_settings(Err(StackError::NotUtf8), None), (defaults, None));
     Ok(())
@@ -787,10 +817,10 @@ fn a_settings_change_applies_at_the_next_run() -> TestResult {
     assert!(log.contains("INFO") && log.contains("settings accepted, changed: ignored\n"));
     assert!(sent(&host)?.is_empty() && !state(&host)?.records.contains_key("web"));
     let every = "expected: [a]\nignored: []\nunhealthy_after_seconds: 61\nnot_serving_after_seconds: 62\nsettled_after_seconds: 63\n\
-                 repeat_after_seconds: 64\nca_file: /ca\n";
+                 repeat_after_seconds: 64\nca_file: /ca\nfiles: [{name: b, path: /b, max_age_seconds: 3600}]\n";
     put(&host, "settings.yaml", every)?;
     let (_, all) = logged(Level::INFO, || tick(&host, BOOT + UNHEALTHY_AFTER))?;
-    let fields = "expected, ignored, unhealthy_after_seconds, not_serving_after_seconds, settled_after_seconds, repeat_after_seconds, ca_file";
+    let fields = "expected, ignored, unhealthy_after_seconds, not_serving_after_seconds, settled_after_seconds, repeat_after_seconds, ca_file, files";
     assert!(all.contains(&format!("changed: {fields}\n")));
     Ok(())
 }
@@ -858,14 +888,18 @@ fn a_settings_file_past_a_bound_is_refused() -> TestResult {
 }
 
 
-/// The largest state a run can store: every name and every container id at full length.
+/// The largest state a run can store: every name, every container id and every path at full length.
 fn largest_state(records: usize) -> StackState {
     let long = |prefix: char, number: usize| format!("{prefix}{number:0>width$}", width = ID_WIDTH - 1);
     StackState {
         records: (0..records)
             .map(|number| {
                 (
-                    long('r', number),
+                    if number < MAX_FILES {
+                        format!("({})", long('f', number))
+                    } else {
+                        long('r', number)
+                    },
                     ServiceRecord {
                         container: Some(id(number)),
                         restarts: i64::MAX as u64,
@@ -881,6 +915,13 @@ fn largest_state(records: usize) -> StackState {
         accepted: Some(StackSettings {
             expected: (0..MAX_IDS).map(|number| long('e', number)).collect(),
             ignored: (0..MAX_IDS).map(|number| long('i', number)).collect(),
+            files: (0..MAX_FILES)
+                .map(|number| WatchedFile {
+                    name: long('f', number),
+                    path: format!("/{}", "p".repeat(MAX_FILE_PATH - 1)),
+                    max_age_seconds: MAX_FILE_AGE,
+                })
+                .collect(),
             ..StackSettings::default()
         }),
         started_sent: true,
@@ -910,7 +951,7 @@ fn a_broken_state_file_starts_again() -> TestResult {
     };
     let refused: Vec<(Vec<u8>, &str)> = vec![
         (format!("{text}{}", " ".repeat(spaces + 1)).into_bytes(), "larger than 131072 bytes"),
-        (serde_json::to_vec(&largest_state(MAX_RECORDS + 1))?, "more than 259 records"),
+        (serde_json::to_vec(&largest_state(MAX_RECORDS + 1))?, "more than 267 records"),
         (b"not json".to_vec(), "not a state of this program"),
         (b"\xff".to_vec(), "not a state of this program"),
         (Vec::new(), "not a state of this program"),
@@ -996,7 +1037,7 @@ fn the_uptime_is_the_first_number_and_nothing_is_done_without_it() -> TestResult
     let host = host()?;
     let run = |clock: &[u8]| -> Result<u8, Box<dyn Error>> {
         put(&host, "clock", clock)?;
-        Ok(watch(&arguments(&host), &host.tools, &at(&host, "clock"), double))
+        Ok(watch(&arguments(&host), &host.tools, &at(&host, "clock"), wall, double))
     };
     let refused: Vec<&[u8]> = vec![b"", b"\n", b"+5000.1 2.2\n", b"\xff.1 2\n", b"18446744073709551616.1 2\n", b".5 2\n"];
     refused.iter().try_for_each(|clock| -> TestResult {
@@ -1149,7 +1190,7 @@ fn watch_with_full_log(root: &Path) -> TestResult {
         limit_seconds: TEST_LIMIT,
         kill_after_seconds: SHORT_LIMIT,
     };
-    let code = watch(&given, &tools, &root.join("clock"), double);
+    let code = watch(&given, &tools, &root.join("clock"), wall, double);
     Ok(fs::write(root.join("code"), code.to_string())?)
 }
 
@@ -1181,7 +1222,9 @@ fn a_log_line_that_cannot_be_written_never_stops_the_message() -> TestResult {
 fn the_binary_uses_the_real_paths_and_the_real_sender() -> TestResult {
     let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/ostyr-stack-watch.rs"))?;
     let body = source.split_once("fn main()").ok_or("no main")?.1;
-    assert!(body.contains("    Ok(ExitCode::from(watch(&arguments, &production_tools(), Path::new(UPTIME_FILE), send_one)))\n}\n"));
+    let call: String = body.split_whitespace().collect();
+    assert!(call.ends_with("Ok(ExitCode::from(watch(&arguments,&production_tools(),Path::new(UPTIME_FILE),SystemTime::now,send_one,)))}"));
+    assert!(source.contains("use std::time::SystemTime;\n"));
     assert!(source.contains("use oncall::stack_docker::production_tools;\nuse oncall::stack_run::{watch, watch_log, UPTIME_FILE};\n"));
     assert!(source.contains("use oncall::transport::send_one;\n"));
     assert_eq!(source.matches("fn ").count(), 1);
@@ -1232,5 +1275,394 @@ fn no_line_and_no_error_holds_the_webhook() -> TestResult {
     texts.iter().for_each(|text| {
         assert!(!text.contains(MARKER) && !text.contains("api/webhooks"), "{text}");
     });
+    Ok(())
+}
+
+
+/// Settings with one `files` entry for each name, path and age.
+fn with_files(entries: &[(&str, &str, u64)]) -> String {
+    let list: String = entries
+        .iter()
+        .map(|(name, path, age)| format!("  - name: \"{name}\"\n    path: \"{path}\"\n    max_age_seconds: {age}\n"))
+        .collect();
+    format!("{SETTINGS}files:\n{list}")
+}
+
+
+fn path_of(host: &Host, name: &str) -> String {
+    at(host, name).display().to_string()
+}
+
+
+/// A settings file with the entry `backup`, whose path is `stamp`.
+fn watch_stamp(host: &Host) -> TestResult {
+    put(host, "settings.yaml", with_files(&[("backup", &path_of(host, "stamp"), MIN_FILE_AGE)]))
+}
+
+
+fn stamp_at(host: &Host, time: SystemTime) -> TestResult {
+    put(host, "stamp", "")?;
+    Ok(OpenOptions::new().write(true).open(at(host, "stamp"))?.set_modified(time)?)
+}
+
+
+fn stamp_aged(host: &Host, seconds: u64) -> TestResult {
+    stamp_at(host, wall() - Duration::from_secs(seconds))
+}
+
+
+/// One message at the threshold and not before, with its exact text; the path and the fault are in the one journal line only.
+fn told_at_the_threshold(host: &Host, text: &str, fault: &str) -> TestResult {
+    assert_eq!(tick(host, BOOT)?, COMPLETE);
+    assert_eq!(tick(host, BOOT + NOT_SERVING_AFTER - 1)?, COMPLETE);
+    assert!(sent(host)?.is_empty(), "{fault}");
+    let (code, log) = logged(Level::INFO, || tick(host, BOOT + NOT_SERVING_AFTER))?;
+    assert_eq!(code, COMPLETE);
+    assert_eq!(bodies(host)?, [format!("\\(backup\\): {text} for 35 min{LAST_LINE}")]);
+    assert_eq!(log.lines().count(), 1, "{log}");
+    let line = format!("(backup): {text} for 35 min, {}: {fault}\n", path_of(host, "stamp"));
+    assert!(log.contains(" WARN ") && log.ends_with(&line), "{log}");
+    let message = text_of(host, "sent")?;
+    let told: Value = serde_json::from_str(&message)?;
+    assert!(["subject", "body"].iter().all(|name| !field(&told, name).contains("stamp")));
+    Ok(())
+}
+
+
+#[test]
+fn a_file_is_fresh_up_to_its_limit_and_too_old_one_second_later() -> TestResult {
+    let host = started(&[])?;
+    watch_stamp(&host)?;
+    stamp_aged(&host, MIN_FILE_AGE)?;
+    tick(&host, BOOT)?;
+    tick(&host, BOOT + NOT_SERVING_AFTER)?;
+    assert_eq!(record(&host, "(backup)")?.not_serving_since, None);
+    assert!(sent(&host)?.is_empty());
+    let old = started(&[])?;
+    watch_stamp(&old)?;
+    stamp_aged(&old, MIN_FILE_AGE + 1)?;
+    told_at_the_threshold(&old, "its last success has been too old", "older than its limit")
+}
+
+
+#[test]
+fn a_path_that_is_not_a_regular_file_is_not_trusted_and_never_opened() -> TestResult {
+    let unread = "its file is absent or cannot be trusted";
+    let absent = started(&[])?;
+    watch_stamp(&absent)?;
+    told_at_the_threshold(&absent, unread, "cannot be read (entity not found)")?;
+
+    let directory = started(&[])?;
+    watch_stamp(&directory)?;
+    fs::create_dir(at(&directory, "stamp"))?;
+    told_at_the_threshold(&directory, unread, "not a regular file")?;
+
+    let link = started(&[])?;
+    stamp_aged(&link, 0)?;
+    fs::rename(at(&link, "stamp"), at(&link, "fresh"))?;
+    symlink(at(&link, "fresh"), at(&link, "stamp"))?;
+    watch_stamp(&link)?;
+    told_at_the_threshold(&link, unread, "not a regular file")?;
+
+    let fifo = started(&[])?;
+    rustix::fs::mknodat(rustix::fs::CWD, at(&fifo, "stamp"), rustix::fs::FileType::Fifo, PRIVATE_BITS.into(), 0)?;
+    watch_stamp(&fifo)?;
+    told_at_the_threshold(&fifo, unread, "not a regular file")
+}
+
+
+#[test]
+fn a_stamp_below_a_plain_file_is_not_trusted() -> TestResult {
+    let host = started(&[])?;
+    put(&host, "plain", "")?;
+    let below = format!("{}/stamp", path_of(&host, "plain"));
+    put(&host, "settings.yaml", with_files(&[("below", &below, MIN_FILE_AGE)]))?;
+    tick(&host, BOOT)?;
+    assert_eq!(record(&host, "(below)")?.not_serving_since, Some(BOOT));
+    Ok(())
+}
+
+
+#[test]
+fn a_character_device_is_not_trusted() -> TestResult {
+    let host = started(&[])?;
+    put(&host, "settings.yaml", with_files(&[("device", "/dev/null", MAX_FILE_AGE)]))?;
+    tick(&host, BOOT)?;
+    let (_, log) = logged(Level::INFO, || tick(&host, BOOT + NOT_SERVING_AFTER))?;
+    assert!(log.contains("/dev/null: not a regular file"), "{log}");
+    Ok(())
+}
+
+
+#[test]
+fn a_file_dated_ahead_of_the_clock_is_trusted_for_five_minutes_only() -> TestResult {
+    let host = started(&[])?;
+    watch_stamp(&host)?;
+    stamp_at(&host, wall() + Duration::from_secs(MAX_AHEAD))?;
+    tick(&host, BOOT)?;
+    assert_eq!(record(&host, "(backup)")?.not_serving_since, None);
+    let late = started(&[])?;
+    watch_stamp(&late)?;
+    stamp_at(&late, wall() + Duration::from_secs(MAX_AHEAD + 1))?;
+    told_at_the_threshold(&late, "its file is absent or cannot be trusted", "dated ahead of the clock")
+}
+
+
+#[test]
+fn the_cause_told_is_the_one_of_this_run_on_one_clock() -> TestResult {
+    let host = started(&[])?;
+    watch_stamp(&host)?;
+    stamp_aged(&host, MIN_FILE_AGE + 1)?;
+    tick(&host, BOOT)?;
+    fs::remove_file(at(&host, "stamp"))?;
+    tick(&host, BOOT + TICK)?;
+    assert_eq!(state(&host)?.records.len(), "dls".len() + 1);
+    assert_eq!(record(&host, "(backup)")?.not_serving_since, Some(BOOT));
+    tick(&host, BOOT + NOT_SERVING_AFTER)?;
+    let text = format!("\\(backup\\): its file is absent or cannot be trusted for 35 min{LAST_LINE}");
+    assert_eq!(bodies(&host)?, [text]);
+    Ok(())
+}
+
+
+#[test]
+fn files_are_judged_while_docker_cannot_be_read() -> TestResult {
+    let host = started(&[])?;
+    watch_stamp(&host)?;
+    stamp_aged(&host, MIN_FILE_AGE + 1)?;
+    put(&host, "mode", "down")?;
+    tick(&host, BOOT)?;
+    let (_, log) = logged(Level::INFO, || tick(&host, BOOT + NOT_SERVING_AFTER))?;
+    let docker = "\\(docker\\): the state of the containers cannot be read for 35 min";
+    let file = "\\(backup\\): its last success has been too old for 35 min";
+    assert_eq!(bodies(&host)?, [format!("{docker}\n{file}{LAST_LINE}")]);
+    assert!(log.contains("(docker): the state of the containers cannot be read for 35 min\n"), "{log}");
+    Ok(())
+}
+
+
+#[test]
+fn files_are_judged_while_the_settings_file_is_refused() -> TestResult {
+    let host = started(&[])?;
+    watch_stamp(&host)?;
+    stamp_aged(&host, 0)?;
+    tick(&host, BOOT)?;
+    put(&host, "settings.yaml", "files: [\n")?;
+    stamp_aged(&host, MIN_FILE_AGE + 1)?;
+    tick(&host, BOOT + TICK)?;
+    tick(&host, BOOT + TICK + NOT_SERVING_AFTER)?;
+    assert!(last_body(&host)?.contains("\\(backup\\): its last success has been too old for 35 min"));
+    Ok(())
+}
+
+
+#[test]
+fn a_name_taken_out_of_the_settings_leaves_even_without_docker() -> TestResult {
+    let host = started(&[line(1, "running starting", 0, "web"), "garbage\n".to_string()])?;
+    put(&host, "ids", format!("{}\n", id(1)))?;
+    watch_stamp(&host)?;
+    tick(&host, BOOT)?;
+    let before = state(&host)?.records;
+    assert!(before.contains_key("(backup)"));
+    put(&host, "mode", "down")?;
+    put(&host, "settings.yaml", with_files(&[("feeds", "/absent", MIN_FILE_AGE)]))?;
+    tick(&host, BOOT + TICK)?;
+    let after = state(&host)?.records;
+    assert_eq!(after.keys().collect::<Vec<_>>(), ["(docker)", "(feeds)", "(lines)", "(settings)", "web"]);
+    assert_eq!((after.get("web"), after.get("(lines)")), (before.get("web"), before.get("(lines)")));
+    put(&host, "mode", "ok")?;
+    put(&host, "settings.yaml", SETTINGS)?;
+    tick(&host, BOOT + TICK + TICK)?;
+    assert!(!state(&host)?.records.contains_key("(feeds)"));
+    Ok(())
+}
+
+
+#[test]
+fn a_file_is_repeated_after_a_day_and_its_recovery_is_told_once() -> TestResult {
+    let host = started(&[])?;
+    watch_stamp(&host)?;
+    tick(&host, BOOT)?;
+    let told = BOOT + NOT_SERVING_AFTER;
+    tick(&host, told)?;
+    tick(&host, told + REPEAT_AFTER - 1)?;
+    assert_eq!(sent(&host)?.len(), 1);
+    tick(&host, told + REPEAT_AFTER)?;
+    assert_eq!(sent(&host)?.len(), 1 + 1);
+    stamp_aged(&host, 0)?;
+    let steady = told + REPEAT_AFTER + TICK;
+    tick(&host, steady)?;
+    tick(&host, steady + SETTLED_AFTER - 1)?;
+    assert_eq!(sent(&host)?.len(), 1 + 1);
+    tick(&host, steady + SETTLED_AFTER)?;
+    assert_eq!(last_body(&host)?, "\\(backup\\): healthy again");
+    tick(&host, steady + SETTLED_AFTER + TICK)?;
+    assert_eq!(sent(&host)?.len(), 1 + 1 + 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_file_and_a_service_of_one_name_are_two_records() -> TestResult {
+    let host = started(&[line(1, "running starting", 0, "back_up")])?;
+    put(&host, "settings.yaml", with_files(&[("back_up", "/absent/back", MIN_FILE_AGE)]))?;
+    tick(&host, BOOT)?;
+    assert_eq!(record(&host, "back_up")?.container, Some(id(1)));
+    assert_eq!(record(&host, "(back_up)")?.container, None);
+    let (_, log) = logged(Level::INFO, || tick(&host, BOOT + NOT_SERVING_AFTER))?;
+    let file = "\\(back\\_up\\): its file is absent or cannot be trusted for 35 min";
+    assert_eq!(bodies(&host)?, [format!("{file}\nback\\_up: not steady for 36 min{LAST_LINE}")]);
+    assert!(log.contains("back_up: not steady for 36 min\n"), "{log}");
+    Ok(())
+}
+
+
+#[test]
+fn the_files_of_the_settings_have_bounds_and_a_grammar() -> TestResult {
+    let host = host()?;
+    let one = |name: &str, path: &str, age: u64| with_files(&[(name, path, age)]);
+    let many = |count: usize| -> String {
+        let named: Vec<String> = (0..count).map(|number| format!("f{number}")).collect();
+        with_files(&named.iter().map(|name| (name.as_str(), "/a", MIN_FILE_AGE)).collect::<Vec<_>>())
+    };
+    let long = |bytes: usize| format!("/{}", "a".repeat(bytes - 1));
+    let good = [
+        many(MAX_FILES),
+        one("backup", &long(MAX_FILE_PATH), MIN_FILE_AGE),
+        one("backup", "/var/lib/.a/...b_C-9", MAX_FILE_AGE),
+        one(&"n".repeat(ID_WIDTH), "/a", MIN_FILE_AGE),
+        format!("{SETTINGS}files: []\n"),
+    ];
+    good.iter().try_for_each(|text| -> TestResult {
+        assert!(is_accepted(&host, text.as_bytes())?, "{text}");
+        Ok(())
+    })?;
+    let bad_names = [
+        "docker",
+        "lines",
+        "settings",
+        "",
+        "a b",
+        "-a",
+        "**a**",
+        "a\\nb",
+        "(backup)",
+        "@everyone",
+        &"n".repeat(ID_WIDTH + 1),
+    ];
+    let bad_paths = [
+        "a/b", "/a/./b", "/a/../b", "/a/..", "/a b", "/a//b", "/a/b/", "/", "//a", "/\u{e9}", "/a*",
+    ];
+    let name_reason = "the setting `files.name` is not valid";
+    let path_reason = "the setting `files.path` is not valid";
+    let named = bad_names.iter().map(|name| (one(name, "/a", MIN_FILE_AGE), name_reason));
+    let pathed = bad_paths.iter().map(|path| (one("backup", path, MIN_FILE_AGE), path_reason));
+    let others = [
+        (many(MAX_FILES + 1), "files: 9 is outside 0..=8"),
+        (with_files(&[("a", "/a", MIN_FILE_AGE), ("a", "/b", MIN_FILE_AGE)]), name_reason),
+        (one("backup", "", MIN_FILE_AGE), "files.path: 0 is outside 1..=256"),
+        (
+            one("backup", &long(MAX_FILE_PATH + 1), MIN_FILE_AGE),
+            "files.path: 257 is outside 1..=256",
+        ),
+        (
+            one("backup", "/a", MIN_FILE_AGE - 1),
+            "files.max_age_seconds: 3599 is outside 3600..=2678400",
+        ),
+        (
+            one("backup", "/a", MAX_FILE_AGE + 1),
+            "files.max_age_seconds: 2678401 is outside 3600..=2678400",
+        ),
+        (format!("{}    other: 1\n", one("backup", "/a", MIN_FILE_AGE)), "unknown field"),
+        (format!("{SETTINGS}files: [{{name: a, path: /a}}]\n"), "max_age_seconds"),
+    ];
+    named.chain(pathed).chain(others).try_for_each(|(text, reason)| -> TestResult {
+        let (_, log) = logged(Level::INFO, || Ok(u8::from(is_accepted(&host, text.as_bytes())?)))?;
+        assert!(log.contains("the settings file is refused") && log.contains(reason), "{text}\n{log}");
+        assert_eq!(state(&host)?.accepted, None);
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_state_without_files_is_read_and_a_new_one_puts_them_last() -> TestResult {
+    let host = host()?;
+    let older = r#"{"records":{},"accepted":{"expected":["web"],"ignored":[],"unhealthy_after_seconds":600,"not_serving_after_seconds":2100,"settled_after_seconds":1800,"repeat_after_seconds":86400,"ca_file":null},"started_sent":true,"send_tries":0,"last_try":0}"#;
+    put(&host, "run/state.json", older)?;
+    let entry = with_files(&[("backup", "/absent", MIN_FILE_AGE)]);
+    put(&host, "settings.yaml", entry.replace("expected: []", "expected: [web]"))?;
+    let (code, log) = logged(Level::INFO, || tick(&host, BOOT))?;
+    assert_eq!(code, COMPLETE);
+    assert!(log.contains("settings accepted, changed: files\n") && !log.contains("refused"), "{log}");
+    assert!(sent(&host)?.is_empty());
+    let text = text_of(&host, "run/state.json")?;
+    assert!(text.contains(r#""accepted":{"expected":["web"],"ignored":[],"#), "{text}");
+    assert!(
+        text.contains(r#""ca_file":null,"files":[{"name":"backup","path":"/absent","max_age_seconds":3600}]},"started_sent""#),
+        "{text}"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_full_state_is_written_by_a_run_and_read_by_the_next_one() -> TestResult {
+    let host = started(&[])?;
+    let entries: Vec<String> = (0..MAX_FILES).map(|number| format!("f{number}")).collect();
+    let files: Vec<(&str, &str, u64)> = entries.iter().map(|name| (name.as_str(), "/absent", MIN_FILE_AGE)).collect();
+    put(
+        &host,
+        "settings.yaml",
+        with_files(&files).replace("expected: []", &format!("expected: [{}]", names(MAX_IDS))),
+    )?;
+    let lines: Vec<String> = (0..MAX_IDS)
+        .map(|number| line(number, "running none", 0, &format!("c{number}")))
+        .collect();
+    containers(&host, &lines)?;
+    tick(&host, BOOT)?;
+    assert_eq!(state(&host)?.records.len(), MAX_RECORDS);
+    put(&host, "mode", "down")?;
+    let (_, log) = logged(Level::WARN, || tick(&host, BOOT + TICK))?;
+    assert!(!log.contains("the state file is refused"), "{log}");
+    assert_eq!(state(&host)?.records.len(), MAX_RECORDS);
+    assert_eq!(record(&host, "(f7)")?.not_serving_since, Some(BOOT));
+    Ok(())
+}
+
+
+#[test]
+fn a_forged_name_in_the_state_never_reaches_a_message() -> TestResult {
+    let host = started(&[])?;
+    let due = ServiceRecord {
+        not_serving_since: Some(0),
+        reported_at: Some(0),
+        settled: true,
+        ..ServiceRecord::default()
+    };
+    let mut forged = state(&host)?;
+    forged.records.insert("(@everyone)".to_string(), due.clone());
+    forged.records.insert("(backup)".to_string(), due);
+    store_state(&at(&host, "run/state.json"), &forged)?;
+    put(&host, "mode", "down")?;
+    tick(&host, BOOT + NOT_SERVING_AFTER)?;
+    assert!(sent(&host)?.is_empty());
+    assert_eq!(state(&host)?.records.keys().collect::<Vec<_>>(), ["(docker)", "(lines)", "(settings)"]);
+    Ok(())
+}
+
+
+#[test]
+fn the_files_of_a_stored_state_are_checked_again() -> TestResult {
+    let host = started(&[])?;
+    watch_stamp(&host)?;
+    tick(&host, BOOT)?;
+    let path = at(&host, "run/state.json");
+    load_state(&path)?;
+    let kept = text_of(&host, "run/state.json")?;
+    let forged = kept.replace("\"name\":\"backup\"", "\"name\":\"@everyone\\nx\"");
+    assert_ne!(forged, kept);
+    put(&host, "run/state.json", forged)?;
+    assert!(load_state(&path).is_err());
     Ok(())
 }

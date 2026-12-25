@@ -114,12 +114,23 @@ pub fn version<Stream: Read + Write>(connection: Stream) -> Result<ClamdVersion,
 }
 
 
-/// Sends the `declared` bytes of `source` to clamd and reads its verdict; the connection is dropped at the end.
-pub fn scan_stream<Stream: Read + Write, Source: Read>(mut connection: Stream, source: &mut Source, declared: u64) -> ScanVerdict {
+/// `scan_stream_noted` for a caller that does not need the bytes.
+pub fn scan_stream<Stream: Read + Write, Source: Read>(connection: Stream, source: &mut Source, declared: u64) -> ScanVerdict {
+    scan_stream_noted(connection, source, declared, &mut |_piece| {})
+}
+
+
+/// Sends the `declared` bytes of `source` to clamd and reads its verdict; `note` is given each piece once it is sent; the connection is dropped at the end.
+pub fn scan_stream_noted<Stream: Read + Write, Source: Read>(
+    mut connection: Stream,
+    source: &mut Source,
+    declared: u64,
+    note: &mut dyn FnMut(&[u8]),
+) -> ScanVerdict {
     if declared > CLAMD_MAX_SCAN_BYTES {
         ScanVerdict::Error(ClamdError::TooLarge)
     } else {
-        match send_stream(&mut connection, source, declared) {
+        match send_stream(&mut connection, source, declared, note) {
             Ok(()) => read_reply(&mut connection).map_or_else(ScanVerdict::Error, |reply| parse_verdict(&reply)),
             Err(ClamdError::Write(kind @ (ErrorKind::BrokenPipe | ErrorKind::ConnectionReset))) => {
                 ScanVerdict::Error(closed_reason(&mut connection, kind))
@@ -142,13 +153,23 @@ fn write_bytes<Stream: Write>(connection: &mut Stream, bytes: &[u8]) -> Result<(
 
 
 /// Sends the whole stream; the zero chunk that ends it is sent only when the source held exactly `declared` bytes.
-fn send_stream<Stream: Write, Source: Read>(connection: &mut Stream, source: &mut Source, declared: u64) -> Result<(), ClamdError> {
+fn send_stream<Stream: Write, Source: Read>(
+    connection: &mut Stream,
+    source: &mut Source,
+    declared: u64,
+    note: &mut dyn FnMut(&[u8]),
+) -> Result<(), ClamdError> {
     write_bytes(connection, b"zINSTREAM\0")?;
     let mut bounded = source.take(declared + 1);
     let sent = (0..MAX_CHUNKS)
         .map(|_index| next_piece(&mut bounded))
         .take_while(|piece| !matches!(piece, Ok(bytes) if bytes.is_empty()))
-        .try_fold(0, |sent, piece| send_piece(connection, &piece?, sent, declared))?;
+        .try_fold(0, |sent, piece| {
+            let bytes = piece?;
+            let total = send_piece(connection, &bytes, sent, declared)?;
+            note(&bytes);
+            Ok(total)
+        })?;
     if sent == declared {
         write_bytes(connection, END_CHUNK)
     } else {

@@ -1,5 +1,6 @@
-//! The winget executor of a verified `DeployPackage`: resolve, previous version, install, health check. It never rolls back.
+//! The winget executor of a verified `DeployPackage`: resolve, previous version, install, health check. `deploy_rollback` follows a failed one.
 
+use crate::deploy_rollback::after_failure;
 use crate::deploy_run::{
     run_deploy_step, CaptureMode, DeployStep, StepResult, DEPLOY_INSTALL_SECONDS, MUTATING_CAP_BYTES, PROBE_CAP_BYTES, WINGET_PROBE_SECONDS,
 };
@@ -83,11 +84,11 @@ pub enum PackageState {
 
 
 /// One order on its way: every winget run of it uses the program found once.
-struct Run<'a> {
-    env: &'a DeployEnv,
-    deploy: &'a DeployOrder,
-    trail: &'a DeployTrail<'a>,
-    located: &'a Located,
+pub struct Run<'a> {
+    pub env: &'a DeployEnv,
+    pub deploy: &'a DeployOrder,
+    pub trail: &'a DeployTrail<'a>,
+    pub located: &'a Located,
 }
 
 
@@ -97,7 +98,7 @@ pub fn deploy_step_fn() -> Arc<DeployStepFn> {
 }
 
 
-fn failed(word: &'static str) -> DeployEnd {
+pub fn failed(word: &'static str) -> DeployEnd {
     DeployEnd::Settled(Err(word))
 }
 
@@ -247,7 +248,7 @@ fn run_step(run: &Run<'_>, name: &str, arguments: &[String], limits: (CaptureMod
 
 
 /// A run that only reads; none when it gave no exit code or when its output may be cut short. A stop ends the order.
-fn probe(run: &Run<'_>, name: &str, arguments: &[String]) -> Result<Option<StepResult>, DeployEnd> {
+pub fn probe(run: &Run<'_>, name: &str, arguments: &[String]) -> Result<Option<StepResult>, DeployEnd> {
     match run_step(run, name, arguments, (CaptureMode::Probe(PROBE_CAP_BYTES), WINGET_PROBE_SECONDS)) {
         Err(DeployRunError::Stopped) => Err(DeployEnd::Stopped),
         Err(_) => Ok(None),
@@ -282,8 +283,8 @@ pub fn judge_shown(exit: u32, output: &[u8], package: &str, version: &str) -> Re
 }
 
 
-/// The one reading of what is installed: before the install and in the health check.
-fn package_state(run: &Run<'_>) -> Result<PackageState, DeployEnd> {
+/// The one reading of what is installed: before the install, in the health check and around a rollback.
+pub fn package_state(run: &Run<'_>) -> Result<PackageState, DeployEnd> {
     let package = &run.deploy.package;
     probe(run, STEP_LIST, &list_arguments(package)).map(|listed| {
         listed.map_or(PackageState::Unreadable, |step| {
@@ -328,9 +329,13 @@ fn install_recorded(run: &Run<'_>, installer_type: &'static str, previous: Optio
     create_deploy_state(&env.state_dir, env.protect, &state).map_err(failed)?;
     trail.state_created.set(true);
     (trail.announce)(&state).then_some(()).ok_or(failed(WORD_APPLY_FAILED))?;
-    match install(run, installer_type) {
+    let ended = run_installer(run, STEP_INSTALL, &install_arguments(&deploy.package, &deploy.version, installer_type));
+    let exit = ended.as_ref().ok().map(|done| done.exit);
+    match judge_install(ended) {
         Err(end) if end == failed(WORD_INSTALL_DEADLINE) => check_health(run).map_err(after_deadline),
-        installed => installed.and_then(|()| check_health(run)),
+        installed => installed
+            .and_then(|()| check_health(run))
+            .map_err(|end| after_failure(run, &state, end, exit)),
     }
 }
 
@@ -354,15 +359,15 @@ fn after_deadline(end: DeployEnd) -> DeployEnd {
 }
 
 
-/// One `winget install` of the exact version; an exit 0 is no success yet, the health check reads the machine.
-fn install(run: &Run<'_>, installer_type: &'static str) -> Result<(), DeployEnd> {
-    let arguments = install_arguments(&run.deploy.package, &run.deploy.version, installer_type);
-    match run_step(
-        run,
-        STEP_INSTALL,
-        &arguments,
-        (CaptureMode::Mutating(MUTATING_CAP_BYTES), DEPLOY_INSTALL_SECONDS),
-    ) {
+/// One run of winget that changes the machine.
+pub fn run_installer(run: &Run<'_>, name: &str, arguments: &[String]) -> Result<StepResult, DeployRunError> {
+    run_step(run, name, arguments, (CaptureMode::Mutating(MUTATING_CAP_BYTES), DEPLOY_INSTALL_SECONDS))
+}
+
+
+/// An exit 0 is no success yet, the health check reads the machine.
+fn judge_install(ended: Result<StepResult, DeployRunError>) -> Result<(), DeployEnd> {
+    match ended {
         Ok(done) if done.exit == 0 => Ok(()),
         Ok(done) => Err(failed(install_word(done.exit))),
         Err(error) => Err(install_end(&error).unwrap_or(failed(WORD_INSTALL_FAILED))),
@@ -403,7 +408,7 @@ pub fn settle(env: &DeployEnv, seconds: u64) -> Result<(), DeployEnd> {
 
 
 /// The optional service must be running; its state is read, it is never started nor restarted.
-fn check_service(run: &Run<'_>) -> Result<(), DeployEnd> {
+pub fn check_service(run: &Run<'_>) -> Result<(), DeployEnd> {
     run.deploy
         .service
         .as_deref()

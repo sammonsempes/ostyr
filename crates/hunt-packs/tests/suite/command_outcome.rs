@@ -220,6 +220,7 @@ fn a_read_sends_every_parameter_and_the_whole_statement() -> TestResult {
     for (name, _) in expected {
         assert_eq!(names.iter().filter(|sent| **sent == format!("param_{name}")).count(), 1, "{name}");
     }
+    assert!(!names.iter().any(|sent| sent.contains("wait")), "{names:?}");
     assert!(request.ends_with(&outcome_statement()));
     Ok(())
 }

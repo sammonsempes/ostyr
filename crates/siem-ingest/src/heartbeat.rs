@@ -19,12 +19,17 @@ pub const MILLIS_PER_SECOND: u64 = 1000;
 pub const HEARTBEAT_PERIOD_MS: u64 = HEARTBEAT_PERIOD_SECONDS * MILLIS_PER_SECOND;
 
 
-/// What the loop carries between two boundaries: the touch state, when it last touched and how many touches were made.
+/// How long the file is left untouched after the latest loss, so that the stack watch (600 s unhealthy) has the time to tell the owner.
+pub const LOSS_HOLD_MS: u64 = 1800 * MILLIS_PER_SECOND;
+
+
+/// What the loop carries between two boundaries: the touch state, the last touch, the number of touches and until when a loss holds the file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Pulse {
     pub state: HeartbeatState,
     pub last_ms: Option<u64>,
     pub touches: u64,
+    pub held_until_ms: u64,
 }
 
 
@@ -74,14 +79,29 @@ pub fn pulse_due(last_ms: Option<u64>, now_ms: u64) -> bool {
 }
 
 
-/// One boundary: a due touch while the verdict is `Reached`; an unreached round neither touches nor spends the period.
+/// A cycle that found a loss moves the end of the hold; the service goes on reading, only the file is left to age.
+pub fn hold_after_loss(pulse: Pulse, beating: &Beating, lost: u64) -> Pulse {
+    if lost > 0 {
+        let (now_ms, _wall) = (beating.now)();
+        Pulse {
+            held_until_ms: now_ms.saturating_add(LOSS_HOLD_MS),
+            ..pulse
+        }
+    } else {
+        pulse
+    }
+}
+
+
+/// One boundary: a due touch while the verdict is `Reached` and no loss holds the file; an unreached round neither touches nor spends the period.
 pub fn pulse_once(pulse: Pulse, beating: &Beating, verdict: Verdict) -> Pulse {
     let (now_ms, wall) = (beating.now)();
     match beating.path {
-        Some(path) if verdict == Verdict::Reached && pulse_due(pulse.last_ms, now_ms) => Pulse {
+        Some(path) if verdict == Verdict::Reached && now_ms >= pulse.held_until_ms && pulse_due(pulse.last_ms, now_ms) => Pulse {
             state: (beating.touch)(path, wall, pulse.state, verdict),
             last_ms: Some(now_ms),
             touches: pulse.touches.saturating_add(1),
+            ..pulse
         },
         _ => pulse,
     }

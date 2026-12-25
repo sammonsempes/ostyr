@@ -1,3 +1,4 @@
+use crate::av_scan::{settle_av_scan, AvScanEnv, AvScanOrder};
 use crate::blocking::{on_thread, OUTCOME_SITE, OUTCOME_THREAD};
 use crate::deploy_slot::{settle_deploy, DeployEnv, DeployOrder, DeployTarget};
 use crate::error::IsolationError;
@@ -95,6 +96,9 @@ pub enum AdminKind {
         signature: [u8; RELEASE_SIGNATURE_BYTES],
     },
     DeployPackage(DeployTarget),
+    AvScan {
+        path: String,
+    },
 }
 
 
@@ -126,6 +130,7 @@ pub struct AdminEnv<'a> {
     pub policy: &'a Arc<PolicyEnv>,
     pub update: &'a Arc<StageEnv>,
     pub deploy: &'a Arc<DeployEnv>,
+    pub av_scan: &'a Arc<AvScanEnv>,
 }
 
 
@@ -142,6 +147,7 @@ pub fn kind_name(kind: &AdminKind) -> &'static str {
         AdminKind::ChangePolicy { .. } => "change_policy",
         AdminKind::Update { .. } => "update",
         AdminKind::DeployPackage(_) => "deploy_package",
+        AdminKind::AvScan { .. } => "av_scan",
     }
 }
 
@@ -214,6 +220,7 @@ pub fn order_of(command: &Command) -> Option<AdminOrder> {
             service: service.clone(),
             settle_seconds: *settle_seconds,
         })),
+        Action::AvScan { path } => Some(AdminKind::AvScan { path: path.clone() }),
         _ => None,
     };
     kind.map(|accepted| AdminOrder {
@@ -311,7 +318,8 @@ pub async fn run_order(env: &AdminEnv<'_>, order: &AdminOrder) -> Result<String,
         | AdminKind::RestoreQuarantine(_)
         | AdminKind::ChangePolicy { .. }
         | AdminKind::Update { .. }
-        | AdminKind::DeployPackage(_) => Err(IsolationError::Usage),
+        | AdminKind::DeployPackage(_)
+        | AdminKind::AvScan { .. } => Err(IsolationError::Usage),
         AdminKind::Ping => Ok("pong".to_owned()),
         AdminKind::CollectStatus => {
             let (file, digest) = read_settings(env.settings_file)?;
@@ -367,6 +375,7 @@ pub fn command_kind(kind: &AdminKind) -> CommandKind {
         AdminKind::ChangePolicy { .. } => CommandKind::ChangePolicy,
         AdminKind::Update { .. } => CommandKind::Update,
         AdminKind::DeployPackage(_) => CommandKind::DeployPackage,
+        AdminKind::AvScan { .. } => CommandKind::AvScan,
     }
 }
 
@@ -581,6 +590,15 @@ pub async fn settle_order(env: &AdminEnv<'_>, order: AdminOrder) {
                 target,
             };
             settle_deploy(env.deploy, deploy_order, &ticket).await
+        }
+        AdminKind::AvScan { path } => {
+            let scan_order = AvScanOrder {
+                sequence: order.sequence,
+                key_class: order.key_class,
+                issued_at: order.issued_at,
+                path,
+            };
+            settle_av_scan(env.av_scan, scan_order, &ticket).await
         }
         AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate => settle_admin(env, &order).await,
     }

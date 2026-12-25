@@ -10,6 +10,14 @@ pub mod commands_nats;
 pub mod commands_unsupported;
 pub mod cost;
 #[cfg(unix)]
+pub mod deployments;
+#[cfg(unix)]
+pub mod deployments_advance;
+#[cfg(unix)]
+pub mod deployments_store;
+#[cfg(windows)]
+pub mod deployments_unsupported;
+#[cfg(unix)]
 pub mod desktop_claim;
 pub mod error;
 pub mod events;

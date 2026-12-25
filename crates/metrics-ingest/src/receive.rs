@@ -1,4 +1,4 @@
-use crate::cardinality::CardinalityState;
+use crate::cardinality::{due_tenant_caps, log_tenant_caps, CardinalityState};
 use crate::decode::decode_request;
 use crate::insert::{encode_rows, Batch, EncodeError, RefusedRow};
 use crate::model::{Outcome, Refusal};
@@ -312,10 +312,13 @@ pub fn receive_export(
     elapsed: &ElapsedFn,
     admitted: &AdmittedFn,
 ) -> Exported {
-    let outcome = {
+    let (outcome, caps) = {
         let mut held = state.lock().unwrap_or_else(PoisonError::into_inner);
-        decode_request(request, tenant, &settings.limits, &mut held)
+        let decoded = decode_request(request, tenant, &settings.limits, &mut held);
+        let due = due_tenant_caps(&mut held, tenant, &decoded.dropped, None, now_nanos);
+        (decoded, due)
     };
+    log_tenant_caps(tenant, &caps);
     let points = decoded_points(&outcome);
     match run_insert_with(settings, outcome, now_nanos, elapsed, admitted) {
         Ok(report) => reply_of(&report),

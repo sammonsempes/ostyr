@@ -176,7 +176,7 @@ pub const TINY_LINE_LIMIT: usize = 10;
 pub const SETTING_COUNT: usize = 4;
 
 
-pub const SENSOR_SETTING_COUNT: usize = 37;
+pub const SENSOR_SETTING_COUNT: usize = 41;
 
 
 pub const RELOADED_MILLIS: u64 = 7;

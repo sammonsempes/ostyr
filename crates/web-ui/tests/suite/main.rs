@@ -1,4 +1,5 @@
 mod config;
+mod deployments;
 mod events_units;
 mod flows;
 mod grc_grammar;
