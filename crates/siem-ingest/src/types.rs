@@ -42,6 +42,14 @@ pub type ProgressFn = dyn Fn() -> Result<(), BoxError> + Send + Sync;
 pub type PendingMap = HashMap<AckToken, Message>;
 
 
+/// The tenant and the agent id of the gateway's header, none when that header was refused.
+pub type SenderKey = (String, Option<String>);
+
+
+/// Rows given up in the current cycle, by sender.
+pub type CutSenders = BTreeMap<SenderKey, usize>;
+
+
 pub type Counts = Arc<Mutex<BTreeMap<String, usize>>>;
 
 

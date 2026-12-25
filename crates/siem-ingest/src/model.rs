@@ -1,12 +1,13 @@
 use crate::identity::REFUSAL_CLASS_COUNT;
 use crate::settings::IngestSettings;
-use crate::types::{AckFn, AckToken, ClockFn, DeadLetterFn, FetchFn, PendingMap, ProgressFn, SinkFn, SleepFn};
+use crate::types::{AckFn, AckToken, ClockFn, CutSenders, DeadLetterFn, FetchFn, PendingMap, ProgressFn, SenderKey, SinkFn, SleepFn};
 use core_config::reload::ReloadEngine;
 use serde::Deserialize;
 use serde_json::error::Category;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use time::OffsetDateTime;
 
 
@@ -172,6 +173,7 @@ pub struct Pipeline {
     pub pending: PendingMap,
     pub carry: Vec<Message>,
     pub dead_groups: DeadGroups,
+    pub cut_senders: CutSenders,
 }
 
 
@@ -241,6 +243,7 @@ pub enum DeadLetterClass {
     NotEcs(Category),
     OutOfRange(&'static str),
     Poison,
+    PoisonGroup,
     Identity(String),
     Other,
 }
@@ -322,14 +325,33 @@ pub struct RepairCounts {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SplitBudget {
     pub inserts: usize,
+    pub groups: usize,
+    pub stopped: bool,
     pub last_progress: Option<OffsetDateTime>,
 }
 
 
-/// What one bisected range became: settled, to be halved, or the end of the split.
+/// The settings snapshot of one split, with single attempts, and the longest time without a progress acknowledgement.
+pub struct SplitRules {
+    pub single: IngestSettings,
+    pub interval: Duration,
+}
+
+
+/// One sender's rows refused as a whole, and the inserts it may still spend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SenderGroup {
+    pub sender: SenderKey,
+    pub rows: Vec<AckToken>,
+    pub allowance: usize,
+}
+
+
+/// What one range became: settled, to be halved for a bad row or for its days (252), or the end of the split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeVerdict {
     Settled,
     Halve,
+    HalveDays,
     Stop,
 }

@@ -1,14 +1,16 @@
+use crate::common::types::SentRow;
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_audit::model::NewEntry;
 use core_config::reload::{reload, ReloadEngine, ReloadOutcome};
 use siem_ingest::batcher::new_batcher;
 use siem_ingest::error::{InsertClass, InsertError};
-use siem_ingest::model::SplitBudget;
-use siem_ingest::model::{AckAction, CycleReport, Delivery, FlushReport, Message, Pipeline, Wiring};
-use siem_ingest::pipeline::{halves, isolate, new_pipeline, poison_text, settle, PARTITION_CHUNK, POISON_REASON, SPLIT_INSERTS};
+use siem_ingest::model::{AckAction, CycleReport, Delivery, FlushReport, Message, Pipeline, SenderGroup, SplitBudget, Wiring};
+use siem_ingest::pipeline::{
+    allowance, isolate, new_pipeline, poison_text, settle, split_rules, PARTITION_CHUNK, POISON_GROUP_REASON, POISON_REASON, SPLIT_INSERTS,
+};
 use siem_ingest::settings::{open_settings, IngestSettings, LIMIT_MAX_BATCH_MESSAGES};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -77,7 +79,7 @@ const STEP_SECONDS: i64 = 3;
 const LARGE_ROWS: u64 = 5000;
 
 
-const LOG2_LIMIT_PLUS_ONE: u32 = 18;
+const LARGEST_ALLOWANCE: usize = 34;
 
 
 const RETRIES: u32 = 5;
@@ -104,6 +106,9 @@ const PAIR: usize = 2;
 const MS_PER_SECOND: i64 = 1000;
 
 
+const FETCH_SECONDS: i64 = 10;
+
+
 const HOLD_BYTES: usize = 250;
 
 
@@ -128,6 +133,14 @@ pub struct State {
     pub stored: Mutex<Vec<u64>>,
     pub acks: Mutex<Vec<(u64, AckAction)>>,
     pub dead: Mutex<Vec<u64>>,
+    pub given: Mutex<Vec<u64>>,
+    pub given_tries: AtomicUsize,
+    pub given_fail_from: AtomicUsize,
+    pub given_seconds: AtomicI64,
+    pub given_times: Mutex<Vec<i64>>,
+    pub queue: Mutex<VecDeque<u64>>,
+    pub sent: Mutex<BTreeMap<u64, SentRow>>,
+    pub deliveries: Mutex<BTreeMap<u64, usize>>,
     pub progress_times: Mutex<Vec<i64>>,
     pub progress_fail_at: AtomicUsize,
     pub progress_calls: AtomicUsize,
@@ -196,6 +209,14 @@ where
         stored: Mutex::default(),
         acks: Mutex::default(),
         dead: Mutex::default(),
+        given: Mutex::default(),
+        given_tries: AtomicUsize::new(0),
+        given_fail_from: AtomicUsize::new(NEVER),
+        given_seconds: AtomicI64::new(0),
+        given_times: Mutex::default(),
+        queue: Mutex::default(),
+        sent: Mutex::default(),
+        deliveries: Mutex::default(),
         progress_times: Mutex::default(),
         progress_fail_at: AtomicUsize::new(NEVER),
         progress_calls: AtomicUsize::new(0),
@@ -208,6 +229,7 @@ where
     let ack_state = Arc::clone(&state);
     let dead_state = Arc::clone(&state);
     let progress_state = Arc::clone(&state);
+    let fetch_state = Arc::clone(&state);
     let batcher = new_batcher(
         Arc::clone(&engine),
         Box::new(move |_tenant, documents| {
@@ -245,16 +267,42 @@ where
         }),
     );
     let wiring = Wiring {
-        fetch: Box::new(|_max| Ok(Vec::new())),
+        fetch: Box::new(move |max| {
+            fetch_state.clock.fetch_add(FETCH_SECONDS, Ordering::SeqCst);
+            let mut queue = fetch_state.queue.lock().map_err(|_| "poisoned")?;
+            let taken = max.min(queue.len());
+            let ids: Vec<u64> = queue.drain(..taken).collect();
+            let sent = fetch_state.sent.lock().map_err(|_| "poisoned")?;
+            let mut counts = fetch_state.deliveries.lock().map_err(|_| "poisoned")?;
+            ids.iter().for_each(|id| *counts.entry(*id).or_insert(0) += 1);
+            Ok(ids.iter().filter_map(|id| sent.get(id).map(|row| delivery_of(*id, row))).collect())
+        }),
         ack: Box::new(move |token, action| {
             ack_state.acks.lock().map_err(|_| "poisoned")?.push((token, action));
+            if action == AckAction::Nak && ack_state.sent.lock().map_err(|_| "poisoned")?.contains_key(&token) {
+                ack_state.queue.lock().map_err(|_| "poisoned")?.push_back(token);
+            }
             Ok(())
         }),
         dead_letter: Box::new(move |_tenant, bytes, reason| {
-            assert_eq!(reason, POISON_REASON);
             let id = row_id(&String::from_utf8_lossy(bytes)).ok_or("no id")?;
-            dead_state.dead.lock().map_err(|_| "poisoned")?.push(id);
-            Ok(())
+            if reason == POISON_GROUP_REASON {
+                let try_number = dead_state.given_tries.fetch_add(1, Ordering::SeqCst);
+                let now = dead_state
+                    .clock
+                    .fetch_add(dead_state.given_seconds.load(Ordering::SeqCst), Ordering::SeqCst);
+                dead_state.given_times.lock().map_err(|_| "poisoned")?.push(now);
+                if try_number >= dead_state.given_fail_from.load(Ordering::SeqCst) {
+                    Err("dead stream down".into())
+                } else {
+                    dead_state.given.lock().map_err(|_| "poisoned")?.push(id);
+                    Ok(())
+                }
+            } else {
+                assert_eq!(reason, POISON_REASON);
+                dead_state.dead.lock().map_err(|_| "poisoned")?.push(id);
+                Ok(())
+            }
         }),
         progress: Arc::new(move || {
             let call = progress_state.progress_calls.fetch_add(1, Ordering::SeqCst);
@@ -278,6 +326,19 @@ where
         pipeline: new_pipeline(batcher, wiring),
         state,
     })
+}
+
+
+pub fn delivery_of(id: u64, row: &SentRow) -> Delivery {
+    let (subject, body, message_ids) = row.clone();
+    Delivery {
+        subject,
+        payload: body.into_bytes(),
+        token: id,
+        message_ids,
+        stored_nanos: None,
+        stream_sequence: None,
+    }
 }
 
 
@@ -413,18 +474,18 @@ fn split_inserts_are_single_attempt() -> Result<(), Box<dyn Error>> {
 
 
 #[test]
-fn all_bad_batch_stops_at_split_inserts_and_hands_back_the_rest() -> Result<(), Box<dyn Error>> {
+fn an_all_bad_batch_of_one_sender_is_given_up_at_its_allowance() -> Result<(), Box<dyn Error>> {
     let mut rig = rig(&plain(ROWS_1000), parse_when_bad)?;
     let all: Vec<u64> = (1..=ROWS_1000).collect();
     let report = feed(&mut rig, &rows(ROWS_1000, &all))?;
     let seen = outcome(&rig)?;
-    assert_eq!(seen.calls, 1 + SPLIT_INSERTS);
-    assert_eq!(seen.dead.len() + seen.naked.len(), ROWS_1000 as usize);
+    let given = lock(&rig.state.given)?.clone();
+    assert_eq!(seen.calls, 1 + allowance(ROWS_1000 as usize));
+    assert_eq!(seen.dead.len() + given.len(), ROWS_1000 as usize);
     assert!(!seen.dead.is_empty());
     assert!(seen.stored.is_empty());
-    assert_eq!(seen.acked.len(), seen.dead.len());
-    assert_eq!(report.dead_lettered, seen.dead.len());
-    assert!(seen.acked.is_disjoint(&seen.naked));
+    assert!(seen.naked.is_empty());
+    assert_eq!(report.dead_lettered, ROWS_1000 as usize);
     assert!(rig.pipeline.pending.is_empty());
     Ok(())
 }
@@ -432,9 +493,7 @@ fn all_bad_batch_stops_at_split_inserts_and_hands_back_the_rest() -> Result<(), 
 
 #[test]
 fn split_cap_reaches_a_leaf_at_the_largest_batch() -> Result<(), Box<dyn Error>> {
-    let depth = usize::BITS - (LIMIT_MAX_BATCH_MESSAGES - 1).leading_zeros() + 1;
-    assert_eq!(depth, LOG2_LIMIT_PLUS_ONE);
-    assert!(SPLIT_INSERTS >= depth as usize);
+    assert_eq!(allowance(LIMIT_MAX_BATCH_MESSAGES), LARGEST_ALLOWANCE);
     let mut rig = rig(&plain(LARGE_ROWS), parse_when_bad)?;
     let report = feed(&mut rig, &rows(LARGE_ROWS, &[1]))?;
     let seen = outcome(&rig)?;
@@ -587,15 +646,15 @@ fn chunked_batch_shares_one_split_budget() -> Result<(), Box<dyn Error>> {
             Verdict::Stored
         }
     };
-    let mut rig = rig(&plain(ROWS_250), rule)?;
-    let all: Vec<u64> = (1..=ROWS_250).collect();
-    let report = feed(&mut rig, &rows(ROWS_250, &all))?;
+    let mut rig = rig(&plain(ROWS_1000), rule)?;
+    let all: Vec<u64> = (1..=ROWS_1000).collect();
+    let report = feed(&mut rig, &rows(ROWS_1000, &all))?;
     let seen = outcome(&rig)?;
-    let chunks = ROWS_250 as usize / PARTITION_CHUNK + 1;
-    assert!(chunks < SPLIT_INSERTS);
+    let given = lock(&rig.state.given)?.len();
     assert_eq!(seen.calls, RETRIES as usize + SPLIT_INSERTS);
-    assert_eq!(seen.dead.len() + seen.naked.len(), ROWS_250 as usize);
-    assert_eq!(report.dead_lettered, seen.dead.len());
+    assert!(!seen.naked.is_empty());
+    assert_eq!(seen.dead.len() + given + seen.naked.len(), ROWS_1000 as usize);
+    assert_eq!(report.dead_lettered, seen.dead.len() + given);
     Ok(())
 }
 
@@ -688,7 +747,13 @@ fn a_re_pushed_row_the_batcher_refuses_is_handed_back() -> Result<(), Box<dyn Er
     });
     let mut report = CycleReport::default();
     let mut budget = SplitBudget::default();
-    isolate(&mut rig.pipeline, halves(&tokens), &mut budget, &mut report);
+    let group = SenderGroup {
+        sender: ("tenant-a".to_owned(), None),
+        allowance: allowance(tokens.len()),
+        rows: tokens.clone(),
+    };
+    let rules = split_rules(&rig.pipeline);
+    isolate(&mut rig.pipeline, &group, &rules, &mut budget, &mut report);
     assert_eq!(budget.inserts, HALVED);
     assert!(rig.pipeline.pending.is_empty());
     assert_eq!(report.acknowledged + report.redelivered, tokens.len());
