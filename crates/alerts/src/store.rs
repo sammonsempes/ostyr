@@ -17,7 +17,7 @@ use unicode_general_category::{get_general_category, GeneralCategory};
 pub const MIGRATION_NAMESPACE: &str = "alerts";
 
 
-pub const MIGRATIONS: [Migration; 11] = [
+pub const MIGRATIONS: [Migration; 12] = [
     Migration {
         version: "001_alerts",
         sql: include_str!("../migrations/001_alerts.sql"),
@@ -61,6 +61,10 @@ pub const MIGRATIONS: [Migration; 11] = [
     Migration {
         version: "011_alert_agent_share",
         sql: include_str!("../migrations/011_alert_agent_share.sql"),
+    },
+    Migration {
+        version: "012_playbook_outbox_expiry",
+        sql: include_str!("../migrations/012_playbook_outbox_expiry.sql"),
     },
 ];
 

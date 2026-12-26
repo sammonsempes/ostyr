@@ -5,7 +5,7 @@ mod types;
 use alerts::id::alert_id;
 use alerts::id::is_alert_id;
 use alerts::model::{Alert, FeedItem, FeedRow, Severity};
-use alerts::store::{summarise, MAX_PAGE_SIZE, PLAYBOOK_ACK_SQL, PLAYBOOK_FEED_SQL};
+use alerts::store::{summarise, MAX_PAGE_SIZE, MIGRATIONS as ALERT_MIGRATIONS, PLAYBOOK_ACK_SQL, PLAYBOOK_FEED_SQL};
 use alerts::types::{Row, RowFuture};
 use core_audit::error::AuditError;
 use core_audit::log::{append, append_declared, genesis_log};
@@ -969,6 +969,20 @@ async fn a_round_of_only_undecodable_rows_has_a_range_and_a_run_outside_the_page
     let entries = recorded(&env);
     assert_eq!(entries.first().ok_or("no record")?.request_id, "round-3-4");
     assert_eq!(run_id(&Sorted::default(), &run_of(FIRST_SEQ as usize, None, &[])), INVALID_ID);
+    Ok(())
+}
+
+
+#[test]
+fn the_queue_drops_a_line_only_once_this_service_ignores_it() -> TestResult {
+    let current = ALERT_MIGRATIONS
+        .iter()
+        .rev()
+        .find(|migration| migration.sql.contains("FUNCTION playbook_outbox_enqueue()"))
+        .ok_or("no queue function")?;
+    let kept = format!("queued_at <= now() - interval '{MAX_FEED_AGE_SECONDS} seconds' - interval '1 second';");
+    assert_eq!(current.sql.matches(&kept).count(), 1);
+    assert_eq!(current.sql.matches("interval").count(), TWO);
     Ok(())
 }
 

@@ -254,6 +254,8 @@ GRANT CONNECT ON DATABASE $POSTGRES_DATABASE TO hunt_min;
 GRANT USAGE ON SCHEMA public TO hunt_min;
 GRANT SELECT ON public.schema_migrations TO hunt_min;
 GRANT INSERT ON alerts, alert_outbox, playbook_outbox TO hunt_min;
+GRANT SELECT, UPDATE, DELETE ON playbook_outbox TO hunt_min;
+GRANT SELECT, INSERT, UPDATE ON alert_rule_budget TO hunt_min;
 GRANT SELECT (tenant, id) ON alerts TO hunt_min;
 GRANT SELECT, INSERT, UPDATE ON hunt_pack_findings, hunt_pack_runs TO hunt_min;
 GRANT SELECT, INSERT, UPDATE, DELETE ON hunt_alert_budget, hunt_case_budget TO hunt_min;

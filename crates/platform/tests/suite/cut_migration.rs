@@ -52,7 +52,7 @@ const DEFAULT_DEADLINE: &str = "SET statement_timeout = 30000;";
 const NO_PARAMETERS: &str = "PARAMS ";
 
 
-const ALERTS_APPLIED: u64 = 11;
+const ALERTS_APPLIED: u64 = 12;
 
 
 const CASES_APPLIED: u64 = 5;

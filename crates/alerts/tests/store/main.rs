@@ -4,6 +4,7 @@ mod dedupe;
 mod feed;
 mod fold;
 mod memory;
+mod queue;
 mod share;
 mod triage_list;
 mod types;
@@ -46,7 +47,7 @@ const FIVE: usize = 5;
 const SEVEN: usize = 7;
 
 
-const ELEVEN: usize = 11;
+const TWELVE: usize = 12;
 
 
 const SMALL_PAGE: usize = 3;
@@ -167,7 +168,7 @@ fn migrations_are_valid_and_namespaced() -> TestResult {
     [FIRST_SQL, NEXT_SQL, GET_SQL]
         .iter()
         .for_each(|sql| assert!(sql.contains("WHERE tenant = $1")));
-    assert_eq!(MIGRATIONS.len(), ELEVEN);
+    assert_eq!(MIGRATIONS.len(), TWELVE);
     let feed = MIGRATIONS.get(FIVE).ok_or("no migration")?;
     assert!(feed.sql.contains("CREATE TABLE playbook_outbox") && feed.sql.contains("PRIMARY KEY (tenant, id)"));
     assert!(feed.sql.contains("GENERATED ALWAYS AS IDENTITY") && feed.sql.contains("queued_at timestamptz NOT NULL DEFAULT now()"));
