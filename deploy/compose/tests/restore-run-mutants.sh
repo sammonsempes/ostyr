@@ -112,6 +112,12 @@ run_mutant not_ready_accepted failed_start '    wait_job || fail "the platform i
 run_mutant stop_after_a_late_failure later_failures '    stage=kept' '    true'
 run_mutant marker_left_at_the_end later_failures $'    rm -f -- "$MARKER_FILE"\n    stage=kept' $'    stage=kept'
 run_mutant watch_failure_ignored later_failures '|| failed $? "the platform runs, but stack-watch.sh failed: run it again"' '|| true'
+run_mutant feeds_step_dropped order $'    run_script feeds-timer.sh || failed' $'    true || failed'
+run_mutant backup_step_dropped order $'    done\n    install_backup\n' $'    done\n'
+run_mutant backup_before_the_feeds order $'    phase "timer of the feeds" "$AFTER_SECONDS"\n' $'    phase "timer of the feeds" "$AFTER_SECONDS"\n    install_backup\n'
+run_mutant lock_kept_for_the_backup failed_start $'    exec 8>&-\n    start_job clean' '    start_job clean'
+run_mutant feeds_failure_ignored later_failures '|| failed $? "the platform runs, but the step feeds failed' '|| true "the platform runs, but the step feeds failed'
+run_mutant backup_failure_ignored later_failures '    wait_job || fail "the platform runs, but the step backup failed' '    wait_job || true "the platform runs, but the step backup failed'
 run_mutant left_with_clear_copies left_run '    [ "$entered" -eq 0 ] || leave || status=1' '    true'
 printf '%s mutants run\n' "$count"
 rm -rf -- "${work:?}"

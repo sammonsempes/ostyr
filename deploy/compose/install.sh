@@ -1,9 +1,10 @@
 #!/bin/bash -p
 # Usage: sudo deploy/compose/install.sh <public-host> [--new-admin-link]      (root, on a fresh Ubuntu 24.04 host with Docker)
-# One first run: init.sh, build.sh, docker compose up -d, wait until every service is running (healthy where it has a check) or completed, install the watch of the
-# platform services (stack-watch.sh, whose refusals are checked before anything is changed), create the first
+# One first run: the key of the backups is given to the owner (backup.sh --key: without a terminal the install goes on and ends with NO BACKUP), init.sh, build.sh,
+# docker compose up -d, wait until every service is running (healthy where it has a check) or completed, install the watch of the platform services (stack-watch.sh, whose refusals are checked before anything is changed), create the first
 # administrator in Zitadel through the instance machine key (a one-shot container, no password and no TOTP) and print one single-use passkey enrolment link
-# (issued by ostyr-passkey-enrol) with the web URL and the CA file to trust. The link reaches the terminal only, never a file.
+# (issued by ostyr-passkey-enrol) with the web URL and the CA file to trust. The link reaches the terminal only, never a file. Before the link, the first backup is made and the timers of the
+# backup and of the feeds are installed (backup.sh --install, feeds-timer.sh): a failure there is named and the link is printed all the same.
 # Every run first installs config/waf-conncap.nft as /etc/ostyr/waf-conncap.nft, binds it to Docker's start (a docker.service drop-in whose ExecStartPre loads it, so a failed load
 # stops Docker) and loads the nftables table inet ostyr_waf_conncap (a per-source connection cap in front of the WAF) from that copy; a rerun replaces both files and the table.
 # A rerun on an installed stack runs the decoy passkey step (present or registered) and changes nothing else; --new-admin-link issues a fresh link. The public host must be a DNS name (a passkey needs a domain).
@@ -26,6 +27,12 @@ readonly ADMIN_USER_FILE="$SECRETS_DIR/admin-user"
 readonly OLD_CREDENTIALS_FILE="$SECRETS_DIR/admin-credentials"
 readonly ZITADEL_CONFIG="$COMPOSE_DIR/config/zitadel.yaml"
 readonly DONE_FILE="$SECRETS_DIR/install-done"
+readonly RECIPIENT_FILE=/etc/ostyr-backup/recipient
+readonly BACKUP_STAMP_FILE=/var/lib/ostyr-backup/last-success
+readonly BACKUP_TIMER=ostyr-backup.timer
+readonly NO_KEY_STATUS=3
+readonly AGE=/usr/bin/age
+readonly AGE_KEYGEN=/usr/bin/age-keygen
 readonly RESTORE_MARKER=/var/lib/ostyr-restore/started
 readonly BASH_BIN=/bin/bash
 readonly DOCKER=/usr/bin/docker
@@ -49,6 +56,7 @@ readonly ENV_BIN=/usr/bin/env
 readonly TIMEOUT_BIN=/usr/bin/timeout
 readonly DECOY_TIMEOUT_SECONDS=120
 readonly DECOY_KILL_SECONDS=10
+readonly TIMER_QUESTION_SECONDS=30
 readonly HOST_RE='^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$'
 readonly ADDRESS_PATTERN='^[0123456789]+(\.[0123456789]+){3}$'
 readonly WEB_PORT=9443
@@ -239,6 +247,8 @@ fi
 
 [ -x "$DOCKER" ] && [ -x "$CURL" ] || fail "docker and curl must be installed (apt install docker.io docker-compose-v2 curl)"
 
+[ "$installed" -eq 1 ] || { [ -x "$AGE" ] && [ -x "$AGE_KEYGEN" ]; } || fail "age must be installed, it encrypts the backups (apt install age): nothing was changed"
+
 ROOT_HOME="$(getent passwd 0 | cut -d: -f6)"
 readonly ROOT_HOME
 [ -n "$ROOT_HOME" ] && [ -d "$ROOT_HOME" ] || fail "root has no home directory"
@@ -372,8 +382,21 @@ run_admin_link() {
     issue_admin_link || fail "step admin-link failed: run install.sh $PUBLIC_HOST $NEW_LINK_FLAG"
 }
 
+has_backup() {
+    local enabled
+    [ -f "$RECIPIENT_FILE" ] && [ ! -L "$RECIPIENT_FILE" ] && [ -f "$BACKUP_STAMP_FILE" ] || return 1
+    enabled="$(clean "$TIMEOUT_BIN" "$TIMER_QUESTION_SECONDS" "$SYSTEMCTL" is-enabled "$BACKUP_TIMER" 2>/dev/null)" || return 1
+    [ "$enabled" = enabled ]
+}
+
+# tell_no_backup: at every end of this script on an installed stack, as its last line.
+tell_no_backup() {
+    has_backup || echo "install: NO BACKUP: run sudo ./backup.sh --install from a terminal"
+}
+
 [ -x "$NFT" ] || fail "nft is missing (apt install nftables)"
 [ "$installed" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail "this clone cannot be watched: nothing was changed"
+[ "$installed" -eq 0 ] || trap tell_no_backup EXIT
 run_conncap
 
 if [ "$installed" -eq 1 ]; then
@@ -393,6 +416,29 @@ check_passkey_rp_file() {
     if [ ! -f "$PASSKEY_RP_FILE" ] || [ -L "$PASSKEY_RP_FILE" ]; then
         echo "install: init.sh wrote no passkey relying party file $PASSKEY_RP_FILE" >&2
         return 1
+    fi
+}
+
+# run_backup_key: only NO_KEY_STATUS lets the install go on without a key. After Ctrl-C the child ends with 1, and nothing else tells this script.
+run_backup_key() {
+    local status=0
+    clean "$BASH_BIN" -p "$COMPOSE_DIR/backup.sh" --key || status=$?
+    [ "$status" -eq 0 ] || [ "$status" -eq "$NO_KEY_STATUS" ]
+}
+
+# run_backup: the owner who gave up the key is not asked again.
+run_backup() {
+    [ -e "$RECIPIENT_FILE" ] || return 0
+    echo "install: step backup"
+    clean "$BASH_BIN" -p "$COMPOSE_DIR/backup.sh" --install || echo "install: step backup failed, the install goes on: see the lines above"
+}
+
+run_feeds() {
+    echo "install: step feeds"
+    if clean "$BASH_BIN" -p "$COMPOSE_DIR/feeds-timer.sh"; then
+        feeds_line="install: the first run of the feeds is in progress: journalctl -fu ostyr-feeds.service follows it"
+    else
+        feeds_line="install: step feeds failed: run sudo ./feeds-timer.sh, or vuln is reported"
     fi
 }
 
@@ -477,6 +523,8 @@ bootstrap_admin() {
     finalize_admin_user
 }
 
+feeds_line=""
+step backup-key run_backup_key
 step init run_init
 step build run_build
 step up compose up -d
@@ -486,8 +534,11 @@ step decoy run_decoy
 step bootstrap-admin bootstrap_admin
 printf 'host: %s\ndate: %s\n' "$PUBLIC_HOST" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$DONE_FILE"
 chmod 0600 "$DONE_FILE"
+trap tell_no_backup EXIT
+run_backup
+run_feeds
 run_admin_link
 echo "install: done"
-echo "install: run fetch-feeds.sh, or vuln is reported"
-echo "intel: run fetch-feeds.sh and remove the feeds without a key, or it is reported every day"
+echo "$feeds_line"
+echo "intel: remove from config/intel-feeds.yaml each feed without a key, or it is reported every day"
 show_summary

@@ -1,5 +1,5 @@
 #!/bin/bash -p
-# Usage: sudo deploy/compose/fetch-feeds.sh      (root, on the compose host; once a day by cron or a systemd timer, see README.md)
+# Usage: sudo deploy/compose/fetch-feeds.sh      (root, on the compose host; once a day by the timer that feeds-timer.sh installs)
 # Fetches the OSV Debian and Ubuntu archives, the CISA KEV catalogue and the EPSS scores into feeds/, writes one pin file per archive and tells `vuln` to reload (reload.sh).
 # curl, gzip and the header copy run as an unprivileged uid (setsid, no terminal, timeout -s KILL); their output flows through pipes into files ROOT created; root never opens a path in the
 # staging directory, kills every process of the child through a per-run cgroup v2 cgroup.kill written by root (a stopper of uid 61199 cannot stop it), hashes ITS OWN file and renames it.
@@ -31,6 +31,7 @@ readonly LOCK_DIR=/run/ostyr-fetch-feeds
 readonly LOCK_FILE=/run/ostyr-fetch-feeds/lock
 readonly STAGE_PARENT=/var/lib/ostyr-fetch-feeds
 readonly STAGE_DIR=/var/lib/ostyr-fetch-feeds/stage
+readonly STAMP_FILE=/var/lib/ostyr-fetch-feeds/last-success
 readonly OWNER_UID=0
 readonly FETCH_UID=61199
 readonly TEMP_PREFIX=.fetch-feeds.
@@ -848,6 +849,11 @@ reload_vuln() {
     say "sent SIGHUP to vuln: it reads the new pins and files at its next round (at most round_seconds later, 3600 by default), or restart it to start at once"
 }
 
+# stamp_run: the watch of the platform services tells when this file is too old. Written under the lock, only by a run in which nothing failed.
+stamp_run() {
+    rm -f -- "$STAMP_FILE.new" && "$DATE" -u +%Y%m%dT%H%M%SZ >"$STAMP_FILE.new" && mv -fT -- "$STAMP_FILE.new" "$STAMP_FILE" || { complain "$STAMP_FILE cannot be written"; return 1; }
+}
+
 refuse_shared_uid || exit 1
 prepare_lock || exit 1
 exec {lock_descriptor}>"$LOCK_FILE" || { complain "cannot open $LOCK_FILE"; exit 1; }
@@ -872,4 +878,5 @@ if [[ "$failures" -ne 0 ]]; then
     complain "$failures step(s) failed"
     exit 1
 fi
+stamp_run || exit 1
 say "done"

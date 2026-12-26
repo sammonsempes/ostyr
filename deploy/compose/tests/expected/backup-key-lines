@@ -1,0 +1,5 @@
+        elif [ "$key" != "$recipient_digest" ]; then
+    private="${pair##*$'\n'}"
+    [[ $private =~ $KEY_RE ]] && recipient="$(public_part "$private")" && [[ $recipient =~ $RECIPIENT_RE ]] || fail "age-keygen makes no key of the known form"
+    printf 'This is the private key of your backups. Save it now, the whole line:\n\n%s\n\nThen close the note where you saved it, open it again, copy the key from there and paste it here.\n\n' "$private" >&"$terminal"
+        [[ ! $key =~ $KEY_RE ]] || typed="$(public_part "$key")" || typed=""

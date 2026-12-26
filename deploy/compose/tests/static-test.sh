@@ -1858,6 +1858,7 @@ readonly DOCKER_HUP_RE='(docker|compose)[^|;&]*[[:space:]"]kill[[:space:]][^|;&]
 readonly DOCKER_HUP_FILES="crates/detection/tests/heartbeat-live.sh deploy/compose/tests/fetch-feeds-static-mutants.sh deploy/compose/tests/mutation-test.sh deploy/compose/tests/reload-proof.sh deploy/compose/tests/reload-test.sh"
 readonly BACKUP_SCRIPT="${STATIC_TEST_BACKUP_SCRIPT:-$COMPOSE_DIR/backup.sh}"
 readonly RESTORE_SCRIPT="${STATIC_TEST_RESTORE_SCRIPT:-$COMPOSE_DIR/restore.sh}"
+readonly FEEDS_TIMER_SCRIPT="${STATIC_TEST_FEEDS_TIMER_SCRIPT:-$COMPOSE_DIR/feeds-timer.sh}"
 readonly REPAIR_FILE="${STATIC_TEST_REPAIR_FILE:-$CONFIG_DIR/restore-repair.sql}"
 readonly WATCH_SERVICE_FILE="${STATIC_TEST_WATCH_SERVICE_FILE:-$TESTS_DIR/expected/ostyr-stack-watch.service}"
 readonly WATCH_TIMER_FILE="${STATIC_TEST_WATCH_TIMER_FILE:-$TESTS_DIR/expected/ostyr-stack-watch.timer}"
@@ -1899,9 +1900,82 @@ backup_script_is_pinned() {
     for limit in PREPARE_SECONDS=600 DUMP_SECONDS=3600 PAUSE_SECONDS=300 UNPAUSE_SECONDS=120 COPY_SECONDS=300 CHECK_SECONDS=3600 ENCRYPT_SECONDS=7200 FINISH_SECONDS=600 SECRETS_LOCK_SECONDS=30 \
         KILL_AFTER_SECONDS=10 SPARE_BYTES=5368709120 PATCH_BYTES=16777216 MANIFEST_BYTES=65536 SETTINGS_BYTES=4096 RECIPIENT_FILE=/etc/ostyr-backup/recipient STATE_DIR=/var/lib/ostyr-backup \
         RUN_DIR=/run/ostyr-backup UPTIME_FILE=/proc/uptime PROC_DIR=/proc CGROUP_DIR=/sys/fs/cgroup UNPAUSE_ROUNDS=60 SETTLED_ANSWERS=11 \
-        PRUNE_SECONDS=300 KEEP_LEAST=2 KEEP_MOST=60 REMOVED_AT_ONCE=2 REGISTER_LINES=1000 REGISTER_BYTES=200000; do
+        PRUNE_SECONDS=300 KEEP_LEAST=2 KEEP_MOST=60 REMOVED_AT_ONCE=2 REGISTER_LINES=1000 REGISTER_BYTES=200000 \
+        NO_KEY_STATUS=3 HANDOVER_SECONDS=900 PASTE_TRIES=3 UNIT_START_SECONDS=17400 UNIT_STOP_SECONDS=900 FIRST_RUN_SECONDS=19800 SYSTEMCTL_TIMEOUT_SECONDS=120 SYSTEMCTL_KILL_SECONDS=10 JOURNAL_LINES=5 \
+        UNIT_DIR=/etc/systemd/system SERVICE=ostyr-backup.service TIMER=ostyr-backup.timer SYSTEMD_RUN_DIR=/run/systemd/system; do
         grep -qxF "readonly $limit" "$BACKUP_SCRIPT" || return 1
     done
+}
+
+# constant <file> <name>: a constant that is a number.
+constant() {
+    local value
+    value="$(sed -n "s/^readonly $2=\([0-9]*\)\$/\1/p" "$1")"
+    [[ "$value" =~ ^[0-9]+$ ]] && printf '%s' "$value"
+}
+
+# The key is read from the terminal alone, and the key, the screen and the paste have the text and the limits of restore.sh. Every line that uses the key is one of those listed.
+backup_keeps_the_key_to_the_terminal() {
+    local name text
+    grep -qxF 'ulimit -c 0' "$BACKUP_SCRIPT" || return 1
+    for name in read_key restore_terminal; do
+        text="$(shared_function "$BACKUP_SCRIPT" "$name" backup)"
+        [[ -n "$text" && "$text" == "$(shared_function "$RESTORE_SCRIPT" "$name" restore)" ]] || return 1
+    done
+    for name in KEY_RE PASTE_LINES PASTE_LINE_BYTES PASTE_SILENCE_SECONDS; do
+        text="$(grep "^readonly $name=" "$BACKUP_SCRIPT")"
+        [[ -n "$text" && "$text" == "$(grep "^readonly $name=" "$RESTORE_SCRIPT")" ]] || return 1
+    done
+    diff "$TESTS_DIR/expected/backup-key-lines" <(sed '/^read_key() {$/,/^}$/d' "$BACKUP_SCRIPT" | grep -E '\$\{?(key|pair|private)([^_a-z]|$)') >&2
+}
+
+timer_scripts_agree() {
+    local name text
+    [[ -x "$COMPOSE_DIR/feeds-timer.sh" && "$(head -n 1 "$FEEDS_TIMER_SCRIPT")" == '#!/bin/bash -p' ]] || return 1
+    for name in install_file systemctl_bounded stop_unit read_back_command reload_units enable_timer read_back_timer refuse_unsafe_directory refuse_unsafe_destination require_present check_clone; do
+        text="$(shared_function "$WATCH_SCRIPT" "$name" stack-watch)"
+        [[ -n "$text" && "$text" == "$(shared_function "$BACKUP_SCRIPT" "$name" backup)" && "$text" == "$(shared_function "$FEEDS_TIMER_SCRIPT" "$name" feeds-timer)" ]] || return 1
+    done
+    for name in PATH_RE GROUP_OTHER_WRITE UNIT_DIR SYSTEMD_RUN_DIR SYSTEMCTL_TIMEOUT_SECONDS SYSTEMCTL_KILL_SECONDS; do
+        text="$(grep "^readonly $name=" "$WATCH_SCRIPT")"
+        [[ -n "$text" && "$text" == "$(grep "^readonly $name=" "$BACKUP_SCRIPT")" && "$text" == "$(grep "^readonly $name=" "$FEEDS_TIMER_SCRIPT")" ]] || return 1
+    done
+}
+
+# systemd must never cut a run that is inside its own limits: a cut backup leaves the platform to its stop command, a cut fetch leaves old files.
+unit_limits_leave_the_scripts_theirs() {
+    local name run=0 feeds=0 start stop
+    for name in PREPARE DUMP PAUSE UNPAUSE UNPAUSE UNPAUSE COPY CHECK ENCRYPT FINISH PRUNE; do
+        run=$((run + $(constant "$BACKUP_SCRIPT" "${name}_SECONDS")))
+    done
+    start="$(constant "$BACKUP_SCRIPT" UNIT_START_SECONDS)" && stop="$(constant "$BACKUP_SCRIPT" UNIT_STOP_SECONDS)" || return 1
+    # Two archives of OSV, six small downloads, one JSON check for each of the eight feeds, OTX with its own total.
+    for name in PREFLIGHT OSV_MAX_TIME OSV_MAX_TIME SMALL_MAX_TIME SMALL_MAX_TIME SMALL_MAX_TIME SMALL_MAX_TIME SMALL_MAX_TIME SMALL_MAX_TIME URLHAUS_MAX_TIME THREATFOX_MAX_TIME OTX_TOTAL JQ JQ JQ JQ JQ JQ JQ JQ RELOAD; do
+        feeds=$((feeds + $(constant "$FETCH_FEEDS_FILE" "${name}_SECONDS")))
+    done
+    [[ "$run" -gt 10000 && "$start" -gt "$run" ]] || { printf 'a backup may take %s s, its unit %s s\n' "$run" "$start" >&2; return 1; }
+    [[ "$stop" -gt $(($(constant "$BACKUP_SCRIPT" FINISH_SECONDS) + 2 * $(constant "$BACKUP_SCRIPT" UNPAUSE_SECONDS))) && "$(constant "$BACKUP_SCRIPT" FIRST_RUN_SECONDS)" -gt $((start + 2 * stop)) ]] || return 1
+    [[ "$feeds" -gt 10000 && "$(constant "$FEEDS_TIMER_SCRIPT" UNIT_START_SECONDS)" -gt $((feeds + 600)) ]] || { printf 'the feeds may take %s s\n' "$feeds" >&2; return 1; }
+}
+
+# A backup made before the end of the installation would hold a platform that cannot be given back; the link comes last because it lives one hour.
+install_keeps_its_order() {
+    local steps
+    steps="$(sed -nE 's/^step ([a-z-]+) .*/\1/p; s/^(run_backup|run_feeds|run_admin_link)$/\1/p; s/^printf .host: .*"\$DONE_FILE"$/done/p; s/^trap tell_no_backup EXIT$/trap/p' "$INSTALL_FILE" | tr '\n' ' ')"
+    [[ "$steps" == *"backup-key init build up wait-healthy stack-watch decoy bootstrap-admin done trap run_backup run_feeds run_admin_link " ]] || { printf 'the steps are: %s\n' "$steps" >&2; return 1; }
+}
+
+# The watch reads the very files that the two scripts write, with the limits of a night and a day missed.
+watch_reads_the_stamps() {
+    local expected
+    expected="files:
+  - name: backup
+    path: $(sed -n 's/^readonly STATE_DIR=//p' "$BACKUP_SCRIPT")/last-success
+    max_age_seconds: 129600
+  - name: feeds
+    path: $(sed -n 's/^readonly STAMP_FILE=//p' "$FETCH_FEEDS_FILE")
+    max_age_seconds: 259200"
+    grep -qxF 'readonly STAMP_FILE="$STATE_DIR/last-success"' "$BACKUP_SCRIPT" && [[ "$(sed -n '/^files:$/,$p' "$WATCH_FILE")" == "$expected" && "$(head -n 1 "$WATCH_FILE")" == expected: ]]
 }
 
 restore_script_is_pinned() {
@@ -1912,7 +1986,7 @@ restore_script_is_pinned() {
         grep -qxF -- "$line" "$RESTORE_SCRIPT" || return 1
     done
     [[ "$(grep -c -e '--to-command' "$RESTORE_SCRIPT")" -eq 1 && "$(grep -c -F -e '--to-command="$MEMBER_COMMAND"' "$RESTORE_SCRIPT")" -eq 1 && "$(grep -cE '(^| )read .*[^a-z]key( |$)' "$RESTORE_SCRIPT")" -eq 1 ]] \
-        && grep -qF 'read -r key <&"$terminal"' "$RESTORE_SCRIPT" && ! grep -qE 'export key|mktemp|/tmp' "$RESTORE_SCRIPT" || return 1
+        && grep -qF 'read -r ${1:+-t "$1"} key <&"$terminal"' "$RESTORE_SCRIPT" && ! grep -qE 'export key|mktemp|/tmp' "$RESTORE_SCRIPT" || return 1
     # A here-string can lie in a file: only the functions copied from backup.sh and install.sh have one, on names, modes and states.
     ! grep -qF '<<' <<<"$(sed -E '/^(check_clone|refuse_unsafe_destination|all_ready|service_line)\(\) \{$/,/^\}$/d' "$RESTORE_SCRIPT")" || return 1
     for line in STATE_DIR=/var/lib/ostyr-restore 'WORK_DIR="$STATE_DIR/work"' 'MARKER_FILE="$STATE_DIR/started"' RECIPIENT_FILE=/etc/ostyr-backup/recipient RUN_DIR=/run/ostyr-backup UPTIME_FILE=/proc/uptime CARGO_FILE=/root/.cargo/bin/cargo NFT_FILE=/usr/sbin/nft \
@@ -2063,7 +2137,7 @@ watch_times_are_pinned() {
 }
 
 watch_file_holds_nothing_else() {
-    grep -qxF 'ignored: []' "$WATCH_FILE" && ! grep -vE '^(expected:|  - [a-z]+|ignored: \[\]|(unhealthy_after|not_serving_after|settled_after|repeat_after)_seconds: [0-9]+)$' "$WATCH_FILE" | grep -q .
+    grep -qxF 'ignored: []' "$WATCH_FILE" && ! grep -vE '^(expected:|  - [a-z]+|ignored: \[\]|(unhealthy_after|not_serving_after|settled_after|repeat_after)_seconds: [0-9]+|files:|  - name: [a-z]+|    path: [a-z/-]+|    max_age_seconds: [0-9]+)$' "$WATCH_FILE" | grep -q .
 }
 
 watch_units_wait_for_nothing() {
@@ -4439,6 +4513,11 @@ expect "stack-watch.sh judges directories and files with the same text as instal
 expect "backup.sh is executable, starts with bash -p, and keeps its paths, its limits and its settings" backup_script_is_pinned
 expect "every volume of compose.yaml is saved by backup.sh or left out by name" backup_knows_every_volume
 expect "backup.sh judges directories, files and the clone with the same text as stack-watch.sh" backup_judges_files_like_the_watch
+expect "backup.sh keeps the key of the backups to the terminal, with the text and the limits of restore.sh" backup_keeps_the_key_to_the_terminal
+expect "backup.sh and feeds-timer.sh install their units with the same text as stack-watch.sh" timer_scripts_agree
+expect "the units of the backup and of the feeds give the scripts more time than they may take" unit_limits_leave_the_scripts_theirs
+expect "install.sh gives the key first, makes the first backup once the installation is marked, and shows the link last" install_keeps_its_order
+expect "the stack watch reads the date of the last backup and of the last feeds where the scripts write it" watch_reads_the_stamps
 expect "restore.sh is executable, starts with bash -p, keeps its limits, gives tar one constant command and takes the key at the terminal only" restore_script_is_pinned
 expect "restore.sh judges files and waits with the text, the lists and the limits of backup.sh and install.sh" restore_copies_agree
 expect "the repair of a restore is one bounded transaction of the service role" restore_repair_is_pinned
@@ -4454,7 +4533,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/intel-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/stack-watch.sh" "$TESTS_DIR/stack-watch-test.sh" "$COMPOSE_DIR/reload.sh" "$TESTS_DIR/reload-test.sh" "$TESTS_DIR/reload-proof.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh" "$COMPOSE_DIR/backup.sh" "$TESTS_DIR/backup-test.sh" "$TESTS_DIR/backup-proof.sh" "$COMPOSE_DIR/restore.sh" "$TESTS_DIR/restore-test.sh" "$TESTS_DIR/restore-run-test.sh" "$TESTS_DIR/restore-run-mutants.sh" "$TESTS_DIR/restore-sql-test.sh" "$TESTS_DIR/at-terminal.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/intel-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/stack-watch.sh" "$TESTS_DIR/stack-watch-test.sh" "$COMPOSE_DIR/reload.sh" "$TESTS_DIR/reload-test.sh" "$TESTS_DIR/reload-proof.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh" "$COMPOSE_DIR/backup.sh" "$TESTS_DIR/backup-test.sh" "$TESTS_DIR/backup-key-test.sh" "$COMPOSE_DIR/feeds-timer.sh" "$TESTS_DIR/feeds-timer-test.sh" "$TESTS_DIR/backup-proof.sh" "$COMPOSE_DIR/restore.sh" "$TESTS_DIR/restore-test.sh" "$TESTS_DIR/restore-run-test.sh" "$TESTS_DIR/restore-run-mutants.sh" "$TESTS_DIR/restore-sql-test.sh" "$TESTS_DIR/at-terminal.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -4622,22 +4701,24 @@ expect "the ClickHouse certificate names DNS:clickhouse only" grep -qF 'make_lea
 expect "compose.yaml never names the agent CA key" absent grep -F 'agent_ca.key' "$COMPOSE_FILE"
 expect "init.sh keeps the agent CA key in the TLS set, root 0600, with pathlen 0 on the CA" grep -qF 'stage_file agent_ca.key 0600 root:root' "$CH_INIT_FILE"
 if [[ "${STATIC_TEST_SKIP_PLANTED:-0}" == 1 ]]; then
-    printf 'skipped issue-agent.sh, stack-watch.sh, reload.sh and install.sh behaviour checks (STATIC_TEST_SKIP_PLANTED=1)\n'
+    printf 'skipped the behaviour checks of the scripts (STATIC_TEST_SKIP_PLANTED=1)\n'
 else
     expect "issue-agent.sh and init.sh pass their behaviour checks (bundle, refusals, old stack)" "$TESTS_DIR/issue-agent-test.sh"
     expect "stack-watch.sh passes its behaviour checks (units, refusals, results, rerun)" "$TESTS_DIR/stack-watch-test.sh"
     expect "reload.sh passes its behaviour checks (names, states, process id, cgroup, silent Docker, changed state)" "$TESTS_DIR/reload-test.sh"
-    expect "install.sh passes its behaviour checks (host grammar, steps, bootstrap, rerun, failures)" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh"
     if [[ "$(id -u)" -eq 0 ]] && command -v age >/dev/null && systemd-detect-virt --quiet --vm; then
         expect "backup.sh passes its behaviour checks (order, failures, pause, signals, space, refusals)" "$TESTS_DIR/backup-test.sh"
     else
         printf 'skipped backup.sh behaviour checks: tests/backup-test.sh runs as root in a lab VM with age only\n'
     fi
     if [[ "$(id -u)" -eq 0 ]] && command -v age >/dev/null && python3 -c 'import pexpect' 2>/dev/null && systemd-detect-virt --quiet --vm; then
+        expect "install.sh passes its behaviour checks (host grammar, steps, bootstrap, rerun, failures)" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh"
+        expect "backup.sh passes its behaviour checks (key at the terminal, first backup, timer)" "$TESTS_DIR/backup-key-test.sh"
+        expect "feeds-timer.sh passes its behaviour checks (units, refusals, first run, rerun)" "$TESTS_DIR/feeds-timer-test.sh"
         expect "restore.sh --check passes its behaviour checks (key, paste, signals, damage, hostile archives, nothing written)" "$TESTS_DIR/restore-test.sh"
         expect "restore.sh passes its behaviour checks (refusals, order of the calls, failures, start, discard)" "$TESTS_DIR/restore-run-test.sh"
     else
-        printf 'skipped restore.sh behaviour checks: tests/restore-test.sh runs as root in a lab VM with age and python3-pexpect only\n'
+        printf 'skipped install.sh, restore.sh, feeds-timer.sh and backup key behaviour checks: their tests run as root in a lab VM with age and python3-pexpect only\n'
     fi
 fi
 expect "install-proof.sh reads the administrator back before and after the enrolment, in that order, and exits non-zero unless it is active with no method, then exactly one passkey" proof_reads_the_administrator_back

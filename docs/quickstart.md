@@ -8,7 +8,7 @@ Server (Ubuntu 24.04, root, 4 GB RAM, 15 GB of free disk, internet access to Doc
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y docker.io docker-compose-v2 curl build-essential protobuf-compiler cmake pkg-config git nftables jq
+sudo apt-get install -y docker.io docker-compose-v2 curl build-essential protobuf-compiler cmake pkg-config git nftables jq age
 ```
 
 - A Rust toolchain for root (`rustup`, the channel named in `rust-toolchain.toml`, with `cargo` on root's `~/.cargo/bin`): `install.sh` builds the images from source. Behind a proxy, root's `~/.cargo/config.toml` must carry it, because `install.sh` runs its children with an empty environment:
@@ -86,10 +86,23 @@ cd /srv/ostyr/deploy/compose
 sudo ./install.sh <server-name>
 ```
 
+**Have your password manager open.** The installer begins with the private key of your backups. It shows the key once, and you paste it back to prove that you saved it. Without that key nobody can open a backup, not even you, and the server does not keep it. You have 15 minutes. After that the installation needs you no more until the link at its end:
+
+```
+THE KEY OF YOUR BACKUPS
+
+Every backup of this server is encrypted for one key. The key is made now, shown once,
+and not kept here: without it nobody can open a backup, not even you.
+If a key was shown here before, it is void.
+```
+
+Without a key the installation goes on and ends with `NO BACKUP`: run the command that this line names when you are ready.
+
 The first run took about 30 minutes cold (a release build of the whole platform, the image builds and pulls, the Zitadel start); every step is idempotent, so after a failure fix the cause and rerun. The end of its output holds these lines, among others:
 
 ```
 install: conncap loaded (table inet ostyr_waf_conncap, 8 connections per source to the WAF ports; /etc/systemd/system/docker.service.d/ostyr-waf-conncap.conf reloads it before every Docker start)
+install: step backup-key
 install: step init
 install: step build
 install: step up
@@ -97,11 +110,14 @@ install: step wait-healthy
 install: step stack-watch
 install: step decoy
 install: step bootstrap-admin
+install: step backup
+install: step feeds
 install: step admin-link
 admin_enrolment_link: https://<server-name>:9445/enrol#default.<code>
 admin_enrolment_link_note: single use, expires in 60 minutes, open it in a browser that trusts /srv/ostyr/deploy/compose/secrets/ca.crt
 install: done
-install: run fetch-feeds.sh, or vuln is reported
+install: the first run of the feeds is in progress: journalctl -fu ostyr-feeds.service follows it
+intel: remove from config/intel-feeds.yaml each feed without a key, or it is reported every day
 web: https://<server-name>:9443/login
 ca_file_to_trust: /srv/ostyr/deploy/compose/secrets/ca.crt
 admin_user: admin
@@ -153,18 +169,9 @@ sudo curl --noproxy '*' --cacert secrets/ca.crt --resolve <server-name>:18443:12
 
 ### Two steps left
 
-Without vulnerability feeds no vulnerability is found. Fetch them once now:
+**Copy your backups to another machine.** One is made each night, in `/var/backups/ostyr` on this server: it dies with the server's disk. "Backup" in `deploy/compose/README.md` says how to write them to a NAS, and "Restore" how to come back on an empty server.
 
-```sh
-cd /srv/ostyr/deploy/compose
-sudo ./fetch-feeds.sh
-```
-
-Nothing runs it again by itself. Run it once a day, with this line in `/etc/cron.d/ostyr-feeds`:
-
-```
-17 4 * * * root /srv/ostyr/deploy/compose/fetch-feeds.sh
-```
+The feeds of known vulnerabilities and threats are fetched each day, also by a timer: there is nothing to run. If you have no key for ThreatFox, follow "First use" under "Threat-intel feeds" in the same file.
 
 Without a Discord webhook no alert leaves the server. Follow steps 1 to 5 of "Discord alerts for page-level alerts" in `deploy/compose/README.md`.
 
@@ -339,6 +346,18 @@ sudo systemctl daemon-reload
 sudo systemctl reset-failed ostyr-stack-watch.service
 sudo rm -rf /run/ostyr-stack-watch
 ```
+
+Then the nightly backup and the feeds. A backup that runs is ended, and its stop command wakes the services it paused:
+
+```sh
+sudo systemctl disable --now ostyr-backup.timer ostyr-feeds.timer
+sudo systemctl stop ostyr-backup.service ostyr-feeds.service
+sudo rm -f /etc/systemd/system/ostyr-backup.service /etc/systemd/system/ostyr-backup.timer /etc/systemd/system/ostyr-feeds.service /etc/systemd/system/ostyr-feeds.timer
+sudo systemctl daemon-reload
+sudo rm -rf /var/lib/ostyr-fetch-feeds
+```
+
+`/etc/ostyr-backup` (the public half of your key), `/var/lib/ostyr-backup` (the list of the files) and your backups in `/var/backups/ostyr` stay: a new installation goes on with the same key. Remove the first two yourself if you do not come back; keep the backups as long as you may want the data.
 
 Then the stack and the connection cap `install.sh` loaded in front of the WAF; keep the order, because Docker does not start when its drop-in is left and the rule file is gone:
 

@@ -18,7 +18,7 @@ readonly ELSEWHERE=10.9.9.9
 readonly KEY_PROMPT="it is not shown"
 readonly FIRST_QUESTION="Type restore to go on: "
 readonly SECOND_QUESTION="Type yes: "
-readonly LAST_LINE="restore: running. No nightly backup runs yet: backup.sh by hand"
+readonly LAST_LINE="restore: running, with a backup each night"
 failures=0
 
 systemd-detect-virt --quiet --vm || { echo "this test runs a script of root that deletes files: in a lab VM only" >&2; exit 1; }
@@ -163,10 +163,11 @@ fresh() {
     echo "$HERE STREAM lab.example" >"$case_dir/getent"
     git clone -q "$rig/clone.git" "$case_dir/clone" 2>/dev/null
     cp "$COMPOSE_DIR/config/restore-repair.sql" "$compose/config/"
-    for script in init.sh build.sh install.sh stack-watch.sh; do
+    for script in init.sh build.sh install.sh stack-watch.sh feeds-timer.sh backup.sh; do
         printf '#!/bin/bash\ncase_dir=%s\nline="script %s $*"\necho "$line" >>"$case_dir/log"\nif [ -e "$case_dir/when" ] && [[ $line =~ $(<"$case_dir/when") ]]; then . "$case_dir/do"; fi\n' "$case_dir" "$script" >"$compose/$script"
         chmod 0755 "$compose/$script"
     done
+    printf 'flock -n "%s/run/lock" true || { echo "the lock is held" >>"%s/log"; exit 1; }\n' "$case_dir" "$case_dir" >>"$compose/backup.sh"
     render
 }
 
@@ -296,6 +297,8 @@ compose up -d
 exec psql -X -q -At -U ostyr_service -d ostyr -v ON_ERROR_STOP=1 -c DROP TABLE IF EXISTS public.ostyr_restore_repair
 script install.sh lab.example
 script stack-watch.sh 
+script feeds-timer.sh 
+script backup.sh --install
 CALLS
     [[ "$(tail -n 1 "$case_dir/marker_at_up")" == running ]] || because "the marker did not say running at the start"
 }
@@ -578,14 +581,16 @@ failed_start_goes_on() {
     cp "$case_dir/log" "$case_dir/log.start"
     : >"$case_dir/log"
     at_terminal -- --discard-failed-restore && refused "the restored platform has already run" || return 1
-    at_terminal "wait:$SECOND_QUESTION" "send:$rig/yes" -- --start && restored && ! grep 'psql .* -f -$' "$case_dir/log" || because "--start after a failed start" || return 1
+    at_terminal "wait:$SECOND_QUESTION" "send:$rig/yes" -- --start && restored && ! grep 'psql .* -f -$' "$case_dir/log" \
+        && [[ "$(grep '^script \|^the lock' "$case_dir/log" | tail -n 2 | xargs)" == "script feeds-timer.sh script backup.sh --install" ]] || because "--start after a failed start" || return 1
     fresh && sed -i 's/^readonly READY_ATTEMPTS=.*/readonly READY_ATTEMPTS=3/' "$compose/restore.sh" && : >"$case_dir/answers" && restore restore yes "$rig/good.age" && said "the platform is not ready" && way_on "restore.sh --start goes on from here"
 }
 
 later_failures_leave_it_running() {
-    local script
-    for script in install.sh stack-watch.sh; do
-        fresh && hook "^script $script ?[a-z.]*\$" 'exit 1' && restore restore yes "$rig/good.age" && [[ "$status" -eq 1 && ! -e "$case_dir/lib/started" && "$(running_now | wc -w)" -gt 20 ]] && said "the platform runs, but $script" || because "$script: status $status, running $(running_now)" || return 1
+    local script name
+    for script in install.sh stack-watch.sh feeds-timer.sh backup.sh; do
+        case "$script" in feeds-timer.sh) name="the step feeds" ;; backup.sh) name="the step backup" ;; *) name="$script" ;; esac
+        fresh && hook "^script $script (--install|[a-z.]*)\$" 'exit 1' && restore restore yes "$rig/good.age" && [[ "$status" -eq 1 && ! -e "$case_dir/lib/started" && "$(running_now | wc -w)" -gt 20 ]] && said "the platform runs, but $name" || because "$script: status $status, running $(running_now)" || return 1
         unsaid "$LAST_LINE" || return 1
     done
 }
@@ -630,6 +635,7 @@ left_run_is_clean() {
         # shellcheck disable=SC2016
         fresh && hook "$when" ': >"$case_dir/out/reached"; exec /usr/bin/sleep 60' || return 1
         at_terminal "wait:$KEY_PROMPT" "send:$rig/typed" "wait:$FIRST_QUESTION" "send:$rig/restore" "${answer[@]}" exists:reached signal:TERM -- "$rig/good.age"
+        [[ -e "$case_dir/out/reached" ]] || because "the restore never came to $when: $(tail -n 1 "$case_dir/out/stderr")" || return 1
         [[ "$status" -eq 1 && -z "$(running_now)" ]] && work_is_empty || because "TERM at $when: status $status, running $(running_now)" || return 1
     done
 }

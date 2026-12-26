@@ -2,13 +2,18 @@
 # Usage: sudo fetch-feeds-test.sh [mutants]
 # Runs a copy of fetch-feeds.sh in a scratch directory under target/ against a stub curl (fixtures with and without a good x-goog-hash), a stub setpriv, a stub reload.sh and a scratch directory standing for the cgroup v2 root (stub mkdir, rmdir and tee).
 # The read-only call of the sandbox is never made: a stub perl runs the program of the script with syscall() replaced by a double that edits a table standing for /proc/self/mountinfo, which the mount stub edits too.
-# `SANDBOX_ONLY=1` runs only the first runs, the error output cases and the sandbox cases. `mutants` runs the same checks against copies with one guard removed; each copy must fail at least one check.
+# `STAMP_ONLY=1` stops after the checks of the stamp. `SANDBOX_ONLY=1` runs only the first runs, the error output cases and the sandbox cases. `mutants` runs the same checks against copies with one guard removed; each copy must fail at least one check.
 set -euo pipefail
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$(dirname "$TESTS_DIR")/fetch-feeds.sh"
 readonly TESTS_DIR SCRIPT
 readonly FETCH_FEEDS_MUTANTS=(
+    stamp_dropped
+    stamp_after_a_failure
+    stamp_before_the_lock
+    stamp_follows_a_link
+    stamp_failure_ignored
     md5_compare_dropped
     md5_header_optional
     status_unchecked
@@ -195,6 +200,11 @@ readonly MOUNTS_BOUND=8192
 
 mutant_expression() {
     case "$1" in
+    stamp_dropped) printf '%s' 's/^stamp_run || exit 1$/true/' ;;
+    stamp_after_a_failure) printf '%s' 's/^if \[\[ "\$failures" -ne 0 \]\]; then$/stamp_run; &/' ;;
+    stamp_before_the_lock) printf '%s' 's/^"\$FLOCK" -n .*$/stamp_run; &/' ;;
+    stamp_follows_a_link) printf '%s' 's/>"\$STAMP_FILE\.new" && mv -fT -- "\$STAMP_FILE\.new" "\$STAMP_FILE"/>"$STAMP_FILE"/' ;;
+    stamp_failure_ignored) printf '%s' 's/^stamp_run || exit 1$/stamp_run || true/' ;;
     md5_compare_dropped) printf '%s' 's/^    \[\[ "\$actual_md5" == "\$expected_md5" \]\] || .*$/    true/' ;;
     md5_header_optional) printf '%s' 's/\[\[ -n "\$tokens" \]\] || {.*$/true/; s/\[\[ "\${#md5s\[@\]}" -eq 1 \]\] || {.*$/true/; s/^    md5="\${md5s\[0\]}"$/    md5="${md5s[0]:-}"/' ;;
     status_unchecked) printf '%s' 's/^    \[\[ "\$lines" == 1 \]\] \&\& grep -qE .*$/    true/' ;;
@@ -375,6 +385,11 @@ mutant_expression() {
 
 mutant_check() {
     case "$1" in
+    stamp_dropped) printf '%s' 'a run without a failure writes its stamp' ;;
+    stamp_after_a_failure) printf '%s' 'a failed step leaves the old stamp' ;;
+    stamp_before_the_lock) printf '%s' 'a held lock leaves the old stamp' ;;
+    stamp_follows_a_link) printf '%s' 'a stamp that is a link is replaced, never followed' ;;
+    stamp_failure_ignored) printf '%s' 'a stamp that cannot be written: exit non-zero' ;;
     preflight_dropped) printf '%s' 'unshare failing: no feed was started' ;;
     preflight_times_1000) printf '%s' 'a preflight that hangs: exit non-zero' ;;
     perl_check_dropped) printf '%s' 'perl missing: named' ;;
@@ -1553,7 +1568,7 @@ render_script() {
     local target="$1" mutant="${2:-}" stubs="$3"
     sed -e "s|^COMPOSE_DIR=.*|COMPOSE_DIR=\"$work/compose\"|" \
         -e "s|^readonly LOCK_DIR=.*|readonly LOCK_DIR=$work/lock|" -e "s|^readonly LOCK_FILE=.*|readonly LOCK_FILE=$work/lock/lock|" \
-        -e "s|^readonly STAGE_PARENT=.*|readonly STAGE_PARENT=$work/stage|" -e "s|^readonly STAGE_DIR=.*|readonly STAGE_DIR=$work/stage/stage|" \
+        -e "s|^readonly STAGE_PARENT=.*|readonly STAGE_PARENT=$work/stage|" -e "s|^readonly STAGE_DIR=.*|readonly STAGE_DIR=$work/stage/stage|" -e "s|^readonly STAMP_FILE=.*|readonly STAMP_FILE=$work/stage/last-success|" \
         -e "s|^readonly FETCH_UID=.*|readonly FETCH_UID=0|" \
         -e "s|^readonly CURL=.*|readonly CURL=$stubs/curl|" -e "s|^readonly SETPRIV=.*|readonly SETPRIV=$stubs/setpriv|" \
         -e "s|^readonly RELOAD=.*|readonly RELOAD=$stubs/reload|" \
@@ -1581,8 +1596,8 @@ render_script() {
         -e "s|^readonly OTX_PAGE_SECONDS=.*|readonly OTX_PAGE_SECONDS=\${TEST_OTX_PAGE:-30}|" -e "s|^readonly OTX_TOTAL_SECONDS=.*|readonly OTX_TOTAL_SECONDS=\${TEST_OTX_TOTAL:-600}|" \
         -e "s|^readonly JQ_SECONDS=.*|readonly JQ_SECONDS=60|" \
         "$SCRIPT" >"$target"
-    if ! grep -qxF "readonly PERL=$stubs/perl" "$target" || ! grep -qxF "readonly MOUNT=$stubs/mount" "$target" || ! grep -qxF "readonly UNSHARE=$stubs/unshare" "$target"; then
-        printf 'FAIL: the rendered script would reach the real perl, mount or unshare: nothing was run\n' >&3
+    if ! grep -qxF "readonly STAMP_FILE=$work/stage/last-success" "$target" || ! grep -qxF "readonly PERL=$stubs/perl" "$target" || ! grep -qxF "readonly MOUNT=$stubs/mount" "$target" || ! grep -qxF "readonly UNSHARE=$stubs/unshare" "$target"; then
+        printf 'FAIL: the rendered script would reach the real perl, mount, unshare or stamp: nothing was run\n' >&3
         exit 1
     fi
     if [[ -n "$mutant" ]]; then
@@ -1653,6 +1668,37 @@ whole_table() {
     local whole="$work/stubs/fixtures/mountinfo.whole"
     { cat "$work/final-table"; seq 1 "$(($1 - $(wc -l <"$work/final-table")))" | sed 's|.*|50 22 0:60 / /mnt/fill& ro - tmpfs fill rw|'; } >"$whole"
     check "the table of $1 mounts was made" "$(wc -l <"$whole" | tr -d ' ')" "$1"
+}
+
+# stamp_checks: the watch of the platform services reads the date of the file, so a run that failed must not touch it.
+stamp_checks() {
+    local stamp="$work/stage/last-success" victim="$work/stamp-victim"
+    cp "$work/stubs/reload.log" "$work/reload.before"
+    check "a run without a failure writes its stamp" "$(grep -cxE '[0-9]{8}T[0-9]{6}Z' "$stamp" 2>/dev/null || true) $(stat -c %u:%h "$stamp" 2>/dev/null)" "1 0:1"
+    echo old >"$stamp"
+    exec 8>"$work/lock/lock"
+    flock -n 8
+    status="$(run_script)"
+    exec 8>&-
+    check "a held lock leaves the old stamp" "$status $(cat "$stamp")" "1 old"
+    rm "$work/compose/feeds/kev.json"
+    : >"$work/stubs/fixtures/reload.refused"
+    status="$(run_script)"
+    rm -f "$work/stubs/fixtures/reload.refused"
+    check "a failed step leaves the old stamp" "$status $(cat "$stamp")" "1 old"
+    echo victim >"$victim"
+    ln -sf "$victim" "$stamp"
+    ln -s "$victim" "$stamp.new"
+    status="$(run_script)"
+    check "a stamp that is a link is replaced, never followed" "$status $(cat "$victim") $(stat -c %F "$stamp")" "0 victim regular file"
+    rm "$stamp"
+    mkdir -p "$stamp/kept"
+    status="$(run_script)"
+    check "a stamp that cannot be written: exit non-zero" "$status" 1
+    check "a stamp that cannot be written: named" "$(grep -c 'last-success cannot be written' "$work/err.log")" 1
+    rm -r "$stamp" "$victim"
+    status="$(run_script)"
+    mv "$work/reload.before" "$work/stubs/reload.log"
 }
 
 sandbox_refusals() {
@@ -1907,6 +1953,8 @@ run_all() {
     check "rerun exits 0" "$status" 0
     check "rerun rewrites nothing" "$(stat -c %i "$feeds/osv-debian.zip" 2>/dev/null)" "$inode_before"
     check "rerun sends no second SIGHUP" "$(count_lines "$work/stubs/reload.log")" 1
+    stamp_checks
+    [[ -z "${STAMP_ONLY:-}" ]] || return 0
     if [[ -n "${INTEL_ONLY:-}${INTEL_SECTIONS:-}" ]]; then
         intel_cases
         return 0
