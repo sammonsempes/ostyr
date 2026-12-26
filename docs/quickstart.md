@@ -4,7 +4,7 @@ Most server and endpoint commands of sections 1 to 6 ran on two cold Ubuntu 24.0
 
 ## Requirements
 
-Server (Ubuntu 24.04, root, 4 GB RAM, 15 GB of free disk, internet access to Docker Hub and crates.io):
+Server (Ubuntu 24.04, root, 4 GB RAM, a disk of 60 GB with at least 40 GB of it free, internet access to Docker Hub and crates.io):
 
 ```sh
 sudo apt-get update
@@ -49,7 +49,7 @@ sudo apt-get install -y docker.io docker-compose-v2 curl build-essential protobu
   sudo systemctl daemon-reload
   sudo systemctl restart docker
   ```
-- The free disk asked above covers a first install. A reinstall over the old `target/` needs more: it failed on a 20 GB disk and passed on a 45 GB one.
+- Keep to the disk size asked above. A reinstall over the old `target/` needs more room than a first install: it failed on a 20 GB disk and passed on a 45 GB one.
 - The checkout must be owned by root and not group- or other-writable, along its whole path (`init.sh` refuses it otherwise): `sudo git clone <repository> /srv/ostyr`, or `sudo chmod -R go-w /srv/ostyr` on a copy.
 
 Endpoint: Ubuntu 24.04 or another systemd Linux with eBPF, root, no other software. No Tetragon.
@@ -169,7 +169,7 @@ sudo curl --noproxy '*' --cacert secrets/ca.crt --resolve <server-name>:18443:12
 
 ### Two steps left
 
-**Copy your backups to another machine.** One is made each night, in `/var/backups/ostyr` on this server: it dies with the server's disk. "Backup" in `deploy/compose/README.md` says how to write them to a NAS, and "Restore" how to come back on an empty server.
+**Copy your backups to another machine.** One is made each night, in `/var/backups/ostyr` on this server: it dies with the server's disk. "Backup" in `deploy/compose/README.md` says how to write them to a NAS, and "Restore" how to come back on an empty server. If the installer ended with `NO BACKUP` or the backup says `too little free space`, follow "Too little free space" under "Backup" there.
 
 The feeds of known vulnerabilities and threats are fetched each day, also by a timer: there is nothing to run. If you have no key for ThreatFox, follow "First use" under "Threat-intel feeds" in the same file.
 

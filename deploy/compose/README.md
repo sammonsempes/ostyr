@@ -6,7 +6,7 @@ See [docs/quickstart.md](../../docs/quickstart.md) for the whole path from a bar
 
 ## Install in one command
 
-On a fresh Ubuntu 24.04 host with Docker, the Docker compose plugin, `curl`, `age` and a Rust toolchain for root (`build.sh` builds with `cargo`; a host behind a proxy sets it in root's `~/.cargo/config.toml`), from a clone whose whole path is root-owned (for example `/srv/ostyr`):
+On a fresh Ubuntu 24.04 host with Docker, the Docker compose plugin, `curl`, `age` and a Rust toolchain for root (`build.sh` builds with `cargo`; a host behind a proxy sets it in root's `~/.cargo/config.toml`), from a clone whose whole path is root-owned (for example `/srv/ostyr`). The server needs a disk of 60 GB, with at least 40 GB of it free:
 
 ```sh
 sudo ./install.sh ostyr.example.org
@@ -561,7 +561,17 @@ Each night between 03:00 and 03:30, `ostyr-backup.timer` runs `backup.sh`. It wr
 
 **Copy the files to another place.** By default they are in `/var/backups/ostyr` on this server and die with it. Set `directory` and `mount_point` below to a NAS, or copy them yourself. Nothing checks that you did.
 
-**Is it working?** `systemctl list-timers ostyr-backup.timer` shows the next run, `journalctl -u ostyr-backup.service` the last one. When there is no good backup for 36 hours, the watch tells Discord. Once in a while, prove that your key opens a file (`restore.sh --check`, below).
+**Is it working?** `systemctl list-timers ostyr-backup.timer` shows the next run, `journalctl -u ostyr-backup.service` the last one. When there is no good backup for 36 hours, the watch tells Discord. Once in a while, prove that your key opens a file (`sudo ./restore.sh --check <file>`, below).
+
+**Too little free space.** The backup stops with `too little free space on the disk of ...`, and the installer then ends with `NO BACKUP`. While the platform is installed and running, delete Docker's leftovers from building it, then make the backup again, from `deploy/compose`:
+
+```sh
+sudo docker image prune -f
+sudo docker builder prune -f
+sudo ./backup.sh --install
+```
+
+The first two commands leave your data and the images the platform runs on. The next update takes longer, because Docker downloads and builds again what was deleted. If the message comes back, the disk is too small: give the server a larger one. When the message asks you to remove old backups by hand, do what it says (see `directory` below).
 
 `config/backup.conf` holds the settings of `backup.sh`:
 
@@ -599,7 +609,7 @@ Then remove the entry `backup` of `files` in `config/stack-watch.yaml`, or the w
 On any Linux machine with `age` and GNU tar, with a copy of the script alone:
 
 ```sh
-./restore.sh --check <file>
+sudo ./restore.sh --check <file>
 ```
 
 It asks for the key, reads the whole file, writes nothing, and prints the SHA-256 (compare it with the one that `backup.sh` printed), the date, the host and the commit.
