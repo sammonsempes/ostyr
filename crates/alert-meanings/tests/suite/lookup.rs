@@ -14,13 +14,14 @@ fn title<'table>(meanings: &'table Meanings, rule_id: &str) -> Option<&'table st
 
 #[test]
 fn the_whole_id_wins_then_the_longest_family_then_nothing() -> TestResult {
-    let keys = ["family: cmdb.", "family: cmdb.asset.", "family: cm", "rule: cmdb.asset.gone"];
+    let keys = ["family: cmdb.", "family: cmdb.asset.", "family: cmd", "rule: cmdb.asset.gone"];
     let meanings = parse_meanings(&table(&keys.map(entry)), FILE)?;
     assert_eq!(title(&meanings, "cmdb.asset.gone"), Some("Title of rule cmdb.asset.gone"));
     assert_eq!(title(&meanings, "cmdb.asset.gone.twice"), Some("Title of family cmdb.asset."));
     assert_eq!(title(&meanings, "cmdb.asset.new"), Some("Title of family cmdb.asset."));
     assert_eq!(title(&meanings, "cmdb.other"), Some("Title of family cmdb."));
-    assert_eq!(title(&meanings, "cmx"), Some("Title of family cm"));
+    assert_eq!(title(&meanings, "cmdx"), Some("Title of family cmd"));
+    assert_eq!(title(&meanings, "cmx"), None);
     assert_eq!(title(&meanings, "x.cmdb."), None);
     assert_eq!(title(&meanings, "CMDB.other"), None);
     assert_eq!(title(&meanings, ""), None);

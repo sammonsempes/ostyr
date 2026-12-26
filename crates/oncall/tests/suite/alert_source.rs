@@ -1,5 +1,6 @@
 use crate::capture::{Capture, ANCHOR};
 use crate::types::TestResult;
+use alert_meanings::model::{EventTime, Language, Meanings};
 use alerts::id::alert_id;
 use alerts::model::{Alert as SourceAlert, Severity, Summary};
 use alerts::store::GET_SQL;
@@ -11,17 +12,18 @@ use core_pg::migrate::check_embedded;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
 use oncall::alert::{Cell, Param, Statement};
 use oncall::alert_source::{
-    add_counts, alert_notice, clean_text, count_answer, map_severity, named_id, parse_source_settings, poll_all, poll_tenant, purge_statements,
-    purge_unpolled, purged_counts, record_alert, row_level, run_rounds, skip_backlog, source_details, take_lease, validate_source_settings, Round,
-    RoundHooks, SourceSettings, TenantCounts, CONSUME_SQL, DETAILS_SQL, FINGERPRINT_PREFIX, INVALID_ID_TEXT, LEASE_SQL, PURGE_SQL, RECORD_SQL,
-    SKIP_SQL, UNRECORDED_SQL,
+    add_counts, clean_text, count_answer, map_severity, named_id, parse_source_settings, poll_all, poll_tenant, purge_statements, purge_unpolled,
+    purged_counts, record_alert, row_level, run_rounds, skip_backlog, source_details, take_lease, validate_source_settings, Round, RoundHooks,
+    SourceSettings, TenantCounts, CONSUME_SQL, DETAILS_SQL, FINGERPRINT_PREFIX, INVALID_ID_TEXT, LEASE_SQL, PURGE_SQL, RECORD_SQL, SKIP_SQL,
+    UNRECORDED_SQL,
 };
 use oncall::error::{OncallError, SourceError, StoreError};
 use oncall::limits::{
     LEASE_FACTOR, MAX_PURGE_PER_ROUND, MAX_SKIP_PER_POLL, MAX_SOURCE_TEXT_CHARS, PURGE_CLIENT_DEADLINE_MILLIS, PURGE_IDLE_TIMEOUT_MILLIS,
     PURGE_SERVER_TIMEOUT_MILLIS,
 };
-use oncall::model::{Channel, ChannelKind, EventTime, NoticeTime};
+use oncall::message::alert_notice;
+use oncall::model::{Channel, ChannelKind, NoticeTime, Wording};
 use oncall::render::render;
 use oncall::store::MIGRATIONS;
 use oncall::types::Row;
@@ -690,7 +692,12 @@ async fn alert_text_is_cleaned_stored_and_escaped_when_rendered() -> TestResult 
     assert_eq!(details.user.as_deref(), Some("root "));
     assert!(details.title.contains("[cut, ") && details.title.chars().count() < MAX_SOURCE_TEXT_CHARS + MAX_SOURCE_TEXT_CHARS / TWICE);
     assert!(!details.title.chars().any(|character| character.is_control() || character == '\u{2028}'));
-    let notice = alert_notice("acme", &details, UNKNOWN_TIME);
+    let words = Wording {
+        language: Language::English,
+        meanings: &Meanings::default(),
+        public_url: None,
+    };
+    let notice = alert_notice("acme", &details, UNKNOWN_TIME, None, &words, false);
     let slack = Channel {
         name: "ops".to_owned(),
         tenant: "acme".to_owned(),
@@ -701,8 +708,7 @@ async fn alert_text_is_cleaned_stored_and_escaped_when_rendered() -> TestResult 
     let message = render(&notice, &slack)?;
     assert!(message.subject.contains("&lt;!channel&gt;"));
     assert!(!message.subject.contains("<!channel>") && !message.subject.contains("<https"));
-    assert!(message.body.contains("label severity: page") && message.body.contains("label host: web-1"));
-    assert!(message.body.contains("label user: root"));
+    assert_eq!(message.body, "Time: unknown\nMachine: web-1\nAccount: root ");
     assert!(source_details(&mut exec, &scope, FLOOD as i64 * FLOOD as i64).await?.is_none());
     Ok(())
 }

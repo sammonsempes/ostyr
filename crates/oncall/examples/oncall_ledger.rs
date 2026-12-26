@@ -1,3 +1,4 @@
+use alert_meanings::model::{Language, Meanings};
 use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
 use chrono::{DateTime, Utc};
 use core_pg::connect::connect;
@@ -11,7 +12,7 @@ use oncall::dispatch::{dispatch_round, DispatchContext, DispatchCounts, NotifySe
 use oncall::error::{TransportError, TransportKind};
 use oncall::late::Cut;
 use oncall::limits::MAX_HELD_ALERTS;
-use oncall::model::{Channel, Message};
+use oncall::model::{Channel, Message, Wording};
 use oncall::outage::Held;
 use oncall::rows::cell_int;
 use oncall::settings::TransportSettings;
@@ -253,6 +254,11 @@ async fn round(lab: &Lab, send: SendFn) -> DispatchCounts {
     let context = DispatchContext {
         notify: &notify,
         source: &source,
+        wording: Wording {
+            language: Language::English,
+            meanings: &Meanings::default(),
+            public_url: None,
+        },
         holder: &holder,
         send,
         now: &Utc::now,

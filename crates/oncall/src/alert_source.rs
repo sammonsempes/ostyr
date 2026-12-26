@@ -7,7 +7,6 @@ use crate::limits::{
     LEASE_FACTOR, MAX_FINGERPRINT_BYTES, MAX_PURGE_PER_ROUND, MAX_SKIP_PER_POLL, MAX_SOURCE_INTERVAL_SECONDS, MAX_SOURCE_TENANTS,
     MAX_SOURCE_TEXT_CHARS, PURGE_IDLE_TIMEOUT_MILLIS, PURGE_SERVER_TIMEOUT_MILLIS, SEVERITY_COUNT,
 };
-use crate::model::{AlertNotice, NoticeTime};
 use crate::rows::{cell_int, cell_text};
 use crate::store::{run, valid_text};
 use crate::types::{AuditPurgeFn, BeatFn, DispatchHook, LiveSettingsFn, NowFn, PurgedCounts, ReportFn, Row, TenantOutcome, WaitFn};
@@ -214,22 +213,33 @@ pub fn map_severity(settings: &SourceSettings, severity: Severity) -> Result<&st
 }
 
 
-/// Control characters, the Unicode line separators and the bidi and zero-width format characters become spaces; a text over the bound is cut with a visible marker.
-pub fn clean_text(text: &str) -> String {
+/// Control characters, the Unicode line separators and the bidi and zero-width format characters become spaces.
+pub fn clean_character(character: char) -> char {
+    if character.is_control()
+        || matches!(character, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200F}' | '\u{061C}' | '\u{FEFF}')
+    {
+        ' '
+    } else {
+        character
+    }
+}
+
+
+/// The text without such characters; one over `max` characters is cut with a visible marker.
+pub fn clean_cut(text: &str, max: usize) -> String {
     let total = text.chars().count();
-    let cleaned = text.chars().map(|character| {
-        if character.is_control() || matches!(character, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200F}' | '\u{061C}' | '\u{FEFF}') {
-            ' '
-        } else {
-            character
-        }
-    });
-    if total > MAX_SOURCE_TEXT_CHARS {
-        let kept: String = cleaned.take(MAX_SOURCE_TEXT_CHARS).collect();
+    let cleaned = text.chars().map(clean_character);
+    if total > max {
+        let kept: String = cleaned.take(max).collect();
         format!("{kept}[cut, {total} chars]")
     } else {
         cleaned.collect()
     }
+}
+
+
+pub fn clean_text(text: &str) -> String {
+    clean_cut(text, MAX_SOURCE_TEXT_CHARS)
 }
 
 
@@ -597,21 +607,4 @@ where
             })
         })
         .transpose()
-}
-
-
-/// The notice that goes through `render`, which does the per-channel escaping: no alert text reaches a channel any other way.
-pub fn alert_notice(tenant: &str, details: &SourceDetails, time: NoticeTime) -> AlertNotice {
-    let labels = std::iter::once(("severity".to_owned(), details.severity.clone()))
-        .chain(details.host.iter().map(|host| ("host".to_owned(), host.clone())))
-        .chain(details.user.iter().map(|user| ("user".to_owned(), user.clone())))
-        .collect();
-    AlertNotice {
-        tenant: tenant.to_owned(),
-        name: details.title.clone(),
-        labels,
-        annotations: BTreeMap::new(),
-        time: Some(time),
-        text: None,
-    }
 }

@@ -1,8 +1,9 @@
 //! The `ostyr-vuln` rounds: settings, the reload engine, the feed refresh and one scan round over the inventory directory.
 
-use crate::alerting::{kev_alerts, store_kev_alerts};
+use crate::alerting::{judge_systems, kev_alerts, store_kev_alerts};
+use crate::eol::{day_number, day_of, load_eol_table};
 use crate::epss::{parse_epss, EpssLimits, EpssScores};
-use crate::error::{EpssError, FeedError, KevError, SourceError, SourceSettingError, StoreError};
+use crate::error::{EolError, EpssError, FeedError, KevError, SourceError, SourceSettingError, StoreError};
 use crate::feed::{default_limits, load_feed_stream};
 use crate::feed::{retained_bytes, retained_items};
 use crate::fleet::{add_packages, has_uncovered_package, is_covered, pair_selected, pairs_of_selection};
@@ -10,12 +11,13 @@ use crate::heartbeat::{validate_heartbeat, FEEDS_OR_CLOCK, INVENTORY_UNREADABLE}
 use crate::inventory::{list_inventory, read_inventory, Listing};
 use crate::kev::{parse_kev, KevCatalogue, KevLimits};
 use crate::limits::{
-    MAX_ALIASES_PER_FINDING, MAX_ECOSYSTEM_CHARS, MAX_FEEDS, MAX_FEED_ECOSYSTEMS, MAX_FINDINGS_PER_SCAN, MAX_FLEET_NAMES, MAX_LOGGED_NAME_CHARS,
-    MAX_OPEN_FINDINGS_PER_TENANT, MAX_RESOLVED_FINDINGS_PER_ASSET, MAX_RESOLVED_FINDINGS_PER_TENANT, MAX_SCANNED_ASSETS,
+    MAX_ALIASES_PER_FINDING, MAX_ECOSYSTEM_CHARS, MAX_EOL_TABLE_AGE_DAYS, MAX_FEEDS, MAX_FEED_ECOSYSTEMS, MAX_FINDINGS_PER_SCAN, MAX_FLEET_NAMES,
+    MAX_LOGGED_NAME_CHARS, MAX_OPEN_FINDINGS_PER_TENANT, MAX_RESOLVED_FINDINGS_PER_ASSET, MAX_RESOLVED_FINDINGS_PER_TENANT, MAX_SCANNED_ASSETS,
 };
 use crate::matcher::match_inventory;
 use crate::model::{
-    AssetFinding, Criticality, FeedLimits, FeedSettings, Finding, FleetNames, Omitted, OsvRecord, Package, ScanCaps, ScanOutcome, ScoredFinding,
+    AssetFinding, Criticality, EolTable, FeedLimits, FeedSettings, Finding, FleetNames, Omitted, OsvRecord, Package, ScanCaps, ScanOutcome,
+    ScoredFinding,
 };
 use crate::pin::{is_plain_absolute, read_pin, PinError};
 use crate::scoring::{cap_aliases_counted, score_findings};
@@ -138,6 +140,8 @@ pub struct ServiceSettings {
     #[serde(default)]
     pub heartbeat_file: Option<PathBuf>,
     #[serde(default)]
+    pub eol_file: Option<PathBuf>,
+    #[serde(default)]
     pub osv_archive: Option<serde_json::Value>,
     #[serde(default)]
     pub feed: Option<serde_json::Value>,
@@ -198,6 +202,25 @@ pub struct Loaded {
     pub osv_failed: bool,
     pub kev: Option<KevCatalogue>,
     pub epss: Option<EpssScores>,
+    pub eol: Option<EolTable>,
+}
+
+
+/// What a round said of its machines' systems: those the table does not know, the alerts newly stored and whether their write failed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemsReport {
+    pub unknown: usize,
+    pub first_unknown: Option<String>,
+    pub alerts: usize,
+    pub alerts_failed: bool,
+}
+
+
+/// What was already said about the table of end dates: the day of the table in use, and that the inventory names no system.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EolTold {
+    pub checked: Option<time::Date>,
+    pub no_system: bool,
 }
 
 
@@ -224,6 +247,7 @@ pub struct RoundReport {
     pub unhealthy: Option<&'static str>,
     pub osv_failed: usize,
     pub fleet_over_cap: bool,
+    pub systems: SystemsReport,
 }
 
 
@@ -274,6 +298,8 @@ pub enum LoadError {
     Kev(#[from] KevError),
     #[error("the EPSS file is refused: {0}")]
     Epss(#[from] EpssError),
+    #[error("the table of end dates is refused: {0}")]
+    Eol(#[from] EolError),
     #[error("the digest pin is refused: {0}")]
     Pin(#[from] PinError),
     #[error("the {feed} feed holds no usable entry, an empty feed is never used as no findings")]
@@ -387,7 +413,8 @@ pub fn validate_paths(settings: &ServiceSettings) -> Result<(), ConfigError> {
         ("kev_file", &settings.kev_file),
         ("epss_file", &settings.epss_file),
     ];
-    paths.iter().try_for_each(|(field, path)| {
+    let optional = settings.eol_file.iter().map(|path| ("eol_file", path));
+    paths.into_iter().chain(optional).try_for_each(|(field, path)| {
         if path.is_absolute() {
             Ok(())
         } else {
@@ -447,6 +474,7 @@ pub fn settings_state(settings: &ServiceSettings) -> ConfigState {
         ("epss_file", settings.epss_file.display().to_string()),
         ("round_seconds", settings.round_seconds.to_string()),
         ("heartbeat_file", format!("{:?}", settings.heartbeat_file)),
+        ("eol_file", format!("{:?}", settings.eol_file)),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
@@ -723,11 +751,22 @@ pub fn reload_osv(previous: Loaded, settings: &ServiceSettings, stop: &StopProbe
 }
 
 
-/// Loads the KEV catalogue and the EPSS file; the OSV archive is loaded by the round, which knows the fleet. Answers the sets in force and how many feeds failed.
+/// The table of end dates in force: none without the setting, the previous one when the file is refused.
+pub fn refresh_eol(previous: Option<EolTable>, settings: &ServiceSettings) -> (Option<EolTable>, usize) {
+    match &settings.eol_file {
+        Some(path) => keep("eol", load_eol_table(path).map_err(LoadError::Eol), previous),
+        None => (None, 0),
+    }
+}
+
+
+/// Loads the KEV catalogue, the EPSS file and the table of end dates; the OSV archive is loaded by the round, which knows the fleet. Answers the sets in force and how many feeds failed.
 pub fn refresh(previous: Loaded, settings: &ServiceSettings) -> (Loaded, usize) {
     let (kev, kev_failed) = keep("kev", load_kev(settings), previous.kev);
     let (epss, epss_failed) = keep("epss", load_epss(settings), previous.epss);
-    (Loaded { kev, epss, ..previous }, kev_failed + epss_failed)
+    let (eol, eol_failed) = refresh_eol(previous.eol, settings);
+    let loaded = Loaded { kev, epss, eol, ..previous };
+    (loaded, kev_failed + epss_failed + eol_failed)
 }
 
 
@@ -1183,7 +1222,54 @@ pub async fn scan_loaded(store: &Store<'_, '_, '_>, loaded: &Loaded, inventory: 
 }
 
 
-/// One round: the clock must be set, then the inventory is read, the OSV records are loaded for its fleet, and every asset is scanned. A source that fails scans nothing, loads nothing and leaves every finding as it is.
+/// Warns once for each table in use that was checked too long ago, and once when an inventory of files leaves the table without a system to judge.
+pub fn tell_eol(told: EolTold, settings: &ServiceSettings, table: Option<&EolTable>, now_micros: u64) -> EolTold {
+    let checked = table.map(|held| held.checked);
+    let age_days = checked.map_or(0, |date| day_of(now_micros) - day_number(date));
+    if checked != told.checked && age_days > MAX_EOL_TABLE_AGE_DAYS {
+        warn!(age_days, "the table of end dates was checked long ago, update Ostyr");
+    }
+    let no_system = settings.eol_file.is_some() && matches!(effective_source(settings), InventorySource::Dir(_));
+    if no_system && !told.no_system {
+        warn!("end of life not judged: this inventory names no system");
+    }
+    EolTold { checked, no_system }
+}
+
+
+/// Judges the systems of the devices read and stores the alerts due; without a usable table every system is unknown. A failed write is retried next round.
+pub async fn judge_inventory(
+    exec: Executor<'_, '_>,
+    scope: &TenantScope,
+    settings: &ServiceSettings,
+    table: Option<&EolTable>,
+    inventory: &Inventory,
+    now_micros: u64,
+) -> SystemsReport {
+    match (&settings.eol_file, inventory) {
+        (Some(_), Inventory::Devices(scan)) => {
+            let entries = table.map_or(&[][..], |held| held.entries.as_slice());
+            let judged = judge_systems(scope, &scan.devices, entries, now_micros);
+            let (alerts, alerts_failed) = match store_kev_alerts(exec, scope, &judged.alerts).await {
+                Ok(stored) => (stored, false),
+                Err(error) => {
+                    warn!(%error, "the end-of-life alerts were not stored and are retried next round");
+                    (0, true)
+                }
+            };
+            SystemsReport {
+                unknown: judged.unknown,
+                first_unknown: judged.first_unknown,
+                alerts,
+                alerts_failed,
+            }
+        }
+        _ => SystemsReport::default(),
+    }
+}
+
+
+/// One round: the clock must be set, then the inventory is read, its systems are judged (no feed is needed), the OSV records are loaded for its fleet, and every asset is scanned. A source that fails scans nothing, loads nothing and leaves every finding as it is.
 pub async fn scan_round<'a, 'b>(
     exec: Executor<'a, 'b>,
     rebuild_exec: Executor<'a, 'b>,
@@ -1196,6 +1282,7 @@ pub async fn scan_round<'a, 'b>(
     if now_micros > 0 {
         match read_fleet(inputs, tenant_of(scope), now_micros, stop).await {
             Ok(fleet) => {
+                let systems = judge_inventory(exec, scope, inputs.settings, previous.eol.as_ref(), &fleet.inventory, now_micros).await;
                 let (loaded, osv_failed) = load_for_fleet(previous, inputs.settings, &fleet, stop);
                 let store = Store {
                     exec,
@@ -1208,6 +1295,7 @@ pub async fn scan_round<'a, 'b>(
                     RoundReport {
                         osv_failed,
                         fleet_over_cap: !fleet.fitted,
+                        systems,
                         ..report
                     },
                     loaded,
@@ -1236,6 +1324,14 @@ pub fn gaps_text(gaps: &GapCounts) -> String {
 }
 
 
+/// The part of the round's line about the systems; it names the first unknown machine, never the text the machine sent.
+pub fn systems_text(systems: &SystemsReport) -> String {
+    let first = bounded_text(systems.first_unknown.as_deref().unwrap_or("none"), MAX_LOGGED_NAME_CHARS);
+    let (unknown, alerts, failed) = (systems.unknown, systems.alerts, systems.alerts_failed);
+    format!("systems_unknown={unknown} first={first:?} system_alerts={alerts} system_alerts_failed={failed}")
+}
+
+
 pub fn log_round(report: &RoundReport, catalogues_failed: usize) {
     let degraded = catalogues_failed + report.osv_failed;
     let (scanned, refused, failed, findings, alerts) = (report.scanned, report.refused_files, report.failed_assets, report.findings, report.alerts);
@@ -1247,9 +1343,10 @@ pub fn log_round(report: &RoundReport, catalogues_failed: usize) {
     let (aliases_omitted, kev_omitted) = (report.aliases_omitted, report.kev_omitted);
     let (anonymous, gaps, fleet_over_cap) = (report.anonymous, gaps_text(&report.gaps), report.fleet_over_cap);
     let scan_dates_evicted = report.scan_dates_evicted;
+    let systems = systems_text(&report.systems);
     let refusals = format!(
         "refused_findings={refused_findings} no_room={no_room} scan_dates_evicted={scan_dates_evicted} alerts_failed={alerts_failed} aliases_omitted={aliases_omitted} kev_omitted={kev_omitted} \
-         anonymous={anonymous} fleet_over_cap={fleet_over_cap} device_gaps={gaps}"
+         anonymous={anonymous} fleet_over_cap={fleet_over_cap} device_gaps={gaps} {systems}"
     );
     if left_out > 0
         || stopped
@@ -1261,6 +1358,7 @@ pub fn log_round(report: &RoundReport, catalogues_failed: usize) {
         || kev_omitted > 0
         || !report.gaps.is_empty()
         || report.fleet_over_cap
+        || report.systems.alerts_failed
     {
         warn!("round incomplete {limits} {refusals}");
     } else {

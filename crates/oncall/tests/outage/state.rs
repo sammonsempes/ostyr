@@ -3,12 +3,14 @@ use super::{
     ANCHOR, FIVE, FOUR, HOLDER, SECOND, SIX, SUBSCRIBER, THREE, TWO,
 };
 use crate::capture::Capture;
+use alert_meanings::load::parse_meanings;
+use alert_meanings::model::{Language, Meanings};
 use chrono::{DateTime, TimeDelta, Utc};
 use core_audit::model::NewEntry;
 use oncall::dispatch::{cause_of, dispatch_round, Cause, DispatchContext, DispatchCounts};
 use oncall::error::{TransportError, TransportKind};
 use oncall::limits::MAX_HELD_ALERTS;
-use oncall::model::{Channel, Message};
+use oncall::model::{Channel, Message, Wording};
 use oncall::outage::{forget_alert, forget_gone, full_line, hold_alert, is_ripe, new_memory, Absence, Held};
 use oncall::settings::TransportSettings;
 use oncall::types::{DispatchMemory, SendFn};
@@ -20,6 +22,21 @@ use std::sync::{Arc, LazyLock};
 use tempfile::TempDir;
 use tracing::instrument::WithSubscriber;
 use tracing::{Dispatch, Level};
+
+
+const WORDS: &str = "version: 1
+entries:
+  - rule: known.rule
+    keep_title: false
+    en:
+      title: \"Known title\"
+      meaning: \"Known meaning.\"
+      action: \"Known action.\"
+    fr:
+      title: \"Titre connu\"
+      meaning: \"Sens connu.\"
+      action: \"Geste connu.\"
+";
 
 
 const INTERVAL: i64 = 10;
@@ -118,6 +135,8 @@ pub struct Bench {
     pub rounds: Cell<usize>,
     pub enabled_reads: Cell<usize>,
     pub explain: Cell<bool>,
+    pub language: Cell<Language>,
+    pub tenants: Cell<usize>,
     pub dir: TempDir,
 }
 
@@ -135,6 +154,8 @@ pub fn bench(send: SendFn, alerts: Vec<StoredAlert>) -> Result<Bench, Box<dyn st
         rounds: Cell::new(0),
         enabled_reads: Cell::new(usize::MAX),
         explain: Cell::new(false),
+        language: Cell::default(),
+        tenants: Cell::new(usize::MAX),
         dir,
     })
 }
@@ -146,7 +167,9 @@ pub fn pages(count: i64) -> Vec<StoredAlert> {
 
 
 pub async fn round_of(bench: &Bench) -> DispatchCounts {
-    let source = source();
+    let mut source = source();
+    source.tenants.truncate(bench.tenants.get());
+    let table = parse_meanings(WORDS, "words.yaml").unwrap_or_else(|_refused| Meanings::default());
     let audit = |entry: NewEntry| {
         bench.audited.borrow_mut().push(entry);
         Ok(())
@@ -154,6 +177,11 @@ pub async fn round_of(bench: &Bench) -> DispatchCounts {
     let context = DispatchContext {
         notify: &bench.run.notify,
         source: &source,
+        wording: Wording {
+            language: bench.language.get(),
+            meanings: &table,
+            public_url: Some("https://ostyr.example:9443"),
+        },
         holder: HOLDER,
         send: bench.run.send,
         now: &|| bench.clock.get(),
@@ -468,7 +496,7 @@ async fn after_a_pause_the_newest_and_the_older_ones_are_tried_in_turn_and_the_o
             copies(&bench)?
                 .iter()
                 .skip(before)
-                .map(|subject| subject.replace("[acme] disk-", ""))
+                .map(|subject| subject.replace("Alert: disk-", ""))
                 .collect::<Vec<_>>()
                 .join("+"),
         );
@@ -492,7 +520,7 @@ async fn an_unreachable_receiver_never_sends_the_older_ones_back_to_the_first() 
         }
     }
     let tried: Vec<String> = copies(&bench)?.split_off(before);
-    assert_eq!(tried, ["[acme] disk-38", "[acme] disk-33", "[acme] disk-34", "[acme] disk-35"]);
+    assert_eq!(tried, ["Alert: disk-38", "Alert: disk-33", "Alert: disk-34", "Alert: disk-35"]);
     Ok(())
 }
 
@@ -510,7 +538,7 @@ async fn a_new_refused_alert_at_each_try_never_hides_the_older_ones() -> TestRes
     let tried: Vec<String> = copies(&bench)?
         .iter()
         .skip(before)
-        .map(|subject| subject.replace("[acme] disk-", ""))
+        .map(|subject| subject.replace("Alert: disk-", ""))
         .collect();
     assert_eq!(tried, ["100", "33", "102", "34", "104", "100"]);
     Ok(())
@@ -524,7 +552,7 @@ async fn a_clock_that_goes_back_never_makes_a_pause_longer() -> TestResult {
     let before = copies(&bench)?.len();
     pass(&bench, -DAY);
     round_of(&bench).await;
-    assert!(copies(&bench)?.iter().skip(before).any(|subject| subject == "[acme] disk-33"));
+    assert!(copies(&bench)?.iter().skip(before).any(|subject| subject == "Alert: disk-33"));
     Ok(())
 }
 

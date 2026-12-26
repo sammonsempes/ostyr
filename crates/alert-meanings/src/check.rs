@@ -1,8 +1,8 @@
 //! The checks of one table: a refusal names the entry's number and the field, never the text.
 
 use crate::limits::{
-    BAD_VERSION, INVISIBLE, LISTED_TWICE, MAX_ACTION_CHARS, MAX_MEANING_CHARS, MAX_RULE_ID_CHARS, MAX_TITLE_CHARS, NO_LETTER, NUL_BYTE, ONE_KEY,
-    TITLE_REFUSED, TITLE_REQUIRED, VERSION,
+    BAD_VERSION, INVISIBLE, LISTED_TWICE, MAX_ACTION_CHARS, MAX_MEANING_CHARS, MAX_RULE_ID_CHARS, MAX_TITLE_CHARS, MIN_FAMILY_CHARS, NO_LETTER,
+    NUL_BYTE, ONE_KEY, TITLE_REFUSED, TITLE_REQUIRED, VERSION,
 };
 use crate::model::{Document, Entry, Words};
 use std::collections::BTreeSet;
@@ -22,11 +22,23 @@ pub fn check_length(text: &str, max: usize) -> Result<(), String> {
 }
 
 
-/// The grammar of a rule id in the alerts store: 1 to `MAX_RULE_ID_CHARS` characters, no NUL.
+/// The grammar of a rule id in the alerts store, 1 to `MAX_RULE_ID_CHARS` characters and no NUL, without the characters that nobody can see in the file.
 pub fn check_key(text: &str) -> Result<(), String> {
     check_length(text, MAX_RULE_ID_CHARS)?;
     if text.contains('\0') {
         Err(NUL_BYTE.to_owned())
+    } else if text.chars().any(is_invisible) {
+        Err(INVISIBLE.to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+
+pub fn check_family(text: &str) -> Result<(), String> {
+    check_key(text)?;
+    if text.chars().count() < MIN_FAMILY_CHARS {
+        Err(format!("must be at least {MIN_FAMILY_CHARS} characters"))
     } else {
         Ok(())
     }
@@ -66,7 +78,7 @@ pub fn check_words(words: &Words, language: &str, keep_title: bool) -> Result<()
 pub fn check_entry(entry: &Entry) -> Result<(), String> {
     match (entry.rule.as_deref(), entry.family.as_deref()) {
         (Some(rule), None) => check_key(rule).map_err(|reason| format!("rule: {reason}")),
-        (None, Some(family)) => check_key(family).map_err(|reason| format!("family: {reason}")),
+        (None, Some(family)) => check_family(family).map_err(|reason| format!("family: {reason}")),
         _ => Err(ONE_KEY.to_owned()),
     }?;
     check_words(&entry.en, "en", entry.keep_title)?;

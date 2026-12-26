@@ -9,8 +9,8 @@ mod link;
 #[cfg(unix)]
 mod linkkey;
 mod load;
+mod message;
 mod notify;
-mod render_cut;
 mod rows;
 #[path = "../san/mod.rs"]
 mod san;

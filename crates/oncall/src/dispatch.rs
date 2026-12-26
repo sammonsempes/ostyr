@@ -1,14 +1,15 @@
 //! The dispatch of one round: each open on-call alert due on a listed channel is sent, and `oncall_notifications` is the ledger.
 
 use crate::alert::{FailureReason, Outcome, Param, Statement};
-use crate::alert_source::{alert_notice, non_empty, take_lease, SourceDetails, SourceSettings};
+use crate::alert_source::{non_empty, take_lease, SourceDetails, SourceSettings};
 use crate::channel::parse_channel;
 use crate::error::{OncallError, StoreError, TransportError, TransportKind};
 use crate::event_time::notice_time;
-use crate::late::{late_bound, late_notice, late_text, line_ready, note_line, note_sent, open_cut, widen_cut, Owed};
+use crate::late::{late_bound, late_notice, late_text, line_ready, note_line, note_sent, open_cut, widen_cut, LateFacts, Owed};
 use crate::limits::{MAX_ATTEMPTS_CAP, MAX_LATE_COUNT, MAX_NOTIFY_CHANNELS, MAX_PER_ROUND_CAP, MAX_SEND_NAMES};
 use crate::load::read_limited;
-use crate::model::{AlertNotice, Channel, Message, NoticeTime};
+use crate::message::alert_notice;
+use crate::model::{AlertNotice, Channel, Message, NoticeTime, Raised, Wording};
 use crate::notify::notify_one;
 use crate::outage::{
     back_line, end_sweep, forget_alert, forget_gone, full_line, hold_alert, is_held, memory_of, newcomer_picks, note_away, note_try, ripe_pick,
@@ -21,6 +22,7 @@ use crate::settings::{validate_settings, TransportSettings};
 use crate::store::record_notification;
 use crate::types::{AppendFn, DispatchMemory, RoundClock, Row, SendFn, Sender};
 use crate::validate::check_between;
+use alert_meanings::model::Language;
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use chrono::{DateTime, Utc};
@@ -72,6 +74,15 @@ pub const DUE_CREATED: usize = 8;
 
 
 pub const DUE_BACK: usize = 9;
+
+
+pub const DUE_SOURCE: usize = 10;
+
+
+pub const DUE_RULE: usize = 11;
+
+
+pub const DUE_LEVEL: usize = 12;
 
 
 /// A mail server asks to try again later with these codes.
@@ -145,7 +156,7 @@ macro_rules! due_alerts_text {
 }
 
 
-/// `$2` limit; the last columns are the failed count, the opening time, the start of the text of the event's time, when the platform raised the alert and when it closed it. `$6` is a JSON array of alert ids, left out when `$7` is 0 and the only ones read when it is 1; the ids are above `$8` and at most `$9`.
+/// `$2` limit; the last columns are the failed count, the opening time, the start of the text of the event's time, when the platform raised the alert, when it closed it, and the id, the rule and the severity of the row of `alerts` (empty when it is gone). `$6` is a JSON array of alert ids, left out when `$7` is 0 and the only ones read when it is 1; the ids are above `$8` and at most `$9`.
 macro_rules! due_page_text {
     () => {
         concat!(
@@ -153,9 +164,9 @@ macro_rules! due_page_text {
             left(COALESCE(s.event_time, ''), 65), COALESCE(s.created, 0), \
             COALESCE((SELECT t.updated_at FROM alert_triage t WHERE t.tenant = a.tenant AND t.alert_id = d.source_alert AND ",
             platform_closed_text!(),
-            "), 0) ",
+            "), 0), COALESCE(s.id, ''), COALESCE(s.rule_id, ''), COALESCE(s.severity, '') ",
             due_tables_text!(),
-            " LEFT JOIN LATERAL (SELECT s.event_time, s.created FROM alerts s WHERE s.tenant = a.tenant AND s.id = d.source_alert LIMIT 1) s ON true",
+            " LEFT JOIN LATERAL (SELECT s.id, s.rule_id, s.severity, s.event_time, s.created FROM alerts s WHERE s.tenant = a.tenant AND s.id = d.source_alert LIMIT 1) s ON true",
             due_conditions_text!(),
             " AND (a.id = ANY(ARRAY(SELECT jsonb_array_elements_text($6::text::jsonb)::bigint))) = ($7::bigint = 1)",
             " AND a.id > $8::bigint AND a.id <= $9::bigint"
@@ -250,6 +261,7 @@ pub struct Due {
     pub failed: usize,
     pub opened: DateTime<Utc>,
     pub time: NoticeTime,
+    pub raised: Option<Raised>,
     pub details: SourceDetails,
 }
 
@@ -297,6 +309,7 @@ pub struct RoundState {
 pub struct DispatchContext<'context> {
     pub notify: &'context NotifySettings,
     pub source: &'context SourceSettings,
+    pub wording: Wording<'context>,
     pub holder: &'context str,
     pub send: SendFn,
     pub now: RoundClock<'context>,
@@ -435,6 +448,15 @@ pub fn load_channels(settings: &NotifySettings, tenants: &[String]) -> LoadedCha
 }
 
 
+/// `None` when the row of `alerts` is gone; a severity that is no level gives none.
+pub fn raised_of_row(row: &Row) -> Result<Option<Raised>, StoreError> {
+    let source = cell_text(row, DUE_SOURCE, "source_id")?;
+    let rule = cell_text(row, DUE_RULE, "rule_id")?.to_owned();
+    let level = cell_text(row, DUE_LEVEL, "level")?.parse().ok();
+    Ok(non_empty(source).map(|id| Raised { id, rule, level }))
+}
+
+
 pub fn due_of_row(row: &Row) -> Result<Due, StoreError> {
     let failed = usize::try_from(cell_int(row, DUE_FAILED, "failed")?).map_err(|_negative| StoreError::BadRow { column: "failed" })?;
     Ok(Due {
@@ -446,6 +468,7 @@ pub fn due_of_row(row: &Row) -> Result<Due, StoreError> {
             cell_int(row, DUE_CREATED, "created")?,
             cell_int(row, DUE_BACK, "closed_at")?,
         ),
+        raised: raised_of_row(row)?,
         details: SourceDetails {
             severity: cell_text(row, DUE_SEVERITY, "severity")?.to_owned(),
             title: cell_text(row, DUE_TITLE, "title")?.to_owned(),
@@ -805,7 +828,14 @@ where
 {
     if may_send(context, state) && renew_lease(exec, context, state).await {
         state.budget = state.budget.saturating_sub(1);
-        let notice = alert_notice(&item.channel.tenant, &due.details, due.time);
+        let notice = alert_notice(
+            &item.channel.tenant,
+            &due.details,
+            due.time,
+            due.raised.as_ref(),
+            &context.wording,
+            context.source.tenants.len() > 1,
+        );
         let attempted = run_attempt(context, &item.channel, notice).await;
         settle(exec, context, item, due, attempted, state).await;
     }
@@ -851,32 +881,37 @@ where
 }
 
 
-/// The sentence of the line with its numbers read now.
-pub async fn line_text<Executor, Pending>(
+/// The numbers of the line read now.
+pub async fn line_facts<Executor, Pending>(
     exec: &mut Executor,
     context: &DispatchContext<'_>,
     item: &NamedChannel,
-    owed: &Owed,
-) -> Result<String, StoreError>
+    owed: Owed,
+) -> Result<LateFacts, StoreError>
 where
     Executor: FnMut(&TenantScope, Statement) -> Pending,
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
-    let (waiting, oldest) = count_late(exec, context, item, owed).await?;
+    let (waiting, oldest) = count_late(exec, context, item, &owed).await?;
     let closed = count_closed(exec, context, item, owed.since).await?;
-    Ok(late_text(owed, waiting, closed, oldest))
+    Ok(LateFacts {
+        owed,
+        waiting,
+        closed,
+        oldest,
+    })
 }
 
 
-/// The text of the line with the number read now, or `None` when it cannot be read: the line is then still owed.
-pub async fn read_line<Executor, Pending>(exec: &mut Executor, context: &DispatchContext<'_>, item: &NamedChannel) -> Option<String>
+/// What the line says, or `None` when its numbers cannot be read: the line is then still owed.
+pub async fn read_line<Executor, Pending>(exec: &mut Executor, context: &DispatchContext<'_>, item: &NamedChannel) -> Option<LateFacts>
 where
     Executor: FnMut(&TenantScope, Statement) -> Pending,
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
     let owed = memory_of(&mut context.memory.borrow_mut(), item).owed?;
-    match line_text(exec, context, item, &owed).await {
-        Ok(text) => Some(text),
+    match line_facts(exec, context, item, owed).await {
+        Ok(facts) => Some(facts),
         Err(failure) => {
             warn!("the late alerts cannot be counted: {failure}");
             None
@@ -892,9 +927,14 @@ where
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
     if may_send(context, state) && renew_lease(exec, context, state).await {
-        if let Some(text) = read_line(exec, context, item).await {
+        if let Some(facts) = read_line(exec, context, item).await {
             state.budget = state.budget.saturating_sub(1);
-            let attempted = run_attempt(context, &item.channel, late_notice(&item.channel.tenant, &text)).await;
+            let attempted = run_attempt(
+                context,
+                &item.channel,
+                late_notice(&item.channel.tenant, &facts, context.wording.language),
+            )
+            .await;
             *count_of(&mut state.counts, attempted) += 1;
             let now = (context.now)();
             let dropped = note_line(
@@ -904,6 +944,7 @@ where
                 now,
             );
             if dropped {
+                let text = late_text(&facts, Language::English);
                 warn!("channel file {} did not take the line about late alerts, dropped: {text}", item.file);
             }
         }

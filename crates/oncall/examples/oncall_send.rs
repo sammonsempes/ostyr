@@ -5,7 +5,6 @@ use oncall::model::AlertNotice;
 use oncall::notify::notify;
 use oncall::settings::open_settings_engine;
 use oncall::transport::https_sender;
-use std::collections::BTreeMap;
 use std::io::{sink, stderr, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -28,10 +27,8 @@ fn run(settings: &Path, channel_file: &Path) -> Result<usize, Box<dyn std::error
     let alert = AlertNotice {
         tenant: channel.tenant.clone(),
         name: "lab proof".to_string(),
-        labels: BTreeMap::from([("host".to_string(), "lab-1".to_string())]),
-        annotations: BTreeMap::new(),
-        time: None,
-        text: None,
+        host: Some("lab-1".to_string()),
+        ..AlertNotice::default()
     };
     let mut sender = https_sender(&engine);
     Ok(notify(&alert, &[channel], &mut sender)?.len())

@@ -1,6 +1,7 @@
 use super::line::{down, fine, line_bench, lines, messages, push, titles, HOUR, INTERVAL, MINUTE, SHORTEST_CUT};
 use super::state::{captured, round_of, sent_ids, step, steps, Bench};
-use super::{write_channel, TestResult, EIGHT, FIVE, FOUR, OPENED_MICROS, SECOND, SEVEN, THREE, TWO};
+use super::{write_channel, TestResult, EIGHT, FIVE, FOUR, OPENED_MICROS, SECOND, SEVEN, SOURCE_ID, THREE, TWO};
+use alert_meanings::model::Language;
 use chrono::{DateTime, TimeDelta, Utc};
 use oncall::dispatch::PLATFORM_ACTOR;
 use std::fs::read_to_string;
@@ -154,7 +155,7 @@ async fn the_message_of_an_alert_says_when_its_event_happened() -> TestResult {
     let parsed: serde_json::Value = serde_json::from_str(&body)?;
     let text = parsed.get("text").and_then(serde_json::Value::as_str).ok_or("no text")?;
     assert!(
-        text.starts_with("Time: 2026-12-24 10:02 UTC (seen at 10:09 UTC)\nlabel severity: page"),
+        text.starts_with("Time: 2026-12-24 10:02 UTC (seen at 10:09 UTC)\nTenant: acme\nAccount: root"),
         "{text}"
     );
     Ok(())
@@ -197,7 +198,7 @@ async fn told_after(states: &[(&'static str, &'static str)]) -> Result<Vec<Strin
 const TOLD: &str = "Time: 2026-12-24 10:02 UTC\n";
 
 
-const LABELS: &str = "label severity: page\nlabel user: root\n";
+const LABELS: &str = "Tenant: acme\nAccount: root";
 
 
 const LATE_ONE: &str = "Messages were held from 2026-12-24 10:02 UTC to 10:07 UTC: 1 alert is late";
@@ -265,5 +266,35 @@ async fn a_machine_that_flaps_during_a_cut_gives_one_message_an_alert_within_the
     assert_eq!(messages(&bench)?.len(), EIGHT - 1);
     let expected = "Messages were held from 1979-11-10 00:00 UTC to 00:05 UTC: 6 alerts are late, 1 was closed meanwhile";
     assert_eq!(lines(&bench)?, [expected]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_message_has_the_words_of_its_rule_its_level_and_its_tenant_only_beside_another() -> TestResult {
+    let bench = line_bench(fine, 1)?;
+    bench
+        .db
+        .borrow_mut()
+        .alerts
+        .iter_mut()
+        .for_each(|stored| stored.raised = Some(("known.rule", "high")));
+    bench.language.set(Language::French);
+    bench.tenants.set(1);
+    round_of(&bench).await;
+    push(&bench, SECOND, 0);
+    bench.tenants.set(TWO);
+    bench.language.set(Language::English);
+    round_of(&bench).await;
+    let told = texts(&bench)?;
+    let link = format!("<https://ostyr.example:9443/alerts/{SOURCE_ID}>");
+    assert_eq!(
+        told.first(),
+        Some(&format!(
+            "Heure : inconnue\nGravité : élevée\nCompte : root\nSens connu.\nÀ faire : Geste connu.\n{link}"
+        ))
+    );
+    assert_eq!(told.get(1).map(String::as_str), Some("Time: unknown\nTenant: acme\nAccount: root"));
+    assert_eq!(messages(&bench)?.first().map(String::as_str), Some("Titre connu"));
     Ok(())
 }
