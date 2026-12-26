@@ -17,6 +17,7 @@ use agent_channel::tls::client_config;
 use agent_channel::types::ShellReader;
 use agent_command::model::{Action, Command, Envelope, KeyClass, NONCE_LENGTH};
 use common::types::TestResult;
+use event_gateway::error::GatewayError;
 use event_gateway::model::GatewayFile;
 use event_gateway::run::run_gateway;
 use futures_util::stream;
@@ -33,7 +34,9 @@ use tempfile::tempdir;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tonic::transport::Channel;
 use tonic::Code;
 
 
@@ -108,6 +111,10 @@ const PING_MS: u64 = 600_000;
 
 /// One line that is no object: it pays the bytes received and publishes nothing.
 const LINE_BYTES: usize = 1_000_000;
+
+
+/// Two values each: 8 002 in the line, for 4 096 allowed.
+const HOSTILE_OBJECTS: usize = 4000;
 
 
 /// 25 lines stay under 24 MiB, the 26th still finds room, the 27th does not.
@@ -310,11 +317,16 @@ fn batch(sequence: u64) -> EventBatch {
 }
 
 
-#[tokio::test]
-async fn the_shipped_budget_is_24_mib_a_minute_for_a_certificate() -> TestResult {
-    let stub = start_stub(None, |_| {})?;
-    let dir = tempdir()?;
-    let (server, gateway, paths) = files(dir.path())?;
+/// A gateway served by `run_gateway` over mTLS, and one agent connected to it.
+struct Served {
+    agent: Channel,
+    stop: oneshot::Sender<()>,
+    serving: JoinHandle<Result<(), GatewayError>>,
+}
+
+
+async fn served(dir: &Path, stub: &Stub) -> Result<Served, Box<dyn Error + Send + Sync>> {
+    let (server, gateway, paths) = files(dir)?;
     let settings = format!("nats_url: \"nats://127.0.0.1:{}\"\nping_interval_ms: {PING_MS}\n", stub.port);
     fs::write(&gateway.settings_file, settings)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -327,8 +339,42 @@ async fn the_shipped_budget_is_24_mib_a_minute_for_a_certificate() -> TestResult
         }
     });
     let serving = tokio::spawn(run_gateway(server, gateway, listener, None, shutdown, Some(ready)));
-    started.await?;
-    let agent = connect_channel(address, client_config(&paths)?, SERVER_NAME).await?;
+    timeout(HANG_GUARD, started).await??;
+    let agent = timeout(HANG_GUARD, connect_channel(address, client_config(&paths)?, SERVER_NAME)).await??;
+    Ok(Served { agent, stop, serving })
+}
+
+
+#[tokio::test]
+async fn a_line_with_too_many_values_is_refused_between_two_that_are_published() -> TestResult {
+    let stub = start_stub(None, |_| {})?;
+    let dir = tempdir()?;
+    let gateway = served(dir.path(), &stub).await?;
+    let hostile = format!("{{\"a\":[{}]}}", vec!["{\"\":0}"; HOSTILE_OBJECTS].join(","));
+    let events = EventBatch {
+        sequence: 1,
+        ecs_json: format!("{{\"event\":0}}\n{hostile}\n{{\"event\":2}}").into_bytes(),
+        ..EventBatch::default()
+    };
+    let acknowledged = timeout(HANG_GUARD, push_events(gateway.agent, vec![events])).await??;
+    assert_eq!(acknowledged.len(), 1);
+    let mut sent: Vec<Vec<u8>> = lock(&stub.hub).published.iter().map(|event| event.payload.clone()).collect();
+    sent.sort();
+    assert_eq!(
+        sent,
+        vec![b"{\"event\":0,\"tenant\":\"lab\"}".to_vec(), b"{\"event\":2,\"tenant\":\"lab\"}".to_vec()]
+    );
+    gateway.stop.send(()).map_err(|()| "already stopped")?;
+    timeout(HANG_GUARD, gateway.serving).await???;
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_shipped_budget_is_24_mib_a_minute_for_a_certificate() -> TestResult {
+    let stub = start_stub(None, |_| {})?;
+    let dir = tempdir()?;
+    let Served { agent, stop, serving } = served(dir.path(), &stub).await?;
     let mut orders = subscribe(agent.clone()).await?;
     assert!(orders.message().await?.is_none());
     let (_release, released) = std::sync::mpsc::channel::<()>();

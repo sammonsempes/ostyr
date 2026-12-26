@@ -83,6 +83,9 @@ const PLAIN_BYTES: usize = 5000;
 const HEAVY_REPEATS: usize = 142_000;
 
 
+const LONG_TEXT: usize = 1_000_000;
+
+
 const GROWING_NUMBERS: usize = 1000;
 
 
@@ -347,8 +350,7 @@ fn a_published_line_pays_its_published_size_and_never_less_than_the_floor() -> T
 
 #[test]
 fn a_line_that_shrinks_once_decoded_pays_the_bytes_that_were_decoded() -> TestResult {
-    let list = "{\"\":0},".repeat(HEAVY_REPEATS);
-    let line = format!("{{\"a\":[{}],\"a\":0}}", list.trim_end_matches(','));
+    let line = format!("{{\"a\":\"{}\",\"a\":0}}", "x".repeat(LONG_TEXT));
     let plan = plan_of(&batch(1, &[&line]), SERVER_LIMIT)?;
     let sent = plan.events.first().ok_or("nothing planned")?;
     assert!(sent.payload.len() < COST_FLOOR);
@@ -363,7 +365,10 @@ fn a_line_refused_alone_pays_its_received_size_and_never_less_than_the_floor() -
     assert_eq!((short.not_an_object, short.cost), (SHORT_LINES, SHORT_LINES_COST));
     let cut = format!("{{\"a\":[{}", "{\"\":0},".repeat(HEAVY_REPEATS));
     let heavy = plan_of(&batch(1, &[&cut]), SERVER_LIMIT)?;
-    assert_eq!((heavy.not_an_object, heavy.cost), (1, u64::try_from(cut.len())?));
+    assert_eq!((heavy.too_many_values, heavy.cost), (1, u64::try_from(cut.len())?));
+    let few = format!("{{\"a\":\"{}", "x".repeat(LONG_TEXT));
+    let malformed = plan_of(&batch(1, &[&few]), SERVER_LIMIT)?;
+    assert_eq!((malformed.not_an_object, malformed.cost), (1, u64::try_from(few.len())?));
     Ok(())
 }
 

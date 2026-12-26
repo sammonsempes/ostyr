@@ -29,6 +29,8 @@ pub enum GatewayError {
     TooManyEvents { count: usize, max: usize },
     #[error("an event of {size} bytes does not fit the NATS server limit of {max} bytes")]
     PayloadTooLarge { size: usize, max: usize },
+    #[error("an event holds more than {max} values")]
+    TooManyValues { max: usize },
     #[error("the agent identity cannot be used in a NATS subject or message id")]
     Identity,
     #[error("an event is not exactly one JSON object ({category:?} at line {line} column {column})")]

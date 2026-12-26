@@ -188,6 +188,7 @@ pub struct Refusals {
     pub over_budget: AtomicU64,
     pub events_not_an_object: AtomicU64,
     pub events_too_large: AtomicU64,
+    pub events_too_many_values: AtomicU64,
     pub orders_delivered: AtomicU64,
     pub orders_oversized: AtomicU64,
     pub orders_busy: AtomicU64,
@@ -256,6 +257,7 @@ pub struct RefusalCounts {
     pub over_budget: u64,
     pub events_not_an_object: u64,
     pub events_too_large: u64,
+    pub events_too_many_values: u64,
     pub orders_delivered: u64,
     pub orders_oversized: u64,
     pub orders_busy: u64,
@@ -315,7 +317,17 @@ pub struct Planned {
     pub cost: u64,
     pub not_an_object: u64,
     pub too_large: u64,
+    pub too_many_values: u64,
     pub first_refusal: Option<crate::error::GatewayError>,
+}
+
+
+/// Where the count of an event's values stands: inside a text, just after its `\`, and the values announced so far.
+#[derive(Clone, Copy)]
+pub struct ValueScan {
+    pub in_text: bool,
+    pub escaped: bool,
+    pub count: usize,
 }
 
 
