@@ -1,12 +1,26 @@
 //! The table as it is written in the file, and as it is used once checked.
 
-use serde::Deserialize;
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
 
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Written `en` or `fr` in a settings file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Language {
+    #[default]
+    #[serde(rename = "en")]
     English,
+    #[serde(rename = "fr")]
     French,
+}
+
+
+/// The time of an event as `alerts.event_time` holds it: an instant, a day alone, or a text that is none of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventTime {
+    At(DateTime<Utc>),
+    Day(NaiveDate),
+    Unknown,
 }
 
 

@@ -1,3 +1,5 @@
+use alert_meanings::model::{EventTime, Language, Meanings};
+use alerts::model::Severity;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use chrono_tz::Tz;
 use serde::Deserialize;
@@ -228,15 +230,6 @@ pub struct Channel {
 }
 
 
-/// When the event happened, by its own source: a moment, a day alone, or a text that is neither.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EventTime {
-    At(DateTime<Utc>),
-    Day(NaiveDate),
-    Unknown,
-}
-
-
 /// `seen` is when the platform raised the alert, present only when it is far from the time of the event; `back` is when the platform itself closed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoticeTime {
@@ -246,15 +239,40 @@ pub struct NoticeTime {
 }
 
 
-/// `text` is the whole body of a notice that is not about one alert; without it the labels and annotations are. `time` goes before either.
+/// The row of `alerts` that raised the on-call alert; `level` is its own, never the word of `severity_map`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Raised {
+    pub id: String,
+    pub rule: String,
+    pub level: Option<Severity>,
+}
+
+
+/// What one message says, before any cut or escape. `stored_title`, `host` and `user` are texts that another may have chosen; `meaning` and `action` are ours.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AlertNotice {
     pub tenant: String,
+    pub language: Language,
     pub name: String,
-    pub labels: BTreeMap<String, String>,
-    pub annotations: BTreeMap<String, String>,
+    pub stored_title: bool,
     pub time: Option<NoticeTime>,
-    pub text: Option<String>,
+    pub level: Option<Severity>,
+    pub shows_tenant: bool,
+    pub host: Option<String>,
+    pub user: Option<String>,
+    pub meaning: Option<String>,
+    pub action: Option<String>,
+    pub link: Option<String>,
+    pub rule: Option<String>,
+}
+
+
+/// The language, the table and the public address of one round, all from the one snapshot of the settings.
+#[derive(Debug, Clone, Copy)]
+pub struct Wording<'round> {
+    pub language: Language,
+    pub meanings: &'round Meanings,
+    pub public_url: Option<&'round str>,
 }
 
 

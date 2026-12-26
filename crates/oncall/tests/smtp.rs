@@ -162,10 +162,7 @@ fn alert() -> AlertNotice {
     AlertNotice {
         tenant: TENANT.to_string(),
         name: "disk".to_string(),
-        labels: BTreeMap::new(),
-        annotations: BTreeMap::new(),
-        time: None,
-        text: None,
+        ..AlertNotice::default()
     }
 }
 

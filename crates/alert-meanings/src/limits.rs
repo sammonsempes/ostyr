@@ -22,6 +22,18 @@ pub const MAX_MEANING_CHARS: usize = 160;
 pub const MAX_ACTION_CHARS: usize = 180;
 
 
+/// A shorter family would match the ids of rules it was not written for.
+pub const MIN_FAMILY_CHARS: usize = 3;
+
+
+/// The text of an event's time, in bytes: the bound of the alerts store. A reader asks for one character more, so that a longer one is seen.
+pub const MAX_EVENT_TIME_BYTES: usize = 64;
+
+
+/// The years of an event's time that is shown.
+pub const EVENT_YEARS: std::ops::RangeInclusive<i32> = 2_000..=9_999;
+
+
 pub const INVALID_SYNTAX: &str = "the table of alert meanings is not valid YAML";
 
 

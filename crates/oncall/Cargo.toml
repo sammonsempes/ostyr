@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+alert-meanings = { version = "0.0.0", path = "../alert-meanings" }
 alerts = { version = "0.0.0", path = "../alerts" }
 axum = "0.8"
 base64 = "0.22"

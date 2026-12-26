@@ -5,7 +5,7 @@ use crate::types::TestResult;
 use alert_meanings::check::{check_key, check_text, has_letter};
 use alert_meanings::limits::{
     BAD_VERSION, INVALID_SYNTAX, INVISIBLE, LISTED_TWICE, MAX_ACTION_CHARS, MAX_ENTRIES, MAX_FILE_BYTES, MAX_MEANING_CHARS, MAX_RULE_ID_CHARS,
-    MAX_TITLE_CHARS, NO_LETTER, NUL_BYTE, ONE_KEY, TITLE_REFUSED, TITLE_REQUIRED,
+    MAX_TITLE_CHARS, MIN_FAMILY_CHARS, NO_LETTER, NUL_BYTE, ONE_KEY, TITLE_REFUSED, TITLE_REQUIRED,
 };
 use alert_meanings::load::{load_meanings, parse_meanings};
 use alert_meanings::model::Meanings;
@@ -118,6 +118,13 @@ fn the_key_follows_the_alerts_store() -> TestResult {
         let over = changed("rule: a.b", &format!("{key}: {}", "x".repeat(MAX_RULE_ID_CHARS + 1)))?;
         assert_eq!(refusal(&over), expected);
         assert_eq!(refusal(&changed("rule: a.b", &format!("{key}: \"\""))?), expected);
+        for hidden in ["a.b\u{200b}", "\u{3164}a.b", "a\u{202e}.b"] {
+            assert_eq!(
+                refusal(&changed("rule: a.b", &format!("{key}: \"{hidden}\""))?),
+                named(&format!("entries[0]: {key}: {INVISIBLE}")),
+                "{hidden:?}"
+            );
+        }
     }
     assert_eq!(check_key("a\0b"), Err(NUL_BYTE.to_owned()));
     assert_eq!(check_key("retro:a b"), Ok(()));
@@ -126,14 +133,24 @@ fn the_key_follows_the_alerts_store() -> TestResult {
 
 
 #[test]
+fn a_family_has_three_characters_and_a_rule_may_have_one() -> TestResult {
+    let short = named(&format!("entries[0]: family: must be at least {MIN_FAMILY_CHARS} characters"));
+    assert_eq!(refusal(&changed("rule: a.b", "family: ab")?), short);
+    assert_eq!(refusal(&changed("rule: a.b", "family: éé.")?), "accepted");
+    assert_eq!(refusal(&changed("rule: a.b", "rule: a")?), "accepted");
+    Ok(())
+}
+
+
+#[test]
 fn an_entry_has_exactly_one_key_and_a_key_is_listed_once() -> TestResult {
     let one_key = named(&format!("entries[0]: {ONE_KEY}"));
-    assert_eq!(refusal(&changed("rule: a.b\n", "rule: a.b\n    family: a.\n")?), one_key);
+    assert_eq!(refusal(&changed("rule: a.b\n", "rule: a.b\n    family: a.b\n")?), one_key);
     assert_eq!(refusal(&changed("rule: a.b\n    keep_title: false", "keep_title: false")?), one_key);
     let twice = named(&format!("entries[2]: {LISTED_TWICE}"));
     assert_eq!(refusal(&table(&["rule: a.", "rule: b", "rule: a."].map(entry))), twice);
-    assert_eq!(refusal(&table(&["family: a.", "rule: b", "family: a."].map(entry))), twice);
-    assert_eq!(refusal(&table(&["family: a.", "rule: a."].map(entry))), "accepted");
+    assert_eq!(refusal(&table(&["family: a.b", "rule: b", "family: a.b"].map(entry))), twice);
+    assert_eq!(refusal(&table(&["family: a.b", "rule: a.b"].map(entry))), "accepted");
     Ok(())
 }
 

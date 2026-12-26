@@ -66,10 +66,15 @@ pub fn open_unlinked(path: &Path, file: &str) -> Result<File, ConfigError> {
 }
 
 
-/// The bytes read once are the bytes parsed; every error names the file, and the entry and field when there is one, never a text of the table.
-pub fn load_meanings(path: &Path) -> Result<Meanings, ConfigError> {
+/// The text of the file, to be parsed and digested by a reader that must see a change.
+pub fn read_meanings(path: &Path) -> Result<String, ConfigError> {
     let file = path.display().to_string();
     let mut handle = open_unlinked(path, &file)?;
-    let text = read_text_capped(&mut handle, &file, MAX_FILE_BYTES)?;
-    parse_meanings(&text, &file)
+    read_text_capped(&mut handle, &file, MAX_FILE_BYTES)
+}
+
+
+/// The bytes read once are the bytes parsed; every error names the file, and the entry and field when there is one, never a text of the table.
+pub fn load_meanings(path: &Path) -> Result<Meanings, ConfigError> {
+    read_meanings(path).and_then(|text| parse_meanings(&text, &path.display().to_string()))
 }

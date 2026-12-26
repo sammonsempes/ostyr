@@ -539,10 +539,7 @@ fn the_secret_never_reaches_failures_debug_or_logs() -> TestResult {
     let alert = AlertNotice {
         tenant: TENANT.to_string(),
         name: "disk".to_string(),
-        labels: BTreeMap::new(),
-        annotations: BTreeMap::new(),
-        time: None,
-        text: None,
+        ..AlertNotice::default()
     };
     let channels = [channel_for(ChannelKind::Webhook, &url_of(sink.port), Some("token"))];
     let mut sender = https_sender(&engine);

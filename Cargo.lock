@@ -398,6 +398,7 @@ name = "alert-meanings"
 version = "0.0.0"
 dependencies = [
  "alerts",
+ "chrono",
  "core-config",
  "rustix 1.1.6",
  "serde",
@@ -2302,6 +2303,7 @@ name = "detection"
 version = "0.0.0"
 dependencies = [
  "agent-channel",
+ "alert-meanings",
  "alerts",
  "core-audit",
  "core-config",
@@ -4920,6 +4922,7 @@ dependencies = [
 name = "oncall"
 version = "0.0.0"
 dependencies = [
+ "alert-meanings",
  "alerts",
  "axum",
  "base64 0.22.1",

@@ -1,7 +1,6 @@
 //! The shipped table against the shipped rules and the code that raises alerts: every rule has its words, and no words are left without a rule.
 
 use crate::types::TestResult;
-use alert_meanings::limits::{MAX_ACTION_CHARS, MAX_MEANING_CHARS, MAX_TITLE_CHARS};
 use alert_meanings::load::{load_meanings, parse_meanings};
 use alert_meanings::lookup::entry_of;
 use alert_meanings::model::{Entry, Meanings, Words};
@@ -61,7 +60,7 @@ const PRODUCERS: [&str; 17] = [
 
 
 /// The rule ids written in the code, by crate; one that ends with `.` or `:` is the start of ids that the code completes.
-const CODE_RULES: [(&str, &str); 32] = [
+const CODE_RULES: [(&str, &str); 33] = [
     ("ai-gateway", "ai.budget_80"),
     ("ai-gateway", "ai.budget_spent"),
     ("ai-gateway", "ai.budget_instructions_over_cap"),
@@ -94,6 +93,7 @@ const CODE_RULES: [(&str, &str); 32] = [
     ("phishing-report", "phishing.reported_unverified"),
     ("secret-scan", "secret."),
     ("vuln-match", "vuln.kev"),
+    ("vuln-match", "vuln.system_eol"),
 ];
 
 
@@ -106,7 +106,7 @@ const NOT_ALERT_RULES: [&str; 3] = ["cmdb.asset_ref", "dhcp.lease_path", "rule:"
 
 
 /// The entries whose alert always carries the machine; only these may say "this machine".
-const WITH_MACHINE: [&str; 8] = [
+const WITH_MACHINE: [&str; 9] = [
     "tmp-process-seen",
     "whoami-run-seen",
     "decoy-file-opened-seen",
@@ -115,6 +115,7 @@ const WITH_MACHINE: [&str; 8] = [
     "container-shell-seen",
     "account-change-seen",
     "vuln.kev",
+    "vuln.system_eol",
 ];
 
 
@@ -122,7 +123,7 @@ const MACHINE_WORDS: [&str; 4] = ["this machine", "this device", "cette machine"
 
 
 /// The only commands a text may give: each one shows something and changes nothing.
-const COMMANDS: [&str; 7] = [
+const COMMANDS: [&str; 8] = [
     "who",
     "top",
     "df -h",
@@ -130,6 +131,7 @@ const COMMANDS: [&str; 7] = [
     "sudo docker ps",
     "sudo docker compose --profile passkey ps",
     "sudo docker compose --profile passkey logs --tail 50 zitadel",
+    "sudo docker compose --profile passkey ps -a",
 ];
 
 
@@ -152,16 +154,6 @@ const PAGES: [(&str, &str, &str); 6] = [
 
 
 const MAX_SOURCE_DEPTH: usize = 6;
-
-
-const MESSAGE_CHARS: usize = 700;
-
-
-/// The time line of the message, and the names of the machine and of the account cut to 64 characters.
-const TIME_LINE_CHARS: usize = 60;
-
-
-const NAME_CHARS: usize = 64;
 
 
 #[derive(Deserialize)]
@@ -526,28 +518,6 @@ fn french_marks_are_held_by_a_space_that_does_not_break() -> TestResult {
             let after = characters.get(index + 1);
             assert!(!matches!(character, ':' | ';' | '?' | '!' | '»') || before == Some(&'\u{a0}'), "{text}");
             assert!(*character != '«' || after == Some(&'\u{a0}'), "{text}");
-        }
-    }
-    Ok(())
-}
-
-
-/// The lines around the words, each at its bound: time, level, machine, account, then the label of the action and seven line breaks.
-fn frame_chars() -> usize {
-    let labels = ["Gravité : information", "Machine : ", "Compte : ", "À faire : ", "\n\n\n\n\n\n\n"];
-    TIME_LINE_CHARS + NAME_CHARS + NAME_CHARS + labels.iter().map(|label| label.chars().count()).sum::<usize>()
-}
-
-
-#[test]
-fn a_message_at_every_bound_keeps_its_action_whole() -> TestResult {
-    let bounds = MAX_TITLE_CHARS + MAX_MEANING_CHARS + MAX_ACTION_CHARS;
-    assert!(bounds + frame_chars() <= MESSAGE_CHARS, "{}", bounds + frame_chars());
-    let table = meanings()?;
-    for entry in &table.entries {
-        for words in [&entry.en, &entry.fr] {
-            let length = texts(words).map(|text| text.chars().count()).sum::<usize>();
-            assert!(length + frame_chars() <= MESSAGE_CHARS, "{}: {length}", key_of(entry));
         }
     }
     Ok(())

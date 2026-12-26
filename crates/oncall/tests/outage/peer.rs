@@ -1,5 +1,5 @@
 use super::state::{bench, captured, pages, round_of, Bench};
-use super::{alert, capturing, real_send, source, transport, TestResult, THREE};
+use super::{capturing, real_send, source, transport, TestResult, THREE};
 use crate::localhost::{test_pki, TestPki};
 use crate::peer_types::{Act, Secure};
 use crate::sink::{accept_capped, spawn_sink};
@@ -280,10 +280,13 @@ async fn a_name_that_is_not_found_holds_the_alert_and_loses_nothing() -> TestRes
 
 
 #[tokio::test]
-async fn a_title_no_header_can_hold_is_given_up_and_audited() -> TestResult {
+async fn a_secret_that_cannot_be_read_is_given_up_and_audited() -> TestResult {
     let pki = test_pki()?;
-    let mut bench = bench(real_send, vec![alert(1, "page", "a\u{1b}[31mb")])?;
+    let mut bench = bench(real_send, pages(1))?;
     aim(&mut bench, "ntfy", 1, &pki, LONG_MILLIS)?;
+    let file = bench.dir.path().join("discord.yaml");
+    let text = fs::read_to_string(&file)?;
+    fs::write(&file, format!("{text}secret_file: absent\n"))?;
     let mut failed = 0;
     for _round in 0..=THREE {
         failed += round_of(&bench).await.failed;

@@ -8,6 +8,7 @@ use crate::{
     alert_record, bench_with, database, default_gear, documents, line_of, pg_detector, records_of, seen_thrice, statements_of, stored_docs, whoami,
     Bench, Database, PG_CLOCK_MICROS, WHOAMI,
 };
+use alert_meanings::model::{EventTime, Language, Meanings};
 use alerts::id::alert_id;
 use alerts::model::Alert;
 use alerts::store::MAX_SUMMARY_BYTES;
@@ -16,8 +17,9 @@ use detection::id::event_identity;
 use detection::model::{AlertRecord, MAX_FIELD_CHARS, MAX_GROUP_FIELDS};
 use detection::pg::alert_of;
 use detection::types::Subject;
-use oncall::alert_source::{alert_notice, SourceDetails};
-use oncall::model::{Channel, ChannelKind, EventTime, NoticeTime};
+use oncall::alert_source::SourceDetails;
+use oncall::message::alert_notice;
+use oncall::model::{Channel, ChannelKind, Message, NoticeTime, Raised, Wording};
 use oncall::render::render;
 use serde_json::{json, Map, Value};
 use types::Fallible;
@@ -494,6 +496,51 @@ fn the_local_file_keeps_the_subject_and_reads_a_line_written_before_it() -> Test
 }
 
 
+const CHANNEL_KINDS: [ChannelKind; 7] = [
+    ChannelKind::Smtp,
+    ChannelKind::Webhook,
+    ChannelKind::Ntfy,
+    ChannelKind::Teams,
+    ChannelKind::Slack,
+    ChannelKind::Sms,
+    ChannelKind::Discord,
+];
+
+
+/// The message `oncall` sends for a stored alert, with its row, a link and no words of the table.
+fn message_of(alert: &Alert, kind: ChannelKind, language: Language) -> Fallible<Message> {
+    let details = SourceDetails {
+        severity: format!("{:?}", alert.severity),
+        title: alert.rule_title.clone(),
+        host: alert.host_name.clone(),
+        user: alert.user_name.clone(),
+    };
+    let time = NoticeTime {
+        event: EventTime::Unknown,
+        seen: None,
+        back: None,
+    };
+    let raised = Raised {
+        id: alert.id.clone(),
+        rule: alert.rule_id.clone(),
+        level: Some(alert.severity),
+    };
+    let wording = Wording {
+        language,
+        meanings: &Meanings::default(),
+        public_url: Some("https://ostyr.example"),
+    };
+    let channel = Channel {
+        name: "c".to_owned(),
+        tenant: "a".to_owned(),
+        kind,
+        target: "t".to_owned(),
+        secret_file: None,
+    };
+    Ok(render(&alert_notice("a", &details, time, Some(&raised), &wording, true), &channel)?)
+}
+
+
 /// Neither the file nor the program leaves for a notification channel: no column that `oncall` reads holds them.
 #[test]
 fn no_channel_of_a_notification_receives_the_subject() -> TestResult {
@@ -503,44 +550,41 @@ fn no_channel_of_a_notification_receives_the_subject() -> TestResult {
     };
     let alert = whole(&record)?.0;
     assert!(alert.summary.text.contains(MARKER));
-    let details = SourceDetails {
-        severity: format!("{:?}", alert.severity),
-        title: alert.rule_title,
-        host: alert.host_name,
-        user: alert.user_name,
+    assert_eq!((alert.host_name.as_deref(), alert.user_name.as_deref()), (Some("h1"), None));
+    for kind in CHANNEL_KINDS {
+        for language in [Language::English, Language::French] {
+            let message = message_of(&alert, kind, language)?;
+            assert!(message.body.contains("h1") && !format!("{message:?}").contains(MARKER), "{message:?}");
+        }
+    }
+    Ok(())
+}
+
+
+/// The machine is a name that the event claims: a channel shows it as text, never as a link, a mention or a line of its own.
+#[test]
+fn a_hostile_machine_name_reaches_a_channel_as_plain_text() -> TestResult {
+    let record = AlertRecord {
+        group: [("host.name".to_owned(), "<!channel> [x](https://evil.example)\nforged".to_owned())]
+            .into_iter()
+            .collect(),
+        ..alert_record("a", &["e1"])
     };
-    assert_eq!((details.host.as_deref(), details.user.as_deref()), (Some("h1"), None));
-    let notice = alert_notice(
-        "a",
-        &details,
-        NoticeTime {
-            event: EventTime::Unknown,
-            seen: None,
-            back: None,
-        },
+    let alert = whole(&record)?.0;
+    let discord = message_of(&alert, ChannelKind::Discord, Language::English)?.body;
+    assert!(
+        discord.contains("Machine: \\<\\!channel\\> \\[x\\]\\(https\\://evil\\.example\\)"),
+        "{discord}"
     );
-    [
-        ChannelKind::Smtp,
-        ChannelKind::Webhook,
-        ChannelKind::Ntfy,
-        ChannelKind::Teams,
-        ChannelKind::Slack,
-        ChannelKind::Sms,
-        ChannelKind::Discord,
-    ]
-    .into_iter()
-    .try_for_each(|kind| {
-        let channel = Channel {
-            name: "c".to_owned(),
-            tenant: "a".to_owned(),
-            kind,
-            target: "t".to_owned(),
-            secret_file: None,
-        };
-        let message = render(&notice, &channel)?;
-        assert!(message.body.contains("h1") && !format!("{message:?}").contains(MARKER), "{message:?}");
-        Ok(())
-    })
+    let teams = message_of(&alert, ChannelKind::Teams, Language::English)?.body;
+    assert!(teams.contains("Machine: \\<\\!channel\\> \\[x\\]\\("), "{teams}");
+    let slack = message_of(&alert, ChannelKind::Slack, Language::English)?.body;
+    assert!(slack.contains("Machine: &lt;!channel&gt; [x]("), "{slack}");
+    for kind in CHANNEL_KINDS {
+        let body = message_of(&alert, kind, Language::English)?.body;
+        assert!(body.contains("forged") && !body.lines().any(|line| line.starts_with("forged")), "{body}");
+    }
+    Ok(())
 }
 
 

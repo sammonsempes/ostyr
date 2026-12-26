@@ -15,7 +15,6 @@ use oncall::notify::notify;
 use oncall::render::render;
 use oncall::store::{record_notification, NOTIFY_SQL};
 use oncall::types::Row;
-use std::collections::BTreeMap;
 use std::future::ready;
 use std::sync::{Arc, LazyLock};
 use tracing::Dispatch;
@@ -31,9 +30,6 @@ const THREE: usize = 3;
 
 
 const ESCAPE_FACTOR: usize = 2;
-
-
-const LONG_VALUE: usize = 250;
 
 
 const TENANT: &str = "acme";
@@ -54,10 +50,10 @@ fn alert(name: &str) -> AlertNotice {
     AlertNotice {
         tenant: TENANT.to_string(),
         name: name.to_string(),
-        labels: BTreeMap::from([("host".to_string(), "web-1".to_string())]),
-        annotations: BTreeMap::from([("summary".to_string(), "disk *full*".to_string())]),
-        time: None,
-        text: None,
+        stored_title: true,
+        host: Some("web-1".to_string()),
+        meaning: Some("disk *full*".to_string()),
+        ..AlertNotice::default()
     }
 }
 
@@ -171,7 +167,7 @@ fn crlf_in_subject_or_address_is_refused() -> TestResult {
 
 fn long_alert() -> AlertNotice {
     let mut long = alert(&"n".repeat(SMTP_BODY_LEN));
-    long.annotations = (0..SMTP_BODY_LEN).map(|i| (format!("k{i:05}"), "v".repeat(LONG_VALUE))).collect();
+    long.meaning = Some("v".repeat(SMTP_BODY_LEN + 1));
     long
 }
 
@@ -192,7 +188,7 @@ fn every_kind_is_bounded() -> TestResult {
         };
         let message = render(&long, &channel("c", *kind, target))?;
         assert_eq!(message.subject.chars().count(), *subject_len);
-        assert_eq!(message.body.chars().count(), *body_len);
+        assert_eq!(message.body.chars().count(), *body_len - 1);
         Ok(())
     })?;
     let teams = render(&long, &channel("t", ChannelKind::Teams, "https://example.com"))?;
@@ -240,7 +236,7 @@ fn every_kind_starts_with_the_time_and_keeps_its_bound() -> TestResult {
         let end_local = end.replace("1766570520", "1798106520");
         let start = format!("{plain}{end}Back to normal at 2026-12-24 10:02 UTC{end_local}");
         assert!(text.starts_with(&start), "{kind:?}: {text}");
-        assert_eq!(text.chars().filter(|character| *character != '\\').count(), *body_len, "{kind:?}");
+        assert_eq!(text.chars().filter(|character| *character != '\\').count(), *body_len - 1, "{kind:?}");
         Ok(())
     })
 }
@@ -249,14 +245,14 @@ fn every_kind_starts_with_the_time_and_keeps_its_bound() -> TestResult {
 #[test]
 fn a_time_written_by_an_agent_never_passes_for_the_real_one() -> TestResult {
     let mut forged = alert("Time: 2020-01-01 00:00 UTC <t:0:R>");
-    forged.annotations = BTreeMap::from([("host".to_string(), "x\nTime: 2020-01-01 00:00 UTC <t:0:R>".to_string())]);
+    forged.host = Some("x\nTime: 2020-01-01 00:00 UTC <t:0:R>".to_string());
     forged.time = Some(notice_time("2026-12-24T10:02:00Z", EVENT_MICROS, 0));
     let message = render(&forged, &channel("d", ChannelKind::Discord, "https://discord.com/api/webhooks"))?;
     let lines: Vec<&str> = message.body.lines().filter(|line| line.starts_with("Time: ")).collect();
     assert_eq!(lines, ["Time: 2026-12-24 10:02 UTC <t:1798106520:f>"]);
     assert_eq!(message.body.lines().next(), lines.first().copied());
-    assert_eq!(message.body.matches("\\<t:0:R\\>").count(), 1);
-    assert!(message.subject.ends_with("\\<t:0:R\\>") && !message.subject.contains('\n'));
+    assert_eq!(message.body.matches("\\<t\\:0\\:R\\>").count(), 1);
+    assert!(message.subject.ends_with("\\<t\\:0\\:R\\>") && !message.subject.contains('\n'));
     Ok(())
 }
 
@@ -266,35 +262,27 @@ fn text_is_escaped_for_the_target_format() -> TestResult {
     let hostile = AlertNotice {
         tenant: TENANT.to_string(),
         name: "a \"quote\" [link](x)".to_string(),
-        labels: BTreeMap::from([("k".to_string(), "line1\r\nlabel x: y \"q\" \\".to_string())]),
-        annotations: BTreeMap::new(),
-        time: None,
-        text: None,
+        host: Some("line1\r\nMachine: y \"q\" \\".to_string()),
+        ..AlertNotice::default()
     };
     let hook = render(&hostile, &channel("w", ChannelKind::Webhook, "https://example.com"))?;
     let parsed: serde_json::Value = serde_json::from_str(&hook.body)?;
     assert_eq!(parsed.get("tenant").and_then(|value| value.as_str()), Some(TENANT));
     assert_eq!(
         parsed.get("text").and_then(|value| value.as_str()),
-        Some("label k: line1  label x: y \"q\" \\\n")
+        Some("Machine: line1  Machine: y \"q\" \\")
     );
     let teams = render(&hostile, &channel("t", ChannelKind::Teams, "https://example.com"))?;
-    assert_eq!(teams.subject, "\\[acme\\] a \"quote\" \\[link\\]\\(x\\)");
+    assert_eq!(teams.subject, "a \"quote\" \\[link\\]\\(x\\)");
     let slack = render(&alert("x"), &channel("s", ChannelKind::Slack, "https://example.com"))?;
     assert!(slack.body.contains("disk *full*"));
     let injected = AlertNotice {
         tenant: TENANT.to_string(),
         name: "<!channel> <https://evil.example|click> a&b".to_string(),
-        labels: BTreeMap::new(),
-        annotations: BTreeMap::new(),
-        time: None,
-        text: None,
+        ..AlertNotice::default()
     };
     let slack_injected = render(&injected, &channel("s", ChannelKind::Slack, "https://example.com"))?;
-    assert_eq!(
-        slack_injected.subject,
-        "[acme] &lt;!channel&gt; &lt;https://evil.example|click&gt; a&amp;b"
-    );
+    assert_eq!(slack_injected.subject, "&lt;!channel&gt; &lt;https://evil.example|click&gt; a&amp;b");
     let plain = render(&alert("x"), &channel("m", ChannelKind::Smtp, "a@example.com"))?;
     assert!(plain.body.contains("disk *full*"));
     Ok(())
@@ -388,12 +376,11 @@ fn an_unvalidated_channel_is_refused_by_notify() -> TestResult {
 
 
 #[test]
-fn long_keys_names_and_tenants_are_truncated() -> TestResult {
+fn long_names_and_tenants_are_truncated() -> TestResult {
     let mut long = alert(&"n".repeat(MAX_VALUE_LEN as usize * THREE));
-    long.annotations = BTreeMap::from([("k".repeat(MAX_VALUE_LEN as usize * THREE), "v".to_string())]);
     let message = render(&long, &channel("m", ChannelKind::Smtp, "a@example.com"))?;
-    assert!(message.subject.chars().count() <= MAX_VALUE_LEN as usize + MAX_NAME_LEN as usize);
-    assert!(!message.body.contains(&"k".repeat(MAX_VALUE_LEN as usize + 1)));
+    assert_eq!(message.subject.chars().count(), SMTP_SUBJECT_LEN);
+    assert!(message.subject.starts_with("Alert: nnn") && message.subject.ends_with('…'));
     long.tenant = "t".repeat(MAX_NAME_LEN as usize * THREE);
     let hook = render(&long, &channel("w", ChannelKind::Webhook, "https://example.com"))?;
     let parsed: serde_json::Value = serde_json::from_str(&hook.body)?;

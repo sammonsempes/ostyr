@@ -1,14 +1,18 @@
 use crate::error::FileFault;
 use crate::stack_model::{
-    Cause, Container, ContainerState, DiskView, FileView, Health, Judged, Parsed, Problem, Reading, RestartPolicy, ServiceRecord, StackSettings,
-    StackView,
+    Cause, Container, ContainerState, DiskView, EventsView, FileView, Health, Judged, Parsed, Problem, Reading, RestartPolicy, ServiceRecord,
+    StackSettings, StackView,
 };
 use crate::types::StackRecords;
 use std::collections::BTreeMap;
 
 
-/// Docker's state could not be read; the parentheses keep the three reserved names outside the service grammar.
+/// Docker's state could not be read; the parentheses keep the four reserved names outside the service grammar.
 pub const DOCKER_NAME: &str = "(docker)";
+
+
+/// NATS may have stopped storing events since its disk was full.
+pub const EVENTS_NAME: &str = "(events)";
 
 
 pub const LINES_NAME: &str = "(lines)";
@@ -27,6 +31,12 @@ pub fn serving(container: &Container) -> bool {
             container.state == ContainerState::Running || (container.state == ContainerState::Exited && container.exit_code == 0)
         }
     }
+}
+
+
+/// A restart loop reads `restarting` or `running`; an exited container starts again only by hand.
+pub fn is_stopped(container: &Container) -> bool {
+    matches!(container.state, ContainerState::Created | ContainerState::Exited | ContainerState::Dead)
 }
 
 
@@ -73,7 +83,7 @@ pub fn read_service(name: &str, lines: &[&Container], record: &ServiceRecord) ->
             record: take_container(record, lines, container),
             bad: !serving(container) || (is_recorded(record, container) && container.restarts > record.restarts),
             unhealthy: container.state == ContainerState::Running && container.health == Health::Unhealthy,
-            cause: Cause::NotSteady,
+            cause: if is_stopped(container) { Cause::Stopped } else { Cause::NotSteady },
         },
         None => Reading {
             name: name.to_string(),
@@ -141,6 +151,18 @@ pub fn read_disk_view(records: &StackRecords, disk: &DiskView) -> Reading {
         Err(_) => (true, false, Cause::DiskUnread),
     };
     read_reserved(records, &file_record(&disk.name), bad, unhealthy, cause)
+}
+
+
+/// `unhealthy` until NATS was restarted, so it is told by the shorter time.
+pub fn read_events_view(records: &StackRecords, events: EventsView) -> Reading {
+    let bad = events != EventsView::Stored;
+    let cause = if events == EventsView::BusStopped {
+        Cause::BusStopped
+    } else {
+        Cause::EventsMaybeLost
+    };
+    read_reserved(records, EVENTS_NAME, bad, bad, cause)
 }
 
 
@@ -222,6 +244,7 @@ pub fn judge(records: &StackRecords, view: &StackView, settings: &StackSettings,
         std::iter::once(lines).chain(read_services(records, parsed, settings)).collect()
     });
     let disks = view.disks.iter().map(|disk| read_disk_view(records, disk));
+    let events = view.events.map(|events| read_events_view(records, events));
     let files = view.files.iter().map(|file| read_file_view(records, file));
     let start = Judged {
         records: if unread { unread_records(records) } else { StackRecords::new() },
@@ -231,6 +254,7 @@ pub fn judge(records: &StackRecords, view: &StackView, settings: &StackSettings,
     [docker, refused]
         .into_iter()
         .chain(disks)
+        .chain(events)
         .chain(files)
         .chain(from_docker)
         .fold(start, |mut judged, reading| {

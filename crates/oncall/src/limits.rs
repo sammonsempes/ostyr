@@ -81,9 +81,6 @@ pub const MAX_TARGET_LEN: u64 = 2048;
 pub const MAX_PATH_LEN: u64 = 4096;
 
 
-pub const MAX_RENDER_ENTRIES: usize = 32;
-
-
 pub const MAX_REASON_LEN: usize = 256;
 
 
@@ -128,6 +125,22 @@ pub const DISCORD_SUBJECT_LEN: usize = 150;
 
 
 pub const DISCORD_BODY_LEN: usize = 800;
+
+
+/// Taken from the body before the cut when a link follows it: 1 902 - 2 x 100 + 195 for the longest link and its line break is 1 897 units.
+pub const LINK_ROOM: usize = 100;
+
+
+/// The `https` origin of the pages of Ostyr, in characters.
+pub const MAX_PUBLIC_URL_CHARS: usize = 120;
+
+
+/// The name of a machine or of an account in a message, in characters, without the marker of its cut.
+pub const MAX_SHOWN_NAME_CHARS: usize = 64;
+
+
+/// A line of a message that would keep fewer characters of its text is left out.
+pub const MIN_CUT_CHARS: usize = 20;
 
 
 /// Longest webhook id (digits) of a Discord secret.
@@ -419,8 +432,28 @@ pub const MAX_WATCH_SECONDS: u64 = 604_800;
 pub const MAX_STATE_BYTES: u64 = 131_072;
 
 
-/// Records of a state: 128 expected names, 128 containers, the three reserved names, 8 files and 4 disks.
-pub const MAX_STATE_RECORDS: usize = 271;
+/// Records of a state: 128 expected names, 128 containers, the four reserved names, 8 files and 4 disks.
+pub const MAX_STATE_RECORDS: usize = 272;
+
+
+/// Free bytes under which the event bus may have stopped storing: ClickHouse stops at this figure, NATS at 0.
+pub const DISK_FULL_BYTES: u64 = 2_147_483_648;
+
+
+/// Free bytes from which the disk has room again for a restart of the bus.
+pub const DISK_ROOM_BYTES: u64 = 3_221_225_472;
+
+
+/// Seconds the room must last before the bus is restarted.
+pub const ROOM_SECONDS: u64 = 180;
+
+
+/// Seconds between two restarts of the bus.
+pub const RESTART_WAIT_SECONDS: u64 = 600;
+
+
+/// Seconds one restart or start of the bus gets: a frozen NATS takes 20.5.
+pub const RESTART_LIMIT_SECONDS: u64 = 45;
 
 
 /// Files whose age is judged.
@@ -465,14 +498,6 @@ pub const SEND_WAIT_SECONDS: [u64; 5] = [0, 0, 120, 240, 480];
 
 
 pub const SEND_WAIT_MAX_SECONDS: u64 = 900;
-
-
-/// The text of an event's time, in bytes: the bound of `alerts`. The due statement reads one character more, so that a longer one is seen.
-pub const MAX_EVENT_TIME_BYTES: usize = 64;
-
-
-/// The years of an event's time that is shown.
-pub const EVENT_YEARS: std::ops::RangeInclusive<i32> = 2_000..=9_999;
 
 
 /// Above this distance between the event and the alert, both times are shown.

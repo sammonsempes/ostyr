@@ -230,6 +230,16 @@ entries:
     fr:
       meaning: "Un programme installé sur cette machine a une faille que des attaquants utilisent déjà."
       action: "Installez les mises à jour de cette machine. Ouvrez l'alerte : elle montre le programme, sa version et, si elle est connue, la version corrigée."
+  - rule: vuln.system_eol
+    keep_title: false
+    en:
+      title: "The system of this machine will get no more updates"
+      meaning: "Its version is at the end of its life, or will be soon. New security holes will stay open."
+      action: "Open the alert: it shows the version and the date. Plan the move to the next version, after a backup."
+    fr:
+      title: "Le système de cette machine ne recevra plus de mises à jour"
+      meaning: "Sa version arrive en fin de vie, ou l'est déjà. Les nouvelles failles de sécurité resteront ouvertes."
+      action: "Ouvrez l'alerte : elle montre la version et la date. Prévoyez le passage à la version suivante, après une sauvegarde."
   - rule: enrol.credential_drift
     keep_title: false
     en:

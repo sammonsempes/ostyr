@@ -11,6 +11,8 @@ mod private;
 mod sink;
 #[path = "common/types.rs"]
 mod types;
+#[path = "serve/words.rs"]
+mod words;
 
 
 use alerts::id::alert_id;
@@ -80,6 +82,10 @@ fn no_heartbeat() -> Heartbeat {
         memory: RefCell::default(),
     }
 }
+
+
+/// Pairs of digits of an alert id.
+const ID_PAIRS: usize = 32;
 
 
 const MAX_YIELDS: usize = 10_000;
@@ -1385,6 +1391,9 @@ fn notifying(lease: bool, seen: &Arc<Mutex<Vec<String>>>) -> Handler {
                     TEXT_OID,
                     INT8_OID,
                     INT8_OID,
+                    TEXT_OID,
+                    TEXT_OID,
+                    TEXT_OID,
                 ],
                 rows: vec![vec![
                     int8_cell(1),
@@ -1397,6 +1406,9 @@ fn notifying(lease: bool, seen: &Arc<Mutex<Vec<String>>>) -> Handler {
                     text_cell("2026-12-24T10:02:00Z"),
                     int8_cell(CREATED_MICROS),
                     int8_cell(0),
+                    text_cell(&"ab".repeat(ID_PAIRS)),
+                    text_cell("known.rule"),
+                    text_cell("critical"),
                 ]],
             }
         } else if sql.starts_with("SELECT count(*) FROM (SELECT a.id") {
@@ -1470,7 +1482,9 @@ async fn a_round_of_the_service_sends_the_due_alert_and_records_it() -> TestResu
     let requests = receiver.seen.join().map_err(|_panic| "the receiver panicked")??;
     let body = &requests.first().ok_or("the receiver saw nothing")?.body;
     assert!(
-        body.contains("&lt;!channel&gt; disk\\nTime: 2026-12-24 10:02 UTC (seen at 10:09 UTC)\\n"),
+        body.contains(
+            "Alert: &lt;!channel&gt; disk\\nTime: 2026-12-24 10:02 UTC (seen at 10:09 UTC)\\nLevel: critical\\nMachine: host-1\\nOstyr has no"
+        ),
         "{body}"
     );
     assert_eq!(

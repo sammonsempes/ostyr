@@ -11,8 +11,11 @@ mod private;
 mod sink;
 #[path = "common/types.rs"]
 mod types;
+#[path = "watch/bus.rs"]
+mod watch_bus;
 
 
+use alert_meanings::model::Language;
 use capture::{Capture, ANCHOR};
 use localhost::test_pki;
 use oncall::channel::validate_channel;
@@ -22,7 +25,7 @@ use oncall::settings::TransportSettings;
 use oncall::stack_disks::{available_bytes, free_space};
 use oncall::stack_docker::{exit_failure, production_tools, run_capped};
 use oncall::stack_files::read_fault;
-use oncall::stack_model::{ServiceRecord, StackSettings, StackState, Tools, WatchedDisk, WatchedFile};
+use oncall::stack_model::{BusState, ServiceRecord, StackSettings, StackState, Tools, WatchedDisk, WatchedFile};
 use oncall::stack_run::{check_webhook, choose_settings, watch, watch_log, watch_transport};
 use oncall::stack_state::{load_state, new_state_path, read_state, store_state};
 use oncall::transport::send_discord;
@@ -116,13 +119,17 @@ const CHILD_LIMIT: &str = "60";
 const TEST_LIMIT: u64 = 60;
 
 
+/// Another figure than `TEST_LIMIT`, so the stub `timeout` tells the two apart.
+const RESTART_LIMIT: u64 = 61;
+
+
 const ID_WIDTH: usize = 64;
 
 
 const MAX_IDS: usize = 128;
 
 
-const MAX_RECORDS: usize = 271;
+const MAX_RECORDS: usize = 272;
 
 
 const MAX_OUTPUT: usize = 65_536;
@@ -186,6 +193,9 @@ const DOCKER_LIMIT: u64 = 10;
 const DOCKER_KILL: u64 = 2;
 
 
+const PRODUCTION_RESTART_LIMIT: u64 = 45;
+
+
 const MAX_DISKS: usize = 4;
 
 
@@ -219,8 +229,8 @@ const ALMOST_SETTLED: u64 = 1_740;
 const WALL_SECONDS: u64 = 1_800_000_000;
 
 
-/// The end of a message that names a problem, as it is sent.
-const LAST_LINE: &str = "\nBefore any restart, read \"starting and unhealthy after an upgrade\" in deploy/compose/README\\.md";
+/// The start of what follows a service that is told, as it is sent.
+const UPDATED: &str = "\nRestart nothing if you have just updated Ostyr: the database may still be working\\.\nIn deploy/compose, read its log: ";
 
 
 const SETTINGS: &str = "expected: []
@@ -232,7 +242,7 @@ repeat_after_seconds: 86400
 ";
 
 
-/// Answers as `docker ps` and `docker inspect` do: an id that is gone prints no line and gives exit code 1, the others are printed.
+/// As `docker` does: an id that is gone gives no line and exit code 1; `restart` and `start` follow the file of that name (exit code, state left, `block`).
 const DOCKER_STUB: &str = r#"#!/bin/sh
 here=${0%/*}
 printf '%s\n' "$@" -- >> "$here/calls"
@@ -241,6 +251,18 @@ printf '%s\n' "$@" -- >> "$here/calls"
 mode=$(/usr/bin/cat "$here/mode")
 [ "$mode" != hang ] || exec /usr/bin/sleep 600
 [ "$mode" != down ] || exit 1
+if [ "$3" = restart ] || [ "$3" = start ]; then
+    for id; do :; done
+    printf '%s\n' "$*" >> "$here/acts"
+    /usr/bin/cp "$here/run/state.json" "$here/at-act"
+    read -r code after store < "$here/$3"
+    [ "$code" != hang ] || exec /usr/bin/sleep 600
+    /usr/bin/sed -i "s/^$id [a-z]* /$id $after /" "$here/lines"
+    [ "$store" != block ] || /usr/bin/mkdir "$here/run/state.json.new"
+    printf 'DOCKERTEXTMARKER\n'
+    printf 'DOCKERTEXTMARKER\n' >&2
+    exit "$code"
+fi
 if [ "$3" = ps ]; then
     exec /usr/bin/cat "$here/ids"
 fi
@@ -314,6 +336,7 @@ fn host() -> Result<Host, Box<dyn Error>> {
             timeout: PathBuf::from("/usr/bin/timeout"),
             docker: directory.path().join("docker"),
             limit_seconds: TEST_LIMIT,
+            restart_limit_seconds: RESTART_LIMIT,
             kill_after_seconds: SHORT_LIMIT,
             free_space: given_free,
         },
@@ -326,6 +349,9 @@ fn host() -> Result<Host, Box<dyn Error>> {
     put(&made, "mode", "ok")?;
     put(&made, "answer", "ok")?;
     put(&made, "sent", "")?;
+    put(&made, "acts", "")?;
+    put(&made, "restart", "0 running\n")?;
+    put(&made, "start", "0 running\n")?;
     containers(&made, &[])?;
     Ok(made)
 }
@@ -386,6 +412,7 @@ fn double(settings: &TransportSettings, channel: &Channel, message: &Message) ->
         "timeout" => Err(TransportError::Request(TransportKind::Timeout)),
         "format" => Err(TransportError::SecretFormat),
         "drop" => fs::remove_dir_all(root.join("run")).map_err(TransportError::Io),
+        "fill" => fs::write(root.join("volume"), "0").map_err(TransportError::Io),
         "block" => fs::create_dir(new_state_path(&state)).map_err(TransportError::Io),
         _ => Ok(()),
     }
@@ -497,7 +524,7 @@ fn a_run_with_everything_serving_sends_only_the_start_message() -> TestResult {
     containers(&host, &[line(1, "running healthy", 0, "web"), line(1 + 1, "running none", 0, "nats")])?;
     assert_eq!(tick(&host, BOOT)?, COMPLETE);
     assert_eq!(sent(&host)?.len(), 1);
-    assert!(last_body(&host)?.contains("the watch has started"));
+    assert!(last_body(&host)?.starts_with("Ostyr now watches its own services"));
     assert!(state(&host)?.started_sent);
     let (code, log) = logged(Level::INFO, || tick(&host, BOOT + TICK))?;
     assert_eq!((code, log.as_str()), (COMPLETE, ""));
@@ -515,7 +542,7 @@ fn a_problem_is_sent_once_and_stored() -> TestResult {
     let (code, log) = logged(Level::INFO, || tick(&host, now))?;
     assert_eq!(code, COMPLETE);
     assert!(log.contains("WARN") && log.contains("web: unhealthy for 10 min"));
-    assert!(last_body(&host)?.starts_with("web: unhealthy for 10 min\nBefore any restart"));
+    assert!(last_body(&host)?.starts_with(&format!("Ostyr's pages \\(web\\): not working for 10 min{UPDATED}")));
     assert_eq!(record(&host, "web")?.reported_at, Some(now));
     let (_, quiet) = logged(Level::INFO, || tick(&host, now + TICK))?;
     assert_eq!(quiet, "");
@@ -556,7 +583,7 @@ fn a_failed_send_is_tried_again_at_the_next_run() -> TestResult {
     assert!(!state(&host)?.started_sent);
     put(&host, "answer", "ok")?;
     assert_eq!(tick(&host, BOOT + TICK)?, COMPLETE);
-    assert!(bodies(&host)?.iter().all(|body| body.contains("the watch has started")));
+    assert!(bodies(&host)?.iter().all(|body| body.starts_with("Ostyr now watches its own services")));
     assert_eq!((state(&host)?.send_tries, state(&host)?.last_try), (0, 0));
 
     let due = BOOT + UNHEALTHY_AFTER;
@@ -566,7 +593,7 @@ fn a_failed_send_is_tried_again_at_the_next_run() -> TestResult {
     assert_eq!((state(&host)?.send_tries, state(&host)?.last_try), (1, due));
     put(&host, "answer", "ok")?;
     assert_eq!(tick(&host, due + TICK)?, COMPLETE);
-    assert!(last_body(&host)?.starts_with("web: unhealthy for 11 min"));
+    assert!(last_body(&host)?.starts_with("Ostyr's pages \\(web\\): not working for 11 min"));
 
     containers(&host, &[line(1, "running healthy", 0, "web")])?;
     let steady = due + TICK + TICK;
@@ -575,7 +602,7 @@ fn a_failed_send_is_tried_again_at_the_next_run() -> TestResult {
     assert_eq!(tick(&host, steady + SETTLED_AFTER)?, NOT_SENT);
     put(&host, "answer", "ok")?;
     assert_eq!(tick(&host, steady + SETTLED_AFTER + TICK)?, COMPLETE);
-    assert_eq!(last_body(&host)?, "web: healthy again");
+    assert_eq!(last_body(&host)?, "Ostyr's pages \\(web\\): works again");
     assert_eq!(record(&host, "web")?.reported_at, None);
     let count = sent(&host)?.len();
     tick(&host, steady + SETTLED_AFTER + TICK + TICK)?;
@@ -628,7 +655,7 @@ fn a_failure_after_a_recovery_that_was_refused_is_sent_once() -> TestResult {
     let settled = steady + SETTLED_AFTER;
     assert_eq!(tick(&host, settled)?, NOT_SENT);
     assert_eq!(tick(&host, settled + TICK)?, NOT_SENT);
-    assert_eq!(last_body(&host)?, "web: healthy again");
+    assert_eq!(last_body(&host)?, "Ostyr's pages \\(web\\): works again");
 
     containers(&host, &[line(1, "running unhealthy", 0, "web")])?;
     let failing = settled + TICK + TICK;
@@ -638,7 +665,7 @@ fn a_failure_after_a_recovery_that_was_refused_is_sent_once() -> TestResult {
     assert_eq!(tick(&host, due - 1)?, COMPLETE);
     assert!(sent(&host)?.is_empty());
     assert_eq!(tick(&host, due)?, NOT_SENT);
-    assert!(last_body(&host)?.starts_with("web: unhealthy for 10 min"));
+    assert!(last_body(&host)?.starts_with("Ostyr's pages \\(web\\): not working for 10 min"));
     let tried = (1..HOUR_TICKS).try_fold(Vec::new(), |mut minutes, minute| {
         let before = sent(&host)?.len();
         if LATER_TRIES.last() == Some(&minute) {
@@ -712,7 +739,7 @@ fn docker_that_hangs_is_reported_and_the_services_keep_their_clocks() -> TestRes
     assert!(log.contains("a Docker command ended with exit code 124"));
     put(&host, "mode", "down")?;
     assert_eq!(tick(&host, BOOT + UNHEALTHY_AFTER)?, COMPLETE);
-    assert!(last_body(&host)?.starts_with("\\(docker\\): the state of the containers cannot be read for 10 min"));
+    assert!(last_body(&host)?.starts_with("Ostyr cannot see its services for 10 min: is Docker running?"));
     assert_eq!(record(&host, "web")?, before);
     Ok(())
 }
@@ -793,7 +820,7 @@ fn no_container_at_all_is_a_reading_and_an_expected_service_is_missing() -> Test
     assert!(!text_of(&host, "calls")?.contains("inspect"));
     assert_eq!(record(&host, "(docker)")?.not_serving_since, None);
     assert_eq!(tick(&host, BOOT + NOT_SERVING_AFTER)?, COMPLETE);
-    assert!(last_body(&host)?.starts_with("web: no container for 35 min"));
+    assert!(last_body(&host)?.starts_with("Ostyr's pages \\(web\\): stopped for 35 min\nTo start it, in deploy/compose: "));
     Ok(())
 }
 
@@ -817,11 +844,11 @@ fn a_refused_settings_file_keeps_the_last_accepted_one() -> TestResult {
     assert_eq!(code, COMPLETE);
     assert!(log.contains("the settings file is refused, the last accepted settings are used: settings:"));
     assert_eq!(tick(&host, BOOT + TICK)?, COMPLETE);
-    assert!(last_body(&host)?.starts_with("web: unhealthy for 1 min"));
+    assert!(last_body(&host)?.starts_with("Ostyr's pages \\(web\\): not working for 1 min"));
     assert_eq!(state(&host)?.accepted, accepted);
     assert_eq!(record(&host, "(settings)")?.not_serving_since, Some(BOOT));
     assert_eq!(tick(&host, BOOT + NOT_SERVING_AFTER)?, COMPLETE);
-    assert!(last_body(&host)?.starts_with("\\(settings\\): the settings file is refused for 35 min"));
+    assert!(last_body(&host)?.starts_with("config/stack\\-watch\\.yaml is refused for 35 min: the old settings are still used"));
     Ok(())
 }
 
@@ -845,7 +872,9 @@ fn without_an_accepted_settings_file_the_defaults_are_used() -> TestResult {
         not_serving_after_seconds: NOT_SERVING_AFTER,
         settled_after_seconds: SETTLED_AFTER,
         repeat_after_seconds: REPEAT_AFTER,
+        language: Language::English,
         ca_file: None,
+        restart_nats_after_full_disk: None,
         disks: Vec::new(),
         files: Vec::new(),
     };
@@ -862,13 +891,14 @@ fn a_settings_change_applies_at_the_next_run() -> TestResult {
     assert_eq!(code, COMPLETE);
     assert!(log.contains("INFO") && log.contains("settings accepted, changed: ignored\n"));
     assert!(sent(&host)?.is_empty() && !state(&host)?.records.contains_key("web"));
-    let every = "expected: [a]\nignored: []\nunhealthy_after_seconds: 61\nnot_serving_after_seconds: 62\nsettled_after_seconds: 63\n\
-                 repeat_after_seconds: 64\nca_file: /ca\n\
+    let every = "expected: [a]\nlanguage: fr\nignored: []\nunhealthy_after_seconds: 61\nnot_serving_after_seconds: 62\nsettled_after_seconds: 63\n\
+                 repeat_after_seconds: 64\nca_file: /ca\nrestart_nats_after_full_disk: d\n\
                  disks: [{name: d, path: /, min_free_bytes: 1073741824}]\nfiles: [{name: b, path: /b, max_age_seconds: 3600}]\n";
     put(&host, "settings.yaml", every)?;
     let (_, all) = logged(Level::INFO, || tick(&host, BOOT + UNHEALTHY_AFTER))?;
     let fields =
-        "expected, ignored, unhealthy_after_seconds, not_serving_after_seconds, settled_after_seconds, repeat_after_seconds, ca_file, disks, files";
+        "expected, language, ignored, unhealthy_after_seconds, not_serving_after_seconds, settled_after_seconds, repeat_after_seconds, ca_file, \
+                  restart_nats_after_full_disk, disks, files";
     assert!(all.contains(&format!("changed: {fields}\n")));
     Ok(())
 }
@@ -963,6 +993,7 @@ fn largest_state(records: usize) -> StackState {
         accepted: Some(StackSettings {
             expected: (0..MAX_IDS).map(|number| long('e', number)).collect(),
             ignored: (0..MAX_IDS).map(|number| long('i', number)).collect(),
+            restart_nats_after_full_disk: Some(long('d', 0)),
             disks: (0..MAX_DISKS)
                 .map(|number| WatchedDisk {
                     name: long('d', number),
@@ -982,6 +1013,12 @@ fn largest_state(records: usize) -> StackState {
         started_sent: true,
         send_tries: usize::MAX,
         last_try: u64::from(u32::MAX),
+        bus: Some(BusState {
+            armed: true,
+            room_since: Some(u64::from(u32::MAX)),
+            last_restart: Some(u64::from(u32::MAX)),
+            tried: Some(id(1)),
+        }),
     }
 }
 
@@ -1006,7 +1043,7 @@ fn a_broken_state_file_starts_again() -> TestResult {
     };
     let refused: Vec<(Vec<u8>, &str)> = vec![
         (format!("{text}{}", " ".repeat(spaces + 1)).into_bytes(), "larger than 131072 bytes"),
-        (serde_json::to_vec(&largest_state(MAX_RECORDS + 1))?, "more than 271 records"),
+        (serde_json::to_vec(&largest_state(MAX_RECORDS + 1))?, "more than 272 records"),
         (b"not json".to_vec(), "not a state of this program"),
         (b"\xff".to_vec(), "not a state of this program"),
         (Vec::new(), "not a state of this program"),
@@ -1022,7 +1059,7 @@ fn a_broken_state_file_starts_again() -> TestResult {
             log.contains("the state file is refused, every clock starts again") && log.contains(reason),
             "{reason}: {log}"
         );
-        assert!(sent(&host)?.len() == before + 1 && last_body(&host)?.contains("the watch has started"));
+        assert!(sent(&host)?.len() == before + 1 && last_body(&host)?.starts_with("Ostyr now watches its own services"));
         assert_eq!(record(&host, "(docker)")?.serving_since, Some(BOOT));
         Ok(())
     })?;
@@ -1158,6 +1195,7 @@ fn the_production_tools_are_fixed() -> TestResult {
     let tools = production_tools();
     assert_eq!((tools.timeout, tools.docker), ("/usr/bin/timeout".into(), "/usr/bin/docker".into()));
     assert_eq!((tools.limit_seconds, tools.kill_after_seconds), (DOCKER_LIMIT, DOCKER_KILL));
+    assert_eq!(tools.restart_limit_seconds, PRODUCTION_RESTART_LIMIT);
     let host = host()?;
     is_a_real_figure((tools.free_space)(host.directory.path()), host.directory.path())?;
     assert_eq!(
@@ -1259,6 +1297,7 @@ fn watch_with_full_log(root: &Path) -> TestResult {
         timeout: PathBuf::from("/usr/bin/timeout"),
         docker: root.join("docker"),
         limit_seconds: TEST_LIMIT,
+        restart_limit_seconds: RESTART_LIMIT,
         kill_after_seconds: SHORT_LIMIT,
         free_space: given_free,
     };
@@ -1282,7 +1321,7 @@ fn a_log_line_that_cannot_be_written_never_stops_the_message() -> TestResult {
             .stdout(Stdio::null())
             .stderr(OpenOptions::new().write(true).open("/dev/full")?)
             .status()?;
-        assert!(last_body(&host)?.starts_with("web: unhealthy for 11 min"));
+        assert!(last_body(&host)?.starts_with("Ostyr's pages \\(web\\): not working for 11 min"));
         assert_eq!(text_of(&host, "code")?, COMPLETE.to_string());
         assert!(status.success());
         Ok(())
@@ -1384,13 +1423,13 @@ fn stamp_aged(host: &Host, seconds: u64) -> TestResult {
 
 
 /// One message at the threshold and not before, with its exact text; the path and the fault are in the one journal line only.
-fn told_at_the_threshold(host: &Host, text: &str, fault: &str) -> TestResult {
+fn told_at_the_threshold(host: &Host, text: &str, words: &str, fault: &str) -> TestResult {
     assert_eq!(tick(host, BOOT)?, COMPLETE);
     assert_eq!(tick(host, BOOT + NOT_SERVING_AFTER - 1)?, COMPLETE);
     assert!(sent(host)?.is_empty(), "{fault}");
     let (code, log) = logged(Level::INFO, || tick(host, BOOT + NOT_SERVING_AFTER))?;
     assert_eq!(code, COMPLETE);
-    assert_eq!(bodies(host)?, [format!("\\(backup\\): {text} for 35 min{LAST_LINE}")]);
+    assert_eq!(bodies(host)?, [format!("\\(backup\\): {words} for 35 min")]);
     assert_eq!(log.lines().count(), 1, "{log}");
     let line = format!("(backup): {text} for 35 min, {}: {fault}\n", path_of(host, "stamp"));
     assert!(log.contains(" WARN ") && log.ends_with(&line), "{log}");
@@ -1413,7 +1452,7 @@ fn a_file_is_fresh_up_to_its_limit_and_too_old_one_second_later() -> TestResult 
     let old = started(&[])?;
     watch_stamp(&old)?;
     stamp_aged(&old, MIN_FILE_AGE + 1)?;
-    told_at_the_threshold(&old, "its last success has been too old", "older than its limit")
+    told_at_the_threshold(&old, "its last success has been too old", "last success too old", "older than its limit")
 }
 
 
@@ -1422,24 +1461,24 @@ fn a_path_that_is_not_a_regular_file_is_not_trusted_and_never_opened() -> TestRe
     let unread = "its file is absent or cannot be trusted";
     let absent = started(&[])?;
     watch_stamp(&absent)?;
-    told_at_the_threshold(&absent, unread, "cannot be read (entity not found)")?;
+    told_at_the_threshold(&absent, unread, unread, "cannot be read (entity not found)")?;
 
     let directory = started(&[])?;
     watch_stamp(&directory)?;
     fs::create_dir(at(&directory, "stamp"))?;
-    told_at_the_threshold(&directory, unread, "not a regular file")?;
+    told_at_the_threshold(&directory, unread, unread, "not a regular file")?;
 
     let link = started(&[])?;
     stamp_aged(&link, 0)?;
     fs::rename(at(&link, "stamp"), at(&link, "fresh"))?;
     symlink(at(&link, "fresh"), at(&link, "stamp"))?;
     watch_stamp(&link)?;
-    told_at_the_threshold(&link, unread, "not a regular file")?;
+    told_at_the_threshold(&link, unread, unread, "not a regular file")?;
 
     let fifo = started(&[])?;
     rustix::fs::mknodat(rustix::fs::CWD, at(&fifo, "stamp"), rustix::fs::FileType::Fifo, PRIVATE_BITS.into(), 0)?;
     watch_stamp(&fifo)?;
-    told_at_the_threshold(&fifo, unread, "not a regular file")
+    told_at_the_threshold(&fifo, unread, unread, "not a regular file")
 }
 
 
@@ -1476,7 +1515,12 @@ fn a_file_dated_ahead_of_the_clock_is_trusted_for_five_minutes_only() -> TestRes
     let late = started(&[])?;
     watch_stamp(&late)?;
     stamp_at(&late, wall() + Duration::from_secs(MAX_AHEAD + 1))?;
-    told_at_the_threshold(&late, "its file is absent or cannot be trusted", "dated ahead of the clock")
+    told_at_the_threshold(
+        &late,
+        "its file is absent or cannot be trusted",
+        "its file is absent or cannot be trusted",
+        "dated ahead of the clock",
+    )
 }
 
 
@@ -1491,7 +1535,7 @@ fn the_cause_told_is_the_one_of_this_run_on_one_clock() -> TestResult {
     assert_eq!(state(&host)?.records.len(), "dls".len() + 1);
     assert_eq!(record(&host, "(backup)")?.not_serving_since, Some(BOOT));
     tick(&host, BOOT + NOT_SERVING_AFTER)?;
-    let text = format!("\\(backup\\): its file is absent or cannot be trusted for 35 min{LAST_LINE}");
+    let text = "\\(backup\\): its file is absent or cannot be trusted for 35 min";
     assert_eq!(bodies(&host)?, [text]);
     Ok(())
 }
@@ -1505,9 +1549,9 @@ fn files_are_judged_while_docker_cannot_be_read() -> TestResult {
     put(&host, "mode", "down")?;
     tick(&host, BOOT)?;
     let (_, log) = logged(Level::INFO, || tick(&host, BOOT + NOT_SERVING_AFTER))?;
-    let docker = "\\(docker\\): the state of the containers cannot be read for 35 min";
-    let file = "\\(backup\\): its last success has been too old for 35 min";
-    assert_eq!(bodies(&host)?, [format!("{docker}\n{file}{LAST_LINE}")]);
+    let docker = "Ostyr cannot see its services for 35 min: is Docker running?";
+    let file = "\\(backup\\): last success too old for 35 min";
+    assert_eq!(bodies(&host)?, [format!("{docker}\n{file}")]);
     assert!(log.contains("(docker): the state of the containers cannot be read for 35 min\n"), "{log}");
     Ok(())
 }
@@ -1523,7 +1567,7 @@ fn files_are_judged_while_the_settings_file_is_refused() -> TestResult {
     stamp_aged(&host, MIN_FILE_AGE + 1)?;
     tick(&host, BOOT + TICK)?;
     tick(&host, BOOT + TICK + NOT_SERVING_AFTER)?;
-    assert!(last_body(&host)?.contains("\\(backup\\): its last success has been too old for 35 min"));
+    assert!(last_body(&host)?.contains("\\(backup\\): last success too old for 35 min"));
     Ok(())
 }
 
@@ -1567,7 +1611,7 @@ fn a_file_is_repeated_after_a_day_and_its_recovery_is_told_once() -> TestResult 
     tick(&host, steady + SETTLED_AFTER - 1)?;
     assert_eq!(sent(&host)?.len(), 1 + 1);
     tick(&host, steady + SETTLED_AFTER)?;
-    assert_eq!(last_body(&host)?, "\\(backup\\): healthy again");
+    assert_eq!(last_body(&host)?, "\\(backup\\): back to normal");
     tick(&host, steady + SETTLED_AFTER + TICK)?;
     assert_eq!(sent(&host)?.len(), 1 + 1 + 1);
     Ok(())
@@ -1583,7 +1627,8 @@ fn a_file_and_a_service_of_one_name_are_two_records() -> TestResult {
     assert_eq!(record(&host, "(back_up)")?.container, None);
     let (_, log) = logged(Level::INFO, || tick(&host, BOOT + NOT_SERVING_AFTER))?;
     let file = "\\(back\\_up\\): its file is absent or cannot be trusted for 35 min";
-    assert_eq!(bodies(&host)?, [format!("{file}\nback\\_up: not steady for 36 min{LAST_LINE}")]);
+    let expected = format!("{file}\nback\\_up: keeps restarting for 36 min{UPDATED}");
+    assert!(last_body(&host)?.starts_with(&expected) && sent(&host)?.len() == 1);
     assert!(log.contains("back_up: not steady for 36 min\n"), "{log}");
     Ok(())
 }
@@ -1611,6 +1656,7 @@ fn the_files_of_the_settings_have_bounds_and_a_grammar() -> TestResult {
     })?;
     let bad_names = [
         "docker",
+        "events",
         "lines",
         "settings",
         "",
@@ -1692,7 +1738,8 @@ fn a_full_state_is_written_by_a_run_and_read_by_the_next_one() -> TestResult {
     put(
         &host,
         "settings.yaml",
-        format!("{}{}", with_files(&files), disk_list(&disks)).replace("expected: []", &format!("expected: [{}]", names(MAX_IDS))),
+        format!("{}restart_nats_after_full_disk: d0\n{}", with_files(&files), disk_list(&disks))
+            .replace("expected: []", &format!("expected: [{}]", names(MAX_IDS))),
     )?;
     let lines: Vec<String> = (0..MAX_IDS)
         .map(|number| line(number, "running none", 0, &format!("c{number}")))
@@ -1780,7 +1827,7 @@ fn a_low_disk_is_told_once_at_ten_minutes_and_its_figures_stay_in_the_journal() 
     let (code, log) = logged(Level::INFO, || tick(&host, BOOT + UNHEALTHY_AFTER))?;
     assert_eq!(code, COMPLETE);
     let text = "less free space than its limit for 10 min";
-    assert_eq!(bodies(&host)?, [format!("\\(data\\): {text}{LAST_LINE}")]);
+    assert_eq!(bodies(&host)?, ["\\(data\\): disk nearly full for 10 min"]);
     let line = format!(
         "(data): {text}, {}: 1073741823 bytes free, its limit is 1073741824\n",
         path_of(&host, "volume")
@@ -1845,7 +1892,7 @@ fn a_disk_that_cannot_be_read_is_told_at_35_minutes_and_not_as_low() -> TestResu
     assert!(sent(&host)?.is_empty());
     let (_, log) = logged(Level::INFO, || tick(&host, BOOT + NOT_SERVING_AFTER))?;
     let text = "its free space cannot be read for 35 min";
-    assert_eq!(bodies(&host)?, [format!("\\(data\\): {text}{LAST_LINE}")]);
+    assert_eq!(bodies(&host)?, ["\\(data\\): free space cannot be read for 35 min"]);
     let line = format!("(data): {text}, {}: cannot be read (entity not found)\n", path_of(&host, "volume"));
     assert!(log.ends_with(&line), "{log}");
     Ok(())
@@ -1863,10 +1910,7 @@ fn a_disk_that_goes_from_unread_to_low_gets_its_own_ten_minutes() -> TestResult 
     tick(&host, low + UNHEALTHY_AFTER - 1)?;
     assert!(sent(&host)?.is_empty());
     tick(&host, low + UNHEALTHY_AFTER)?;
-    assert_eq!(
-        bodies(&host)?,
-        [format!("\\(data\\): less free space than its limit for 10 min{LAST_LINE}")]
-    );
+    assert_eq!(bodies(&host)?, ["\\(data\\): disk nearly full for 10 min"]);
     Ok(())
 }
 
@@ -1881,9 +1925,9 @@ fn a_low_disk_is_told_without_docker_and_with_a_refused_settings_file() -> TestR
     let low = BOOT + TICK;
     tick(&host, low)?;
     tick(&host, low + UNHEALTHY_AFTER)?;
-    let docker = "\\(docker\\): the state of the containers cannot be read for 10 min";
-    let disk = "\\(data\\): less free space than its limit for 10 min";
-    assert_eq!(bodies(&host)?, [format!("{docker}\n{disk}{LAST_LINE}")]);
+    let docker = "Ostyr cannot see its services for 10 min: is Docker running?";
+    let disk = "\\(data\\): disk nearly full for 10 min";
+    assert_eq!(bodies(&host)?, [format!("{docker}\n{disk}")]);
     Ok(())
 }
 
@@ -1898,12 +1942,8 @@ fn a_low_disk_is_the_first_line_of_a_message_that_is_cut() -> TestResult {
     tick(&host, BOOT)?;
     tick(&host, BOOT + UNHEALTHY_AFTER)?;
     let body = last_body(&host)?;
-    assert_eq!(
-        body.lines().next(),
-        Some("\\(data\\): less free space than its limit for 10 min"),
-        "{body}"
-    );
-    assert!(body.contains(" more: docker compose") && body.ends_with(LAST_LINE), "{body}");
+    assert_eq!(body.lines().next(), Some("\\(data\\): disk nearly full for 10 min"), "{body}");
+    assert!(body.contains(" more: sudo docker compose") && body.contains(UPDATED), "{body}");
     Ok(())
 }
 
@@ -1930,7 +1970,7 @@ fn a_disk_around_its_limit_is_told_once_until_it_has_room_for_30_minutes() -> Te
     tick(&host, steady + SETTLED_AFTER - 1)?;
     assert_eq!(sent(&host)?.len(), 1);
     tick(&host, steady + SETTLED_AFTER)?;
-    assert_eq!(last_body(&host)?, "\\(data\\): healthy again");
+    assert_eq!(last_body(&host)?, "\\(data\\): back to normal");
     tick(&host, steady + SETTLED_AFTER + TICK)?;
     assert_eq!(sent(&host)?.len(), 1 + 1);
     Ok(())
@@ -1958,7 +1998,18 @@ fn the_disks_of_the_settings_have_bounds_and_a_grammar() -> TestResult {
         assert!(is_accepted(&host, text.as_bytes())?, "{text}");
         Ok(())
     })?;
-    let bad_names = ["docker", "lines", "settings", "", "a b", "**a**", "a\\nb", "(data)", "@everyone"];
+    let bad_names = [
+        "docker",
+        "events",
+        "lines",
+        "settings",
+        "",
+        "a b",
+        "**a**",
+        "a\\nb",
+        "(data)",
+        "@everyone",
+    ];
     let bad_paths = ["a", "/a/../b", "/..", "../", "/.", "//", "/a/", "/a b", "/a\\nb"];
     let name_reason = "the setting `disks.name` is not valid";
     let path_reason = "the setting `disks.path` is not valid";
@@ -2035,5 +2086,92 @@ fn the_disks_of_a_stored_state_are_checked_again() -> TestResult {
     assert_ne!(forged, kept);
     put(&host, "run/state.json", forged)?;
     assert!(load_state(&path).is_err());
+    Ok(())
+}
+
+
+/// The settings of the tests in the language `language`.
+fn in_language(language: &str) -> String {
+    SETTINGS.replace("ignored: []", &format!("language: {language}\nignored: []"))
+}
+
+
+#[test]
+fn the_words_follow_the_last_accepted_language_when_the_file_is_refused() -> TestResult {
+    let host = host()?;
+    containers(&host, &[line(1, "running healthy", 0, "web")])?;
+    put(&host, "settings.yaml", in_language("fr"))?;
+    let (_, log) = logged(Level::INFO, || tick(&host, BOOT))?;
+    assert!(log.contains("changed: language\n"), "{log}");
+    assert!(last_body(&host)?.starts_with("Ostyr surveille ses propres services"));
+    for broken in [in_language("de"), in_language("Fr"), String::from("expected: [\n")] {
+        put(&host, "settings.yaml", broken)?;
+        tick(&host, BOOT + TICK)?;
+    }
+    tick(&host, BOOT + TICK + NOT_SERVING_AFTER)?;
+    let french = "config/stack\\-watch\\.yaml est refusé depuis 35 min : les anciens réglages servent encore";
+    assert_eq!((sent(&host)?.len(), last_body(&host)?.as_str()), (1 + 1, french));
+    Ok(())
+}
+
+
+#[test]
+fn a_file_refused_from_the_first_run_speaks_english() -> TestResult {
+    let host = host()?;
+    put(&host, "settings.yaml", in_language("de"))?;
+    tick(&host, BOOT)?;
+    assert!(last_body(&host)?.starts_with("Ostyr now watches its own services"));
+    tick(&host, BOOT + NOT_SERVING_AFTER)?;
+    assert!(last_body(&host)?.starts_with("config/stack\\-watch\\.yaml is refused for 35 min"));
+    Ok(())
+}
+
+
+#[test]
+fn english_is_not_written_so_an_older_binary_still_reads_the_state() -> TestResult {
+    let host = started(&[])?;
+    let text = |found: &Host| -> Result<String, Box<dyn Error>> { Ok(fs::read_to_string(at(found, "run/state.json"))?) };
+    assert!(!text(&host)?.contains("language"));
+    put(&host, "settings.yaml", in_language("fr"))?;
+    tick(&host, BOOT + TICK)?;
+    assert!(text(&host)?.contains(r#""accepted":{"expected":[],"language":"fr","ignored":[]"#));
+    put(&host, "settings.yaml", in_language("en"))?;
+    tick(&host, BOOT + TICK + TICK)?;
+    assert!(!text(&host)?.contains("language"));
+    Ok(())
+}
+
+
+#[test]
+fn a_problem_told_by_the_version_before_is_not_told_again_in_french() -> TestResult {
+    let host = started(&[line(1, "running unhealthy", 0, "web")])?;
+    let now = BOOT + UNHEALTHY_AFTER;
+    tick(&host, now)?;
+    assert_eq!(sent(&host)?.len(), 1);
+    let before = state(&host)?.accepted.is_some();
+    put(&host, "settings.yaml", in_language("fr"))?;
+    let (_, log) = logged(Level::INFO, || tick(&host, now + TICK))?;
+    assert!(!log.contains("the state file is refused"), "{log}");
+    assert!(before && state(&host)?.accepted.is_some());
+    assert_eq!(sent(&host)?.len(), 1);
+    containers(&host, &[line(1, "running healthy", 0, "web")])?;
+    tick(&host, now + TICK + TICK)?;
+    tick(&host, now + TICK + TICK + SETTLED_AFTER)?;
+    assert_eq!(last_body(&host)?, "Les pages d'Ostyr \\(web\\) : marche de nouveau");
+    assert_eq!(sent(&host)?.len(), 1 + 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_service_that_was_stopped_is_told_as_stopped_with_the_line_that_starts_it() -> TestResult {
+    let host = started(&[line(1, "exited healthy", 0, "metricalerts")])?;
+    tick(&host, BOOT + NOT_SERVING_AFTER)?;
+    let body = last_body(&host)?.replace('\\', "");
+    assert!(
+        body.starts_with("The search for attacks and failures (metricalerts): stopped for 36 min\nTo start it, "),
+        "{body}"
+    );
+    assert!(body.contains("up -d --no-recreate metricalerts\nRestart nothing"), "{body}");
     Ok(())
 }
