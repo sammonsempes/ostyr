@@ -1,6 +1,6 @@
 use crate::budget::{check_room, line_cost, lock_costs, log_unnamed, pay, warn_over_budget};
 use crate::error::{encode_failed, not_an_object, GatewayError};
-use crate::model::{Gateway, GatewaySettings, Planned, RefusalCounts, Refusals, Slot, SummaryTask};
+use crate::model::{Gateway, GatewaySettings, Planned, RefusalCounts, Refusals, Slot, SummaryTask, ValueScan};
 use crate::session::{session_for, settings_of};
 use crate::shell_gate::clear_warned;
 use agent_channel::error::SinkRefusal;
@@ -31,6 +31,10 @@ pub const TENANT_FIELD: &str = "tenant";
 
 /// Bytes a header block adds to a message: the status line, the header name and the line ends.
 pub const HEADER_OVERHEAD: usize = 32;
+
+
+/// Values one event may hold, itself included; the largest event of our agents holds about 420.
+pub const MAX_EVENT_VALUES: usize = 4096;
 
 
 /// One event ready to publish.
@@ -73,8 +77,40 @@ pub fn events_of(ecs_json: &[u8]) -> Vec<&[u8]> {
 }
 
 
-/// Every event is parsed as exactly one JSON object and re-encoded with the identity tenant written over `tenant`; anything else is refused.
+/// Outside a text, each `,`, `{` and `[` announces at most one value; a text hides its marks, and a `\` in it hides the next byte.
+pub fn scan_byte(scan: ValueScan, byte: &u8) -> Result<ValueScan, GatewayError> {
+    let next = match (scan.in_text, byte) {
+        _ if scan.escaped => ValueScan { escaped: false, ..scan },
+        (true, b'\\') => ValueScan { escaped: true, ..scan },
+        (in_text, b'"') => ValueScan { in_text: !in_text, ..scan },
+        (false, b',' | b'{' | b'[') => ValueScan {
+            count: scan.count + 1,
+            ..scan
+        },
+        _ => scan,
+    };
+    if next.count > MAX_EVENT_VALUES {
+        Err(GatewayError::TooManyValues { max: MAX_EVENT_VALUES })
+    } else {
+        Ok(next)
+    }
+}
+
+
+/// Never fewer than the values a decode of these bytes would build, without any allocation; stops once over `MAX_EVENT_VALUES`.
+pub fn count_values(event: &[u8]) -> Result<usize, GatewayError> {
+    let root_alone = ValueScan {
+        in_text: false,
+        escaped: false,
+        count: 1,
+    };
+    event.iter().try_fold(root_alone, scan_byte).map(|scan| scan.count)
+}
+
+
+/// Counted, then parsed as exactly one JSON object and re-encoded with the identity tenant written over `tenant`; anything else is refused.
 pub fn forced_payload(event: &[u8], tenant: &str) -> Result<Bytes, GatewayError> {
+    count_values(event)?;
     let mut fields = serde_json::from_slice::<Map<String, Value>>(event).map_err(not_an_object)?;
     fields.insert(TENANT_FIELD.to_owned(), Value::String(tenant.to_owned()));
     serde_json::to_vec(&fields).map(Bytes::from).map_err(encode_failed)
@@ -104,7 +140,7 @@ pub fn plan_event(identity: &Identity, sequence: u64, max_payload: usize, (event
 }
 
 
-/// The bytes a line became, id and header included; one too large for the server was written too, one that is no object never was.
+/// The bytes a line became, id and header included; one too large for the server was written too, one refused before that never was.
 pub fn written_size(outcome: &Result<Outgoing, GatewayError>) -> usize {
     match outcome {
         Ok(event) => event.payload.len() + event.id.len() + HEADER_OVERHEAD,
@@ -122,6 +158,7 @@ pub fn add_to_plan(mut plan: Planned, (received, outcome): (usize, Result<Outgoi
         Err(error) => {
             match error {
                 GatewayError::PayloadTooLarge { .. } => plan.too_large += 1,
+                GatewayError::TooManyValues { .. } => plan.too_many_values += 1,
                 _ => plan.not_an_object += 1,
             }
             plan.first_refusal = plan.first_refusal.take().or(Some(error));
@@ -131,7 +168,7 @@ pub fn add_to_plan(mut plan: Planned, (received, outcome): (usize, Result<Outgoi
 }
 
 
-/// The events of the batch, built and size-checked before anything is published; an event that is not one object or does not fit is skipped alone.
+/// The events of the batch, built and checked before anything is published; one that is no object, holds too much or does not fit is skipped alone.
 pub fn outgoing_events(identity: &Identity, batch: &EventBatch, settings: &GatewaySettings, max_payload: usize) -> Result<Planned, GatewayError> {
     check_identity(identity)?;
     let events = events_of(&batch.ecs_json);
@@ -154,15 +191,16 @@ pub fn outgoing_events(identity: &Identity, batch: &EventBatch, settings: &Gatew
 pub fn count_event_refusals(refusals: &Refusals, plan: &Planned) {
     refusals.events_not_an_object.fetch_add(plan.not_an_object, Ordering::SeqCst);
     refusals.events_too_large.fetch_add(plan.too_large, Ordering::SeqCst);
+    refusals.events_too_many_values.fetch_add(plan.too_many_values, Ordering::SeqCst);
 }
 
 
 /// One line per batch that had an event refused alone: counts and the first refusal's fixed text, never event text.
 pub fn log_event_refusals(identity: &Identity, sequence: u64, plan: &Planned) {
-    if plan.not_an_object + plan.too_large > 0 {
+    if plan.not_an_object + plan.too_large + plan.too_many_values > 0 {
         let first = plan.first_refusal.as_ref().map_or_else(String::new, ToString::to_string);
-        let (malformed, too_large) = (plan.not_an_object, plan.too_large);
-        warn!(tenant = %identity.tenant, agent = %identity.agent_id, sequence, malformed, too_large, first, "events refused alone");
+        let (malformed, too_large, too_many_values) = (plan.not_an_object, plan.too_large, plan.too_many_values);
+        warn!(tenant = %identity.tenant, agent = %identity.agent_id, sequence, malformed, too_large, too_many_values, first, "events refused alone");
     }
 }
 
@@ -260,6 +298,7 @@ pub fn refusal_counts(refusals: &Refusals) -> RefusalCounts {
         over_budget: refusals.over_budget.load(Ordering::SeqCst),
         events_not_an_object: refusals.events_not_an_object.load(Ordering::SeqCst),
         events_too_large: refusals.events_too_large.load(Ordering::SeqCst),
+        events_too_many_values: refusals.events_too_many_values.load(Ordering::SeqCst),
         orders_delivered: refusals.orders_delivered.load(Ordering::SeqCst),
         orders_oversized: refusals.orders_oversized.load(Ordering::SeqCst),
         orders_busy: refusals.orders_busy.load(Ordering::SeqCst),
