@@ -207,7 +207,21 @@ async fn the_next_page_and_the_forms_carry_the_same_search() -> TestResult {
     let one = write_form(&rig, &session, "/events", &[("dataset", "linux.auth")]).await?;
     assert!(one.body.contains("type=\"hidden\" name=\"dataset\"") && !one.body.contains("type=\"hidden\" name=\"text\""));
     let alone = write_form(&rig, &session, "/events", &[("text", MARKER)]).await?;
-    assert!(alone.body.contains("type=\"hidden\" name=\"text\"") && !alone.body.contains("type=\"hidden\" name=\"dataset\""));
+    let text_page = without_tokens(&alone.body);
+    let text_walk = format!(
+        "<form method=\"post\" action=\"/events\" class=\"go\" autocomplete=\"off\"><input type=\"hidden\" name=\"csrf\" value=\"\">\
+         <input type=\"hidden\" name=\"cursor\" value=\"{EVENTS_NEXT_CURSOR}\"><input type=\"hidden\" name=\"window\" value=\"1h\">\
+         <input type=\"hidden\" name=\"text\" value=\"{MARKER}\"><button type=\"submit\">Older events</button></form>"
+    );
+    assert!(text_page.contains(&text_walk), "{text_page}");
+    assert!(
+        text_page.contains("<form method=\"post\" action=\"/events\" autocomplete=\"off\">"),
+        "{text_page}"
+    );
+    for part in ["action=\"", "href=\""].iter().flat_map(|open| text_page.split(open).skip(1)) {
+        let end = part.find('"').ok_or("no end")?;
+        assert!(!part.get(..end).ok_or("no part")?.contains(MARKER), "{text_page}");
+    }
     Ok(())
 }
 
