@@ -4,12 +4,16 @@ mod fixture;
 mod http;
 #[path = "support/limits.rs"]
 mod limits;
+#[path = "support/logging.rs"]
+mod logging;
 #[path = "support/oidc_provider.rs"]
 mod oidc_provider;
 #[path = "support/oidc/types.rs"]
 mod oidc_types;
 #[path = "support/passkey.rs"]
 mod passkey;
+#[path = "support/sink.rs"]
+mod sink;
 #[path = "support/types.rs"]
 mod types;
 
@@ -26,7 +30,7 @@ use core_api::reload::check_credential_free_store;
 use core_api::state::lock_auth;
 use core_api::zitadel_flow::{
     admit_zitadel, checked_credentials, classify_error, count_account_failure, login_name, needed_login_room, note_decoy, note_provider, pair_key,
-    uniform_denial, valid_domain, valid_username, FlowRequest, LOGIN_ENTRIES_NEEDED, ZITADEL_LOGINS_PER_SOURCE,
+    run_flow, uniform_denial, valid_domain, valid_username, FlowRequest, LOGIN_ENTRIES_NEEDED, ZITADEL_LOGINS_PER_SOURCE,
 };
 use core_api::zitadel_login::{
     CallLimits, LoginMode, ZitadelConfig, ZitadelError, ZitadelRuntime, MACHINE_USER_ID, NO_PASSWORD_ID, PASSWORD_WRONG_ID, REFUSED_CODE,
@@ -47,6 +51,7 @@ use openidconnect::http::Response;
 use openidconnect::{HttpRequest, HttpResponse};
 use secrecy::SecretString;
 use serde_json::{json, Value};
+use sink::{captured, locked_lines, warned};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1290,6 +1295,50 @@ async fn an_account_lockout_is_audited_and_a_failing_audit_never_stops_the_count
     })?;
     (0..ACCOUNT_MAX_FAILURES).for_each(|_| count_account_failure(&silent.state, "r1", &source, &key));
     assert!(lock_of(&silent, &key).is_some());
+    Ok(())
+}
+
+
+fn refused_logins(mode: Mode, name: &str, times: usize) -> Result<String, TestError> {
+    let zit = new_zit();
+    set_mode(&zit, mode);
+    let fx = zitadel_fixture(&zit)?;
+    let runtime = fx.state.oidc.load_full().ok_or("no runtime")?;
+    let zitadel = runtime.zitadel.as_ref().ok_or("no zitadel")?;
+    let attempts = test_request(name, Some(CODE));
+    let refused = |_: &usize| matches!(run_flow(&fx.state, &runtime, zitadel, "r1", &attempts), Err(ApiError::InvalidCredentials));
+    let mut count = 0;
+    let text = captured(|| count = (0..times).filter(refused).count());
+    assert_eq!(count, times);
+    Ok(text)
+}
+
+
+#[test]
+fn a_locked_name_writes_the_same_line_whether_it_exists_or_not() -> TestResult {
+    for (mode, name) in [
+        (Mode::WrongPassword, "alice"),
+        (Mode::UserUnknown, "invented"),
+        (Mode::UserInactive, "inactive"),
+        (Mode::SecondFactor, "alice"),
+    ] {
+        let before = refused_logins(mode, name, ACCOUNT_MAX_FAILURES - 1)?;
+        assert!(locked_lines(&before)?.is_empty(), "{mode:?}");
+        let text = refused_logins(mode, name, ACCOUNT_MAX_FAILURES)?;
+        assert_eq!(locked_lines(&text)?, [warned("account", "127.0.0.2")], "{mode:?}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_typed_name_is_in_no_line_when_the_name_and_the_address_are_locked() -> TestResult {
+    for mode in [Mode::WrongPassword, Mode::UserUnknown, Mode::SecondFactor] {
+        let text = refused_logins(mode, "typed-marker", SOURCE_MAX_FAILURES)?;
+        let expected = [warned("account", "127.0.0.2"), warned("source", "127.0.0.2")];
+        assert_eq!(locked_lines(&text)?, expected, "{mode:?}");
+        assert!(!text.contains("typed-marker"), "{text}");
+    }
     Ok(())
 }
 

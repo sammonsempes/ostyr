@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use core_audit::model::Outcome;
 use core_auth::error::OidcDenial;
-use core_auth::limiter::{record_failure, source_key, SOURCE_MAX_FAILURES};
+use core_auth::limiter::{locked_until, record_failure, source_key, SOURCE_MAX_FAILURES};
 use core_auth::model::{IdpBinding, PendingLogin};
 use core_auth::oidc::{
     audit_denial, begin_login, fetch_identity, http_call, new_agent, parse_oidc_config, prune_pending, settle_identity, take_pending, Callback,
@@ -39,6 +39,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
+use time::OffsetDateTime;
 use tokio::task::spawn_blocking;
 use ureq::{Agent, AgentBuilder};
 
@@ -69,6 +70,10 @@ pub const REASON_IDENTITY_CHANGED: &str = "identity_changed";
 
 
 pub const SCOPE_SOURCE: &str = "source";
+
+
+/// The text of the log line of a lockout, read by the platform's own log rules.
+pub const LOCKOUT_LINE: &str = "sign-ins locked out";
 
 
 pub fn binding_of(state: &str) -> String {
@@ -473,19 +478,37 @@ pub fn mint_session(
 }
 
 
+/// One log line for a lockout that has just begun; the caller holds no lock and passes no name.
+pub fn note_lockout(scope: &str, source: &str) {
+    tracing::warn!(scope, source, "{LOCKOUT_LINE}");
+}
+
+
 pub fn count_callback_failure(app: &ApiState, request_id: &str, source: &str) {
+    if lock_source(app, request_id, source).is_some() {
+        note_lockout(SCOPE_SOURCE, source);
+    }
+}
+
+
+/// One failure of a source under the auth lock; the lock expiry only when the source was free before it.
+pub fn lock_source(app: &ApiState, request_id: &str, source: &str) -> Option<OffsetDateTime> {
     let now = (app.clock)();
     let mut auth = lock_auth(app);
     if crate::routes::check_table_room(app, &mut auth, source).is_ok() {
         let inputs = auth_inputs(app);
         let context = auth_context(app, request_id, &app.verify, &inputs);
-        record_failure(&mut auth.attempts, &source_key(source), SOURCE_MAX_FAILURES, now)
-            .into_iter()
-            .for_each(|until| {
-                log_lockout(&context, now, ANONYMOUS_ACTOR, (source, SCOPE_SOURCE), (until, false))
+        let key = source_key(source);
+        let was_free = locked_until(&auth.attempts, &key, now).is_none();
+        record_failure(&mut auth.attempts, &key, SOURCE_MAX_FAILURES, now)
+            .inspect(|until| {
+                log_lockout(&context, now, ANONYMOUS_ACTOR, (source, SCOPE_SOURCE), (*until, false))
                     .inspect_err(|error| tracing::error!(%error, "lockout audit record failed"))
                     .ok();
-            });
+            })
+            .filter(|_| was_free)
+    } else {
+        None
     }
 }
 

@@ -2,10 +2,14 @@
 mod fixture;
 #[path = "support/http.rs"]
 mod http;
+#[path = "support/logging.rs"]
+mod logging;
 #[path = "support/oidc_provider.rs"]
 mod oidc_provider;
 #[path = "support/oidc/types.rs"]
 mod oidc_types;
+#[path = "support/sink.rs"]
+mod sink;
 #[path = "support/types.rs"]
 mod types;
 
@@ -18,7 +22,7 @@ use core_api::model::{ApiState, Ceremony, OidcRuntime, Opened, Stage};
 use core_api::zitadel_flow::admit_zitadel;
 use core_api::zitadel_login::{AuthRequest, CallLimits, LoginMode, OpenSession, ZitadelConfig, ZitadelError, ZitadelRuntime};
 use core_api::zitadel_passkey::PasskeyChallenge;
-use core_api::zitadel_passkey_flow::{lock_ceremonies, run_finish, ID_ENCODED_LEN};
+use core_api::zitadel_passkey_flow::{expire_stale, lock_ceremonies, run_finish, ID_ENCODED_LEN};
 use core_auth::limiter::{source_key, SOURCE_MAX_FAILURES};
 use core_auth::rbac::builtin_catalog;
 use core_auth::types::PendingMap;
@@ -32,6 +36,7 @@ use openidconnect::{HttpRequest, HttpResponse};
 use secrecy::SecretString;
 use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
+use sink::{captured, locked_lines, warned};
 use std::collections::BTreeMap;
 use std::io;
 use std::net::IpAddr;
@@ -1025,6 +1030,21 @@ async fn expired_never_finished_ceremonies_count_one_source_failure_each_at_the_
     let keys = attempt_keys(&fx);
     assert!(keys.iter().any(|key| key == &source_key("10.0.0.1")));
     assert!(!keys.iter().any(|key| key == &source_key("10.0.0.2") || key == &source_key("10.0.0.3")));
+    Ok(())
+}
+
+
+#[test]
+fn twenty_starts_given_up_from_one_house_write_the_line_of_its_lock() -> TestResult {
+    let zit = new_zit();
+    let fx = passkey_fixture(&zit)?;
+    let runtime = live_runtime(&fx)?;
+    let given_up = |count: usize| (0..count).map(|_| entry(&runtime, "10.0.0.1", None, long_ago())).collect::<Vec<_>>();
+    let now = OffsetDateTime::now_utc();
+    let almost = captured(|| expire_stale(&fx.state, "r", given_up(SOURCE_MAX_FAILURES - 1), now));
+    assert!(locked_lines(&almost)?.is_empty());
+    let last = captured(|| expire_stale(&fx.state, "r", given_up(1), now));
+    assert_eq!(locked_lines(&last)?, [warned("source", "10.0.0.1")]);
     Ok(())
 }
 
