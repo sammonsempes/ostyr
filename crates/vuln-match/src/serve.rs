@@ -3,7 +3,8 @@
 use crate::clickhouse::read_over_http;
 use crate::heartbeat::{conclude_round, pause_beating, pause_seconds, prepare_heartbeat, touch_after_asset, Heartbeat, STORE_UNREACHABLE};
 use crate::service::{
-    load_settings, log_round, open_service_settings_from, refresh, scan_round, stopped, Inputs, Loaded, RoundReport, ServiceSettings, MAX_ROUNDS,
+    load_settings, log_round, open_service_settings_from, refresh, scan_round, stopped, tell_eol, EolTold, Inputs, Loaded, RoundReport,
+    ServiceSettings, MAX_ROUNDS,
 };
 use crate::store::{MIGRATIONS, MIGRATION_DEADLINE, MIGRATION_NAMESPACE};
 use crate::types::{InterruptWait, InventoryRead, NowFn, StartRead, WaitFn};
@@ -247,17 +248,20 @@ pub async fn serve_rounds(
     stop: &mut Receiver<bool>,
 ) -> Stop {
     let mut loaded = Loaded::default();
+    let mut told = EolTold::default();
     let watcher = stop.clone();
     for _round in (0..max_rounds.min(MAX_ROUNDS)).take_while(|_| !stopped(&watcher)) {
         let settings = current_config(engine);
         let (fresh, degraded) = refresh(loaded, &settings);
+        let now_micros = (environment.now)();
+        told = tell_eol(told, &settings, fresh.eol.as_ref(), now_micros);
         let pulse = || touch_after_asset(environment.heartbeat, (environment.now)());
         let inputs = Inputs {
             settings: &settings,
             read_source: environment.read_source,
             pulse: &pulse,
         };
-        let (report, kept) = one_round(pg, scope, &inputs, fresh, (environment.now)(), stop).await;
+        let (report, kept) = one_round(pg, scope, &inputs, fresh, now_micros, stop).await;
         loaded = kept;
         log_round(&report, degraded);
         conclude_round(environment.heartbeat, &report, (environment.now)());

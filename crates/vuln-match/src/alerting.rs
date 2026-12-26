@@ -1,7 +1,9 @@
-//! KEV findings as alerts of the alert store.
+//! KEV findings and systems near their end of life as alerts of the alert store.
 
-use crate::model::AssetFinding;
+use crate::eol::{day_of, entries_of, stage_of};
+use crate::model::{AssetFinding, EolEntry, EolStage};
 use crate::priority::priority_of;
+use crate::source::DeviceScan;
 pub use crate::text::is_cve_id;
 use alerts::error::StoreError;
 use alerts::id::alert_id;
@@ -14,6 +16,12 @@ use std::collections::BTreeSet;
 
 
 pub const KEV_RULE_ID: &str = "vuln.kev";
+
+
+pub const SYSTEM_EOL_RULE_ID: &str = "vuln.system_eol";
+
+
+pub const SYSTEM_EOL_TITLE: &str = "The system of this machine reaches the end of its updates";
 
 
 pub const MAX_TOKEN_CHARS: usize = 100;
@@ -129,4 +137,72 @@ pub async fn store_kev_alerts(exec: Executor<'_, '_>, scope: &TenantScope, alert
         inserted += insert_alerts(exec, scope, batch).await?;
     }
     Ok(inserted)
+}
+
+
+/// What the table of end dates says of a round's machines: the alerts due, how many machines run a system it does not know and the first of them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SystemsJudged {
+    pub alerts: Vec<Alert>,
+    pub unknown: usize,
+    pub first_unknown: Option<String>,
+}
+
+
+/// The alert of one machine, entry and stage; its id holds no date, so each stage is stored once for ever.
+pub fn system_alert(scope: &TenantScope, asset: &str, entry: &EolEntry, stage: EolStage, now_micros: u64) -> Alert {
+    let (stage_name, severity) = match stage {
+        EolStage::Notice => ("notice", Severity::Medium),
+        EolStage::Urgent => ("urgent", Severity::High),
+    };
+    let tenant = tenant_of(scope).to_owned();
+    let event_ids = vec![
+        format!("asset:{asset}"),
+        format!("product:{}", entry.product),
+        format!("cycle:{}", entry.cycle),
+        format!("stage:{stage_name}"),
+    ];
+    Alert {
+        id: alert_id(&tenant, SYSTEM_EOL_RULE_ID, &event_ids),
+        tenant,
+        rule_id: SYSTEM_EOL_RULE_ID.to_owned(),
+        rule_title: SYSTEM_EOL_TITLE.to_owned(),
+        severity,
+        event_time: now_micros.to_string(),
+        created_micros: now_micros,
+        host_name: Some(asset.to_owned()),
+        user_name: None,
+        event_ids,
+        summary: summarise(&json!({
+            "product": entry.product,
+            "cycle": entry.cycle,
+            "end_date": entry.end_date.to_string(),
+        })),
+    }
+}
+
+
+/// Judges every machine that has a complete run; one with no entry, or whose name an alert cannot carry, is counted as unknown, never as supported.
+pub fn judge_systems(scope: &TenantScope, devices: &[DeviceScan], entries: &[EolEntry], now_micros: u64) -> SystemsJudged {
+    let today = day_of(now_micros);
+    devices
+        .iter()
+        .filter_map(|device| device.system.as_ref().map(|system| (device, system)))
+        .fold(SystemsJudged::default(), |mut judged, (device, system)| {
+            let found = if is_token(&device.agent) {
+                entries_of(system, entries)
+            } else {
+                Vec::new()
+            };
+            if found.is_empty() {
+                judged.unknown += 1;
+                judged.first_unknown.get_or_insert_with(|| device.agent.clone());
+            }
+            judged.alerts.extend(
+                found
+                    .into_iter()
+                    .filter_map(|entry| stage_of(entry.end_date, today).map(|stage| system_alert(scope, &device.agent, entry, stage, now_micros))),
+            );
+            judged
+        })
 }

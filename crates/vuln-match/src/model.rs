@@ -176,17 +176,45 @@ pub struct AssetFinding {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EolEntry {
+    #[serde(deserialize_with = "crate::eol::text_only")]
     pub product: String,
+    #[serde(deserialize_with = "crate::eol::text_only")]
     pub cycle: String,
     pub end_date: time::Date,
+    pub source: String,
 }
 
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+/// The dates after which a system gets no more free updates, and the day they were last read at their sources.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EolTable {
-    #[serde(default)]
+    pub checked: time::Date,
     pub entries: Vec<EolEntry>,
+}
+
+
+/// The entries of a table counted without being built.
+#[derive(Debug, Deserialize)]
+pub struct EolCount {
+    #[serde(default)]
+    pub entries: Vec<serde::de::IgnoredAny>,
+}
+
+
+/// How near the end date is: `Notice` before it, `Urgent` close to it and for ever after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EolStage {
+    Notice,
+    Urgent,
+}
+
+
+/// The system a machine says it runs (`host.os.platform`, `host.os.version`), as its agent sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostSystem {
+    pub platform: String,
+    pub version: String,
 }
 
 

@@ -69,6 +69,7 @@ fn upgraded() -> Vec<Package> {
 fn device(agent: &str, newest_gap: Option<Gap>, inventory: Result<Vec<Package>, Gap>) -> DeviceScan {
     DeviceScan {
         agent: agent.to_owned(),
+        system: None,
         newest_gap,
         inventory,
     }
@@ -390,7 +391,7 @@ static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subsc
 
 
 #[derive(Clone, Default)]
-struct Capture {
+pub struct Capture {
     bytes: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -409,11 +410,27 @@ impl Write for Capture {
 
 
 pub fn round_log(report: &RoundReport) -> Result<String, Box<dyn std::error::Error>> {
+    captured(&|| log_round(report, 0))
+}
+
+
+pub fn captured(run: &dyn Fn()) -> Result<String, Box<dyn std::error::Error>> {
+    let (capture, dispatch) = capturing();
+    tracing::dispatcher::with_default(&dispatch, run);
+    text_of(&capture)
+}
+
+
+pub fn capturing() -> (Capture, Dispatch) {
     LazyLock::force(&ANCHOR);
     let capture = Capture::default();
     let writer = capture.clone();
     let dispatch = Dispatch::new(tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish());
-    tracing::dispatcher::with_default(&dispatch, || log_round(report, 0));
+    (capture, dispatch)
+}
+
+
+pub fn text_of(capture: &Capture) -> Result<String, Box<dyn std::error::Error>> {
     let bytes = capture.bytes.lock().map_err(|_poisoned| "poisoned")?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }

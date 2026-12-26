@@ -664,6 +664,7 @@ fn isolated(root: &Path, source: &dyn Fn(&Path, &Path) -> String) -> Result<Isol
     let kev = alone(root, "kev", KEV.as_bytes())?;
     let epss = alone(root, "epss", EPSS.as_bytes())?;
     let audit = alone(root, "audit", b"")?;
+    let eol = alone(root, "eol", b"")?;
     let pass = alone(root, "pgpass", b"p")?;
     let ca = alone(root, "pgca", b"ca")?;
     let reader_pass = alone(root, "rpass", b"r")?;
@@ -705,16 +706,17 @@ fn isolated(root: &Path, source: &dyn Fn(&Path, &Path) -> String) -> Result<Isol
         pg: pg.clone(),
     };
     let text = format!(
-        "{}{}",
+        "{}{}eol_file: {}\n",
         settings_text(&site, &sha_of(&archive_bytes), FIXTURE_ROUND_SECONDS),
-        source(&source_dir, &reader)
+        source(&source_dir, &reader),
+        eol.display()
     );
     fs::write(&settings, text)?;
     let clean = root.join("clean");
     fs::create_dir_all(&clean)?;
     let reading_clickhouse = source(&source_dir, &reader).starts_with("inventory_source: \"clickhouse:");
     let reader_files = [&reader_pass, &reader_ca, &reader];
-    let mut files: Vec<PathBuf> = [&pg, &audit, &archive, &kev, &epss, &pass, &ca].into_iter().cloned().collect();
+    let mut files: Vec<PathBuf> = [&pg, &audit, &archive, &kev, &epss, &eol, &pass, &ca].into_iter().cloned().collect();
     let mut dirs = [&audit, &pass, &ca]
         .into_iter()
         .map(|file| parent_of(file))

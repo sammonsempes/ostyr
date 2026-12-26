@@ -11,7 +11,7 @@ use tokio::sync::watch::channel;
 use types::{Fields, Reply, RunFn, Seen};
 use vuln_match::error::SourceError;
 use vuln_match::inventory::{MAX_INVENTORY_BYTES, MAX_INVENTORY_FILES, MAX_INVENTORY_PACKAGES};
-use vuln_match::model::Package;
+use vuln_match::model::{HostSystem, Package};
 use vuln_match::source::{
     ecosystem_of, flag, incomplete_reason, millis, number, outcome_name, parse_lines, read_inventory, refuse_run, run_pins, run_statement,
     send_capped, summary_pins, summary_statement, window_ms, Call, DeviceScan, Gap, ReadLimits, Refusal, RunRow, Scan, CLOCK_SKEW_SECONDS,
@@ -907,5 +907,29 @@ fn the_helpers_hold_their_edges() -> TestResult {
     assert_eq!(incomplete_reason(true, "exit", 1, 1, 0), Some(Gap::Moved));
     let rows: Vec<RunRow> = parse_lines(b"", 1)?;
     assert!(rows.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_device_carries_the_system_of_its_complete_run_whether_supported_or_not() -> TestResult {
+    let fedora = one_device(&[("out_platform", "fedora"), ("out_version", "43")], two_packages())?;
+    assert_eq!(fedora.inventory, Err(Gap::UnsupportedPlatform));
+    assert_eq!(
+        fedora.system,
+        Some(HostSystem {
+            platform: "fedora".to_owned(),
+            version: "43".to_owned()
+        })
+    );
+    let debian = one_device(&[], Err(SourceError::ReadLimit))?;
+    assert_eq!(
+        debian.system.map(|system| (system.platform, system.version)),
+        Some(("debian".to_owned(), "12".to_owned()))
+    );
+    let stale = one_device(&[("out_complete_rows", "0")], two_packages())?;
+    assert_eq!((stale.inventory, stale.system), (Err(Gap::Stale), None));
+    let bad_id = one_device_named("-lead", two_packages())?;
+    assert_eq!((bad_id.inventory, bad_id.system), (Err(Gap::BadAgentId), None));
     Ok(())
 }

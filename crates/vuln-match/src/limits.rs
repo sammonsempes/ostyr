@@ -21,7 +21,38 @@ pub const MAX_VERSIONS_PER_AFFECTED: usize = 65_536;
 pub const MAX_VERSION_BYTES: usize = 256;
 
 
-pub const MAX_EOL_ENTRIES: usize = 10_000;
+/// Rows of the table of end dates, counted before the typed parse.
+pub const MAX_EOL_ENTRIES: usize = 256;
+
+
+pub const MAX_EOL_FILE_BYTES: u64 = 65_536;
+
+
+pub const MAX_EOL_NAME_BYTES: usize = 32;
+
+
+pub const MAX_EOL_SOURCE_BYTES: usize = 200;
+
+
+pub const MIN_EOL_YEAR: i32 = 2000;
+
+
+pub const MAX_EOL_YEAR: i32 = 2100;
+
+
+/// Days before the end date from which a machine is told on the page.
+pub const EOL_NOTICE_DAYS: i64 = 60;
+
+
+/// Days before the end date from which the alert is `high`.
+pub const EOL_URGENT_DAYS: i64 = 30;
+
+
+/// Age of the table, in days since it was checked, past which the service warns.
+pub const MAX_EOL_TABLE_AGE_DAYS: i64 = 400;
+
+
+pub const MICROS_PER_DAY: u64 = 86_400_000_000;
 
 
 /// Ubuntu's real archive is 970 MB; read as a stream, so it costs time and no memory.

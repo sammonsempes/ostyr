@@ -3,7 +3,7 @@
 use crate::error::SourceError;
 use crate::inventory::{MAX_INVENTORY_BYTES, MAX_INVENTORY_FILES, MAX_INVENTORY_PACKAGES};
 use crate::limits::{MAX_FIELD_BYTES, MAX_LOGGED_NAME_CHARS};
-use crate::model::Package;
+use crate::model::{HostSystem, Package};
 use crate::store::is_field;
 use crate::text::bounded_text;
 use crate::types::{ProfileFn, SendFn, StopProbe};
@@ -185,10 +185,11 @@ impl fmt::Display for Gap {
 }
 
 
-/// One device: its packages, or the named gap that kept it unscanned, and why its newest run was passed over.
+/// One device: the system of its newest complete run, its packages or the named gap that kept it unscanned, and why its newest run was passed over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceScan {
     pub agent: String,
+    pub system: Option<HostSystem>,
     pub newest_gap: Option<Gap>,
     pub inventory: Result<Vec<Package>, Gap>,
 }
@@ -599,6 +600,10 @@ pub fn scan_device(send: &SendFn<'_>, tenant: &str, limits: &ReadLimits, summary
     } else {
         bounded_text(&summary.agent, MAX_LOGGED_NAME_CHARS)
     };
+    let system = summary.complete.as_ref().filter(|_run| id_ok).map(|run| HostSystem {
+        platform: run.platform.clone(),
+        version: run.version.clone(),
+    });
     let attempt = match (id_ok, &summary.complete) {
         (false, _) => Err(Refusal::Device(Gap::BadAgentId)),
         (true, None) => Err(Refusal::Device(Gap::Stale)),
@@ -606,6 +611,7 @@ pub fn scan_device(send: &SendFn<'_>, tenant: &str, limits: &ReadLimits, summary
     };
     Ok(DeviceScan {
         agent,
+        system,
         newest_gap: summary.newest_gap,
         inventory: settle(attempt)?,
     })
