@@ -18,7 +18,7 @@ use core_api::logging::reloadable_dispatch;
 use core_api::middleware::admit_source;
 use core_api::model::{ApiConfig, ApiState, Bound, ListenerSetup, OidcFiles, PreparedAudit, Rewatch, StateInputs, Watching};
 use core_api::model::{ApiError, ApiIdentity, ApiSettings, StoreCache};
-use core_api::oidc::{fingerprint_salt, oidc_fingerprint, settle, store_pending, take_login};
+use core_api::oidc::{fingerprint_salt, oidc_fingerprint, settle, store_pending, take_login, SALT_BYTES};
 use core_api::passkey::load_webauthn;
 #[cfg(unix)]
 use core_api::previous::{check_previous_slot, read_previous_key};
@@ -152,6 +152,12 @@ const MOVE_ATTEMPTS: usize = 5;
 
 
 const HANG_POLLS: usize = 3000;
+
+
+const SALT_OUTPUT: &str = "CORE_API_SALT_OUTPUT";
+
+
+const SALT_POLL: Duration = Duration::from_millis(100);
 
 
 const HANG_GUARD: Duration = Duration::from_secs(300);
@@ -485,6 +491,55 @@ fn the_oidc_fingerprint_is_keyed_and_follows_every_input() -> TestResult {
 }
 
 
+struct Reaped(std::process::Child);
+
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        self.0
+            .kill()
+            .and_then(|()| self.0.wait().map(|_| ()))
+            .unwrap_or_else(|error| tracing::warn!(%error, "cannot reap the salt child"));
+    }
+}
+
+
+fn salt_digest_of_a_new_process(out: &Path) -> Result<String, TestError> {
+    let mut child = Reaped(
+        std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "the_oidc_salt_differs_between_two_processes"])
+            .env(SALT_OUTPUT, out)
+            .stdout(std::process::Stdio::null())
+            .spawn()?,
+    );
+    let status = (0..HANG_POLLS)
+        .find_map(|_| {
+            child.0.try_wait().transpose().or_else(|| {
+                std::thread::sleep(SALT_POLL);
+                None
+            })
+        })
+        .ok_or("the salt child hangs")??;
+    assert!(status.success(), "{status}");
+    Ok(fs::read_to_string(out)?)
+}
+
+
+#[test]
+fn the_oidc_salt_differs_between_two_processes() -> TestResult {
+    match std::env::var_os(SALT_OUTPUT) {
+        Some(out) => fs::write(out, content_digest(fingerprint_salt()?))?,
+        None => {
+            let dir = tempdir()?;
+            let first = salt_digest_of_a_new_process(&dir.path().join("first"))?;
+            let second = salt_digest_of_a_new_process(&dir.path().join("second"))?;
+            assert_ne!(first, second);
+        }
+    }
+    Ok(())
+}
+
+
 #[test]
 fn the_audit_log_holds_nothing_recomputable_from_the_oidc_secret() -> TestResult {
     let guesses = ["hunter2", "password", "secret", "swordfish", "rotated"];
@@ -510,11 +565,15 @@ fn the_audit_log_holds_nothing_recomputable_from_the_oidc_secret() -> TestResult
     assert!(log.contains("config.reload"));
     guesses.iter().try_for_each(|guess| -> TestResult {
         let unsalted = oidc_fingerprint(&[], &files, OIDC_TEXT.as_bytes(), None, guess.as_bytes());
-        let candidates = [
+        let fixed_salts = (0..=u8::MAX).map(|byte| oidc_fingerprint(&[byte; SALT_BYTES], &files, OIDC_TEXT.as_bytes(), None, guess.as_bytes()));
+        let candidates: Vec<String> = [
             content_digest(guess.as_bytes()),
             unsalted,
             content_digest(format!("{guess}\n").as_bytes()),
-        ];
+        ]
+        .into_iter()
+        .chain(fixed_salts)
+        .collect();
         candidates
             .iter()
             .for_each(|candidate| assert!(!log.contains(candidate.as_str()), "{guess}"));
@@ -1820,7 +1879,14 @@ async fn only_the_newest_generation_ends_the_run() -> TestResult {
 fn a_listening_socket_that_cannot_be_shut_down_is_only_logged() -> TestResult {
     let socket = bind_socket(LOOPBACK.parse()?)?;
     retire_socket(&socket);
-    retire_socket(&socket);
+    let log_dir = tempdir()?;
+    let log_path = log_dir.path().join("platform.log");
+    let dispatch = logging::capture_dispatch(tracing_subscriber::fmt::writer::BoxMakeWriter::new(Mutex::new(fs::File::create(
+        &log_path,
+    )?)));
+    tracing::dispatcher::with_default(&dispatch, || retire_socket(&socket));
+    let text = fs::read_to_string(&log_path)?;
+    assert_eq!(text.matches("cannot close the old listening socket").count(), 1, "{text}");
     Ok(())
 }
 
