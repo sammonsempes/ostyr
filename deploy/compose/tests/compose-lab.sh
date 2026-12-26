@@ -91,7 +91,7 @@ remote "sudo rm -rf compose image && sudo mkdir -p compose image"
 copy_into_vm "$COMPOSE_DIR" compose --exclude=secrets
 remote "sudo chown -R root:root compose && sudo chmod -R go-w compose"
 copy_into_vm "$IMAGE_DIR" image
-remote "command -v docker >/dev/null && command -v openssl >/dev/null && docker compose version >/dev/null 2>&1 || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-v2 openssl" >/dev/null
+remote "command -v docker >/dev/null && command -v openssl >/dev/null && docker compose version >/dev/null 2>&1 && command -v age >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-v2 openssl age" >/dev/null
 remote "sudo systemctl daemon-reload && sudo systemctl restart docker" >/dev/null
 remote "cd image && sudo docker build -t ostyr-platform:local ."
 remote "cd image && sudo docker build --build-arg http_proxy=\$http_proxy --build-arg https_proxy=\$https_proxy -t ostyr-zitadel-init:local zitadel-init"
@@ -179,6 +179,9 @@ expect "install.sh brought the stack up, created the administrator and printed o
     test "$(grep -c -x -e 'install: done' <<<"$install_output")/$(grep -c -E "^admin_enrolment_link: https://$PUBLIC_HOST:9445/enrol#default\.[A-Za-z0-9_-]{43}\$" <<<"$install_output")" = "1/1"
 expect "install.sh left the stack watch enabled, active and running the installed command, and said that no webhook is set" \
     test "$(remote "systemctl is-enabled ostyr-stack-watch.timer; systemctl is-active ostyr-stack-watch.timer; sudo grep -c '^ExecStart=/usr/local/bin/ostyr-stack-watch $VM_WORK_DIR/compose/' /etc/systemd/system/ostyr-stack-watch.service" | tr '\n' ' ')$(grep -c -x -F 'stack-watch: running, but no webhook is set: nobody is told (see README, Discord alerts)' <<<"$install_output")" = "enabled active 1 1"
+expect "install.sh without a terminal says last that there is no backup, and the timer of the feeds is on" \
+    test "$(tail -n 1 <<<"$install_output")/$(remote "systemctl is-enabled ostyr-feeds.timer")" = "install: NO BACKUP: run sudo ./backup.sh --install from a terminal/enabled"
+remote "sudo systemctl disable --now ostyr-feeds.timer; sudo systemctl stop ostyr-feeds.service" >/dev/null 2>&1
 expect "the API answers /health over TLS on the loopback break-glass port" wait_ready
 expect "the API answers /health over TLS through the WAF under the public name" wait_ready_through_waf
 compose "ps"

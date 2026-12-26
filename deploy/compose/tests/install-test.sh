@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Usage: deploy/compose/tests/install-test.sh            (as root: runs install.sh in a scratch directory under target/ against stub docker, curl, init.sh, build.sh and stack-watch.sh)
+# Usage: deploy/compose/tests/install-test.sh            (as root in a lab VM only: runs install.sh in a scratch directory under target/ against stub docker, curl, init.sh, build.sh, stack-watch.sh, backup.sh and feeds-timer.sh)
 #        deploy/compose/tests/install-test.sh mutants    (each mutated copy of install.sh must fail the check named for it; INSTALL_TEST_ONLY=<regex on the mutant name> runs some)
+# INSTALL_TEST_CHECK=<text of a check> runs that check alone. The hand-over of the key inside install.sh runs the real backup.sh at a real terminal: age and python3-pexpect are needed.
 # Checks the host grammar, the step order and names, the admin bootstrap (secret never on the terminal, never in an argument), the rerun and a failure in each step.
 set -euo pipefail
 
@@ -14,9 +15,12 @@ readonly ADMIN_ID=402660428703875586
 readonly LONG_HOST_LENGTH=300
 failures=0
 
+systemd-detect-virt --quiet --vm || { echo "this test runs mutated scripts as root: in a lab VM only" >&2; exit 1; }
+
 expect() {
     local description="$1"
     shift
+    [[ "$description" == *"${INSTALL_TEST_CHECK:-}"* ]] || return 0
     if "$@"; then
         printf 'ok   %s\n' "$description"
     else
@@ -160,6 +164,7 @@ STUB
     cat >"$work/systemctl-stub" <<'STUB'
 #!/bin/bash
 here="$(dirname "$0")"
+[ "$*" != "is-enabled ostyr-backup.timer" ] || { cat "$here/timer-enabled" 2>/dev/null || { echo disabled; exit 1; }; exit 0; }
 echo "systemctl $*" >>"$here/order.log"
 fail="$(cat "$here/fail" 2>/dev/null || true)"
 case "$1" in
@@ -213,15 +218,45 @@ case "$(cat "$here/fail" 2>/dev/null || true):${1:-run}" in
     watchrefused:--check | stackwatch:run) exit 1 ;;
 esac
 STUB
+    cat >"$work/compose/backup.sh" <<'STUB'
+#!/bin/bash
+here="$(dirname "$0")/.."
+echo "backup.sh $* COMPOSE_FILE=${COMPOSE_FILE:-unset}" >>"$here/calls.log"
+fail="$(cat "$here/fail" 2>/dev/null || true)"
+case "$1" in
+    --key)
+        case "$fail" in backupkey) exit 1 ;; keystatus*) exit "${fail#keystatus}" ;; esac
+        [ -e "$here/recipient" ] || echo age1stub >"$here/recipient"
+        ;;
+    --install)
+        [ -e "$(dirname "$0")/secrets/install-done" ] || { echo "backup: the installation is not finished"; exit 1; }
+        [ "$fail" != backupfails ] || exit 1
+        echo stamp >"$here/backup-stamp"
+        echo enabled >"$here/timer-enabled"
+        ;;
+esac
+STUB
+    cat >"$work/compose/feeds-timer.sh" <<'STUB'
+#!/bin/bash
+here="$(dirname "$0")/.."
+echo "feeds-timer.sh$* COMPOSE_FILE=${COMPOSE_FILE:-unset}" >>"$here/calls.log"
+[ "$(cat "$here/fail" 2>/dev/null || true)" != feedsfail ] || exit 1
+STUB
+    chmod 0755 "$work/compose/backup.sh" "$work/compose/feeds-timer.sh"
     chmod 0755 "$work/docker-stub" "$work/curl-stub" "$work/nft-stub" "$work/systemctl-stub" "$work/compose/init.sh" "$work/compose/build.sh" "$work/compose/stack-watch.sh"
     sed -e "s|^readonly DOCKER=/usr/bin/docker\$|readonly DOCKER=$work/docker-stub|" -e "s|^readonly CURL=/usr/bin/curl\$|readonly CURL=$work/curl-stub|" -e "s|^readonly NFT=/usr/sbin/nft\$|readonly NFT=$work/nft-stub|" \
         -e "s|^readonly CONNCAP_DIR=/etc/ostyr\$|readonly CONNCAP_DIR=$work/etc-ostyr|" -e "s|^readonly CONNCAP_INSTALLED=/etc/ostyr/waf-conncap.nft\$|readonly CONNCAP_INSTALLED=$work/etc-ostyr/waf-conncap.nft|" \
         -e "s|^readonly SYSTEMCTL=/usr/bin/systemctl\$|readonly SYSTEMCTL=$work/systemctl-stub|" -e "s|^readonly SYSTEMD_RUN_DIR=/run/systemd/system\$|readonly SYSTEMD_RUN_DIR=$work/run-systemd|" \
+        -e "s|^readonly RECIPIENT_FILE=/etc/ostyr-backup/recipient\$|readonly RECIPIENT_FILE=$work/recipient|" \
+        -e "s|^readonly BACKUP_STAMP_FILE=/var/lib/ostyr-backup/last-success\$|readonly BACKUP_STAMP_FILE=$work/backup-stamp|" \
+        -e "s|^readonly AGE=/usr/bin/age\$|readonly AGE=$work/age|" -e "s|^readonly AGE_KEYGEN=/usr/bin/age-keygen\$|readonly AGE_KEYGEN=$work/age-keygen|" \
         -e "s|^readonly RESTORE_MARKER=/var/lib/ostyr-restore/started\$|readonly RESTORE_MARKER=$work/restore-marker|" -e "s|^readonly DROPIN_DIR=/etc/systemd/system/docker.service.d\$|readonly DROPIN_DIR=$work/dropin-dir|" \
         -e "s|^readonly DROPIN_FILE=/etc/systemd/system/docker.service.d/ostyr-waf-conncap.conf\$|readonly DROPIN_FILE=$work/dropin-dir/ostyr-waf-conncap.conf|" \
         -e 's|^readonly READY_ATTEMPTS=150$|readonly READY_ATTEMPTS=3|' -e 's|^readonly READY_PAUSE_SECONDS=2$|readonly READY_PAUSE_SECONDS=0|' \
         -e 's|^readonly STABLE_PAUSE_SECONDS=5$|readonly STABLE_PAUSE_SECONDS=0|' -e 's|^readonly DECOY_TIMEOUT_SECONDS=120$|readonly DECOY_TIMEOUT_SECONDS=2|' "$SCRIPT_UNDER_TEST" >"$work/compose/install.sh"
     chmod 0755 "$work/compose/install.sh"
+    install -m 0755 /bin/true "$work/age"
+    install -m 0755 /bin/true "$work/age-keygen"
     install="$work/compose/install.sh"
     secrets="$work/compose/secrets"
 }
@@ -263,7 +298,7 @@ happy_path() {
     local ok=0 log steps link code
     log="$(run_install "$GOOD_HOST")" || ok=1
     steps="$(grep '^install: step' <<<"$log" | tr '\n' ' ')"
-    [[ "$steps" == "install: step init install: step build install: step up install: step wait-healthy install: step stack-watch install: step decoy install: step bootstrap-admin install: step admin-link " ]] || ok=1
+    [[ "$steps" == "install: step backup-key install: step init install: step build install: step up install: step wait-healthy install: step stack-watch install: step decoy install: step bootstrap-admin install: step backup install: step feeds install: step admin-link " ]] || ok=1
     grep -qx "web: https://$GOOD_HOST:9443/login" <<<"$log" || ok=1
     grep -qx "ca_file_to_trust: $secrets/ca.crt" <<<"$log" || ok=1
     grep -qx "admin_user_file: $secrets/admin-user (root 0600: the user id, no secret)" <<<"$log" || ok=1
@@ -287,8 +322,11 @@ happy_path() {
     grep -qF 'build.sh' "$work/calls.log" || ok=1
     [[ "$(cat "$work/watch-calls.log")" == $'stack-watch.sh --check COMPOSE_FILE=unset\nstack-watch.sh COMPOSE_FILE=unset' ]] || ok=1
     [[ "$(grep -n '^stack-watch.sh' "$work/calls.log" | cut -d: -f1)" -gt "$(grep -n ' up -d ' "$work/calls.log" | cut -d: -f1)" ]] || ok=1
-    grep -qxF 'install: run fetch-feeds.sh, or vuln is reported' <<<"$log" || ok=1
-    grep -qxF 'intel: run fetch-feeds.sh and remove the feeds without a key, or it is reported every day' <<<"$log" || ok=1
+    grep -qxF 'install: the first run of the feeds is in progress: journalctl -fu ostyr-feeds.service follows it' <<<"$log" || ok=1
+    grep -qxF 'intel: remove from config/intel-feeds.yaml each feed without a key, or it is reported every day' <<<"$log" || ok=1
+    ! grep -qF 'NO BACKUP' <<<"$log" || ok=1
+    [[ "$(grep -oE '^(backup.sh --[a-z]+|feeds-timer.sh|init.sh|build.sh)|admin.sh create|passkey-enrol issue' "$work/calls.log" | tr '\n' ';')" == \
+        'backup.sh --key;init.sh;build.sh;admin.sh create;backup.sh --install;feeds-timer.sh;passkey-enrol issue;' ]] || ok=1
     ! grep -v 'COMPOSE_FILE=unset$' "$work/calls.log" || ok=1
     ! grep -qE '^(OSTYR_INSTALL_CLEAN|LC_ALL)=' "$work/curl.log" "$work/init.env" "$work/docker.env" || ok=1
     [[ "$(stat -c %u:%a:%h "$secrets/admin-user")" == 0:600:1 ]] || ok=1
@@ -405,7 +443,7 @@ vuln_and_intel_are_waited_for_running_only() {
 
 failed_step_is_named() {
     local ok=0 step name log later
-    for entry in init:init build:build up:up wait:wait-healthy stackwatch:stack-watch decoyfail:decoy bootstrap:bootstrap-admin; do
+    for entry in backupkey:backup-key init:init build:build up:up wait:wait-healthy stackwatch:stack-watch decoyfail:decoy bootstrap:bootstrap-admin; do
         step="${entry%%:*}"
         name="${entry#*:}"
         rm -rf "$work/compose/secrets" "$work/calls.log" "$work/fail"
@@ -416,7 +454,7 @@ failed_step_is_named() {
         [[ "$later" -eq 1 ]] || ok=1
         [[ ! -e "$secrets/install-done" && ! -e "$secrets/admin-user" ]] || ok=1
         rm -f "$work/fail"
-        if [[ "$step" != init ]]; then
+        if [[ "$step" != init && "$step" != backupkey ]]; then
             log="$(run_install "$GOOD_HOST")" || ok=1
             [[ -e "$secrets/install-done" ]] || ok=1
         fi
@@ -743,7 +781,7 @@ systemctl show -p ExecStartPre docker.service"
 }
 
 no_step_ran() {
-    [[ ! -e "$secrets" ]] && ! grep -qE '^(init.sh|build.sh|docker compose.* up)' "$work/calls.log"
+    [[ ! -e "$secrets" ]] && ! grep -qE '^(backup.sh|init.sh|build.sh|docker compose.* up)' "$work/calls.log"
 }
 
 refused_watch_changes_nothing() {
@@ -917,6 +955,124 @@ new_admin_link_tenant_file() {
     [[ "$ok" -eq 0 ]]
 }
 
+readonly NO_BACKUP='install: NO BACKUP: run sudo ./backup.sh --install from a terminal'
+
+last_line_is_no_backup() {
+    [[ "$(tail -n 1 <<<"$log")" == "$NO_BACKUP" ]] || { printf 'the last line is not NO BACKUP (%s): %s\n' "$1" "$(tail -n 1 <<<"$log")" >&2; return 1; }
+}
+
+only_status_3_goes_on_without_a_key() {
+    local ok=0 log status
+    for status in 1 2 4 130 143; do
+        rm -rf "$secrets" "$work/calls.log" "$work/recipient"
+        printf 'keystatus%s' "$status" >"$work/fail"
+        log="$(run_install "$GOOD_HOST")" && ok=1
+        grep -qxF 'install: step backup-key failed' <<<"$log" && ! grep -qE '^(init|build)' "$work/calls.log" && [[ ! -e "$secrets" ]] || { printf 'status %s went on\n' "$status" >&2; ok=1; }
+    done
+    rm -rf "$secrets" "$work/calls.log"
+    printf 'keystatus3' >"$work/fail"
+    log="$(run_install "$GOOD_HOST")" || ok=1
+    grep -q '^admin_enrolment_link: ' <<<"$log" && [[ -e "$secrets/install-done" ]] || ok=1
+    ! grep -q 'backup.sh --install' "$work/calls.log" || { printf 'the owner is asked again\n' >&2; ok=1; }
+    grep -q '^feeds-timer.sh ' "$work/calls.log" || ok=1
+    last_line_is_no_backup 'no key' || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
+late_failures_do_not_cost_the_link() {
+    local ok=0 log mode
+    for mode in backupfails feedsfail; do
+        rm -rf "$secrets" "$work/calls.log" "$work/recipient" "$work/backup-stamp" "$work/timer-enabled"
+        printf '%s' "$mode" >"$work/fail"
+        log="$(run_install "$GOOD_HOST")" || ok=1
+        [[ "$(grep -c '^admin_enrolment_link: ' <<<"$log")" -eq 1 ]] && grep -qxF 'install: done' <<<"$log" && grep -q '^feeds-timer.sh ' "$work/calls.log" || ok=1
+        if [[ "$mode" == backupfails ]]; then
+            grep -qF 'install: step backup failed, the install goes on' <<<"$log" && last_line_is_no_backup "$mode" || ok=1
+        else
+            grep -qxF 'install: step feeds failed: run sudo ./feeds-timer.sh, or vuln is reported' <<<"$log" && ! grep -qE 'NO BACKUP|is in progress' <<<"$log" || ok=1
+        fi
+    done
+    [[ "$ok" -eq 0 ]]
+}
+
+no_backup_is_the_last_line() {
+    local ok=0 log case_name
+    run_install "$GOOD_HOST" >/dev/null || return 1
+    log="$(run_install "$GOOD_HOST")" && ! grep -qF 'NO BACKUP' <<<"$log" || ok=1
+    for case_name in recipient linked stamp timer; do
+        echo age1stub >"$work/recipient"
+        echo stamp >"$work/backup-stamp"
+        echo enabled >"$work/timer-enabled"
+        case "$case_name" in
+        recipient) rm "$work/recipient" ;;
+        linked) mv "$work/recipient" "$work/elsewhere" && ln -s "$work/elsewhere" "$work/recipient" ;;
+        stamp) rm "$work/backup-stamp" ;;
+        timer) echo disabled >"$work/timer-enabled" ;;
+        esac
+        log="$(run_install "$GOOD_HOST")" && last_line_is_no_backup "$case_name" || ok=1
+        log="$(run_install "$GOOD_HOST" --new-admin-link)" && last_line_is_no_backup "$case_name, new link" || ok=1
+        printf decoyfail >"$work/fail"
+        log="$(run_install "$GOOD_HOST")" && ok=1
+        last_line_is_no_backup "$case_name, a failed rerun" || ok=1
+        rm "$work/fail"
+        rm -f "$work/recipient"
+    done
+    [[ "$ok" -eq 0 ]]
+}
+
+missing_age_is_refused() {
+    local ok=0 log name
+    for name in age age-keygen; do
+        mv "$work/$name" "$work/away"
+        log="$(run_install "$GOOD_HOST")" && ok=1
+        grep -qF 'install: age must be installed, it encrypts the backups (apt install age): nothing was changed' <<<"$log" || ok=1
+        [[ ! -e "$secrets" && ! -e "$work/order.log" && ! -e "$work/nft-calls.log" && ! -e "$work/etc-ostyr" && ! -e "$work/watch-calls.log" ]] || ok=1
+        mv "$work/away" "$work/$name"
+    done
+    run_install "$GOOD_HOST" >/dev/null && rm "$work/age" && run_install "$GOOD_HOST" >/dev/null || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
+# The real backup.sh shows a key at the terminal of install.sh.
+real_key_step() {
+    sed -e "s|^readonly RECIPIENT_FILE=.*|readonly RECIPIENT_FILE=$work/etc-backup/recipient|" -e "s|^readonly STATE_DIR=.*|readonly STATE_DIR=$work/lib-backup|" -e "s|^readonly RUN_DIR=.*|readonly RUN_DIR=$work/run-backup|" \
+        "$COMPOSE_DIR/backup.sh" >"$work/compose/backup.sh"
+    [[ "$(grep -c "$work" "$work/compose/backup.sh")" -eq 3 ]]
+}
+
+lost_hand_over_stops_the_install() {
+    local ok=0 way i
+    local -a steps
+    real_key_step || return 1
+    printf '\003' >"$work/ctrl-c"
+    printf '\n' >"$work/enter"
+    # Every process of the hand-over but install.sh itself.
+    printf '#!/bin/bash\nfor f in /proc/[0-9]*/cmdline; do if tr "\\0" " " 2>/dev/null <"$f" | grep -q "%s/compose/backup.sh --key"; then f="${f%%/cmdline}"; kill -TERM "${f#/proc/}"; fi; done\n' "$work" >"$work/term-child"
+    chmod 0755 "$work/term-child"
+    for way in ctrl-c term close; do
+        rm -rf "$work/out" "$work/calls.log" "$secrets"
+        mkdir "$work/out"
+        steps=("wait:Press Enter when you are ready" "send:$work/enter" "wait:it is not shown")
+        case "$way" in
+        ctrl-c) steps+=("send:$work/ctrl-c") ;;
+        term) steps+=("run:$work/term-child") ;;
+        close) steps+=(close) ;;
+        esac
+        timeout "$GUARD_SECONDS" python3 -I "$TESTS_DIR/at-terminal.py" "$work/out" "${steps[@]}" -- "$install" "$GOOD_HOST" || { printf 'the terminal failed: %s\n' "$way" >&2; ok=1; }
+        if [[ "$way" == close ]]; then
+            for ((i = 0; i < 1000; i++)); do
+                [[ -e "/proc/$(<"$work/out/pid")" ]] || break
+                sleep 0.01
+            done
+            [[ ! -e "/proc/$(<"$work/out/pid")" ]] || { printf 'install.sh lives on without its terminal\n' >&2; ok=1; }
+        else
+            [[ "$(cat "$work/out/status")" -ne 0 ]] || ok=1
+        fi
+        [[ ! -e "$secrets" && ! -e "$work/etc-backup/recipient" ]] && ! grep -qE '^(init|build)' "$work/calls.log" || { printf 'the install went on after: %s\n' "$way" >&2; ok=1; }
+    done
+    [[ "$ok" -eq 0 ]]
+}
+
 run_checks() {
     setup
     expect "a hostile public host (dash, flag, semicolon, newline, 300 characters, dot or dash at an end, space, substitution, empty) is refused before any step" refuses_hostile_hosts
@@ -927,7 +1083,22 @@ run_checks() {
     expect "the IPv4 pattern of install.sh is byte-equal to the one of init.sh" init_and_ipv4_patterns_agree
     rm -rf "$work"
     setup
-    expect "the happy path runs the seven steps in order, prints one enrolment link once, keeps it out of every file and argument, and cleans the environment" happy_path
+    expect "only the status 3 of the hand-over lets the install go on without a key, and the owner is not asked again" only_status_3_goes_on_without_a_key
+    rm -rf "$work"
+    setup
+    expect "a failed first backup or a failed feeds timer is named and the link is printed" late_failures_do_not_cost_the_link
+    rm -rf "$work"
+    setup
+    expect "NO BACKUP is the last line without a recipient, a stamp or an enabled timer, on a rerun, a new link and a failed rerun too" no_backup_is_the_last_line
+    rm -rf "$work"
+    setup
+    expect "a missing age is refused before any change, on a first install only" missing_age_is_refused
+    rm -rf "$work"
+    setup
+    expect "Ctrl-C, TERM and a closed terminal in the real hand-over stop the real install before init" lost_hand_over_stops_the_install
+    rm -rf "$work"
+    setup
+    expect "the happy path runs its steps in order, prints one enrolment link once, keeps it out of every file and argument, and cleans the environment" happy_path
     rm -rf "$work"
     setup
     expect "a rerun on an installed stack changes nothing, says so, and another host is refused" rerun_changes_nothing
@@ -1065,7 +1236,7 @@ readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln intel sla)'
 readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln intel)@@synthetic statuspage sla intel)
 readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln)'
         'intel_not_waited@@vuln and intel are waited for as running only@@readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln intel)@@readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln)'
-        'intel_feeds_line_dropped@@the happy path@@echo "intel: run fetch-feeds.sh and remove the feeds without a key, or it is reported every day"@@:'
+        'intel_feeds_line_dropped@@the happy path@@echo "intel: remove from config/intel-feeds.yaml each feed without a key, or it is reported every day"@@:'
         'crowdsecinit_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@COMPLETED_SERVICES=(natsinit chschema crowdsecinit)@@COMPLETED_SERVICES=(natsinit chschema)'
         'waflogkeep_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec @@RUNNING_SERVICES=(postgres platform web waf wafapply wafownlogkeep crowdsec '
         'wafownlogkeep_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec @@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep crowdsec '
@@ -1159,8 +1330,44 @@ step stack-watch run_stack_watch'
     [ "$1" != build ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail "this clone cannot be watched: nothing was changed"
 }'
         'watch_check_after_conncap@@a clone that stack-watch.sh --check refuses@@[ "$installed" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail "this clone cannot be watched: nothing was changed"
-run_conncap@@run_conncap
+[ "$installed" -eq 0 ] || trap tell_no_backup EXIT
+run_conncap@@[ "$installed" -eq 0 ] || trap tell_no_backup EXIT
+run_conncap
 [ "$installed" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail "this clone cannot be watched: nothing was changed"'
+        'key_after_init@@the happy path@@step backup-key run_backup_key
+step init run_init@@step init run_init
+step backup-key run_backup_key'
+        'backup_before_the_marker@@the happy path@@printf '"'"'host: %s\ndate: %s\n'"'"'@@run_backup
+printf '"'"'host: %s\ndate: %s\n'"'"
+        'feeds_before_the_backup@@the happy path@@run_backup
+run_feeds
+run_admin_link@@run_feeds
+run_backup
+run_admin_link'
+        'backup_after_the_link@@the happy path@@run_backup
+run_feeds
+run_admin_link@@run_feeds
+run_admin_link
+run_backup'
+        'key_status_ignored@@only the status 3@@[ "$status" -eq 0 ] || [ "$status" -eq "$NO_KEY_STATUS" ]@@true'
+        'key_status_any@@only the status 3@@[ "$status" -eq "$NO_KEY_STATUS" ]@@[ "$status" -ge 1 ]'
+        'key_status_3_fatal@@only the status 3@@[ "$status" -eq 0 ] || [ "$status" -eq "$NO_KEY_STATUS" ]@@[ "$status" -eq 0 ]'
+        'backup_skip_dropped@@only the status 3@@    [ -e "$RECIPIENT_FILE" ] || return 0
+@@'
+        'backup_fatal@@a failed first backup@@--install || echo "install: step backup failed, the install goes on: see the lines above"@@--install || fail "step backup failed"'
+        'feeds_fatal@@a failed first backup@@        feeds_line="install: step feeds failed@@        fail "install: step feeds failed'
+        'no_backup_trap_after_the_link@@a failed first backup@@trap tell_no_backup EXIT
+run_backup@@run_backup'
+        'no_backup_unread_recipient@@NO BACKUP is the last line@@[ -f "$RECIPIENT_FILE" ] && [ ! -L "$RECIPIENT_FILE" ] && @@'
+        'no_backup_linked_recipient@@NO BACKUP is the last line@@[ ! -L "$RECIPIENT_FILE" ] && @@'
+        'no_backup_unread_stamp@@NO BACKUP is the last line@@ && [ -f "$BACKUP_STAMP_FILE" ] || return 1@@ || return 1'
+        'no_backup_unread_timer@@NO BACKUP is the last line@@    [ "$enabled" = enabled ]@@    true'
+        'no_backup_rerun_dropped@@NO BACKUP is the last line@@[ "$installed" -eq 0 ] || trap tell_no_backup EXIT@@true'
+        'no_backup_always@@NO BACKUP is the last line@@has_backup || echo@@echo'
+        'age_unchecked@@a missing age@@[ -x "$AGE" ] && [ -x "$AGE_KEYGEN" ];@@true;'
+        'age_keygen_unchecked@@a missing age@@[ -x "$AGE" ] && [ -x "$AGE_KEYGEN" ];@@[ -x "$AGE" ];'
+        'age_asked_on_a_rerun@@a missing age@@[ "$installed" -eq 1 ] || { [ -x "$AGE" ]@@false || { [ -x "$AGE" ]'
+        'hand_over_status_ignored@@Ctrl-C, TERM and a closed terminal@@[ "$status" -eq 0 ] || [ "$status" -eq "$NO_KEY_STATUS" ]@@true'
         'decoy_after_admin@@the happy path@@step stack-watch run_stack_watch
 step decoy run_decoy
 step bootstrap-admin bootstrap_admin@@step stack-watch run_stack_watch
@@ -1190,7 +1397,7 @@ step decoy run_decoy'
             rm -f "$mutated"
             continue
         fi
-        if INSTALL_TEST_SCRIPT="$mutated" "$TESTS_DIR/install-test.sh" >"$mutated.log" 2>&1; then
+        if INSTALL_TEST_CHECK="$check" INSTALL_TEST_SCRIPT="$mutated" "$TESTS_DIR/install-test.sh" >"$mutated.log" 2>&1; then
             printf 'FAIL mutant %s survived\n' "$name"
             failures=$((failures + 1))
         elif ! grep '^FAIL' "$mutated.log" | grep -qF -- "$check"; then

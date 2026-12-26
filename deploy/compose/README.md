@@ -6,13 +6,13 @@ See [docs/quickstart.md](../../docs/quickstart.md) for the whole path from a bar
 
 ## Install in one command
 
-On a fresh Ubuntu 24.04 host with Docker, the Docker compose plugin, `curl` and a Rust toolchain for root (`build.sh` builds with `cargo`; a host behind a proxy sets it in root's `~/.cargo/config.toml`), from a clone whose whole path is root-owned (for example `/srv/ostyr`):
+On a fresh Ubuntu 24.04 host with Docker, the Docker compose plugin, `curl`, `age` and a Rust toolchain for root (`build.sh` builds with `cargo`; a host behind a proxy sets it in root's `~/.cargo/config.toml`), from a clone whose whole path is root-owned (for example `/srv/ostyr`). The server needs a disk of 60 GB, with at least 40 GB of it free:
 
 ```sh
 sudo ./install.sh ostyr.example.org
 ```
 
-`install.sh <public-host> [--new-admin-link]` runs, as root, restarts itself under `env -i` (fixed `PATH`, `HOME=/root`, `LC_ALL=C`: nothing of the caller's environment survives), then runs `init.sh`, `build.sh`, `docker compose --profile passkey up -d`, waits (up to 5 minutes) until every service is running (healthy where it has a check) or has completed (`natsinit`, `chschema`) and the API and the passkey enrolment page answer over TLS, then installs the watch of the platform services (`stack-watch.sh`, step `stack-watch`, see "Watch of the platform services"; what it refuses is checked before anything is changed), then registers the login decoy's passkey (`ostyr-passkey-enrol decoy`, step `decoy`, before any real account exists), then creates the first administrator in Zitadel (see "Administrator" below) and prints one single-use enrolment link. It prints the web URL (`https://<public-host>:9443/login`), the CA file to trust (`secrets/ca.crt`) and the file holding the administrator's user id, `secrets/admin-user` (root 0600: `user` and `user_id`, no secret). There is no password and no TOTP secret anywhere: the administrator logs in with a passkey only. `<public-host>` must be a DNS name (letters, digits, `.` and `-`): a passkey is bound to a domain, so an IPv4 address is refused before any step with a fixed message (an `/etc/hosts` line naming the server is enough for a lab); `-x`, spaces, `;` or a newline are refused too. Every failure stops with the step named (`install: step build failed`); fix the cause and rerun, every step is idempotent. A rerun on an installed stack (`secrets/install-done` names its host) runs the `decoy` step again (the decoy passkey is present or gets registered; it needs `passkeyenrol` running and says so by name), prints no link and names the flag `--new-admin-link`; another host name is refused. `--new-admin-link` runs the same `decoy` step before the link; if it fails (`install: step decoy failed`) no link is issued.
+`install.sh <public-host> [--new-admin-link]` runs, as root, restarts itself under `env -i` (fixed `PATH`, `HOME=/root`, `LC_ALL=C`: nothing of the caller's environment survives), gives you the private key of the backups at the terminal (step `backup-key`, see "Backup"), then runs `init.sh`, `build.sh`, `docker compose --profile passkey up -d`, waits (up to 5 minutes) until every service is running (healthy where it has a check) or has completed (`natsinit`, `chschema`) and the API and the passkey enrolment page answer over TLS, then installs the watch of the platform services (`stack-watch.sh`, step `stack-watch`, see "Watch of the platform services"; what it refuses is checked before anything is changed), then registers the login decoy's passkey (`ostyr-passkey-enrol decoy`, step `decoy`, before any real account exists), then creates the first administrator in Zitadel (see "Administrator" below), makes the first backup and turns on its timer (step `backup`), turns on the timer of the feeds (step `feeds`) and prints one single-use enrolment link. The steps `backup` and `feeds` do not stop the installation when they fail: they name the command to run. Without a backup, the last line says `NO BACKUP`. It prints the web URL (`https://<public-host>:9443/login`), the CA file to trust (`secrets/ca.crt`) and the file holding the administrator's user id, `secrets/admin-user` (root 0600: `user` and `user_id`, no secret). There is no password and no TOTP secret anywhere: the administrator logs in with a passkey only. `<public-host>` must be a DNS name (letters, digits, `.` and `-`): a passkey is bound to a domain, so an IPv4 address is refused before any step with a fixed message (an `/etc/hosts` line naming the server is enough for a lab); `-x`, spaces, `;` or a newline are refused too. Every failure stops with the step named (`install: step build failed`); fix the cause and rerun, every step is idempotent. A rerun on an installed stack (`secrets/install-done` names its host) runs the `decoy` step again (the decoy passkey is present or gets registered; it needs `passkeyenrol` running and says so by name), prints no link and names the flag `--new-admin-link`; another host name is refused. `--new-admin-link` runs the same `decoy` step before the link; if it fails (`install: step decoy failed`) no link is issued.
 
 **WAF files (no service yet).** `build.sh` also builds the image `ostyr-waf:local` (Caddy 2.11.9 built from source at image build time, checked by `go.sum`, the Go checksum database and a SHA-256 of the binary, and `ostyr-waf`: the Go tarball named by `lab/images/pins.tsv` is downloaded into `target/deploy-compose/downloads` and the build fetches modules from proxy.golang.org, so the host needs Internet access at build time; behind a proxy put `go1.26.11.linux-amd64.tar.gz` there first and pass the proxy to `docker build`) and `init.sh` writes `secrets/waf/` once for a DNS host: `front.key` and `front.crt` (P-256, valid for the public host name only, signed by the compose CA), `upstream-ca.crt`, `routes.yaml` and `settings.yaml`. A `secrets/` made before this step is refused by name: the front certificate needs the CA key, which `init.sh` deletes, so the only fix is to remove every TLS file and rerun, which changes the CA and breaks every agent bundle.
 
@@ -155,6 +155,8 @@ A systemd timer on the server starts `/usr/local/bin/ostyr-stack-watch` every mi
 | a service hangs before its first round | 35 min |
 | a restart loop, a stopped or missing container | 35 min |
 | Docker does not answer (`(docker)`) | 11 min |
+| no good backup (`backup`) | 36 h after the last one |
+| no complete run of the feeds (`feeds`) | 3 days after the last one |
 
 A failure is told once, again each day while it lasts, and `healthy again` after 30 steady minutes. After an upgrade nothing is told while the services migrate for less than 35 minutes, except `detection`, which an upgrade over 16 minutes can report while it works, and an old `attackpaths` that still runs meanwhile, after about 14 minutes, if its hourly round falls in the migration and its database calls keep failing or waiting: the second `up -d` of the upgrade replaces it. One bad reading between minute 35 and minute 43 after an upgrade of 13 minutes (a Docker restart) is reported at once for all those services together.
 
@@ -163,7 +165,8 @@ A failure is told once, again each day while it lasts, and `healthy again` after
 **Settings**: `config/stack-watch.yaml`, in Git, read again every minute, so a change applies within a minute and nothing is restarted. A file that is refused keeps the last accepted settings and is reported as `(settings)` after 35 minutes; `journalctl -u ostyr-stack-watch.service` names the reason at once.
 
 - `expected`: the services whose absence is reported (every long-running service of `compose.yaml`; `tests/static-test.sh` keeps the list complete). `stack-watch.sh` refuses an empty list.
-- `ignored`: services that are never reported. If you do not use the enrolment page, put `passkeyenrol` there. **`vuln` without feeds is reported at 35 minutes and each day: this is true, it scans nothing**; run `fetch-feeds.sh`, or add `vuln` to `ignored` until it has run. **`intel` is reported in the same way until its feeds load**: do not put it in `ignored`, remove the feeds you have no key for ("Threat-intel feeds" below).
+- `ignored`: services that are never reported. If you do not use the enrolment page, put `passkeyenrol` there. **`vuln` without feeds is reported at 35 minutes and each day: this is true, it scans nothing**; run `./feeds-timer.sh`, or add `vuln` to `ignored` until it has run. **`intel` is reported in the same way until its feeds load**: do not put it in `ignored`, remove the feeds you have no key for ("Threat-intel feeds" below).
+- `files`: two files that a job writes when it ends well, and the age from which the watch reports it. A missing file is reported too, after 35 minutes. Remove the entry `backup` only if you save this server in another way.
 - The four times, in seconds: `unhealthy_after_seconds`, `not_serving_after_seconds` (never below the start period of 1800 s and its failed checks), `settled_after_seconds`, `repeat_after_seconds`.
 
 **Where the clone may be.** Every directory from `/` to `config/` must be a real directory owned by root with no group or other write, **a sticky one such as `/tmp` or `/var/tmp` refused too** (the unit does not see them), `config/stack-watch.yaml` a file with the same owner and mode, and the path only letters, digits, `.`, `_`, `-` and `/`. `stack-watch.sh --check` says so without changing anything, and `install.sh` runs it first. The units hold the path of the clone: after you move it, run `./stack-watch.sh` again from the new place.
@@ -382,7 +385,9 @@ Do not skip this step: Compose loads `secrets/clickhouse_users` without checking
 
 ### Vulnerability feeds
 
-`fetch-feeds.sh` (root, on the compose host) fetches the OSV Debian and Ubuntu archives (`osv-debian.zip`, `osv-ubuntu.zip`, CC-BY-4.0), the CISA KEV catalogue (`kev.json`) and the EPSS scores (`epss.csv`, unpacked) into `feeds/`, writes one pin file per archive (`osv-debian.sha256`, `osv-ubuntu.sha256`, which `config/vuln.yaml` names with `sha256_file`) and runs `./reload.sh vuln`. When `vuln` does not run, the files are written all the same, the line `reload.sh vuln failed` says so and the exit status is 1: `vuln` reads them when it starts. Run it once a day (the archives are rebuilt about every 10 hours and the pin is per file), for example from `/etc/cron.d/ostyr-feeds`: `17 4 * * * root /srv/ostyr/deploy/compose/fetch-feeds.sh` (adjust the path), or a systemd timer that runs the same command. 
+`fetch-feeds.sh` (root, on the compose host) fetches the OSV Debian and Ubuntu archives (`osv-debian.zip`, `osv-ubuntu.zip`, CC-BY-4.0), the CISA KEV catalogue (`kev.json`) and the EPSS scores (`epss.csv`, unpacked) into `feeds/`, writes one pin file per archive (`osv-debian.sha256`, `osv-ubuntu.sha256`, which `config/vuln.yaml` names with `sha256_file`) and runs `./reload.sh vuln`. When `vuln` does not run, the files are written all the same, the line `reload.sh vuln failed` says so and the exit status is 1: `vuln` reads them when it starts.
+
+The timer `ostyr-feeds.timer` runs it each day between 05:00 and 06:00, for all the feeds of this section and the next one: OSV, KEV, EPSS, Feodo Tracker, and those for which you have a key. `install.sh` turns it on and begins a first run; on an installed stack, `sudo ./feeds-timer.sh` does. The first run can take half an hour, an hour on a slow line: the watch may then report `feeds` once, then `healthy again`. `journalctl -u ostyr-feeds.service` shows the last run. If you made `/etc/cron.d/ostyr-feeds` from an earlier version of this page, remove it.
 
 - `curl`, `gzip` and the header copy run as the unprivileged uid 61199, dedicated to this script (the script refuses to run when that uid has a passwd entry or lies in a `/etc/subuid` or `/etc/subgid` range): under `setsid`, with `/dev/null` or a root-opened file as stdin, `timeout -s KILL`, `ulimit -u` and `--no-new-privs`. Their output flows through pipes into files root created itself in `feeds/` (`head -c CAP+1`), and root never opens a path in the staging directory: the response headers, which curl writes there, are copied by a uid-61199 `head -c 4096` into a root-opened file. Each child starts in its own cgroup v2 leaf (`/sys/fs/cgroup/ostyr-fetch-feeds/run`, made by root): after each child, and before root touches the stage, root writes `1` to the leaf's `cgroup.kill` (the kernel kills every process of the leaf, stopped or forking ones included, and nothing of uid 61199 can signal or race that write), waits for `populated 0` and removes the leaf, and a watchdog writes it too if a child left behind holds a pipe; if the leaf stays populated, or uid 61199 still has a process outside it, after the capped rounds the feed fails by name. The script needs cgroup v2 with `cgroup.kill` (Linux 5.14 or later, unified hierarchy: Ubuntu 22.04 and later, Debian 12 and later) and refuses to run by name on a hybrid or v1 host, in a container whose `/sys/fs/cgroup` is read-only, or on a kernel without `cgroup.kill` (Debian 11, Ubuntu 20.04). Each child also runs in a private mount and IPC namespace (`unshare --mount --ipc`) in which every mount is read-only, network shares and user mounts included, except its staging directory, capped private tmpfs over `/tmp`, `/var/tmp`, `/dev/shm`, `/run/lock` (and `/var/crash`, `/run/screen`, `/run/cloud-init/tmp` when they exist) and a private `/dev/mqueue`: nothing it writes there or in SysV IPC outlives the run, and a folder of the host that everyone may write (a shared 0777 folder) is read-only for it and does not refuse the run. One `mount_setattr` system call does this, through `perl` (the `perl-base` package, always present on Debian and Ubuntu), so no disk is searched and a silent network share does not slow the run. The host's own mounts do not change. Before each child starts, the script reads the mount table of its namespace and refuses by name a mount still writable outside that list, or a table of more than 8 192 mounts; a first child that does nothing checks this before the first download (a missing `unshare`, `mount` or `perl` is refused too). Root hashes its own file and renames it. The archive is renamed first and the pin last, so for a moment a round may see the new archive with the old pin: it refuses it, keeps its previous records and retries at the next round. Peak disk use is about 3 GB (a temporary file, the old and the new archive of the largest feed).
 - Each URL is the final one (HTTPS only, TLS 1.2 or later, no redirect followed, no `-k`). EPSS differs in one point: `epss_scores-current.csv.gz` answers a 302 to a dated file, so the script reads that one `Location`, accepts only a name of the form `epss_scores-YYYY-MM-DD.csv.gz` and fetches it from the same host.
@@ -408,7 +413,7 @@ The same script (R01TI3) also fetches four threat-intel files into `intel-feeds/
 First use:
 
 1. Put your abuse.ch key, if you have one, in `secrets/abusech_auth_key` (rules above). `intel` needs no OTX key today.
-2. Run `./fetch-feeds.sh`, then every day (cron line above).
+2. Run `sudo ./fetch-feeds.sh` once, or wait for the timer.
 3. **Remove from `config/intel-feeds.yaml` each feed you have no key for**: its five or six lines, from `- name:` to `ttl_seconds:`. Feodo Tracker needs no key and is enough alone. Leave `clickhouse:` and `retro:` as they are.
 4. `sudo ./reload.sh intel`. The next round uses the new list.
 
@@ -494,6 +499,8 @@ docker compose --profile passkey up -d --force-recreate platform
 docker compose --profile passkey up -d
 docker compose --profile passkey ps
 ./stack-watch.sh
+./feeds-timer.sh
+./backup.sh --install
 ```
 
 `init.sh` makes the secrets a newer release needs, and names any file it refuses and what to do with it. `build.sh` rebuilds the local images. The first `up -d` names the platform because a plain `up -d` leaves it on the old copy of a secret file that `init.sh` replaced (a compose file secret is a bind mount of the old inode). It comes before the other `up -d`, which then recreates every other service whose image or definition changed and leaves the platform alone: recreating the platform afterwards would kill it in the middle of a migration. Migrations run when the services start: repeat `docker compose --profile passkey ps` until every service that shows a health is `healthy` (see the next section); `nats` and `wafapply` have no healthcheck and only read `Up`. Never paste this block again while a service migrates: wait for `platform` to be healthy.
@@ -510,6 +517,7 @@ docker compose --profile passkey ps
 - When `init.sh` prints `command keys upgraded`, issue and install every agent bundle again afterwards. After a key leak, also destroy every old agent bundle: reinstalling one puts the leaked keys back.
 - `--profile passkey` also starts the enrolment page (port 9445 through the WAF). If you do not use it, leave the profile out of these commands; a page that already runs is then left as it is, so stop it once with `docker compose --profile passkey stop passkeyenrol` (`install.sh` needs it running).
 - `./stack-watch.sh` installs the new watch and its units; it can run while the services migrate. **A stack installed before the watch existed gets it this way**: `install.sh` changes nothing on an installed stack. A new `config/stack-watch.yaml` is read as soon as the clone is updated, by the old program too: a key it does not know is reported as `(settings)` only after 35 minutes, a new service that does not run yet too.
+- `./feeds-timer.sh` and `./backup.sh --install` install the two timers, or refresh them. **Run them on a stack installed before the timers existed**: `install.sh` changes nothing on an installed stack. `./backup.sh --install` first shows you the key of the backups when none was given, so have your password manager ready; it then makes one backup, which pauses some services for some seconds. Run it last, once every service is healthy. It needs `age` (`apt install age`).
 - When `config/clickhouse-config.xml` changed, run `docker compose --profile passkey up -d --force-recreate --wait clickhouse` once: the running server still holds the old version of the file, and a plain `up -d` leaves it alone. The version that hides the searched text of the events page from the ClickHouse log needs it.
 - When `config/waf-conncap.nft` changed, rerun `install.sh <public-host>`, which loads it.
 
@@ -543,12 +551,27 @@ Zitadel upgrades: `config/zitadel-runtime.yaml` replaces the whole `InternalAuth
 
 ## Backup
 
-**The commands below do not save the accounts (the `zitadel` database): what they give cannot bring the platform back. They are replaced by a coming release.**
+Each night between 03:00 and 03:30, `ostyr-backup.timer` runs `backup.sh`. It writes one encrypted file, `ostyr-<date>.tar.age`, with the accounts, the databases, the settings and the secrets. A night missed because the server was off is made up at the next start.
+
+**The key.** `install.sh` begins with it: it shows you a private key (`AGE-SECRET-KEY-1...`) once, and you paste it back to prove that you hold it. Save the whole line in a password manager, or on paper. The server keeps only the public half, which can encrypt and open nothing. **Without that key nobody can open a backup, not even you.** Do not record that session, and keep the key away from this server. You have 15 minutes and three tries.
+
+- You went on without a key, or lost it before the first backup: run `sudo ./backup.sh --install`. It shows a new key when none was accepted, makes the first backup, then turns on the timer.
+- A lost key cannot be replaced for the files that exist. For the next ones, remove `/etc/ostyr-backup/recipient` and run `sudo ./backup.sh --install`: the older files stay, and only the older key opens them.
+- You move the clone: run `sudo ./backup.sh --install` again from the new place.
+
+**Copy the files to another place.** By default they are in `/var/backups/ostyr` on this server and die with it. Set `directory` and `mount_point` below to a NAS, or copy them yourself. Nothing checks that you did.
+
+**Is it working?** `systemctl list-timers ostyr-backup.timer` shows the next run, `journalctl -u ostyr-backup.service` the last one. When there is no good backup for 36 hours, the watch tells Discord. Once in a while, prove that your key opens a file (`sudo ./restore.sh --check <file>`, below).
+
+**Too little free space.** The backup stops with `too little free space on the disk of ...`, and the installer then ends with `NO BACKUP`. While the platform is installed and running, delete Docker's leftovers from building it, then make the backup again, from `deploy/compose`:
 
 ```sh
-docker compose exec postgres pg_dump -U postgres ostyr >ostyr.sql
-docker run --rm -v ostyr_state:/state -v "$PWD":/backup busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec tar -C /state -czf /backup/state.tar.gz .
+sudo docker image prune -f
+sudo docker builder prune -f
+sudo ./backup.sh --install
 ```
+
+The first two commands leave your data and the images the platform runs on. The next update takes longer, because Docker downloads and builds again what was deleted. If the message comes back, the disk is too small: give the server a larger one. When the message asks you to remove old backups by hand, do what it says (see `directory` below).
 
 `config/backup.conf` holds the settings of `backup.sh`:
 
@@ -564,7 +587,16 @@ While `backup.sh` runs:
 - It fails and names a container that someone else paused, a link in `config/`, a service that writes somewhere other than the volumes of `compose.yaml` or that lost one of them, and a volume that you added: keep your own data out of this stack.
 - A file that your own `compose.override.yaml` takes from outside `config/` and `secrets/` is not in the backup: keep a copy elsewhere.
 
-Back up `secrets/` too, outside this host's Git checkout: the Zitadel master key (`zitadel_masterkey`) and the machine keys under `zitadel-out/` cannot be recreated.
+**To remove the timer** (the files, the public half of the key and `/var/lib/ostyr-backup` stay):
+
+```sh
+sudo systemctl disable --now ostyr-backup.timer
+sudo systemctl stop ostyr-backup.service
+sudo rm -f /etc/systemd/system/ostyr-backup.service /etc/systemd/system/ostyr-backup.timer
+sudo systemctl daemon-reload
+```
+
+Then remove the entry `backup` of `files` in `config/stack-watch.yaml`, or the watch reports it each day. The timer of the feeds goes the same way, with `ostyr-feeds` in place of `ostyr-backup`.
 
 ## Restore
 
@@ -577,7 +609,7 @@ Back up `secrets/` too, outside this host's Git checkout: the Zitadel master key
 On any Linux machine with `age` and GNU tar, with a copy of the script alone:
 
 ```sh
-./restore.sh --check <file>
+sudo ./restore.sh --check <file>
 ```
 
 It asks for the key, reads the whole file, writes nothing, and prints the SHA-256 (compare it with the one that `backup.sh` printed), the date, the host and the commit.
@@ -606,7 +638,11 @@ It asks for the key, reads the whole file, writes nothing, and prints the SHA-25
 5. Read the date and the host, and type `restore`. The build takes most of the time, up to half an hour.
 6. Read what came back (next section), and type `yes`. If you close the terminal at that question, nothing is lost: `sudo ./restore.sh --start` asks again.
 
-The last line is `restore: running. No nightly backup runs yet: backup.sh by hand`.
+7. Wait for the end: the script then turns on the two timers and makes the first backup of the new server, for the key you typed.
+
+The last line is `restore: running, with a backup each night`. When the platform runs but one of the last steps failed, the script says which one and the command to run.
+
+The files of the old server that you copied here stay: this server never removes a file that it did not write.
 
 The restore stops, and goes on only with the option it names, when the backup is more than 7 days old (`--accept-age`) or when `compose.yaml` names other images than those that ran (`--accept-images`).
 
@@ -681,13 +717,15 @@ docker compose exec postgres psql -U postgres -d postgres -c 'ALTER DATABASE ost
 ## Tests
 
 - `tests/backup-test.sh` (as root in a lab VM only, with `age` and `git`; `mutants` runs the mutated copies): `backup.sh` in a scratch clone under `target/` against a stub docker, with the real `age`, `tar`, `dd` and `git`.
+- `tests/backup-key-test.sh` (the same needs and `python3-pexpect`; `mutants`): `backup.sh --key` at a real terminal with a real `age-keygen`, and `--install` against a stub `systemctl`, the two units compared with `tests/expected/`.
+- `tests/feeds-timer-test.sh` (as root in a lab VM only; `mutants`): `feeds-timer.sh` in a scratch clone against a stub `systemctl`, the two units compared with `tests/expected/`.
 - `tests/backup-proof.sh run|killed|open` (as root in lab VMs only): one run on a running stack, a run killed in the pause then `--unpause` and a sign-in during a run, and the file opened on another VM and compared with its manifest.
 - `tests/restore-test.sh` (as root in a lab VM only, with `age`, `git` and `python3-pexpect`; `mutants` runs the mutated copies): `restore.sh --check` at a real terminal, on good, cut and hostile files.
 - `tests/restore-run-test.sh` (the same needs; `mutants`): the restore, `--start` and `--discard-failed-restore` in a scratch clone against a stub docker.
 - `tests/restore-sql-test.sh` (as root in a lab VM with Docker; `mutants`): `config/restore-repair.sql` and the restore of a hostile dump on the PostgreSQL image of `compose.yaml`.
 - `tests/reload-test.sh` (as root; `mutants` runs the mutated copies): `reload.sh` in a scratch directory under `target/` against a stub docker and a `kill` that only writes its arguments.
 - `tests/reload-proof.sh <nats-box image>` (run by `tests/compose-lab.sh`, as root in the lab VM only): a reload, then a crash and a restart of Docker, and the same with the signal sent through Docker, which must leave the service down.
-- `tests/install-test.sh` (as root; `mutants` runs the mutated copies): `install.sh` against stub docker, curl, `init.sh`, `build.sh` and `stack-watch.sh` in a scratch directory under `target/`.
+- `tests/install-test.sh` (as root in a lab VM only, with `age` and `python3-pexpect`; `mutants` runs the mutated copies): `install.sh` against stub docker, curl, `init.sh`, `build.sh`, `backup.sh`, `feeds-timer.sh` and `stack-watch.sh` in a scratch directory under `target/`.
 - `tests/stack-watch-test.sh` (as root; `mutants` runs the mutated copies): `stack-watch.sh` in a scratch clone under `target/` against a stub `systemctl`, the two units compared with `tests/expected/`.
 - `tests/install-proof.sh <public-host> <link-file>` (as root in the compose directory after `install.sh`, in a lab VM, `<link-file>` holding the printed link): reads the administrator back in Zitadel (active, no authentication method), enrols a software passkey through the link, reads it back (exactly one passkey), checks the used, a superseded and a wrong-tenant link are refused, and scans the compose directory, the Docker volumes, `docker inspect` and the container logs for the enrolment code.
 - `tests/zitadel-users.sh`, `tests/lab-enrol.sh`, `tests/lab-passkey.py`, `tests/lab-login.sh`, `tests/login-proof.sh`, `tests/web-proof.sh`, `tests/module-proof.sh`, `tests/passkey-login-proof.sh` and `tests/zitadel-decoy.sh` (run by `tests/compose-lab.sh` in the lab VM): seven test humans without password (one per role, a second analyst, an inactive one and one that never enrols) are created in Zitadel through the machine key and enrolled with a software authenticator through `ostyr-passkey-enrol issue` links, then core-api `/auth/passkey/start` and `/finish`, the web service passkey sign-in and every mounted module's OpenAPI listing, 401, owner and reader codes are proved through them; the administrator `install.sh` creates signs in on 9443, the three password refusals, the decoy equality (an unknown, an inactive and a passkey-less human get the replies of the administrator) and the negative control of the decoy warning are proved by `passkey-login-proof.sh`. The keys of the lab authenticator sit in a root-only directory of the lab VM, removed by a trap.

@@ -148,7 +148,7 @@ prep_hosts() {
 }
 
 prep_requirements() {
-    server "sudo apt-get update >/dev/null 2>&1; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-v2 curl build-essential protobuf-compiler cmake pkg-config git >/dev/null 2>&1"
+    server "sudo apt-get update >/dev/null 2>&1; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-v2 curl build-essential protobuf-compiler cmake pkg-config git age >/dev/null 2>&1"
     client "sudo apt-get update >/dev/null 2>&1; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-cryptography curl openssl >/dev/null 2>&1"
     server "command -v docker && docker compose version | head -n 1"
 }
@@ -226,6 +226,7 @@ install_server() {
     admin_link="$(printf '%s\n' "$output" | sed -n 's/^admin_enrolment_link: //p')"
     expect "install.sh printed one enrolment link of this host" test "$(grep -cE "$LINK_PATTERN" <<<"$admin_link")" = 1
     expect "install.sh ended with install: done" grep -qx 'install: done' <<<"$output"
+    expect "install.sh without a terminal says last that there is no backup" test "$(tail -n 1 <<<"$output")" = "install: NO BACKUP: run sudo ./backup.sh --install from a terminal"
 }
 
 issue_bundle() {

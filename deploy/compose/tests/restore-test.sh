@@ -507,7 +507,7 @@ run_mutants() {
     setup
     run_mutant paste_kept paste 'count < PASTE_LINES * PASTE_LINE_BYTES' 'count < 0'
     run_mutant echo_back_first paste '    stty -icanon min 1' $'    stty echo <&"$terminal"\n    stty -icanon min 1'
-    run_mutant paste_by_lines paste $'    stty -icanon min 1 time 0 <&"$terminal" || true\n    for ((count = 0; count < PASTE_LINES * PASTE_LINE_BYTES && lines < PASTE_LINES; count++)); do\n        IFS= read -r -t "$PASTE_SILENCE_SECONDS" -n 1' $'    for ((count = 0; count < PASTE_LINES; count++)); do\n        IFS= read -r -t "$PASTE_SILENCE_SECONDS"'
+    run_mutant paste_by_lines paste $'    stty -icanon min 1 time 0 <&"$terminal" || true\n    for ((count = 0; count < PASTE_LINES * PASTE_LINE_BYTES && ends < PASTE_LINES; count++)); do\n        IFS= read -r -t "$PASTE_SILENCE_SECONDS" -n 1' $'    for ((count = 0; count < PASTE_LINES; count++)); do\n        IFS= read -r -t "$PASTE_SILENCE_SECONDS"'
     run_mutant echo_never_off paste 'stty -echo <&' 'true <&'
     run_mutant prompt_before_the_echo_is_off paste ' && stty -echo <&"$terminal" || fail "the terminal cannot be told to hide the key"' ' || fail "the terminal cannot be told to hide the key"; { sleep 0; stty -echo <&"$terminal"; } &'
     run_mutant hiding_unchecked caller '&& stty -echo <&"$terminal" || fail' '&& { stty -echo <&"$terminal" || true; } || fail'
@@ -518,7 +518,7 @@ run_mutants() {
     run_mutant manifest_x1000 odd_manifests 'MANIFEST_BYTES=65536' 'MANIFEST_BYTES=65536000'
     run_mutant empty_manifest_unnamed odd_keys '[ -n "$manifest" ] ||' 'true ||'
     run_mutant paste_limit_unsaid paste_limit '[ "$silent" -eq 1 ] || say' '[ "$silent" -eq 2 ] && say'
-    run_mutant paste_lines_uncounted paste_limit '[ -n "$thrown" ] || lines=$((lines + 1))' 'true'
+    run_mutant paste_lines_uncounted paste_limit '[ -n "$thrown" ] || ends=$((ends + 1))' 'true'
     run_mutant key_unchecked odd_keys '[[ $key =~ $KEY_RE ]]' 'true'
     run_mutant key_loosely_checked odd_keys 'Z]{58}$' 'Z]{58}'
     run_mutant key_begin_unchecked odd_keys "KEY_RE='^AGE" "KEY_RE='AGE"

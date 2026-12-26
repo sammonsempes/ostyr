@@ -165,6 +165,7 @@ left=0
 terminal=""
 terminal_state=""
 key=""
+read_status=0
 child=""
 
 say() {
@@ -193,25 +194,31 @@ clean_up() {
     exit "$status"
 }
 
-# ask_key: fills key. The rest of a paste is read and thrown away before the terminal shows anything again, or the next program, a shell, would get it and keep it in its history.
+# read_key [<seconds>]: fills key from the terminal; read_status is 1 at the end of the input and above 128 when the time is over. The rest of a paste is read and thrown away before the terminal shows anything again, or the next program, a shell, would get it and keep it in its history.
 # Byte by byte, with the line mode of the terminal off: with it on, a last line without its end is not seen here and waits for the next reader.
-ask_key() {
-    local thrown="" lines=0 count silent=0
-    { exec {terminal}<>/dev/tty; } 2>/dev/null || fail "there is no terminal to type the key at"
-    trap '' TSTP
+read_key() {
+    local thrown="" ends=0 count silent=0
+    read_status=0
     terminal_state="$(stty -g <&"$terminal")" && stty -echo <&"$terminal" || fail "the terminal cannot be told to hide the key"
     printf 'Private key of the backup (one line, AGE-SECRET-KEY-1...; it is not shown): ' >&"$terminal"
-    IFS= read -r key <&"$terminal" || true
+    IFS= read -r ${1:+-t "$1"} key <&"$terminal" || read_status=$?
     stty -icanon min 1 time 0 <&"$terminal" || true
-    for ((count = 0; count < PASTE_LINES * PASTE_LINE_BYTES && lines < PASTE_LINES; count++)); do
+    for ((count = 0; count < PASTE_LINES * PASTE_LINE_BYTES && ends < PASTE_LINES; count++)); do
         IFS= read -r -t "$PASTE_SILENCE_SECONDS" -n 1 thrown <&"$terminal" || { silent=1; break; }
-        [ -n "$thrown" ] || lines=$((lines + 1))
+        [ -n "$thrown" ] || ends=$((ends + 1))
     done
     restore_terminal
-    trap - TSTP
     printf '\n' >&"$terminal"
-    exec {terminal}>&-
     [ "$silent" -eq 1 ] || say "more than $PASTE_LINES lines were pasted: the end of the paste goes to your shell"
+}
+
+ask_key() {
+    { exec {terminal}<>/dev/tty; } 2>/dev/null || fail "there is no terminal to type the key at"
+    trap '' TSTP
+    read_key ""
+    trap - TSTP
+    exec {terminal}>&-
+    [ "$read_status" -eq 0 ] || say "the terminal ended the line before its end"
     [[ $key =~ $KEY_RE ]] || fail "this is not a private key of age: one line, AGE-SECRET-KEY-1 and 58 capital letters and digits"
 }
 
@@ -1066,6 +1073,14 @@ refuse_old_platform() {
     done
 }
 
+# install_backup: the first backup runs through its unit and takes the lock itself, so this script gives it up first. backup.sh has its own limits, and its own words are shown.
+install_backup() {
+    say "the first backup of this server is made now, for the key you typed"
+    exec 8>&-
+    start_job clean /bin/bash -p "$COMPOSE_DIR/backup.sh" --install
+    wait_job || fail "the platform runs, but the step backup failed, and no new backup is sure: put right what the lines above name, then run $COMPOSE_DIR/backup.sh --install"
+}
+
 # start_platform: the line running is on the disk before the first service starts: from then on the discard refuses.
 start_platform() {
     local class
@@ -1088,11 +1103,14 @@ start_platform() {
     phase "installation of the watch" "$AFTER_SECONDS"
     run_script install.sh "$public_host" || failed $? "the platform runs, but install.sh $public_host failed: run it again"
     run_script stack-watch.sh || failed $? "the platform runs, but stack-watch.sh failed: run it again"
+    phase "timer of the feeds" "$AFTER_SECONDS"
+    run_script feeds-timer.sh || failed $? "the platform runs, but the step feeds failed: run $COMPOSE_DIR/feeds-timer.sh, then $COMPOSE_DIR/backup.sh --install"
     say "an order to each agent now shows that its numbers fit (README, Restore). For an agent that refuses its orders, once for each class that it refuses, in $COMPOSE_DIR:"
     for class in routine sensitive; do
         say "  docker compose exec -T postgres psql -X -U ostyr_service -d ostyr -c \"${RAISE_STATEMENT/<class>/$class}\""
     done
-    echo "restore: running. No nightly backup runs yet: backup.sh by hand"
+    install_backup
+    echo "restore: running, with a backup each night"
 }
 
 ask_and_start() {

@@ -29,6 +29,11 @@ readonly BACKUP_PINNED="backup.sh is executable, starts with bash -p, and keeps 
 readonly RESTORE_PINNED="restore.sh is executable, starts with bash -p, keeps its limits, gives tar one constant command and takes the key at the terminal only"
 readonly RESTORE_COPIES="restore.sh judges files and waits with the text, the lists and the limits of backup.sh and install.sh"
 readonly RESTORE_REPAIR="the repair of a restore is one bounded transaction of the service role"
+readonly BACKUP_KEY="backup.sh keeps the key of the backups to the terminal, with the text and the limits of restore.sh"
+readonly TIMER_COPIES="backup.sh and feeds-timer.sh install their units with the same text as stack-watch.sh"
+readonly UNIT_LIMITS="the units of the backup and of the feeds give the scripts more time than they may take"
+readonly INSTALL_ORDER="install.sh gives the key first, makes the first backup once the installation is marked, and shows the link last"
+readonly WATCH_STAMPS="the stack watch reads the date of the last backup and of the last feeds where the scripts write it"
 readonly BACKUP_VOLUMES="every volume of compose.yaml is saved by backup.sh or left out by name"
 readonly BACKUP_COPIES="backup.sh judges directories, files and the clone with the same text as stack-watch.sh"
 readonly WATCH_BUILT="build.sh builds the stack watch for the host and never into an image"
@@ -738,6 +743,34 @@ backup_runs() {
     done
 }
 
+backup_timer_runs() {
+    local backup="$COMPOSE_DIR/backup.sh" feeds="$COMPOSE_DIR/feeds-timer.sh" fetch="$COMPOSE_DIR/fetch-feeds.sh" install="$COMPOSE_DIR/install.sh" name
+    for name in NO_KEY_STATUS HANDOVER_SECONDS PASTE_TRIES UNIT_START_SECONDS UNIT_STOP_SECONDS FIRST_RUN_SECONDS JOURNAL_LINES; do
+        launch file_static_run "backup_long_$name" STATIC_TEST_BACKUP_SCRIPT "$backup" "s/^readonly $name=[0-9]*\$/&000/" "$BACKUP_PINNED"
+    done
+    launch file_static_run backup_core_allowed STATIC_TEST_BACKUP_SCRIPT "$backup" '/^ulimit -c 0$/d' "$BACKUP_KEY"
+    launch file_static_run backup_paste_drifted STATIC_TEST_BACKUP_SCRIPT "$backup" 's/^readonly PASTE_LINES=50$/readonly PASTE_LINES=5/' "$BACKUP_KEY"
+    launch file_static_run backup_read_drifted STATIC_TEST_BACKUP_SCRIPT "$backup" '/^read_key() {$/,/^}$/s/ -r / /' "$BACKUP_KEY"
+    launch file_static_run backup_key_in_a_here_string STATIC_TEST_BACKUP_SCRIPT "$backup" 's/^give_key() {$/&\n    age-keygen -y <<<"$key"/' "$BACKUP_KEY"
+    launch file_static_run backup_key_printed STATIC_TEST_BACKUP_SCRIPT "$backup" 's/^give_key() {$/&\n    say "$key"/' "$BACKUP_KEY"
+    launch file_static_run backup_timer_drifted STATIC_TEST_BACKUP_SCRIPT "$backup" '/^enable_timer() {$/,/^}$/s/ --now//' "$TIMER_COPIES"
+    launch file_static_run feeds_timer_drifted STATIC_TEST_FEEDS_TIMER_SCRIPT "$feeds" '/^enable_timer() {$/,/^}$/s/ --now//' "$TIMER_COPIES"
+    launch file_static_run feeds_clone_check_drifted STATIC_TEST_FEEDS_TIMER_SCRIPT "$feeds" 's/ && refuse_unsafe_directory "$path" || return 1$/ || return 1/' "$TIMER_COPIES"
+    launch file_static_run feeds_plain_bash STATIC_TEST_FEEDS_TIMER_SCRIPT "$feeds" '1s/ -p$//' "$TIMER_COPIES"
+    launch file_static_run backup_unit_short STATIC_TEST_BACKUP_SCRIPT "$backup" 's/^readonly ENCRYPT_SECONDS=7200$/readonly ENCRYPT_SECONDS=8000/' "$UNIT_LIMITS"
+    launch file_static_run backup_stop_short STATIC_TEST_BACKUP_SCRIPT "$backup" 's/^readonly UNIT_STOP_SECONDS=900$/readonly UNIT_STOP_SECONDS=600/' "$UNIT_LIMITS"
+    launch file_static_run backup_first_run_short STATIC_TEST_BACKUP_SCRIPT "$backup" 's/^readonly FIRST_RUN_SECONDS=19800$/readonly FIRST_RUN_SECONDS=17400/' "$UNIT_LIMITS"
+    launch file_static_run feeds_unit_short STATIC_TEST_FEEDS_TIMER_SCRIPT "$feeds" 's/^readonly UNIT_START_SECONDS=14400$/readonly UNIT_START_SECONDS=3600/' "$UNIT_LIMITS"
+    launch file_static_run install_key_after_init STATIC_TEST_INSTALL_FILE "$install" '/^step backup-key run_backup_key$/d; s/^step init run_init$/&\nstep backup-key run_backup_key/' "$INSTALL_ORDER"
+    launch file_static_run install_backup_before_the_mark STATIC_TEST_INSTALL_FILE "$install" '/^run_backup$/d; s/^step bootstrap-admin bootstrap_admin$/&\nrun_backup/' "$INSTALL_ORDER"
+    launch file_static_run install_link_first STATIC_TEST_INSTALL_FILE "$install" '/^run_admin_link$/d; s/^trap tell_no_backup EXIT$/&\nrun_admin_link/' "$INSTALL_ORDER"
+    launch file_static_run install_trap_dropped STATIC_TEST_INSTALL_FILE "$install" '/^trap tell_no_backup EXIT$/d' "$INSTALL_ORDER"
+    launch config_static_run watch_backup_elsewhere stack-watch.yaml 's#ostyr-backup/last-success#ostyr-backup/last#' "$WATCH_STAMPS"
+    launch config_static_run watch_feeds_dropped stack-watch.yaml '/^  - name: feeds$/,$d' "$WATCH_STAMPS"
+    launch config_static_run watch_backup_age stack-watch.yaml 's/129600/&0/' "$WATCH_STAMPS"
+    launch file_static_run feeds_stamp_elsewhere STATIC_TEST_FETCH_FEEDS_FILE "$fetch" 's#^readonly STAMP_FILE=.*#readonly STAMP_FILE=/var/lib/ostyr-fetch-feeds/last#' "$WATCH_STAMPS"
+}
+
 restore_runs() {
     local script="$COMPOSE_DIR/restore.sh" name
     launch file_static_run restore_plain_bash STATIC_TEST_RESTORE_SCRIPT "$script" '1s/ -p$//' "$RESTORE_PINNED"
@@ -745,7 +778,7 @@ restore_runs() {
     launch file_static_run restore_command_built STATIC_TEST_RESTORE_SCRIPT "$script" 's/--to-command="$MEMBER_COMMAND"/--to-command="$MEMBER_COMMAND $key"/' "$RESTORE_PINNED"
     launch file_static_run restore_key_from_a_here_string STATIC_TEST_RESTORE_SCRIPT "$script" '$a age -d -i - x <<<"$key"' "$RESTORE_PINNED"
     launch file_static_run restore_manifest_here_string STATIC_TEST_RESTORE_SCRIPT "$script" 's/^    mapfile -t lines < .*/    mapfile -t lines <<<"$manifest"/' "$RESTORE_PINNED"
-    launch file_static_run restore_key_from_the_input STATIC_TEST_RESTORE_SCRIPT "$script" 's/read -r key <&"$terminal"/read -r key/' "$RESTORE_PINNED"
+    launch file_static_run restore_key_from_the_input STATIC_TEST_RESTORE_SCRIPT "$script" 's/ key <&"$terminal"/ key/' "$RESTORE_PINNED"
     launch file_static_run restore_temporary_file STATIC_TEST_RESTORE_SCRIPT "$script" '$a work="$(mktemp -d)"' "$RESTORE_PINNED"
     launch file_static_run restore_core_allowed STATIC_TEST_RESTORE_SCRIPT "$script" '/^ulimit -c 0$/d' "$RESTORE_PINNED"
     for name in PASTE_LINES PASTE_LINE_BYTES MANIFEST_BYTES TAR_SPARE_BYTES TAR_MEMORY_KIB LISTED_LINE_BYTES AGE_SECONDS AHEAD_SECONDS BUILD_BYTES DEFAULT_MARGIN MOST_MARGIN LEDGER_BYTES MARKER_BYTES PROBE_SECONDS PROBES SHOWN_LINES \
@@ -795,6 +828,7 @@ reload_runs() {
 file_static_runs() {
     stack_watch_runs
     backup_runs
+    backup_timer_runs
     restore_runs
     reload_runs
     local init="$COMPOSE_DIR/init.sh" compose="$COMPOSE_DIR/compose.yaml" config="$COMPOSE_DIR/config/clickhouse-config.xml" schema="$COMPOSE_DIR/config/clickhouse-schema.sql"

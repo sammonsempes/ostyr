@@ -1992,8 +1992,8 @@ odd_mount_points_are_refused() {
 
 caller_is_checked() {
     fresh || return 1
-    run_backup --install
-    [[ "$status" -eq 1 ]] && said "usage: backup.sh [--unpause]" || return 1
+    run_backup --other
+    [[ "$status" -eq 1 ]] && said "usage: backup.sh [--key | --install | --check | --unpause]" || return 1
     status=0
     setpriv --reuid 65534 --regid 65534 --clear-groups "$compose/backup.sh" >"$case_dir/stdout" 2>"$case_dir/stderr" || status=$?
     [[ "$status" -eq 1 ]] && said "run as root" || return 1
@@ -2281,7 +2281,7 @@ run_mutants() {
     run_mutant recipient_lines_dropped odd_recipient "&& printf '%s\\n' \"\$recipient\" | cmp -s - \"\$RECIPIENT_FILE\" ||" '||'
     run_mutant recipient_owner_unchecked shared_recipient '[ "$(stat -c %u:%a:%h "$RECIPIENT_FILE")" = 0:400:1 ]' 'true'
     run_mutant recipient_link_accepted shared_recipient '[ ! -L "$RECIPIENT_FILE" ] && [ -f "$RECIPIENT_FILE" ] && [ "$(stat -c' '[ -f "$RECIPIENT_FILE" ] && [ "$(stat -L -c'
-    run_mutant recipient_directory_unchecked shared_recipient 'refuse_unsafe_directory "${RECIPIENT_FILE%/*}" ||' 'true ||'
+    run_mutant recipient_directory_unchecked shared_recipient 'refuse_unsafe_directory "${RECIPIENT_FILE%/*}" || fail "$refused"' 'true'
     swap pause_before_the_dumps order $'save_databases\nphase pause "$PAUSE_SECONDS"' save_volumes
     swap files_before_the_volumes order $'phase pause "$PAUSE_SECONDS"\nsave_volumes' $'phase "copy of the files" "$COPY_SECONDS"\nsave_files'
     run_mutant checks_after_the_encryption order $'check_members\nwrite_manifest\nphase encryption "$ENCRYPT_SECONDS"\nencrypt' $'write_manifest\nphase encryption "$ENCRYPT_SECONDS"\nencrypt\ncheck_members'
@@ -2400,7 +2400,7 @@ left_out'
     run_mutant clone_unchecked unsafe_clone 'check_clone || fail "refused: nothing was changed"' 'true'
     run_mutant settings_file_unchecked unsafe_clone 'require_present "$SETTINGS_FILE" && refuse_unsafe_destination "$SETTINGS_FILE"' 'true'
     run_mutant work_link_followed unsafe_state ' && refuse_unsafe_directory "$WORK_DIR" ||' ' ||'
-    run_mutant missing_age_unnamed missing_age 'command -v age >/dev/null ||' 'true ||'
+    run_mutant missing_age_unnamed missing_age $'command -v age >/dev/null || fail "age is not installed (apt install age)"\n    refuse_unsafe' 'refuse_unsafe'
     run_mutant strange_volume_accepted strange_volume '[[ $path == /* && -d $path && ! -L $path ]] ||' 'true ||'
     run_mutant linked_volume_accepted strange_volume ' && ! -L $path ]] ||' ' ]] ||'
     run_mutant planted_lock_accepted planted_lock 'refuse_unsafe_directory "$SECRETS_DIR" && refuse_unsafe_destination "$SECRETS_DIR/.lock" ||' 'true ||'

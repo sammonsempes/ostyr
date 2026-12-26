@@ -1,5 +1,8 @@
 #!/bin/bash -p
 # Usage: sudo deploy/compose/backup.sh             (root, on the compose host, with the stack up)
+#        sudo deploy/compose/backup.sh --key       (makes the key of the backups and gives it to the owner at the terminal, once; exit 3 means that there is no key and nothing else is wrong)
+#        sudo deploy/compose/backup.sh --install   (the key if there is none, ostyr-backup.service and ostyr-backup.timer, one backup through the service, then the timer is on)
+#        sudo deploy/compose/backup.sh --check     (only what --install refuses: writes nothing)
 #        sudo deploy/compose/backup.sh --unpause   (ends the pause a killed run left and empties its work directory; a pause that was cut is watched for 10 s more)
 # Writes one file, encrypted for the owner's age key, that holds what the platform cannot make again: both databases, the state volumes, secrets/, config/ and compose.yaml. The settings are config/backup.conf.
 # Services that write to a saved volume are paused while the volumes are read. What is left out is named at each run. The clear copies are in WORK_DIR during the run only.
@@ -40,6 +43,7 @@ readonly PATH_RE='^/[A-Za-z0-9._/-]+$'
 readonly SETTING_RE='^(directory|keep|mount_point)=(.*)$'
 readonly KEEP_RE='^[1-9][0-9]{0,2}$'
 readonly SETTING_PATH_RE='^(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+$'
+readonly KEY_RE='^AGE-SECRET-KEY-1[02-9AC-HJ-NP-Z]{58}$'
 readonly RECIPIENT_RE='^age1[02-9ac-hj-np-z]{58}$'
 readonly HOST_LINE_RE='^host: ([A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)$'
 readonly NUMBER_RE='^[0-9]{1,18}$'
@@ -77,6 +81,35 @@ readonly PRUNE_SECONDS=300
 # The longest run: every step at its limit, then the clean-up in its two parts.
 readonly RUN_SECONDS=$((PREPARE_SECONDS + DUMP_SECONDS + PAUSE_SECONDS + UNPAUSE_SECONDS + COPY_SECONDS + CHECK_SECONDS + ENCRYPT_SECONDS + FINISH_SECONDS + PRUNE_SECONDS + 2 * UNPAUSE_SECONDS))
 readonly UNPAUSE_FLAG=--unpause
+readonly KEY_FLAG=--key
+readonly INSTALL_FLAG=--install
+readonly CHECK_FLAG=--check
+readonly NO_KEY_STATUS=3
+readonly HANDOVER_SECONDS=900
+readonly PASTE_TRIES=3
+readonly PASTE_LINES=50
+readonly PASTE_LINE_BYTES=4096
+readonly PASTE_SILENCE_SECONDS=0.3
+# The alternate screen of xterm: what is on it is not in the history of the terminal. Constants, because tput needs TERM, which the installer clears.
+readonly SCREEN_ENTER=$'\033[?1049h\033[2J\033[H'
+readonly SCREEN_LEAVE=$'\033[2J\033[H\033[?1049l'
+readonly UNIT_DIR=/etc/systemd/system
+readonly SERVICE=ostyr-backup.service
+readonly TIMER=ostyr-backup.timer
+readonly SYSTEMCTL=/usr/bin/systemctl
+readonly JOURNALCTL=/usr/bin/journalctl
+readonly TIMEOUT_BIN=/usr/bin/timeout
+readonly SYSTEMD_RUN_DIR=/run/systemd/system
+readonly SYSTEMCTL_TIMEOUT_SECONDS=120
+readonly SYSTEMCTL_KILL_SECONDS=10
+readonly JOURNAL_LINES=5
+readonly STAGE_TEMPLATE=.ostyr-stage.XXXXXX
+readonly EXEC_COMMAND="$COMPOSE_DIR/backup.sh"
+readonly EXEC_TEXT="ExecStart={ path=$EXEC_COMMAND ; argv[]=$EXEC_COMMAND ; ignore_errors=no ; "
+# The unit: above RUN_SECONDS, then the stop, which bounds the clean-up of a stopped run (2 x UNPAUSE_SECONDS) and --unpause (PREPARE_SECONDS and the clean-up) each. The start waits for all three.
+readonly UNIT_START_SECONDS=17400
+readonly UNIT_STOP_SECONDS=900
+readonly FIRST_RUN_SECONDS=19800
 readonly COMPOSE_REFUSED="docker compose refuses compose.yaml, an override or .env (its own words are not shown, they can hold a secret: run docker compose config in this directory)"
 readonly DATABASES=(ostyr zitadel)
 readonly EXPECTED_DATABASES=$'ostyr\npostgres\nzitadel'
@@ -125,6 +158,11 @@ step_end=0
 left=0
 child=""
 part=""
+terminal=""
+terminal_state=""
+screen_state=""
+key=""
+read_status=0
 
 say() {
     printf 'backup: %s\n' "$1" >&2 || true
@@ -861,18 +899,336 @@ remove_old_files() {
     [ "$result" -eq 0 ] || exit 1
 }
 
+# From here on: the key and the units.
+
+restore_terminal() {
+    [ -z "$terminal_state" ] || stty "$terminal_state" <&"$terminal" 2>/dev/null || true
+    terminal_state=""
+}
+
+# read_key [<seconds>]: fills key from the terminal; read_status is 1 at the end of the input and above 128 when the time is over. The rest of a paste is read and thrown away before the terminal shows anything again, or the next program, a shell, would get it and keep it in its history.
+# Byte by byte, with the line mode of the terminal off: with it on, a last line without its end is not seen here and waits for the next reader.
+read_key() {
+    local thrown="" ends=0 count silent=0
+    read_status=0
+    terminal_state="$(stty -g <&"$terminal")" && stty -echo <&"$terminal" || fail "the terminal cannot be told to hide the key"
+    printf 'Private key of the backup (one line, AGE-SECRET-KEY-1...; it is not shown): ' >&"$terminal"
+    IFS= read -r ${1:+-t "$1"} key <&"$terminal" || read_status=$?
+    stty -icanon min 1 time 0 <&"$terminal" || true
+    for ((count = 0; count < PASTE_LINES * PASTE_LINE_BYTES && ends < PASTE_LINES; count++)); do
+        IFS= read -r -t "$PASTE_SILENCE_SECONDS" -n 1 thrown <&"$terminal" || { silent=1; break; }
+        [ -n "$thrown" ] || ends=$((ends + 1))
+    done
+    restore_terminal
+    printf '\n' >&"$terminal"
+    [ "$silent" -eq 1 ] || say "more than $PASTE_LINES lines were pasted: the end of the paste goes to your shell"
+}
+
+# enter_screen: from here until leave_screen the terminal shows nothing that is typed, and Ctrl-Z cannot leave the key on it.
+enter_screen() {
+    trap '' TSTP
+    screen_state="$(stty -g <&"$terminal")" && stty -echo <&"$terminal" || fail "the terminal cannot be told to hide what is typed"
+    printf '%s' "$SCREEN_ENTER" >&"$terminal"
+}
+
+# leave_screen: the key goes from the terminal before the terminal shows again what is typed.
+leave_screen() {
+    [ -n "$screen_state" ] || return 0
+    { printf '%s' "$SCREEN_LEAVE" >&"$terminal"; } 2>/dev/null || true
+    stty "$screen_state" <&"$terminal" 2>/dev/null || true
+    screen_state=""
+    trap - TSTP
+}
+
+leave_key() {
+    local status=$?
+    trap - EXIT
+    trap '' HUP INT QUIT TERM
+    set +e
+    leave_screen
+    if [ -n "$child" ]; then
+        kill -TERM -- "-$child" 2>/dev/null
+        wait "$child" 2>/dev/null
+    fi
+    rm -f -- "$ERRORS_FILE"
+    exit "$status"
+}
+
+# no_key <reason>: the only way to NO_KEY_STATUS, on which install.sh goes on without a backup.
+no_key() {
+    leave_screen
+    say "$1"
+    say "no key, so nothing is backed up: run sudo $COMPOSE_DIR/backup.sh $INSTALL_FLAG from a terminal"
+    exit "$NO_KEY_STATUS"
+}
+
+# public_part <private key>: a here-string could lie in a file, a pipe does not.
+public_part() {
+    printf '%s\n' "$1" | age-keygen -y 2>/dev/null
+}
+
+# write_recipient <recipient>: ln never replaces a file that came meanwhile.
+write_recipient() {
+    install -d -m 0700 -- "${RECIPIENT_FILE%/*}" && printf '%s\n' "$1" >"$RECIPIENT_FILE.new" && chmod 0400 "$RECIPIENT_FILE.new" && bounded sync -- "$RECIPIENT_FILE.new" \
+        && ln -T -- "$RECIPIENT_FILE.new" "$RECIPIENT_FILE" && rm -f -- "$RECIPIENT_FILE.new" && bounded sync -- "${RECIPIENT_FILE%/*}"
+}
+
+# claim_terminal: "sudo ... | tee" starts this script in the background of its own terminal and hands over nothing that is typed before a program there wants the
+# foreground: a read with a time limit only waits, a change of the settings (to what they are) asks for it.
+claim_terminal() {
+    local state
+    state="$(stty -g <&"$terminal")" && stty "$state" <&"$terminal"
+}
+
+# give_key: under the lock from the first look at the recipient to the end. The pair is in the memory of this shell only, and the recipient is written once the owner has shown that he holds the key.
+give_key() {
+    local pair private recipient typed="" tries status=0
+    phase "look at the key" "$PREPARE_SECONDS"
+    command -v age >/dev/null && command -v age-keygen >/dev/null || fail "age is not installed (apt install age)"
+    refuse_unsafe_directory "${RECIPIENT_FILE%/*}" || fail "refused: nothing was changed"
+    rm -f -- "$RECIPIENT_FILE.new"
+    if [ -e "$RECIPIENT_FILE" ] || [ -L "$RECIPIENT_FILE" ]; then
+        check_recipient
+        say "the key of the backups was given earlier: no other one is made"
+        return 0
+    fi
+    { exec {terminal}<>/dev/tty; } 2>/dev/null || no_key "there is no terminal to show the key at"
+    claim_terminal || fail "the terminal cannot be used: no key was made, nothing is backed up"
+    phase "hand-over of the key" "$HANDOVER_SECONDS"
+    remaining
+    {
+        printf '\nTHE KEY OF YOUR BACKUPS\n\n'
+        printf 'Every backup of this server is encrypted for one key. The key is made now, shown once,\nand not kept here: without it nobody can open a backup, not even you.\n'
+        printf 'If a key was shown here before, it is void.\n\n'
+        printf 'You need a password manager, or paper. Do not record this session.\nYou have %s minutes.\n\nPress Enter when you are ready: ' "$((HANDOVER_SECONDS / 60))"
+    } >&"$terminal"
+    IFS= read -r -t "$left" typed <&"$terminal" || status=$?
+    [ "$status" -le 128 ] || no_key "the time is over"
+    [ "$status" -eq 0 ] || fail "the terminal was closed: no key was made, nothing is backed up"
+    pair="$(age-keygen 2>/dev/null)" || fail "age-keygen makes no key"
+    private="${pair##*$'\n'}"
+    pair=""
+    [[ $private =~ $KEY_RE ]] && recipient="$(public_part "$private")" && [[ $recipient =~ $RECIPIENT_RE ]] || fail "age-keygen makes no key of the known form"
+    enter_screen
+    printf 'This is the private key of your backups. Save it now, the whole line:\n\n%s\n\nThen close the note where you saved it, open it again, copy the key from there and paste it here.\n\n' "$private" >&"$terminal"
+    private=""
+    for ((tries = PASTE_TRIES - 1; tries >= 0; tries--)); do
+        remaining || no_key "the time is over: the key shown before is void"
+        read_key "$left"
+        [ "$read_status" -le 128 ] || no_key "the time is over: the key shown before is void"
+        [ "$read_status" -eq 0 ] || fail "the terminal was closed: the key shown before is void, nothing is backed up"
+        typed=""
+        [[ ! $key =~ $KEY_RE ]] || typed="$(public_part "$key")" || typed=""
+        key=""
+        [ "$typed" != "$recipient" ] || break
+        printf 'This is not the key above. Tries left: %s\n' "$tries" >&"$terminal"
+    done
+    [ "$typed" = "$recipient" ] || no_key "what was pasted is not the key: the key shown before is void"
+    leave_screen
+    write_recipient "$recipient" || failed $? "$RECIPIENT_FILE cannot be written: the key shown before is void, nothing is backed up"
+    say "you hold the key; this server keeps only $RECIPIENT_FILE, which encrypts and opens nothing"
+}
+
+check_host() {
+    if [ ! -d "$SYSTEMD_RUN_DIR" ] || [ -L "$SYSTEMD_RUN_DIR" ]; then
+        say "$SYSTEMD_RUN_DIR is not a directory: this host does not run systemd"
+        return 1
+    fi
+    require_present "$UNIT_DIR" && refuse_unsafe_directory "$UNIT_DIR" && refuse_unsafe_destination "$EXEC_COMMAND" && refuse_unsafe_destination "$UNIT_DIR/$SERVICE" && refuse_unsafe_destination "$UNIT_DIR/$TIMER"
+}
+
+render_service() {
+    cat <<UNIT
+[Unit]
+Description=Ostyr backup of the platform
+
+[Service]
+Type=oneshot
+ExecStart=$EXEC_COMMAND
+ExecStopPost=$EXEC_COMMAND $UNPAUSE_FLAG
+TimeoutStartSec=$UNIT_START_SECONDS
+TimeoutStopSec=$UNIT_STOP_SECONDS
+UMask=0077
+UNIT
+}
+
+render_timer() {
+    cat <<'UNIT'
+[Unit]
+Description=Ostyr backup of the platform, every night
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+}
+
+install_file() {
+    local destination="$1" mode="$2" staged
+    shift 2
+    if [ -f "$destination" ] && "$@" | cmp -s - "$destination" && [ "$(stat -c %u:%g:%a "$destination")" = "0:0:$mode" ]; then
+        return 0
+    fi
+    staged="$(mktemp "${destination%/*}/$STAGE_TEMPLATE")" || return 1
+    "$@" >"$staged" && chown root:root "$staged" && chmod "$mode" "$staged" && mv -T "$staged" "$destination" || {
+        rm -f "$staged"
+        say "$destination could not be written"
+        return 1
+    }
+}
+
+systemctl_bounded() {
+    "$TIMEOUT_BIN" --kill-after="$SYSTEMCTL_KILL_SECONDS" "$SYSTEMCTL_TIMEOUT_SECONDS" "$SYSTEMCTL" "$@"
+}
+
+stop_unit() {
+    local state
+    systemctl_bounded stop "$1" 2>/dev/null || true
+    state="$(systemctl_bounded show -p ActiveState --value "$1")" || return 1
+    if [ "$state" != inactive ] && [ "$state" != failed ]; then
+        say "$1 cannot be stopped (it is $state)"
+        return 1
+    fi
+}
+
+read_back_command() {
+    local shown
+    shown="$(systemctl_bounded show -p ExecStart "$SERVICE")" || return 1
+    if [ "$(wc -l <<<"$shown")" -ne 1 ] || [[ $shown != "$EXEC_TEXT"* ]]; then
+        say "$SERVICE does not run exactly the installed command (a drop-in changes ExecStart: systemctl cat $SERVICE)"
+        return 1
+    fi
+}
+
+reload_units() {
+    systemctl_bounded daemon-reload || {
+        say "systemctl daemon-reload failed: systemd would still run the units of the earlier installation"
+        return 1
+    }
+}
+
+enable_timer() {
+    systemctl_bounded reset-failed "$TIMER" 2>/dev/null || true
+    systemctl_bounded enable --quiet --now "$TIMER"
+}
+
+read_back_timer() {
+    local enabled active
+    enabled="$(systemctl_bounded is-enabled "$TIMER")" || true
+    active="$(systemctl_bounded is-active "$TIMER")" || true
+    if [ "$enabled" != enabled ] || [ "$active" != active ]; then
+        say "$TIMER reads back $enabled and $active, not enabled and active"
+        return 1
+    fi
+}
+
+# refuse_running: a backup that runs is never stopped.
+refuse_running() {
+    local state
+    state="$(systemctl_bounded show -p ActiveState --value "$SERVICE")" || fail "systemd gives no answer: nothing was changed"
+    [ "$state" = inactive ] || [ "$state" = failed ] || fail "a backup runs ($SERVICE is $state): nothing was changed, try again once it has ended"
+}
+
+read_stamp() {
+    head -c 200 "$STAMP_FILE" 2>/dev/null || true
+}
+
+# run_first: systemctl start waits for the end of the backup, hours perhaps, so it is a job: a signal ends this script at once, and the backup goes on.
+run_first() {
+    local before after status=0
+    before="$(read_stamp)"
+    systemctl_bounded reset-failed "$SERVICE" 2>/dev/null || true
+    say "the first backup runs now, which can take a while: journalctl -fu $SERVICE shows it"
+    start_job "$TIMEOUT_BIN" --kill-after="$SYSTEMCTL_KILL_SECONDS" "$FIRST_RUN_SECONDS" "$SYSTEMCTL" start "$SERVICE"
+    wait_job || status=$?
+    after="$(read_stamp)"
+    if [ "$status" -ne 0 ] || [ -z "$after" ] || [ "$after" = "$before" ]; then
+        say "the first backup failed (systemctl start: $status). Its last words:"
+        "$TIMEOUT_BIN" "$SYSTEMCTL_TIMEOUT_SECONDS" "$JOURNALCTL" -u "$SERVICE" -t backup.sh -n "$JOURNAL_LINES" -o cat --no-pager >&2 || true
+        return 1
+    fi
+    read -r _ backup_file _ <<<"$after"
+}
+
+set_up_units() {
+    stop_unit "$TIMER" && install_file "$UNIT_DIR/$SERVICE" 644 render_service && install_file "$UNIT_DIR/$TIMER" 644 render_timer && reload_units && read_back_command
+}
+
+leave_timer_on() {
+    local status=$?
+    trap - EXIT
+    trap '' HUP INT QUIT TERM
+    [ -z "$child" ] || kill -TERM -- "-$child" 2>/dev/null || true
+    enable_timer || true
+    exit "$status"
+}
+
+# install_backup: the key is given by a run of its own, which ends and with it its lock, because the backup of the unit takes the lock itself.
+install_backup() {
+    local outcome=0 status=0
+    /bin/bash -p "$EXEC_COMMAND" "$KEY_FLAG" || status=$?
+    [ "$status" -eq 0 ] || exit 1
+    trap leave_timer_on EXIT
+    set_up_units && run_first || outcome=1
+    enable_timer || outcome=1
+    trap - EXIT
+    read_back_timer || outcome=1
+    [ "$outcome" -eq 0 ] || fail "no new backup is sure: put right what the lines above name, then run this again. The timer tries again each night"
+    say "a backup is made each night after 3:00, and the first one is there"
+    say "copy it to another place than this server, then prove your key on it, which the paste did not:"
+    echo "backup: ./restore.sh --check $directory/$backup_file"
+}
+
 [ "$(id -u)" -eq 0 ] || fail "run as root"
 unpause_only=0
+task=""
 if [ $# -eq 1 ] && [ "$1" = "$UNPAUSE_FLAG" ]; then
     unpause_only=1
+elif [ $# -eq 1 ] && [[ $1 == "$KEY_FLAG" || $1 == "$INSTALL_FLAG" || $1 == "$CHECK_FLAG" ]]; then
+    task="$1"
 elif [ $# -ne 0 ]; then
-    fail "usage: backup.sh [$UNPAUSE_FLAG]"
+    fail "usage: backup.sh [$KEY_FLAG | $INSTALL_FLAG | $CHECK_FLAG | $UNPAUSE_FLAG]"
 fi
 refuse_unsafe_directory "$RUN_DIR" && refuse_unsafe_directory "$STATE_DIR" && refuse_unsafe_directory "$WORK_DIR" || fail "refused: nothing was changed"
+directory=/var/backups/ostyr
+keep=7
+mount_point=""
+disk=""
+public_host=""
+postgres=""
+base=""
+stream_digest=""
+recipient_digest=""
+written_bytes=0
+backup_file=""
+trap '' PIPE
+if [ -n "$task" ] && [ "$task" != "$KEY_FLAG" ]; then
+    trap 'exit 1' HUP INT QUIT TERM
+    command -v age >/dev/null || fail "age is not installed (apt install age)"
+    check_install
+    check_clone && check_host || fail "refused: nothing was changed"
+    read_settings
+    refuse_running
+    if [ "$task" = "$CHECK_FLAG" ]; then
+        echo "backup: this server can make a backup each night"
+        exit 0
+    fi
+    install_backup
+    exit 0
+fi
 install -d -m 0700 -- "$RUN_DIR" "$STATE_DIR"
 exec 8>"$RUN_DIR/lock"
 flock -n 8 || fail "another backup runs: nothing was changed"
-trap '' PIPE
+if [ "$task" = "$KEY_FLAG" ]; then
+    trap 'exit 1' HUP INT QUIT TERM
+    trap leave_key EXIT
+    give_key
+    exit 0
+fi
 trap 'exit 1' HUP INT TERM
 trap clean_up EXIT
 phase preparation "$PREPARE_SECONDS"
@@ -885,17 +1241,6 @@ if [ "$unpause_only" -eq 1 ]; then
 fi
 install -d -m 0700 -- "$WORK_DIR"
 
-directory=/var/backups/ostyr
-keep=7
-mount_point=""
-disk=""
-public_host=""
-postgres=""
-base=""
-stream_digest=""
-recipient_digest=""
-written_bytes=0
-backup_file=""
 register=()
 register_fault=""
 strangers=0
