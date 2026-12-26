@@ -333,7 +333,7 @@ pub async fn submit_passkey_finish(state: &WebState, source: IpAddr, headers: &H
 }
 
 
-/// The session cookie and the cleared login cookie; the body is `{}` because the page navigates to a constant target.
+/// The session cookie and the cleared login cookie; the body is `{}`: the target comes from the page, never from this answer.
 pub fn opened_reply(session_id: &str, session_seconds: u64) -> Response {
     let mut response = Json(json!({})).into_response();
     [set_cookie(SESSION_COOKIE, session_id, session_seconds), clear_cookie(LOGIN_COOKIE)]

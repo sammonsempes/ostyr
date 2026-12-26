@@ -5,7 +5,7 @@ use crate::pages::{error_body, layout, way_out, NAV};
 use crate::routes::{html_response, language_of, refusal};
 use crate::session::{find_session, menu_of};
 use crate::strings::text;
-use crate::types::{Form, SharedWeb};
+use crate::types::{Form, Refused, SharedWeb};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::header::{HeaderValue, CONTENT_TYPE, LOCATION};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
@@ -79,6 +79,10 @@ pub const DONE_WORDS: [(&str, &str); 7] = [
 
 
 pub const LOGIN_PATH: &str = "/login";
+
+
+/// The alert a person asked for before the sign-in: in the query of the sign-in page and in its password form.
+pub const ALERT_FIELD: &str = "alert";
 
 
 /// The sign-in page after a write whose page could not be read because the session ended.
@@ -162,6 +166,33 @@ pub fn done_text(query: &Form) -> Option<&'static str> {
 pub fn done_asked(asked: &Asked) -> Option<&'static str> {
     let query: Form = form_urlencoded::parse(asked.uri.query().unwrap_or("").as_bytes()).into_owned().collect();
     done_text(&query).filter(|_| asked.read)
+}
+
+
+/// The id of a text that passed the grammar of an alert, `None` for anything else.
+pub fn known_alert(id: &str) -> Option<&str> {
+    Some(id).filter(|text| valid_id(text))
+}
+
+
+/// The alert named by the query of the sign-in page; a name given twice is no alert.
+pub fn alert_asked(query: &str) -> Option<String> {
+    let mut named = form_urlencoded::parse(query.as_bytes()).filter(|(name, _)| name == ALERT_FIELD);
+    named
+        .next()
+        .filter(|_| named.next().is_none())
+        .and_then(|(_, id)| known_alert(&id).map(str::to_owned))
+}
+
+
+/// The refusal of an alert page that sends to the sign-in page also names the alert; after a write the page must say that it is stored instead.
+pub fn keep_alert(mut refused: Refused, id: &str, query: &Form) -> Refused {
+    let signs_in = refused.headers().get(LOCATION).is_some_and(|value| value == LOGIN_PATH);
+    if let Some(known) = known_alert(id).filter(|_| signs_in && done_text(query).is_none()) {
+        let address = location_value(&format!("{LOGIN_PATH}?{ALERT_FIELD}={known}"));
+        refused.headers_mut().insert(LOCATION, address);
+    }
+    refused
 }
 
 

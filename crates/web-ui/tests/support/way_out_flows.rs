@@ -18,8 +18,8 @@ use web_ui::api::{MAX_COMMENT_CHARS, RUN_CHANGED_KEY};
 use web_ui::error::ApiFailure;
 use web_ui::forms::{
     action_spec, choice, faults_of, form_markup, text_lost, Control, Draft, FormField, FormSpec, CLOSE_FORM, COMMENT_FORM, DESKTOP_FORM, EVENTS_FORM,
-    LEASE_AT_FORM, LEASE_MAC_FORM, LINK_FORM, OBSERVABLE_FORM, POST, POSTURE_FORM, REOPEN_FORM, REPORT_FORM, SHELL_FORM, START_FORM, STATE_FORM,
-    STATUS_FORM, TRIAGE_CHOICES, TRIAGE_FORM,
+    LEASE_AT_FORM, LEASE_MAC_FORM, LINK_FORM, OBSERVABLE_FORM, POST, POSTURE_FORM, REOPEN_FORM, REPORT_FORM, SEARCH_FORM, SHELL_FORM, START_FORM,
+    STATE_FORM, STATUS_FORM, TRIAGE_CHOICES, TRIAGE_FORM,
 };
 use web_ui::model::{Language, Principal, WebLimits};
 use web_ui::pages::{NAV, PASSKEY_OUTCOMES, PASSKEY_SCRIPT};
@@ -46,8 +46,8 @@ const REDIRECTED: [&str; 8] = [
 ];
 
 
-/// The writes whose answer is shown once: a reload would lose what it says.
-const IN_PLACE: [&str; 2] = ["/remote-desktop/requests", "/status-incidents"];
+/// The posts whose answer is shown once: a reload would lose what it says, and the search of events must not be in an address.
+const IN_PLACE: [&str; 3] = ["/remote-desktop/requests", "/status-incidents", "/events"];
 
 
 /// The writes of the session itself, which keep their own answers.
@@ -472,6 +472,8 @@ async fn the_answers_shown_once_stay_in_place() -> TestResult {
     let incident = write_form(&rig, &session, "/status-incidents", &[("service", "web"), ("title", "t")]).await?;
     assert_eq!(incident.status, StatusCode::OK);
     assert!(incident.body.contains("Incident 1 opened"));
+    let search = write_form(&rig, &session, "/events", &[("text", "Failed password")]).await?;
+    assert_eq!((search.status, location_of(&search)), (StatusCode::OK, None));
     Ok(())
 }
 
@@ -669,6 +671,11 @@ fn bad_fields() -> Vec<BadField> {
     let state = || vec![("verdict", "pass"), ("baseline", "cis")];
     all.push(bad("/events".to_owned(), &EVENTS_FORM, events(), "window", MARKUP));
     all.push(bad("/events".to_owned(), &EVENTS_FORM, events(), "host", MARKUP));
+    let search = || vec![("window", "6h"), ("host", "srv-1"), ("dataset", "linux.auth"), ("text", "Failed")];
+    for name in ["window", "host", "dataset"] {
+        all.push(bad("/events".to_owned(), &SEARCH_FORM, search(), name, MARKUP));
+    }
+    all.push(bad("/events".to_owned(), &SEARCH_FORM, search(), "text", "a\u{202e}b"));
     all.push(bad("/compliance".to_owned(), &STATE_FORM, state(), "verdict", MARKUP));
     all.push(bad("/compliance".to_owned(), &STATE_FORM, state(), "baseline", MARKUP));
     all.push(bad("/remote-shell".to_owned(), &SHELL_FORM, shell(), "asset", MARKUP));
@@ -701,7 +708,7 @@ fn put_back(control: Control, name: &str, value: &str) -> Vec<String> {
         Control::Area => vec![format!("<textarea name=\"{name}\""), format!(">\n{}</textarea>", escaped(value))],
         Control::Check => vec![format!("name=\"{name}\" checked>")],
         Control::Choice { .. } => vec![format!("<select name=\"{name}\""), format!("<option value=\"{value}\" selected>")],
-        Control::Hidden | Control::Line { .. } => vec![format!("name=\"{name}\""), format!(" value=\"{}\">", escaped(value))],
+        Control::Hidden | Control::Private | Control::Line { .. } => vec![format!("name=\"{name}\""), format!(" value=\"{}\">", escaped(value))],
     }
 }
 
@@ -744,11 +751,15 @@ async fn a_refused_field_is_named_with_its_rule_and_the_other_values_come_back()
                     assert!(page.contains(&part), "{label}: {part}: {page}");
                 }
             }
-            tested.extend(submitted.filter(|_| field.name == case.name).map(|_| (case.spec.title, field.name)));
+            tested.extend(
+                submitted
+                    .filter(|_| field.name == case.name)
+                    .map(|_| (case.spec.title, case.spec.submit, field.name)),
+            );
         }
         let lost = page.matches("is not put back").count();
         let refused = case.spec.fields.iter().find(|field| field.name == case.name).ok_or("no field")?;
-        let typed = matches!(refused.control, Control::Line { .. } | Control::Area);
+        let typed = matches!(refused.control, Control::Line { .. } | Control::Private | Control::Area);
         let unshowable = case.value.contains('\u{202e}') || case.value.chars().count() > refused.max;
         assert_eq!(lost, usize::from(typed && unshowable), "{label}");
         assert_eq!(page.contains(&escaped(&case.value)), typed && !unshowable, "{label}");
@@ -763,6 +774,7 @@ async fn a_refused_field_is_named_with_its_rule_and_the_other_values_come_back()
         &STATUS_FORM,
         &DESKTOP_FORM,
         &EVENTS_FORM,
+        &SEARCH_FORM,
         &STATE_FORM,
         &SHELL_FORM,
         &REPORT_FORM,
@@ -910,7 +922,7 @@ const fn row(spec: &'static FormSpec, fields: &'static [(&'static str, usize, bo
 
 
 /// Every field of every form: its name, its limit, whether the browser asks for it.
-const FIELDS: [FormRow; 16] = [
+const FIELDS: [FormRow; 17] = [
     row(&TRIAGE_FORM, &[("status", 0, true), ("note", 2_048, false)]),
     row(&START_FORM, &[]),
     row(&REOPEN_FORM, &[]),
@@ -939,6 +951,10 @@ const FIELDS: [FormRow; 16] = [
     ),
     row(&DESKTOP_FORM, &[("asset", 128, true), ("ticket", 128, true)]),
     row(&EVENTS_FORM, &[("window", 0, false), ("host", 128, false)]),
+    row(
+        &SEARCH_FORM,
+        &[("window", 0, false), ("host", 128, false), ("dataset", 64, false), ("text", 128, false)],
+    ),
     row(&STATE_FORM, &[("verdict", 0, false), ("baseline", 50, false)]),
     row(&SHELL_FORM, &[("asset", 128, false), ("requester", 255, false), ("open", 0, false)]),
     row(&REPORT_FORM, &[("framework", 64, false)]),

@@ -94,6 +94,8 @@ pub struct StubState {
     pub hunt_paths: Mutex<Vec<String>>,
     pub events_paths: Mutex<Vec<String>>,
     pub events_items: Mutex<Option<Vec<Value>>>,
+    pub events_bodies: Mutex<Vec<String>>,
+    pub events_planted: Mutex<Option<(StatusCode, Value)>>,
     pub state_paths: Mutex<Vec<String>>,
     pub vuln_paths: Mutex<Vec<String>>,
     pub vuln_reply: Mutex<Option<Value>>,
@@ -1378,6 +1380,17 @@ pub async fn events_handler(State(state): State<Arc<StubState>>, headers: Header
 }
 
 
+/// The posted search: its body is kept, then a planted reply or the one of the `GET`.
+pub async fn events_search_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, uri: axum::http::Uri, body: String) -> Response {
+    state.events_bodies.lock().unwrap_or_else(PoisonError::into_inner).push(body);
+    let planted = state.events_planted.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    match planted.filter(|_| authorised(&headers)) {
+        Some((status, reply)) => (status, Json(reply)).into_response(),
+        None => events_handler(State(state), headers, uri).await,
+    }
+}
+
+
 pub const EVENTS_PAGE_ITEMS: usize = 50;
 
 
@@ -2367,6 +2380,8 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         hunt_paths: Mutex::new(Vec::new()),
         events_paths: Mutex::new(Vec::new()),
         events_items: Mutex::new(None),
+        events_bodies: Mutex::new(Vec::new()),
+        events_planted: Mutex::new(None),
         state_paths: Mutex::new(Vec::new()),
         vuln_paths: Mutex::new(Vec::new()),
         vuln_reply: Mutex::new(None),
@@ -2418,7 +2433,7 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         .route("/certificates/{fingerprint}", get(cert_detail_handler))
         .route("/alert-groups", get(group_list_handler))
         .route("/hunts/findings", get(hunt_list_handler))
-        .route("/events/search", get(events_handler))
+        .route("/events/search", get(events_handler).post(events_search_handler))
         .route("/compliance/state", get(state_list_handler))
         .route("/compliance/assets/{asset}", get(state_asset_handler))
         .route("/dhcp/leases/at", get(dhcp_handler))

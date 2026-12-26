@@ -2,25 +2,26 @@ use crate::api::{
     encode_asset_id, host_of_asset, oncall_action_name, oncall_action_states, parse_dhcp_address, parse_dhcp_mac, risk_kind, utc_moment,
     valid_asset_id, valid_case_id, valid_desktop_id, valid_dhcp_hostname, valid_id, valid_oncall_text, valid_pack_id, valid_shell_hash,
     valid_shell_reference, valid_shell_subject, valid_sla_report_id, valid_state_asset, valid_state_id, valid_vuln_asset, valid_vuln_field,
-    vuln_score, CERT_FILTERS, MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES, MAX_RISK_VALUE, MIN_SHELL_FRAMES, NETWORK_ASSET_PAGE, NETWORK_KIND,
-    NETWORK_MAX_ASSET_PAGES, NETWORK_MAX_DEVICES, OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, VERDICT_DEFAULT,
-    VULN_CVSS_MAX, VULN_EPSS_MAX,
+    vuln_score, CERT_FILTERS, EVENTS_ITEMS, MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES, MAX_RISK_VALUE, MIN_SHELL_FRAMES, NETWORK_ASSET_PAGE,
+    NETWORK_KIND, NETWORK_MAX_ASSET_PAGES, NETWORK_MAX_DEVICES, OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS,
+    VERDICT_DEFAULT, VULN_CVSS_MAX, VULN_EPSS_MAX,
 };
 use crate::error::ApiFailure;
 use crate::forms::{
-    action_spec, form_markup, values_of, COMMENT_FORM, DESKTOP_FORM, EVENTS_FORM, LEASE_AT_FORM, LEASE_MAC_FORM, LINK_FORM, OBSERVABLE_FORM,
-    POSTURE_FORM, REPORT_FORM, SHELL_FORM, STATE_FORM, STATUS_FORM, TRIAGE_FORM,
+    action_spec, form_markup, values_of, Draft, COMMENT_FORM, DESKTOP_FORM, EVENTS_FORM, GET, LEASE_AT_FORM, LEASE_MAC_FORM, LINK_FORM,
+    OBSERVABLE_FORM, POST, POSTURE_FORM, REPORT_FORM, SEARCH_FORM, SHELL_FORM, STATE_FORM, STATUS_FORM, TRIAGE_FORM,
 };
 use crate::model::{
     Alert, AlertDetailView, AlertPage, AssetDetailView, AssetPageView, AssetSummaryView, AttackListView, AttackReportItem, AttackReportView,
     BackupItem, BackupListView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, DeploymentDetail,
-    DeploymentDevice, DeploymentSummary, DesktopFacts, DesktopListView, DesktopRowView, EventRowView, EventsPageView, EventsQuery, FindingView,
-    FindingsView, GrcListView, GrcReportItem, GrcReportView, GroupListView, GroupView, HostCell, HostOs, HostRow, HostSeen, InterfacesCell, Language,
-    LeaseView, LinksPanel, ListLook, LookDate, LookupView, Menu, NetworkDetail, NetworkHostRow, NetworkRow, NetworkSeen, NetworkView, ObservableView,
-    ObservablesPanel, OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunView, PlaybookTrace,
-    PostureFindingView, PostureRunView, PostureView, ReportState, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd,
-    ShellFacts, ShellListView, ShellQuery, ShellSessionView, SlaLineView, SlaListView, SlaReportItem, SlaReportView, StateAssetView, StateListView,
-    StateView, StatusIncidentView, TraceStepView, TrafficCell, TriageView, VulnAssetView, VulnCell, VulnListView, VulnView, WorkstationRow,
+    DeploymentDevice, DeploymentSummary, DesktopFacts, DesktopListView, DesktopRowView, EventRowView, EventsPageView, EventsQuery, EventsSearch,
+    FindingView, FindingsView, GrcListView, GrcReportItem, GrcReportView, GroupListView, GroupView, HostCell, HostOs, HostRow, HostSeen,
+    InterfacesCell, Language, LeaseView, LinksPanel, ListLook, LookDate, LookupView, Menu, NetworkDetail, NetworkHostRow, NetworkRow, NetworkSeen,
+    NetworkView, ObservableView, ObservablesPanel, OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunView,
+    PlaybookTrace, PostureFindingView, PostureRunView, PostureView, ReportState, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView,
+    ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView, SlaLineView, SlaListView, SlaReportItem, SlaReportView, StateAssetView,
+    StateListView, StateView, StatusIncidentView, TraceStepView, TrafficCell, TriageView, VulnAssetView, VulnCell, VulnListView, VulnView,
+    WorkstationRow,
 };
 use crate::step_up::{StepUpSummary, DEPLOYMENT_KIND, STEP_UP_ROWS_MAX, STEP_UP_VALUE_CHARS};
 use crate::strings::{
@@ -29,9 +30,10 @@ use crate::strings::{
     triage_key, MISSING_TEXT,
 };
 use crate::types::Form;
-use crate::way_out::{HOME_PATH, LOGIN_PATH};
+use crate::way_out::{ALERT_FIELD, HOME_PATH, LOGIN_PATH};
 use ecs_normalise::suricata::{is_unsafe, REPLACEMENT};
 use maud::{html, Markup, DOCTYPE};
+use secrecy::ExposeSecret;
 use serde_json::{Map, Value};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -257,8 +259,16 @@ pub fn layout_with(language: Language, title_key: &str, menu: Option<Menu<'_>>, 
 }
 
 
-/// The password form; `note` is one of our own texts, the same for every refusal of the server.
-pub fn login_page(language: Language, csrf: &str, note: Option<&'static str>) -> Markup {
+/// For a person whose session cookie the browser held back on a link of another site: a touch on our own page sends it.
+pub fn open_alert(language: Language, alert: Option<&str>) -> Markup {
+    html! {
+        @if let Some(id) = alert { (go(&format!("/alerts/{id}"), text(language, "login_open_alert"))) }
+    }
+}
+
+
+/// The password form; `note` is one of our own texts, the same for every refusal of the server, and `alert` an id that passed its grammar.
+pub fn login_page(language: Language, csrf: &str, note: Option<&'static str>, alert: Option<&str>) -> Markup {
     layout_with(
         language,
         "title_login",
@@ -267,8 +277,10 @@ pub fn login_page(language: Language, csrf: &str, note: Option<&'static str>) ->
         html! {
             h1 { (text(language, "title_login")) }
             @if let Some(key) = note { div class="notice" { (text(language, key)) } }
+            (open_alert(language, alert))
             form method="post" action="/login" {
                 input type="hidden" name="csrf" value=(csrf);
+                @if let Some(id) = alert { input type="hidden" name=(ALERT_FIELD) value=(id); }
                 label { (text(language, "login_username")) input type="text" name="username" autocomplete="username" required maxlength="256"; }
                 label { (text(language, "login_password")) input type="password" name="password" autocomplete="current-password" required maxlength="1024"; }
                 label { (text(language, "login_totp")) input type="text" name="totp_code" autocomplete="one-time-code" maxlength="16"; }
@@ -295,7 +307,7 @@ pub const PASSKEY_OUTCOMES: [(&str, &str); 8] = [
 ];
 
 
-pub fn passkey_login_page(language: Language, csrf: &str, note: Option<&'static str>) -> Markup {
+pub fn passkey_login_page(language: Language, csrf: &str, note: Option<&'static str>, alert: Option<&str>) -> Markup {
     layout_with(
         language,
         "title_login",
@@ -308,7 +320,8 @@ pub fn passkey_login_page(language: Language, csrf: &str, note: Option<&'static 
                 div class="notice" data-causes=(causes) hidden { (text(language, key)) }
             }
             div class="notice" id="passkey-error" hidden { (text(language, "passkey_failed")) }
-            form id="passkey-form" method="post" action="/login" data-csrf=(csrf) {
+            (open_alert(language, alert))
+            form id="passkey-form" method="post" action="/login" data-csrf=(csrf) data-alert=[alert] {
                 label { (text(language, "login_username")) input type="text" name="username" autocomplete="username webauthn" required maxlength="256"; }
                 button type="submit" { (text(language, "login_passkey_submit")) }
             }
@@ -2184,7 +2197,64 @@ pub fn events_filter_form(language: Language, query: &EventsQuery) -> Markup {
 }
 
 
-pub fn events_page(language: Language, menu: Menu<'_>, page: &EventsPageView, query: &EventsQuery) -> Markup {
+/// Whether a source or a text is searched, which is posted, or only a window and a host, which stay in the address.
+pub fn searching(search: &EventsSearch) -> bool {
+    search.dataset.is_some() || search.text.is_some()
+}
+
+
+/// The search form filled with the values of the page shown.
+pub fn events_search_form(language: Language, csrf: &str, search: &EventsSearch) -> Markup {
+    let values = values_of(&[
+        ("window", search.query.window),
+        ("host", search.query.host.as_deref().unwrap_or("")),
+        ("dataset", search.dataset.as_deref().unwrap_or("")),
+        ("text", search.text.as_ref().map_or("", ExposeSecret::expose_secret)),
+    ]);
+    form_markup(language, csrf, &SEARCH_FORM, "/events", &values)
+}
+
+
+/// One button to the page of `cursor`: posted with the same source and text when there is one, else an address.
+pub fn events_walk_form(language: Language, csrf: &str, search: &EventsSearch, cursor: &str, label: &str) -> Markup {
+    let posted = searching(search);
+    html! {
+        form method=(if posted { POST } else { GET }) action="/events" class="go" autocomplete=[posted.then_some("off")] {
+            @if posted { input type="hidden" name="csrf" value=(csrf); }
+            input type="hidden" name="cursor" value=(cursor);
+            input type="hidden" name="window" value=(search.query.window);
+            @if let Some(host) = &search.query.host { input type="hidden" name="host" value=(host); }
+            @if let Some(dataset) = &search.dataset { input type="hidden" name="dataset" value=(dataset); }
+            @if let Some(searched) = &search.text { input type="hidden" name="text" value=(searched.expose_secret()); }
+            button type="submit" { (text(language, label)) }
+        }
+    }
+}
+
+
+/// Why a page holds no event: an older page follows matches already shown, and a search looks at the log text alone.
+pub fn events_empty_key(search: &EventsSearch) -> &'static str {
+    match (searching(search), search.query.cursor.is_some()) {
+        (false, _) => "events_empty",
+        (true, false) => "events_search_empty",
+        (true, true) => "events_older_empty",
+    }
+}
+
+
+/// A search that gave no answer: what happened, the same page again when it was an older one, then the form with the values typed.
+pub fn events_stopped_body(language: Language, csrf: &str, draft: &Draft<'_>, key: &str, again: Option<&EventsSearch>) -> Markup {
+    let older = again.and_then(|search| search.query.cursor.as_deref().map(|cursor| (search, cursor)));
+    html! {
+        h1 { (text(language, draft.spec.title)) }
+        div class="notice" { (text(language, key)) }
+        @if let Some((search, cursor)) = older { (events_walk_form(language, csrf, search, cursor, "events_again")) }
+        (form_markup(language, csrf, draft.spec, &draft.action, draft.values))
+    }
+}
+
+
+pub fn events_page(language: Language, menu: Menu<'_>, page: &EventsPageView, search: &EventsSearch) -> Markup {
     let from = events_time(language, page.from_ms);
     let before = events_time(language, page.before_ms);
     layout(
@@ -2193,13 +2263,18 @@ pub fn events_page(language: Language, menu: Menu<'_>, page: &EventsPageView, qu
         Some(menu),
         html! {
             h1 { (text(language, "title_events")) }
-            (events_filter_form(language, query))
+            (events_filter_form(language, &search.query))
+            h2 { (text(language, "events_search_heading")) }
+            (events_search_form(language, menu.csrf, search))
             div { (text(language, "events_range").replace("{from}", &from).replace("{before}", &before)) }
             @if page.tie_overflow {
                 div class="notice" { (text(language, "events_tie")) }
             }
+            @if page.items.len() >= EVENTS_ITEMS && page.next_cursor.is_none() {
+                div class="notice" { (text(language, "events_full")) }
+            }
             @if page.items.is_empty() {
-                div { (text(language, "events_empty")) }
+                div { (text(language, events_empty_key(search))) }
             } @else {
                 table {
                     thead {
@@ -2213,14 +2288,7 @@ pub fn events_page(language: Language, menu: Menu<'_>, page: &EventsPageView, qu
                 }
             }
             @if let Some(cursor) = &page.next_cursor {
-                form method="get" action="/events" class="go" {
-                    input type="hidden" name="cursor" value=(cursor);
-                    input type="hidden" name="window" value=(query.window);
-                    @if let Some(host) = &query.host {
-                        input type="hidden" name="host" value=(host);
-                    }
-                    button type="submit" { (text(language, "events_next")) }
-                }
+                (events_walk_form(language, menu.csrf, search, cursor, "events_next"))
             }
         },
     )

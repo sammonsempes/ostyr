@@ -1,3 +1,5 @@
+#[path = "../support/alert_link_flows.rs"]
+mod alert_link_flows;
 #[path = "../support/desktop_flows.rs"]
 mod desktop_flows;
 #[path = "../support/dhcp_flows.rs"]
@@ -6,6 +8,8 @@ mod dhcp_flows;
 mod event_text_flows;
 #[path = "../support/events_flows.rs"]
 mod events_flows;
+#[path = "../support/events_search_flows.rs"]
+mod events_search_flows;
 #[path = "../support/forwarding_flows.rs"]
 mod forwarding_flows;
 #[path = "../support/group_flows.rs"]

@@ -6,29 +6,30 @@ use crate::api::{
     list_shell_sessions, list_sla, list_states, list_vulns, login, logout, look_date, no_state, parse_dhcp_address, parse_dhcp_mac, parse_dhcp_time,
     parse_dhcp_window, post_alert_triage, post_case_action, post_case_comment, post_case_link, post_case_observable, post_desktop_open,
     post_desktop_request, post_oncall_change, post_status_incident, probe_dhcp, probe_posture, probe_reports, read_hosts, read_network,
-    read_workstations, risk_kind, shell_open_filter, valid_asset_cursor, valid_case_id, valid_cert_cursor, valid_cursor, valid_desktop_cursor,
-    valid_desktop_id, valid_events_cursor, valid_events_host, valid_hunt_cursor, valid_id, valid_shell_cursor, valid_shell_filter_requester,
-    valid_shell_reference, valid_state_cursor, valid_state_id, valid_vuln_cursor, verdict_filter, DesktopCreatedView, HostsRun,
-    DEFAULT_EVENTS_WINDOW, FORWARDED, HOSTS_DEADLINE, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS,
-    MAX_STATUS_NOTE_CHARS, MAX_STATUS_SERVICE_CHARS, MAX_STATUS_TITLE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY, VERDICT_ALL, VERDICT_DEFAULT,
+    read_workstations, risk_kind, search_events, shell_open_filter, valid_asset_cursor, valid_case_id, valid_cert_cursor, valid_cursor,
+    valid_desktop_cursor, valid_desktop_id, valid_events_cursor, valid_events_dataset, valid_events_host, valid_events_text, valid_hunt_cursor,
+    valid_id, valid_shell_cursor, valid_shell_filter_requester, valid_shell_reference, valid_state_cursor, valid_state_id, valid_vuln_cursor,
+    verdict_filter, DesktopCreatedView, HostsRun, DEFAULT_EVENTS_WINDOW, FORWARDED, HOSTS_DEADLINE, MAX_COMMENT_CHARS, MAX_EVENTS_DATASET_BYTES,
+    MAX_EVENTS_HOST_BYTES, MAX_EVENTS_TEXT_BYTES, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS, MAX_STATUS_NOTE_CHARS,
+    MAX_STATUS_SERVICE_CHARS, MAX_STATUS_TITLE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY, VERDICT_ALL, VERDICT_DEFAULT,
 };
 use crate::deployments::{show_deployment, show_deployments};
 use crate::error::{ApiFailure, FormRefusal, SessionError};
 use crate::forms::{
     action_spec, faults_of, refused_markup, values_of, Control, Draft, FormSpec, COMMENT_FORM, DESKTOP_FORM, EVENTS_FORM, LEASE_AT_FORM,
-    LEASE_MAC_FORM, LINK_FORM, OBSERVABLE_FORM, POSTURE_FORM, REPORT_FORM, SHELL_FORM, STATE_FORM, STATUS_FORM, TRIAGE_FORM,
+    LEASE_MAC_FORM, LINK_FORM, OBSERVABLE_FORM, POSTURE_FORM, REPORT_FORM, SEARCH_FORM, SHELL_FORM, STATE_FORM, STATUS_FORM, TRIAGE_FORM,
 };
 use crate::model::{
-    ApiClient, AssetPageView, DhcpQuery, EventsQuery, Language, LinksPanel, ObservablesPanel, OncallAction, Opened, Principal, ReportState,
-    ShellQuery, StateListView, WebLimits, WebState,
+    ApiClient, AssetPageView, DhcpQuery, EventsQuery, EventsSearch, Language, LinksPanel, ObservablesPanel, OncallAction, Opened, Principal,
+    ReportState, ShellQuery, StateListView, WebLimits, WebState,
 };
 use crate::pages::{
     alert_page, alerts_page, asset_page, assets_page, attack_page, attack_report_page, backup_page, case_page, cases_page, cert_page, certs_page,
-    compliance_asset_page, compliance_page, desktop_created_page, desktop_page, dhcp_page, error_body, events_page, grc_page, grc_report_page,
-    groups_page, hosts_page, hunts_page, login_page, network_page, oncall_alert_page, oncall_page, passkey_login_page, playbook_page,
-    playbook_run_page, posture_form_page, posture_page, posture_refused_body, risk_entity_page, risk_page, shell_detail_page, shell_page, sla_page,
-    sla_report_page, status_incident_opened_page, status_incident_page, vuln_asset_page, vuln_never_body, vulns_page, window_time, workstations_page,
-    PASSKEY_SCRIPT, STEP_UP_SCRIPT, STYLESHEET,
+    compliance_asset_page, compliance_page, desktop_created_page, desktop_page, dhcp_page, error_body, events_page, events_stopped_body, grc_page,
+    grc_report_page, groups_page, hosts_page, hunts_page, login_page, network_page, oncall_alert_page, oncall_page, passkey_login_page,
+    playbook_page, playbook_run_page, posture_form_page, posture_page, posture_refused_body, risk_entity_page, risk_page, searching,
+    shell_detail_page, shell_page, sla_page, sla_report_page, status_incident_opened_page, status_incident_page, vuln_asset_page, vuln_never_body,
+    vulns_page, window_time, workstations_page, PASSKEY_SCRIPT, STEP_UP_SCRIPT, STYLESHEET,
 };
 use crate::passkey::{passkey_finish_submit, passkey_start_submit};
 use crate::session::{
@@ -39,11 +40,11 @@ use crate::step_up::{step_up_begin_submit, step_up_complete_submit};
 use crate::strings::{checked_action, checked_triage_status};
 use crate::types::{Form, Refused, SharedWeb};
 use crate::way_out::{
-    done_text, draw_refusals, object_address, redirect_done, show_parent, ObjectPage, Refusal, DONE_ADDED, DONE_COMMENTED, DONE_HELD, DONE_LINKED,
-    DONE_SAVED, DONE_SENT,
+    alert_asked, done_text, draw_refusals, keep_alert, known_alert, location_value, object_address, redirect_done, show_parent, ObjectPage, Refusal,
+    ALERT_FIELD, DONE_ADDED, DONE_COMMENTED, DONE_HELD, DONE_LINKED, DONE_SAVED, DONE_SENT,
 };
 use axum::body::{to_bytes, Body};
-use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, RawQuery, Request, State};
 use axum::http::header::{
     HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, REFERRER_POLICY, SET_COOKIE,
     STRICT_TRANSPORT_SECURITY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
@@ -215,7 +216,7 @@ pub fn html_response(status: StatusCode, markup: &Markup, cookies: &[String]) ->
 }
 
 
-/// A fixed target only: nothing from the request ever reaches `Location`.
+/// A fixed target: the only value of a request that reaches `Location` is an identifier that passed its grammar (`way_out.rs`, `signed_in`).
 pub fn redirect(location: &'static str, cookies: &[String]) -> Response {
     let mut response = (StatusCode::SEE_OTHER, [(LOCATION, HeaderValue::from_static(location))]).into_response();
     cookies.iter().for_each(|cookie| {
@@ -372,13 +373,18 @@ pub fn api_failure(state: &WebState, principal: &Principal, language: Language, 
 }
 
 
-/// At most `form_bytes` within `form_timeout`, so a slow or endless body cannot hold the handler.
-pub async fn read_form(body: Body, limits: &WebLimits) -> Result<Form, FormRefusal> {
+/// At most `form_bytes` within `form_timeout`, so a slow or endless body cannot hold the handler; a name given twice is there twice.
+pub async fn read_pairs(body: Body, limits: &WebLimits) -> Result<Vec<(String, String)>, FormRefusal> {
     let bytes = timeout(limits.form_timeout, to_bytes(body, limits.form_bytes))
         .await
         .map_err(|_elapsed| FormRefusal::Timeout)?
         .map_err(|_refused| FormRefusal::TooLarge)?;
     Ok(form_urlencoded::parse(&bytes).into_owned().collect())
+}
+
+
+pub async fn read_form(body: Body, limits: &WebLimits) -> Result<Form, FormRefusal> {
+    Ok(read_pairs(body, limits).await?.into_iter().collect())
 }
 
 
@@ -479,15 +485,15 @@ pub async fn switch_language(State(state): State<SharedWeb>, Path(code): Path<St
 
 
 /// The sign-in page of the current mode with a new token: the pages opened before it can no longer be sent.
-pub fn fresh_login(state: &WebState, language: Language, status: StatusCode, note: Option<&'static str>) -> Response {
+pub fn fresh_login(state: &WebState, language: Language, status: StatusCode, note: Option<&'static str>, alert: Option<&str>) -> Response {
     let passkey = state.passkey.load(Ordering::SeqCst);
     match new_secret(state.random) {
         Ok(csrf) => html_response(
             status,
             &if passkey {
-                passkey_login_page(language, &csrf, note)
+                passkey_login_page(language, &csrf, note, alert)
             } else {
-                login_page(language, &csrf, note)
+                login_page(language, &csrf, note, alert)
             },
             &[set_cookie(LOGIN_COOKIE, &csrf, LOGIN_COOKIE_SECONDS)],
         ),
@@ -496,8 +502,9 @@ pub fn fresh_login(state: &WebState, language: Language, status: StatusCode, not
 }
 
 
-pub async fn login_form(State(state): State<SharedWeb>, headers: HeaderMap, Query(query): Query<Form>) -> Response {
-    fresh_login(&state, language_of(&headers), StatusCode::OK, done_text(&query))
+pub async fn login_form(State(state): State<SharedWeb>, headers: HeaderMap, Query(query): Query<Form>, RawQuery(raw): RawQuery) -> Response {
+    let alert = raw.as_deref().and_then(alert_asked);
+    fresh_login(&state, language_of(&headers), StatusCode::OK, done_text(&query), alert.as_deref())
 }
 
 
@@ -583,8 +590,25 @@ pub async fn submit_login(state: &WebState, source: IpAddr, headers: &HeaderMap,
     if login_csrf_valid(headers, &form) {
         check_login(state, source, headers, &form).await
     } else {
-        Err(Box::new(fresh_login(state, language, StatusCode::FORBIDDEN, Some("login_expired"))))
+        let alert = known_alert(field(&form, ALERT_FIELD));
+        Err(Box::new(fresh_login(
+            state,
+            language,
+            StatusCode::FORBIDDEN,
+            Some("login_expired"),
+            alert,
+        )))
     }
+}
+
+
+/// The alert asked before the sign-in, else the list.
+pub fn signed_in(alert: Option<&str>, cookies: &[String]) -> Response {
+    let mut response = redirect("/alerts", cookies);
+    if let Some(id) = alert {
+        response.headers_mut().insert(LOCATION, location_value(&format!("/alerts/{id}")));
+    }
+    response
 }
 
 
@@ -592,6 +616,7 @@ pub async fn submit_login(state: &WebState, source: IpAddr, headers: &HeaderMap,
 pub async fn check_login(state: &WebState, source: IpAddr, headers: &HeaderMap, form: &Form) -> Result<Response, Refused> {
     let language = language_of(headers);
     let (username, password, totp) = (field(form, "username"), field(form, "password"), field(form, "totp_code"));
+    let alert = known_alert(field(form, ALERT_FIELD));
     let client = state.api.load_full();
     let outcome = if credentials_shaped(username, password, totp) {
         login(&client, source, username, password, Some(totp).filter(|code| !code.is_empty())).await
@@ -601,8 +626,8 @@ pub async fn check_login(state: &WebState, source: IpAddr, headers: &HeaderMap, 
     match outcome {
         Ok(token) => {
             let opened = open_session(state, &client, source, headers, username, token).await?;
-            Ok(redirect(
-                "/alerts",
+            Ok(signed_in(
+                alert,
                 &[
                     set_cookie(SESSION_COOKIE, &opened.id, state.limits.session_seconds),
                     clear_cookie(LOGIN_COOKIE),
@@ -611,7 +636,7 @@ pub async fn check_login(state: &WebState, source: IpAddr, headers: &HeaderMap, 
         }
         Err(ApiFailure::Unauthorized | ApiFailure::Forbidden | ApiFailure::BadRequest) => Ok(html_response(
             StatusCode::UNAUTHORIZED,
-            &login_page(language, field(form, "csrf"), Some("login_failed")),
+            &login_page(language, field(form, "csrf"), Some("login_failed"), alert),
             &[],
         )),
         Err(failure) => Err(Box::new(api_refusal(language, &failure))),
@@ -696,12 +721,12 @@ pub async fn show_alerts(
 
 pub async fn show_alert_page(state: &WebState, source: IpAddr, headers: &HeaderMap, id: &str, query: &Form) -> Result<Response, Refused> {
     let language = language_of(headers);
-    let principal = current_principal(state, headers)?;
+    let principal = current_principal(state, headers).map_err(|refused| keep_alert(refused, id, query))?;
     require(valid_id(id), language, StatusCode::NOT_FOUND, "error_not_found")?;
     let client = state.api.load_full();
     let alert = get_alert(&client, source, &principal.token, id)
         .await
-        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
+        .map_err(|failure| keep_alert(Box::new(api_failure(state, &principal, language, &failure)), id, query))?;
     let page = alert_page(language, menu_of(&principal), &alert, done_text(query));
     Ok(html_response(StatusCode::OK, &page, &[]))
 }
@@ -1148,11 +1173,119 @@ pub async fn show_events_page(state: &WebState, source: IpAddr, headers: &Header
     let page = list_events(&client, source, &principal.token, &checked)
         .await
         .map_err(|failure| Box::new(form_failure(state, &principal, language, (&draft, first_page(query)), &failure)))?;
+    let shown = EventsSearch {
+        query: checked,
+        dataset: None,
+        text: None,
+    };
     Ok(html_response(
         StatusCode::OK,
-        &events_page(language, menu_of(&principal), &page, &checked),
+        &events_page(language, menu_of(&principal), &page, &shown),
         &[],
     ))
+}
+
+
+/// The search the browser posted: the parts of `parse_events_query`, then `dataset` and `text`, empty for none; nothing else is read.
+pub fn parse_events_search(form: &Form) -> Result<EventsSearch, FormRefusal> {
+    Ok(EventsSearch {
+        query: parse_events_query(form)?,
+        dataset: shell_filter(form, "dataset", valid_events_dataset)?,
+        text: shell_filter(form, "text", valid_events_text)?.map(SecretString::from),
+    })
+}
+
+
+pub const SEARCH_FORM_BYTES: usize =
+    (MAX_EVENTS_TEXT_BYTES + MAX_EVENTS_HOST_BYTES + MAX_EVENTS_DATASET_BYTES) * FORM_BYTES_PER_CHAR + FORM_OVERHEAD_BYTES;
+
+
+/// A text over its limit still gets its sentence, so this route may read more than `form_bytes`, still bounded.
+pub fn search_limits(limits: &WebLimits) -> WebLimits {
+    WebLimits {
+        form_bytes: limits.form_bytes.max(SEARCH_FORM_BYTES),
+        ..*limits
+    }
+}
+
+
+/// `write_request` for a search: a field given twice is refused, because the one searched would not be the one checked or shown.
+pub async fn search_request(state: &WebState, headers: &HeaderMap, body: Body) -> Result<(Principal, Form), Refused> {
+    let language = language_of(headers);
+    let principal = current_principal(state, headers)?;
+    let pairs = read_pairs(body, &search_limits(&state.limits))
+        .await
+        .map_err(|reason| Box::new(form_refusal(language, reason)))?;
+    let given = pairs.len();
+    let form: Form = pairs.into_iter().collect();
+    require(
+        csrf_matches(&principal.csrf, field(&form, "csrf")),
+        language,
+        StatusCode::FORBIDDEN,
+        "error_csrf",
+    )?;
+    require(form.len() == given, language, StatusCode::BAD_REQUEST, "error_bad_request")?;
+    Ok((principal, form))
+}
+
+
+/// A search without an answer is never an empty page: a stopped read (422) and a refused one (503) each say so above the form with its values.
+pub fn search_failure(
+    state: &WebState,
+    principal: &Principal,
+    language: Language,
+    (draft, search): (&Draft<'_>, &EventsSearch),
+    failure: &ApiFailure,
+) -> Response {
+    let known = match failure {
+        ApiFailure::ReadLimit => Some((StatusCode::UNPROCESSABLE_ENTITY, "events_too_heavy", None)),
+        ApiFailure::Status(status) if *status == StatusCode::SERVICE_UNAVAILABLE.as_u16() => {
+            Some((StatusCode::SERVICE_UNAVAILABLE, "events_busy", Some(search)))
+        }
+        _ => None,
+    };
+    match known {
+        Some((status, key, again)) => {
+            let class = failure_class(failure);
+            tracing::warn!(class, "a search gave no answer");
+            let body = events_stopped_body(language, &principal.csrf, draft, key, again);
+            refused_body(language, status, draft.spec.title, body)
+        }
+        None => form_failure(state, principal, language, (draft, first_page(draft.values)), failure),
+    }
+}
+
+
+/// The answer is the page itself: a redirect would carry the text in an address.
+pub async fn submit_events_search(state: &WebState, source: IpAddr, headers: &HeaderMap, body: Body) -> Result<Response, Refused> {
+    let language = language_of(headers);
+    let (principal, form) = search_request(state, headers, body).await?;
+    let draft = write_draft(&SEARCH_FORM, "/events", "", &form);
+    let search = parse_events_search(&form).map_err(|_reason| Box::new(refused_form(language, &principal.csrf, &draft, false)))?;
+    if searching(&search) {
+        let client = state.api.load_full();
+        let page = search_events(&client, source, &principal.token, &search)
+            .await
+            .map_err(|failure| Box::new(search_failure(state, &principal, language, (&draft, &search), &failure)))?;
+        Ok(html_response(
+            StatusCode::OK,
+            &events_page(language, menu_of(&principal), &page, &search),
+            &[],
+        ))
+    } else {
+        let blank = events_stopped_body(language, &principal.csrf, &draft, "events_search_blank", None);
+        Err(Box::new(refused_body(language, StatusCode::BAD_REQUEST, draft.spec.title, blank)))
+    }
+}
+
+
+pub async fn events_search_submit(
+    State(state): State<SharedWeb>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    merge(submit_events_search(&state, peer.ip(), &headers, body).await)
 }
 
 
@@ -2108,7 +2241,7 @@ pub fn build_router(state: SharedWeb) -> Router {
         .route("/certificates/{fingerprint}", get(show_cert))
         .route("/alert-groups", get(show_groups))
         .route("/hunts", get(show_hunts))
-        .route("/events", get(show_events))
+        .route("/events", get(show_events).post(events_search_submit))
         .route("/compliance", get(show_compliance))
         .route("/compliance/{asset}", get(show_compliance_asset))
         .route("/dhcp", get(show_dhcp))

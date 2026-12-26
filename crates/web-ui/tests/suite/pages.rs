@@ -61,6 +61,9 @@ const EXTRA_CHARS: usize = 44;
 const ID_LENGTH: usize = 64;
 
 
+const ALERT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+
 const KEPT_LIMIT: u32 = 5;
 
 
@@ -137,9 +140,9 @@ fn every_page_renders_in_both_languages_without_a_missing_text() -> TestResult {
     };
     for language in LANGUAGES {
         let mut rendered = vec![
-            login_page(language, "token", None),
-            login_page(language, "token", Some("login_failed")),
-            passkey_login_page(language, "token", Some("done_stored")),
+            login_page(language, "token", None, None),
+            login_page(language, "token", Some("login_failed"), Some(ALERT)),
+            passkey_login_page(language, "token", Some("done_stored"), Some(ALERT)),
             alerts_page(language, menu("token"), &page),
             alerts_page(language, menu("token"), &empty),
             assets_page(language, menu("token"), &asset_page_view(Some("cursor")), Some(KEPT_LIMIT)),

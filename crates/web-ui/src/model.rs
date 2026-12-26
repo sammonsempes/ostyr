@@ -840,6 +840,15 @@ pub struct EventsQuery {
 }
 
 
+/// A checked search: the text can be a password looked for in a log, so its `Debug` never shows it.
+#[derive(Debug, Clone)]
+pub struct EventsSearch {
+    pub query: EventsQuery,
+    pub dataset: Option<String>,
+    pub text: Option<SecretString>,
+}
+
+
 /// One group of `GET /alert-groups`; the alert id list is counted by the pre-scan and never typed.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct GroupView {
