@@ -1,0 +1,1046 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if ! command -v cargo >/dev/null 2>&1; then export PATH="$HOME/.cargo/bin:$PATH"; fi
+ROOT=$(git rev-parse --show-toplevel)
+cd "$ROOT"
+MAX_CARGO_DEPTH=64
+
+check_cargo_directories() {
+  local main_checkout cargo_dir
+  if [ -e "$ROOT/.cargo" ] || [ -L "$ROOT/.cargo" ]; then
+    echo "pre-commit: $ROOT/.cargo exists: a cargo config in the repository can run a runner or swap a source (refused before any cargo command)" >&2
+    return 1
+  fi
+  main_checkout=$(dirname "$(realpath "$(git rev-parse --git-common-dir)")")
+  case "$ROOT/" in
+    "$main_checkout"/*) ;;
+    *)
+      echo "pre-commit: $ROOT is outside the main checkout $main_checkout: the .cargo directories above it cannot be checked (refused)" >&2
+      return 1
+      ;;
+  esac
+  cargo_dir=$(dirname "$ROOT")
+  for _ in $(seq "$MAX_CARGO_DEPTH"); do
+    case "$cargo_dir/" in
+      "$main_checkout"/*)
+        if [ -e "$cargo_dir/.cargo" ] || [ -L "$cargo_dir/.cargo" ]; then
+          echo "pre-commit: $cargo_dir/.cargo exists above the checkout: cargo reads it (refused before any cargo command)" >&2
+          return 1
+        fi
+        cargo_dir=$(dirname "$cargo_dir")
+        ;;
+    esac
+  done
+}
+
+if ! check_cargo_directories; then exit 1; fi
+
+GATE_BASE_SHA=""
+GATE_BASE_PATTERN='^[A-Za-z0-9._/^~-]+$'
+GATE_BASE_MAX=200
+
+refuse() {
+  echo "pre-commit: $*" >&2
+  return 1
+}
+
+resolve_gate_base() {
+  local base=${GATE_SCOPE#diff:}
+  if [ "${#base}" -gt "$GATE_BASE_MAX" ] || [[ ! "$base" =~ $GATE_BASE_PATTERN ]] || [[ "$base" == -* ]]; then
+    refuse "GATE_SCOPE=diff:<base> needs 1 to $GATE_BASE_MAX characters of [A-Za-z0-9._/^~-] and no leading '-' (refused)"
+  else
+    GATE_BASE_SHA=$(git rev-parse --verify --quiet --end-of-options "$base^{commit}") ||
+      refuse "GATE_SCOPE=diff:$base does not resolve to a commit (refused)"
+  fi
+}
+
+check_gate_base() {
+  resolve_gate_base &&
+    { git merge-base --is-ancestor "$GATE_BASE_SHA" HEAD || refuse "GATE_SCOPE base $GATE_BASE_SHA is not an ancestor of HEAD (refused)"; } &&
+    { git diff --quiet --ignore-submodules=none || refuse "GATE_SCOPE=diff: the working tree differs from HEAD (refused)"; } &&
+    { git diff --cached --quiet --ignore-submodules=none || refuse "GATE_SCOPE=diff: the index differs from HEAD (refused)"; } &&
+    { [ -z "$(git ls-files --others --exclude-standard -- crates tools android)" ] || refuse "GATE_SCOPE=diff: untracked files under crates, tools or android (refused)"; } &&
+    { ! git diff --quiet --ignore-submodules=none "$GATE_BASE_SHA" HEAD || refuse "GATE_SCOPE=diff: $GATE_BASE_SHA and HEAD have the same tree, nothing to gate (refused)"; }
+}
+
+check_gate_scope() {
+  case "${GATE_SCOPE:-}" in
+    "" | full) ;;
+    diff:*) check_gate_base ;;
+    *) refuse "GATE_SCOPE must be full, diff:<base> or unset (refused)" ;;
+  esac
+}
+
+if ! check_gate_scope; then exit 1; fi
+
+changed() {
+  if [ -n "$GATE_BASE_SHA" ]; then git diff --ignore-submodules=none "$@" "$GATE_BASE_SHA" HEAD; else git diff --cached --ignore-submodules=none "$@"; fi
+}
+LIGHT_REFUSED=(
+  crates/sys-windows/ crates/ebpf-probes/ crates/agent-linux/ crates/agent-windows/ crates/agent-macos/ crates/agent-channel/
+  crates/agent-enrol/ crates/agent-command/ crates/agent-shell/ crates/command-issue/ crates/linux-fim/ crates/script-library/
+  crates/patch-rollout/ crates/response-playbooks/ crates/mdm-android/ android/
+  crates/core-auth/ crates/passkey-enrol/ crates/core-api/ crates/core-config/ crates/core-redact/ crates/waf/ crates/event-gateway/
+  crates/relay/ crates/remote-desktop/ crates/remote-shell/ crates/connector-manifest/
+  crates/web-ui/src/session.rs crates/web-ui/src/passkey.rs crates/web-ui/src/serve.rs crates/web-ui/src/server.rs crates/web-ui/src/client.rs
+  crates/platform/src/merge.rs crates/platform/src/permits.rs crates/platform/src/serve.rs crates/platform/src/commands.rs
+  crates/platform/src/commands_nats.rs crates/platform/src/command_approval.rs crates/platform/src/command_outcomes.rs
+  crates/platform/src/command_requests.rs crates/platform/src/desktop_claim.rs crates/platform/src/remote_desktop.rs
+  deploy/compose/compose.yaml deploy/compose/init.sh deploy/compose/install.sh deploy/compose/issue-agent.sh deploy/compose/image/
+  deploy/agent-linux/ deploy/agent-windows/ deploy/rd-endpoint/ deploy/rd-endpoint-windows/ deploy/site/ packaging/
+  .githooks/ .github/ tools/custom_lint/ tools/coverage_gate/ lab/
+  Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml clippy.toml
+)
+COV_REFUSED=(crates/ebpf-probes/ .githooks/)
+LIGHT_BRANCHES=(dev-internal main)
+GATE_LIGHT=""
+GATE_REVERSE=true
+
+light_hit_entry() {
+  local entry
+  local -n entries_ref=$2
+  LIGHT_HIT=""
+  for entry in "${entries_ref[@]}"; do
+    case "$entry" in
+      */) if [ "$1" = "${entry%/}" ] || [[ "$1" == "$entry"* ]]; then LIGHT_HIT=$entry; fi ;;
+      *) if [ "$1" = "$entry" ]; then LIGHT_HIT=$entry; fi ;;
+    esac
+  done
+  [ -n "$LIGHT_HIT" ]
+}
+
+check_light_branch() {
+  local branch name
+  branch=$(git symbolic-ref --quiet --short HEAD || true)
+  for name in "${LIGHT_BRANCHES[@]}"; do
+    if [ "$branch" = "$name" ]; then refuse "GATE_LEVEL=$1 refused: branch $name takes the full gate" || return 1; fi
+  done
+}
+
+check_light_paths() {
+  local i meta path old_mode new_mode
+  local list_name=LIGHT_REFUSED
+  local -a entries
+  if [ "$1" = light-cov ]; then list_name=COV_REFUSED; fi
+  mapfile -d '' entries < <(changed --raw -z --no-renames --no-abbrev)
+  for ((i = 0; i + 1 < ${#entries[@]}; i += 2)); do
+    meta="${entries[i]}"
+    path="${entries[i + 1]}"
+    read -r old_mode new_mode _ <<<"${meta#:}"
+    case "$old_mode $new_mode" in
+      *120000* | *160000*) refuse "GATE_LEVEL=$1 refused: $path is a symlink or a gitlink" || return 1 ;;
+    esac
+    if light_hit_entry "$path" "$list_name"; then refuse "GATE_LEVEL=$1 refused: $path is a security boundary" || return 1; fi
+  done
+}
+
+check_gate_level() {
+  case "${GATE_LEVEL+set}:${GATE_LEVEL:-}" in
+    ":" | "set:full") ;;
+    "set:light" | "set:light-cov")
+      if [ "${GATE_SCOPE:-}" = full ]; then refuse "GATE_LEVEL=$GATE_LEVEL refused: GATE_SCOPE=full takes the full gate"; fi &&
+        check_light_branch "$GATE_LEVEL" &&
+        check_light_paths "$GATE_LEVEL" &&
+        GATE_LIGHT=$GATE_LEVEL
+      ;;
+    *) refuse "GATE_LEVEL must be full, light, light-cov or unset (refused)" ;;
+  esac
+}
+
+if ! check_gate_level; then exit 1; fi
+if [ "$GATE_LIGHT" = light ]; then echo "pre-commit: level light (no coverage)" >&2; fi
+if [ "$GATE_LIGHT" = light-cov ]; then GATE_REVERSE=false; fi
+
+SCCACHE_PROBE_PAUSE="${SCCACHE_PROBE_PAUSE:-2}"
+SCCACHE_PROBE_DEADLINE="${SCCACHE_PROBE_DEADLINE:-120}"
+SCCACHE_PROBE_DEADLINE_PATTERN='^[1-9][0-9]{0,3}$'
+SCCACHE_PROBE_SLOW_SECONDS=10
+
+if [[ ! "$SCCACHE_PROBE_DEADLINE" =~ $SCCACHE_PROBE_DEADLINE_PATTERN ]]; then
+  echo "pre-commit: SCCACHE_PROBE_DEADLINE must be 1 to 9999 seconds (refused)" >&2
+  exit 1
+fi
+
+sccache_probe() {
+  local dir="$SCCACHE_TMP/probe-$$" began waited
+  mkdir -p "$dir"
+  printf 'pub fn probe_%s() {}\n' "$$" >"$dir/probe.rs"
+  PROBE_STATUS=0
+  began=$(date +%s)
+  (cd "$dir" && TMPDIR="$SCCACHE_TMP" exec timeout --kill-after=5 "$SCCACHE_PROBE_DEADLINE" sccache rustc --crate-type=lib --crate-name "probe_$$" --emit=metadata --out-dir "$dir" probe.rs) >"$dir/output" 2>&1 || PROBE_STATUS=$?
+  waited=$(($(date +%s) - began))
+  PROBE_OUT=$(<"$dir/output")
+  if [ "$waited" -gt "$SCCACHE_PROBE_SLOW_SECONDS" ]; then echo "pre-commit: the sccache probe took $waited s" >&2; fi
+  rm -rf "$dir"
+}
+
+sccache_unusable() {
+  SCCACHE_FAULT=""
+  case "$PROBE_STATUS:$PROBE_OUT" in
+    124:* | 137:*) SCCACHE_FAULT="gave no answer in $SCCACHE_PROBE_DEADLINE s" ;;
+    *"Failed to create temp dir"*) SCCACHE_FAULT="has lost its temp directory" ;;
+  esac
+  [ -n "$SCCACHE_FAULT" ]
+}
+
+leave_sccache() {
+  local pids
+  pids=$(ss -xlpH src "$SCCACHE_SERVER_UDS" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | paste -sd, -) || pids=unknown
+  echo "pre-commit: sccache server on $SCCACHE_SERVER_UDS (pid $pids) $SCCACHE_FAULT: this gate goes on without the compile cache" >&2
+  unset RUSTC_WRAPPER
+  SCCACHE_ACTIVE=""
+}
+
+start_sccache_server() {
+  mkdir -p "$SCCACHE_DIR" && mkdir -p -m 0700 "$SCCACHE_TMP" || { echo "pre-commit: cannot create $SCCACHE_TMP" >&2; exit 1; }
+  sccache_probe
+  if [ "$PROBE_STATUS" != 0 ] && ! sccache_unusable; then
+    sleep "$SCCACHE_PROBE_PAUSE"
+    sccache_probe
+  fi
+  if [ "$PROBE_STATUS" != 0 ]; then
+    if ! sccache_unusable; then
+      echo "pre-commit: sccache probe compile failed: $(printf '%s\n' "$PROBE_OUT" | head -n 3)" >&2
+      exit 1
+    fi
+    leave_sccache
+  fi
+}
+
+refresh_sccache() {
+  if [ -n "${SCCACHE_ACTIVE:-}" ]; then start_sccache_server; fi
+}
+
+export CARGO_INCREMENTAL=0
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+HOOK_DIR=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+SCCACHE_WRAPPER="$HOOK_DIR/sccache-wrapper.sh"
+if command -v sccache >/dev/null 2>&1; then
+  SCCACHE_ACTIVE=1
+  if [ -x "$SCCACHE_WRAPPER" ]; then export RUSTC_WRAPPER="$SCCACHE_WRAPPER"; else export RUSTC_WRAPPER=sccache; fi
+  export SCCACHE_DIR="${SCCACHE_DIR:-$HOME/.cache/sccache-v022}"
+  export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-200G}"
+  export SCCACHE_SERVER_UDS="${SCCACHE_SERVER_UDS:-/tmp/sccache-v022-$(id -u).sock}"
+  SCCACHE_TMP="${SCCACHE_DIR%/}-tmp"
+  start_sccache_server
+fi
+OWN_TARGET="$ROOT/target"
+if [ -n "${CARGO_TARGET_DIR:-}" ] && [ "$(realpath -m "$CARGO_TARGET_DIR")" != "$(realpath -m "$OWN_TARGET")" ]; then
+  echo "pre-commit: CARGO_TARGET_DIR=$CARGO_TARGET_DIR is not $OWN_TARGET" >&2
+  exit 1
+fi
+export CARGO_TARGET_DIR="$OWN_TARGET"
+TARGET="$CARGO_TARGET_DIR"
+
+WRAP=()
+if [ "$(id -u)" = 0 ] && command -v setpriv >/dev/null 2>&1; then
+  WRAP=(setpriv --bounding-set "-dac_override,-dac_read_search,-fowner")
+fi
+
+low() {
+  "${WRAP[@]+"${WRAP[@]}"}" "$@"
+}
+
+step() {
+  local name=$1
+  shift
+  echo "pre-commit: $name" >&2
+  if ! "$@"; then
+    echo "pre-commit: FAILED at step: $name" >&2
+    exit 1
+  fi
+}
+
+lint() {
+  if [ -n "${CUSTOM_LINT:-}" ]; then "$CUSTOM_LINT" "$ROOT"; else low cargo run --offline -q --release -p custom_lint -- "$ROOT"; fi
+}
+
+coverage_gate_tool() {
+  if [ -n "${COVERAGE_GATE:-}" ]; then "$COVERAGE_GATE" "$@"
+  else low cargo run --offline -q -p coverage_gate -- "$@"; fi
+}
+
+gate() {
+  local -a dirs=("${SCOPE_DIRS[@]+"${SCOPE_DIRS[@]}"}")
+  coverage_gate_tool "$EXPORT" "$ROOT" "--deps-dir=$CARGO_LLVM_COV_TARGET_DIR" "${dirs[@]+"${dirs[@]}"}"
+}
+
+GATE_TMPFS="${GATE_TMPFS:-/run/ostyr-gate}"
+GATE_TMPFS_FLOOR_KB="${GATE_TMPFS_FLOOR_KB:-4194304}"
+
+tmpfs_has_room() {
+  local free_kb
+  [ -d "$GATE_TMPFS" ] && [ -w "$GATE_TMPFS" ] || return 1
+  free_kb=$(df -Pk "$GATE_TMPFS" 2>/dev/null | awk 'NR == 2 { print $4 }')
+  [ -n "$free_kb" ] && [ "$free_kb" -ge "$GATE_TMPFS_FLOOR_KB" ]
+}
+
+pick_scratch() {
+  TMPFS_RUN=""
+  if tmpfs_has_room; then
+    TMPFS_RUN="$GATE_TMPFS/run-$$"
+    if mkdir -p "$TMPFS_RUN" && chmod 0755 "$TMPFS_RUN"; then :; else TMPFS_RUN=""; fi
+  fi
+  if [ -n "$TMPFS_RUN" ]; then SCRATCH="$TMPFS_RUN"; else SCRATCH="$RUN_DIR/tmp"; fi
+  mkdir -p "$SCRATCH"
+}
+
+UNCOVERED_MAX_FILES=50
+UNCOVERED_MAX_LINES=20
+
+UNCOVERED_JQ='
+  def more($n): if $n > 0 then " ... and \($n) more" else "" end;
+  [.data[]?.files[]? | select(.summary.lines.count != .summary.lines.covered)
+    | {name: .filename, lines: ([.segments[]? | select(.[3] and .[2] == 0 and (.[5] | not)) | .[0]] | unique)}] as $files
+  | ($files[:$maxfiles][] | "pre-commit: uncovered \(.name) lines \(.lines[:$maxlines] | map(tostring) | join(","))\(more((.lines | length) - $maxlines))"),
+    (if ($files | length) > $maxfiles then "pre-commit: uncovered ... and \(($files | length) - $maxfiles) more files" else empty end)
+'
+
+report_uncovered() {
+  local out
+  if [ ! -s "$EXPORT" ]; then
+    echo "pre-commit: uncovered lines unknown, the coverage export $EXPORT is missing or empty" >&2
+  elif out=$(jq -r --argjson maxfiles "$UNCOVERED_MAX_FILES" --argjson maxlines "$UNCOVERED_MAX_LINES" "$UNCOVERED_JQ" "$EXPORT" 2>&1); then
+    if [ -n "$out" ]; then printf '%s\n' "$out" >&2; else echo "pre-commit: no file under 100% lines in the export, the llvm-cov failure is not a coverage miss" >&2; fi
+  else
+    echo "pre-commit: uncovered lines unknown, the coverage export is unreadable: $(printf '%s\n' "$out" | head -n 3)" >&2
+  fi
+}
+
+KEPT_EXPORTS_MAX=5
+
+keep_export() {
+  local kept_dir="$TARGET/gates/kept-$(printf %s "$ROOT" | cksum | cut -d' ' -f1)" stale
+  if [ -s "$EXPORT" ] && mkdir -p "$kept_dir" && cp "$EXPORT" "$kept_dir/coverage-$$.json"; then
+    echo "pre-commit: coverage export kept at $kept_dir/coverage-$$.json" >&2
+    while IFS= read -r stale; do rm -f "$kept_dir/$stale"; done < <(ls -t "$kept_dir" | tail -n "+$((KEPT_EXPORTS_MAX + 1))")
+  fi
+}
+
+drop_empty_profiles() {
+  local file names=() count=0
+  while IFS= read -r -d '' file; do
+    names+=("$(basename "$file")")
+    rm -f "$file"
+    count=$((count + 1))
+  done < <(find "$CARGO_LLVM_COV_TARGET_DIR" -name '*.profraw' -size 0 -print0 2>/dev/null)
+  if [ "$count" -gt 0 ]; then echo "pre-commit: dropped $count empty profile(s): ${names[*]}" >&2; fi
+}
+
+covered_tests() {
+  local status=0
+  pick_scratch
+  TMPDIR="$SCRATCH" low cargo +nightly llvm-cov --offline --branch "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --no-report || status=$?
+  if [ "$status" = 0 ]; then
+    drop_empty_profiles
+    TMPDIR="$SCRATCH" low cargo +nightly llvm-cov report --offline --branch "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --fail-under-lines 100 --json --output-path "$EXPORT" || status=$?
+  fi
+  rm -rf "$SCRATCH"
+  if [ "$status" != 0 ]; then report_uncovered; keep_export; fi
+  return "$status"
+}
+
+doc_tests() {
+  local status=0
+  refresh_sccache
+  pick_scratch
+  TMPDIR="$SCRATCH" low cargo test --doc --offline "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" || status=$?
+  rm -rf "$SCRATCH"
+  return "$status"
+}
+
+light_tests() {
+  local status=0
+  refresh_sccache
+  pick_scratch
+  TMPDIR="$SCRATCH" low cargo test --offline "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" || status=$?
+  rm -rf "$SCRATCH"
+  return "$status"
+}
+
+cleanup_run() {
+  rm -rf "$RUN_DIR"
+  if [ -n "${TMPFS_RUN:-}" ]; then rm -rf "$TMPFS_RUN"; fi
+  if [ -z "$(find "$GATE_DIR" -mindepth 1 -maxdepth 1 -name 'run-*' 2>/dev/null)" ]; then rm -rf "$GATE_DIR"; fi
+}
+
+prepare_gate_dir() {
+  GATE_DIR="$TARGET/gates/$(printf %s "$ROOT" | cksum | cut -d' ' -f1)"
+  RUN_DIR="$GATE_DIR/run-$$"
+  export CARGO_LLVM_COV_TARGET_DIR="$GATE_DIR/llvm-cov-target"
+  export CARGO_LLVM_COV_BUILD_DIR="$TARGET/llvm-cov-target"
+  GATE_STALE_DAYS=1
+  if [ -d "$TARGET/gates" ]; then find "$TARGET/gates" -mindepth 1 -maxdepth 1 -mtime "+$GATE_STALE_DAYS" -exec rm -rf {} +; fi
+  if [ -d "$GATE_TMPFS" ]; then find "$GATE_TMPFS" -mindepth 1 -maxdepth 1 -name 'run-*' -mtime "+$GATE_STALE_DAYS" -exec rm -rf {} + 2>/dev/null || true; fi
+  trap cleanup_run EXIT
+  EXPORT="${COVERAGE_EXPORT:-$RUN_DIR/coverage.json}"
+  mkdir -p "$RUN_DIR" "$(dirname "$EXPORT")"
+}
+
+MENTION_PATTERN='cl''aude|anthro''pic'
+
+unpublished_path() {
+  case "$1" in
+    .cl''aude/* | backlog/* | docs/ai-development.md | .githooks/commit-msg | tests/cl''aude-hooks.sh | CL''AUDE.md | */CL''AUDE.md) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+rewritten_path() {
+  local filter="$ROOT/.cl""aude/publish/index-filter.sh"
+  [ -f "$filter" ] && grep -q -F -- "rewrite $1 " "$filter"
+}
+
+check_published_mentions() {
+  local path added found=0
+  local -a paths
+  mapfile -t paths < <(git diff --cached --ignore-submodules=none --name-only --diff-filter=ACMR)
+  for path in "${paths[@]+"${paths[@]}"}"; do
+    if ! unpublished_path "$path" && ! rewritten_path "$path"; then
+      added=$(git diff --cached --ignore-submodules=none -U0 -- "$path" | grep '^+' | grep -v '^+++ ' || true)
+      if grep -q -i -E -- "$MENTION_PATTERN" <<<"$added"; then
+        echo "pre-commit: $path is published and an added line matches '$MENTION_PATTERN'; reword it or add a rewrite in its index-filter.sh" >&2
+        found=1
+      fi
+    fi
+  done
+  return "$found"
+}
+
+if ! check_published_mentions; then exit 1; fi
+
+PUBLISHED_REF=refs/remotes/public/main
+
+history_heads() {
+  local merge_file
+  merge_file=$(git rev-parse --git-path MERGE_HEAD) || return 1
+  git rev-parse -q --verify HEAD || { [ "$?" = 1 ] && git symbolic-ref -q HEAD >/dev/null; } || return 1
+  [ ! -e "$merge_file" ] || cat -- "$merge_file"
+}
+
+never_in_branch() {
+  local path=$1 indexed heads shallow held=""
+  local -a commits
+  if [ -e "$path" ] || [ -L "$path" ]; then return 1; fi
+  indexed=$(git --literal-pathspecs ls-files -s -- "$path") || return 1
+  [ -z "$indexed" ] || return 1
+  if ! heads=$(history_heads) || ! shallow=$(git rev-parse --is-shallow-repository) || [ "$shallow" != false ]; then
+    echo "pre-commit: cannot read the history of $path (a shallow clone does not hold it all)" >&2
+    return 1
+  fi
+  if [ -n "$heads" ]; then
+    mapfile -t commits <<<"$heads"
+    if ! held=$(git --literal-pathspecs rev-list -1 --full-history "${commits[@]}" -- "$path"); then
+      echo "pre-commit: cannot read the history of $path" >&2
+      return 1
+    fi
+  fi
+  [ -z "$held" ]
+}
+
+check_published_migrations() {
+  local path published found=0
+  local -a paths
+  if ! git rev-parse --verify -q "$PUBLISHED_REF^{commit}" >/dev/null; then
+    echo "pre-commit: WARNING $PUBLISHED_REF is absent: published migrations are not checked (add the public remote and fetch it)" >&2
+    return 0
+  fi
+  mapfile -d '' paths < <(git ls-tree -r -z --name-only "$PUBLISHED_REF" -- crates)
+  if ! wait "$!"; then
+    echo "pre-commit: cannot list $PUBLISHED_REF" >&2
+    return 1
+  fi
+  for path in "${paths[@]+"${paths[@]}"}"; do
+    case "$path" in
+      crates/*/migrations/*.sql) ;;
+      *) continue ;;
+    esac
+    published=$(git rev-parse "$PUBLISHED_REF:$path")
+    if [ "$(git rev-parse -q --verify ":$path" || echo missing)" != "$published" ] ||
+      [ "$(git hash-object -- "$path" 2>/dev/null || echo missing)" != "$published" ]; then
+      if never_in_branch "$path"; then
+        echo "pre-commit: $path is a published migration not in this branch yet" >&2
+        continue
+      fi
+      echo "pre-commit: $path is a published migration and differs from $PUBLISHED_REF: a published migration is never edited; add a new one" >&2
+      found=1
+    fi
+  done
+  return "$found"
+}
+
+if ! check_published_migrations; then exit 1; fi
+
+doc_path() {
+  case "$1" in
+    backlog/* | .cache/* | NOTES.md | */NOTES.md) return 0 ;;
+    crates/* | tools/* | lab/* | docs/* | android/* | deploy/*) return 1 ;;
+    *.md) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+code_paths() {
+  local path
+  while IFS= read -r path; do
+    if [ -n "$path" ] && ! doc_path "$path"; then printf '%s\n' "$path"; fi
+  done <<<"$1"
+}
+
+docs_only() {
+  local path
+  local -a staged
+  mapfile -d '' staged < <(changed --name-only -z --no-renames)
+  [ "${#staged[@]}" -gt 0 ] || return 1
+  for path in "${staged[@]}"; do
+    doc_path "$path" || return 1
+  done
+}
+
+if docs_only; then
+  step "custom_lint" lint
+  echo "pre-commit: documentation-only commit, Rust steps skipped" >&2
+  exit 0
+fi
+
+SCOPE_JQ='
+  . as $meta
+  | ($meta.workspace_members) as $members
+  | [$meta.packages[] | select(.id as $id | $members | index($id)) | {id, name, dir: (.manifest_path | ltrimstr($root + "/") | rtrimstr("/Cargo.toml"))}] as $pkgs
+  | ($pkgs | map(select(.name as $name | $extra | index($name)) | .id)) as $extra_ids
+  | ($pkgs | map(select(.name as $name | $solo | index($name)) | .id)) as $solo_ids
+  | [$staged[] | . as $path | {path: $path, hit: ($pkgs | map(select(.dir as $dir | $path | startswith($dir + "/"))) | first)}] as $hits
+  | ($hits | map(select(.hit == null)) | first) as $outside
+  | if $outside != null then "FULL " + $outside.path + " is outside every package"
+    else
+      (($hits | map(.hit.id)) + $extra_ids | unique) as $seed
+      | def grow($set): ([$meta.resolve.nodes[] | select(any(.deps[]; .pkg as $dep | $set | index($dep))) | .id | select(. as $id | $members | index($id))] + $set | unique);
+        ($seed | if $reverse then until(. as $set | grow($set) == $set; grow(.)) else . end | . + $solo_ids | unique) as $closed
+      | $pkgs[] | select(.id as $id | $closed | index($id)) | "PKG " + .name + " " + .dir
+    end'
+
+read_across_packages() {
+  local package_dir rest needle
+  package_dir=$(cut -d/ -f1-2 <<<"$1")
+  rest=${1#"$package_dir"/}
+  needle="${package_dir#*/}/$rest"
+  if [[ "$rest" == */* ]]; then needle="${package_dir#*/}/${rest%/*}"; fi
+  local status=0
+  git grep -q -F -e "$needle" -- . ":(exclude)$package_dir" ':(exclude)*CL''AUDE.md' ':(exclude)backlog' ':(exclude).cache' ':(exclude)docs/*.md' || status=$?
+  [ "$status" -ne 1 ]
+}
+
+READER_DEPTH=3
+
+reader_needles() {
+  local path=$1
+  printf '%s\n' "$path"
+  for _ in $(seq 16); do
+    path=${path%/*}
+    if [[ "$path" == */* ]]; then printf '%s\n' "$path"; fi
+  done
+}
+
+reader_grep() {
+  local mode=$1 path=$2 needle first=${2%%/*} status=0
+  shift 2
+  local -a args=()
+  if [ "$mode" = S ]; then
+    git grep -l -F -e "$path" -- "$@" ':(exclude)*CL''AUDE.md' ":(exclude,literal)$path" || status=$?
+  elif [ "$mode" = F ]; then
+    local -a needles
+    mapfile -t needles < <(reader_needles "$path" | LC_ALL=C sort -u)
+    for needle in "${needles[@]}"; do args+=(-e "$needle"); done
+    git grep -l -F "${args[@]}" -- "$@" ':(exclude)*CL''AUDE.md' ":(exclude,literal)$path" || status=$?
+  else
+    git grep -l -E -e "join\\(\"$first\"\\)|/$first/?\"|\"$first/\"" -- "$@" ':(exclude)*CL''AUDE.md' || status=$?
+  fi
+  [ "$status" -le 1 ]
+}
+
+reader_script() {
+  case "$1" in
+    *.sh) return 0 ;;
+  esac
+  [ -x "$1" ]
+}
+
+reader_follows() {
+  local path=$1 file=$2 lines
+  reader_script "$file" || return 1
+  [[ "$path" == docs/* ]] || return 0
+  lines=$(grep -F -e "$path" -- "$file") || return 0
+  grep -q -v '^[[:space:]]*#' <<<"$lines"
+}
+
+reader_level() {
+  local script=$1 found file
+  local -a files
+  found=$(reader_grep F "$script" crates tools) || { READER_ERROR="git grep failed for $script"; return 1; }
+  mapfile -t files <<<"$found"
+  for file in "${files[@]}"; do
+    if [ -n "$file" ]; then READER_DIRS+=("$(cut -d/ -f1-2 <<<"$file")"); fi
+  done
+  found=$(reader_grep E "$script" crates tools) || { READER_ERROR="git grep failed for $script"; return 1; }
+  mapfile -t files <<<"$found"
+  for file in "${files[@]}"; do
+    if [ -n "$file" ]; then READER_DIRS+=("$(cut -d/ -f1-2 <<<"$file")"); fi
+  done
+  found=$(reader_grep S "$script" deploy lab schemas docs) || { READER_ERROR="git grep failed for $script"; return 1; }
+  mapfile -t files <<<"$found"
+  for file in "${files[@]}"; do
+    if [ -n "$file" ] && reader_follows "$script" "$file" && [[ "$READER_SEEN" != *$'\n'"$file"$'\n'* ]]; then
+      READER_SEEN+="$file"$'\n'
+      READER_NEXT+=("$file")
+    fi
+  done
+}
+
+reader_packages() {
+  local level script
+  local -a frontier=("$1")
+  READER_DIRS=()
+  READER_ERROR=""
+  READER_SEEN=$'\n'"$1"$'\n'
+  for level in $(seq 0 "$READER_DEPTH"); do
+    READER_NEXT=()
+    for script in "${frontier[@]+"${frontier[@]}"}"; do
+      if [ -z "$READER_ERROR" ]; then reader_level "$script" || true; fi
+    done
+    frontier=("${READER_NEXT[@]+"${READER_NEXT[@]}"}")
+  done
+  if [ -z "$READER_ERROR" ] && [ "${#frontier[@]}" -gt 0 ]; then READER_ERROR="${frontier[0]} is a script more than $READER_DEPTH levels deep"; fi
+  [ -z "$READER_ERROR" ]
+}
+
+MANIFEST_READERS=(custom_lint agent-channel)
+
+member_manifest_path() {
+  [[ "$1" =~ ^(crates|tools)/[^/]+/Cargo\.toml$ ]]
+}
+
+forced_full_path() {
+  case "$1" in
+    Cargo.toml | rust-toolchain.toml | rustfmt.toml | clippy.toml | .githooks/* | tools/custom_lint/* | tools/coverage_gate/*) return 0 ;;
+    crates/ebpf-probes/ebpf/Cargo.toml) return 0 ;;
+    */CL''AUDE.md | *.rs) return 1 ;;
+  esac
+  if member_manifest_path "$1"; then read_across_packages "$1"
+  else
+    case "$1" in
+      */Cargo.toml) return 0 ;;
+      crates/* | tools/*) read_across_packages "$1" ;;
+      *) return 1 ;;
+    esac
+  fi
+}
+
+LOCK_TIMEOUT_SECONDS="${LOCK_TIMEOUT_SECONDS:-120}"
+LOCK_SIGS_JQ='
+  . as $meta
+  | ($meta.packages | map({key: .id, value: {n: .name, v: .version, s: .source}}) | from_entries) as $pkg
+  | ($meta.resolve.nodes | map({key: .id, value: .}) | from_entries) as $node
+  | def grow: . as $set | reduce keys[] as $key ($set; . + (($node[$key].deps // []) | map({key: .pkg, value: true}) | from_entries));
+    [$meta.workspace_members[] | . as $member
+      | {key: $pkg[$member].n,
+         value: ({($member): true} | until(. as $set | grow == $set; grow) | keys
+           | map({p: $pkg[.], f: ($node[.].features // [])}) | sort | tojson)}] | from_entries'
+LOCK_DIFF_JQ='[$new | to_entries[] | select(.value != $base[.key]) | .key]'
+
+lock_metadata() {
+  local raw
+  raw=$(cd "$1" && low timeout --kill-after=10 "$LOCK_TIMEOUT_SECONDS" cargo metadata --offline --locked --format-version 1 2>/dev/null) || return 1
+  jq -c "$LOCK_SIGS_JQ" <<<"$raw"
+}
+
+lock_affected() {
+  local base_dir new_sigs base_sigs changed_names
+  LOCK_PKGS=()
+  LOCK_ERROR=""
+  base_dir="$TARGET/lock-base-$$"
+  rm -rf "$base_dir"
+  mkdir -p "$base_dir"
+  if ! git archive "${GATE_BASE_SHA:-HEAD}" | tar -x -C "$base_dir"; then
+    LOCK_ERROR="Cargo.lock: the base tree could not be extracted"
+  elif ! base_sigs=$(lock_metadata "$base_dir") || [ -z "$base_sigs" ]; then
+    LOCK_ERROR="Cargo.lock: cargo metadata failed or timed out on the base tree"
+  elif ! new_sigs=$(lock_metadata "$ROOT") || [ -z "$new_sigs" ]; then
+    LOCK_ERROR="Cargo.lock: cargo metadata failed or timed out on the new tree"
+  elif ! { printf '%s' "$base_sigs" >"$base_dir/base-sigs.json" && printf '%s' "$new_sigs" >"$base_dir/new-sigs.json"; } ||
+    ! changed_names=$(jq -n -r --slurpfile base "$base_dir/base-sigs.json" --slurpfile new "$base_dir/new-sigs.json" "\$new[0] as \$new | \$base[0] as \$base | $LOCK_DIFF_JQ | .[]"); then
+    LOCK_ERROR="Cargo.lock: the metadata could not be compared"
+  else
+    mapfile -t LOCK_PKGS <<<"$changed_names"
+    if [ -z "$changed_names" ]; then LOCK_PKGS=(); fi
+  fi
+  rm -rf "$base_dir"
+  [ -z "$LOCK_ERROR" ]
+}
+
+MEMBERS_OF_JQ='
+  . as $meta
+  | ($meta.packages | map({key: .id, value: .name}) | from_entries) as $name
+  | ($meta.resolve.nodes | map({key: .id, value: .}) | from_entries) as $node
+  | def grow: . as $set | reduce keys[] as $key ($set; . + (($node[$key].deps // []) | map({key: .pkg, value: true}) | from_entries));
+    [$meta.workspace_members[] | . as $member
+      | select(({($member): true} | until(. as $set | grow == $set; grow) | keys | map($name[.]) | any(. as $n | $changed | index($n))))
+      | $name[$member]]'
+
+manifest_tree() {
+  local raw
+  raw=$(cd "$1" && low timeout --kill-after=10 "$LOCK_TIMEOUT_SECONDS" cargo tree --offline --locked --workspace -e normal,build,dev --target "$2" --prefix none -f '{p} {f}' 2>/dev/null) || return 1
+  [ -n "$raw" ] || return 1
+  sed -E 's/ \(\/[^)]*\)//; s/ \(\*\)//' <<<"$raw" | LC_ALL=C sort -u
+}
+
+manifest_membership() {
+  local manifest members
+  members=$(jq -r --arg root "$ROOT" '.workspace_members as $w | .packages[] | select(.id as $id | $w | index($id)) | .manifest_path | ltrimstr($root + "/")' <<<"$1") || return 1
+  for manifest in "${MANIFEST_PATHS[@]}"; do
+    if [ ! -f "$ROOT/$manifest" ]; then MANIFEST_ERROR="$manifest: the manifest is deleted"
+    elif ! grep -qxF -- "$manifest" <<<"$members"; then MANIFEST_ERROR="$manifest: not a workspace member"
+    elif awk '/^\[/ { section = $0 } /^\[workspace/ { found = 1 } section ~ /^\[package\][[:space:]]*$/ && /^[[:space:]]*workspace[[:space:]]*=/ { found = 1 } END { exit !found }' "$ROOT/$manifest"; then
+      MANIFEST_ERROR="$manifest: declares its own workspace"
+    fi
+  done
+  [ -z "$MANIFEST_ERROR" ]
+}
+
+manifest_affected() {
+  local base_dir host base_tree new_tree changed_names changed_json
+  MANIFEST_EXTRA="[]"
+  MANIFEST_ERROR=""
+  manifest_membership "$1" || { [ -n "$MANIFEST_ERROR" ] || MANIFEST_ERROR="${MANIFEST_PATHS[0]}: the membership could not be read"; return 1; }
+  base_dir="$TARGET/lock-base-$$"
+  rm -rf "$base_dir"
+  mkdir -p "$base_dir"
+  if ! git archive "${GATE_BASE_SHA:-HEAD}" | tar -x -C "$base_dir"; then
+    MANIFEST_ERROR="${MANIFEST_PATHS[0]}: the base tree could not be extracted"
+  elif ! host=$(low cargo -vV 2>/dev/null | sed -n 's/^host: //p') || [ -z "$host" ]; then
+    MANIFEST_ERROR="${MANIFEST_PATHS[0]}: the host triple could not be read"
+  elif ! base_tree=$(manifest_tree "$base_dir" "$host"); then
+    MANIFEST_ERROR="${MANIFEST_PATHS[0]}: cargo tree failed on the base tree"
+  elif ! new_tree=$(manifest_tree "$ROOT" "$host"); then
+    MANIFEST_ERROR="${MANIFEST_PATHS[0]}: cargo tree failed on the new tree"
+  elif ! { printf '%s\n' "$base_tree" >"$base_dir/base-tree.txt" && printf '%s\n' "$new_tree" >"$base_dir/new-tree.txt"; } ||
+    ! changed_names=$(LC_ALL=C comm -3 "$base_dir/base-tree.txt" "$base_dir/new-tree.txt" | sed 's/^[[:space:]]*//' | cut -d' ' -f1 | LC_ALL=C sort -u) ||
+    ! changed_json=$(printf '%s\n' "$changed_names" | jq -R . | jq -s -c 'map(select(. != ""))') ||
+    ! MANIFEST_EXTRA=$(jq -c --argjson changed "$changed_json" "$MEMBERS_OF_JQ" <<<"$1"); then
+    MANIFEST_ERROR="${MANIFEST_PATHS[0]}: the dependency trees could not be compared"
+  fi
+  rm -rf "$base_dir"
+  [ -z "$MANIFEST_ERROR" ]
+}
+
+compute_scope() {
+  SCOPE_PKGS=()
+  SCOPE_DIRS=()
+  SCOPE_REASON=""
+  local staged path line metadata lock_changed=0 lock_names="[]" reverse readers dir solo_names="[]"
+  MANIFEST_PATHS=()
+  NO_PACKAGE=""
+  staged=$(changed --name-only --no-renames | grep -v '^android/' || true)
+  if [ "${GATE_SCOPE:-}" = full ]; then
+    SCOPE_REASON="GATE_SCOPE=full"
+  elif [ -z "$staged" ]; then
+    SCOPE_REASON="no staged path"
+  else
+    if grep -qxF Cargo.lock <<<"$staged"; then lock_changed=1; fi
+    staged=$(grep -vxF Cargo.lock <<<"$staged" || true)
+    staged=$(code_paths "$staged")
+    while IFS= read -r path; do
+      if [ -z "$SCOPE_REASON" ] && forced_full_path "$path"; then SCOPE_REASON="$path changes the whole workspace"; fi
+      if member_manifest_path "$path"; then MANIFEST_PATHS+=("$path"); fi
+    done <<<"$staged"
+    if [ -z "$SCOPE_REASON" ]; then
+      readers=$(grep -E '^(deploy|lab|schemas|docs)/' <<<"$staged" || true)
+      if [ -n "$readers" ]; then
+        staged=$(grep -vxF -f <(printf '%s\n' "$readers") <<<"$staged" || true)
+        while IFS= read -r path; do
+          if [ -z "$SCOPE_REASON" ] && ! reader_packages "$path"; then SCOPE_REASON="$path: $READER_ERROR"; fi
+          for dir in "${READER_DIRS[@]+"${READER_DIRS[@]}"}"; do staged+=$'\n'"$dir/.reader"; done
+        done <<<"$readers"
+        staged=$(grep -v '^$' <<<"$staged" || true)
+        if [ -z "$SCOPE_REASON" ] && [ -z "$staged" ] && [ "$lock_changed" -eq 0 ]; then
+          NO_PACKAGE="$(paste -sd' ' - <<<"$readers")"
+        fi
+      fi
+    fi
+  fi
+  if [ -z "$SCOPE_REASON" ] && [ -n "$NO_PACKAGE" ]; then
+    echo "pre-commit: scope: no package reads $NO_PACKAGE, Rust steps skipped" >&2
+  elif [ -z "$SCOPE_REASON" ] && [ "$lock_changed" -eq 1 ]; then
+    if lock_affected; then
+      lock_names=$(printf '%s\n' "${LOCK_PKGS[@]+"${LOCK_PKGS[@]}"}" | jq -R . | jq -s -c .)
+    else
+      SCOPE_REASON="$LOCK_ERROR"
+    fi
+  fi
+  if [ -z "$SCOPE_REASON" ] && [ -z "$NO_PACKAGE" ]; then
+    if [ "${#MANIFEST_PATHS[@]}" -gt 0 ]; then metadata=$(low cargo metadata --offline --locked --format-version 1 2>/dev/null || true)
+    else metadata=$(low cargo metadata --offline --format-version 1 2>/dev/null || true); fi
+    if [ -z "$metadata" ] && [ "${#MANIFEST_PATHS[@]}" -gt 0 ]; then
+      SCOPE_REASON="${MANIFEST_PATHS[0]}: cargo metadata --locked failed on the new tree"
+    elif [ -z "$metadata" ]; then
+      SCOPE_REASON="no cargo metadata"
+    elif [ "${#MANIFEST_PATHS[@]}" -gt 0 ] && ! manifest_affected "$metadata"; then
+      SCOPE_REASON="$MANIFEST_ERROR"
+    else
+      if [ "${#MANIFEST_PATHS[@]}" -gt 0 ]; then lock_names=$(jq -c -n --argjson a "$lock_names" --argjson b "$MANIFEST_EXTRA" '$a + $b | unique'); solo_names=$(printf '%s\n' "${MANIFEST_READERS[@]}" | jq -R . | jq -s -c .); fi
+      while IFS= read -r line; do
+        case "$line" in
+          "FULL "*) SCOPE_REASON="${line#FULL }" ;;
+          "PKG "*)
+            SCOPE_PKGS+=("$(cut -d' ' -f2 <<<"$line")")
+            SCOPE_DIRS+=("$(cut -d' ' -f3 <<<"$line")")
+            ;;
+        esac
+      done < <(jq -r --arg root "$ROOT" --argjson reverse "$GATE_REVERSE" --argjson staged "$(jq -R . <<<"$staged" | jq -s . | jq -c 'map(select(. != ""))')" --argjson extra "$lock_names" --argjson solo "$solo_names" "$SCOPE_JQ" <<<"$metadata")
+      if [ -z "$SCOPE_REASON" ] && [ "${#SCOPE_PKGS[@]}" -eq 0 ]; then SCOPE_REASON="no package resolved"; fi
+    fi
+  fi
+  if [ -n "$NO_PACKAGE" ]; then :
+  elif [ -n "$SCOPE_REASON" ]; then
+    SCOPE_PKGS=()
+    SCOPE_DIRS=()
+    echo "pre-commit: scope full workspace ($SCOPE_REASON)" >&2
+  else
+    echo "pre-commit: scope ${GATE_BASE_SHA:+(diff $GATE_BASE_SHA) }${#SCOPE_PKGS[@]} packages: ${SCOPE_PKGS[*]}" >&2
+    if [ "$lock_changed" -eq 1 ]; then
+      reverse=$(printf '%s\n' "${SCOPE_PKGS[@]}" | grep -vxF -f <(printf '%s\n' "${LOCK_PKGS[@]+"${LOCK_PKGS[@]}"}") | paste -sd, - | sed 's/,/, /g' || true)
+      echo "pre-commit: scope: Cargo.lock changed the closure of $(printf '%s, ' "${LOCK_PKGS[@]+"${LOCK_PKGS[@]}"}" | sed 's/, $//'); plus reverse dependencies ${reverse:-none}" >&2
+    fi
+  fi
+}
+
+package_args() {
+  local name
+  PACKAGE_ARGS=()
+  for name in "${SCOPE_PKGS[@]+"${SCOPE_PKGS[@]}"}"; do PACKAGE_ARGS+=(-p "$name"); done
+}
+
+EBPF_NIGHTLY="${EBPF_NIGHTLY:-nightly-2026-11-08}"
+EBPF_MANIFEST=crates/ebpf-probes/ebpf/Cargo.toml
+EBPF_CLIPPY_DIR="$TARGET/ebpf-clippy"
+EBPF_KERNEL_OBJECT="$TARGET/bpfel-unknown-none/release/ebpf-probes-kernel"
+EBPF_NO_PANIC="${EBPF_NO_PANIC:-lab/ebpf-no-panic.sh}"
+
+kernel_touched() {
+  local path
+  local -a staged
+  if [ "${GATE_SCOPE:-}" = full ]; then return 0; fi
+  mapfile -d '' staged < <(changed --name-only -z --no-renames)
+  for path in "${staged[@]+"${staged[@]}"}"; do
+    if forced_full_path "$path"; then return 0; fi
+    case "$path" in
+      Cargo.lock) return 0 ;;
+      crates/ebpf-probes/ebpf/* | lab/ebpf-no-panic.sh | lab/tests/ebpf-no-panic-test.sh | lab/ebpf-build.sh) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+kernel_declaration() {
+  KERNEL_STATE=$(coverage_gate_tool kernel-declared "$ROOT")
+}
+
+kernel_manifest_present() {
+  if [ ! -f "$EBPF_MANIFEST" ]; then
+    echo "pre-commit: $EBPF_MANIFEST is missing but root Cargo.toml excludes crates/ebpf-probes/ebpf" >&2
+    return 1
+  fi
+}
+
+kernel_checks() {
+  refresh_sccache &&
+    check_cargo_directories &&
+    kernel_manifest_present &&
+    low env EBPF_CHECK_ONLY=1 EBPF_OFFLINE=1 EBPF_NIGHTLY="$EBPF_NIGHTLY" lab/ebpf-build.sh "$EBPF_MANIFEST" &&
+    low cargo +nightly fmt --check --manifest-path "$EBPF_MANIFEST" &&
+    kernel_clippy &&
+    kernel_build &&
+    kernel_object_check
+}
+
+kernel_clippy() {
+  local status=0
+  rm -rf "$EBPF_CLIPPY_DIR"
+  low cargo "+$EBPF_NIGHTLY" clippy --offline --locked --release --target bpfel-unknown-none -Z build-std=core \
+    --manifest-path "$EBPF_MANIFEST" --target-dir "$EBPF_CLIPPY_DIR" -- -D warnings || status=$?
+  rm -rf "$EBPF_CLIPPY_DIR"
+  return "$status"
+}
+
+kernel_build() {
+  rm -f "$EBPF_KERNEL_OBJECT" &&
+    low env EBPF_OFFLINE=1 EBPF_NIGHTLY="$EBPF_NIGHTLY" lab/ebpf-build.sh "$EBPF_MANIFEST" "$TARGET"
+}
+
+kernel_object_check() {
+  if [ ! -f "$EBPF_KERNEL_OBJECT" ]; then
+    echo "pre-commit: the kernel build did not write $EBPF_KERNEL_OBJECT" >&2
+    return 1
+  fi
+  low env EBPF_NIGHTLY="$EBPF_NIGHTLY" "$EBPF_NO_PANIC" "$EBPF_KERNEL_OBJECT"
+}
+
+kernel_stage() {
+  step "kernel crate: declaration" kernel_declaration
+  case "$KERNEL_STATE" in
+    declared)
+      if kernel_touched; then step "kernel crate: fmt and clippy for bpfel-unknown-none" kernel_checks; fi
+      ;;
+    absent) echo "pre-commit: kernel crate step skipped (root Cargo.toml does not exclude crates/ebpf-probes/ebpf)" >&2 ;;
+    *)
+      echo "pre-commit: FAILED at step: kernel crate: unexpected declaration state '$KERNEL_STATE'" >&2
+      exit 1
+      ;;
+  esac
+}
+
+kernel_only_commit() {
+  local i meta path status old_mode new_mode
+  local -a entries
+  if [ "${GATE_SCOPE:-}" = full ]; then return 1; fi
+  mapfile -d '' entries < <(changed --raw -z --no-renames --no-abbrev)
+  [ "${#entries[@]}" -gt 0 ] || return 1
+  for ((i = 0; i + 1 < ${#entries[@]}; i += 2)); do
+    meta="${entries[i]}"
+    path="${entries[i + 1]}"
+    read -r old_mode new_mode _ _ status <<<"${meta#:}"
+    case "$status" in
+      A | C | M | D) ;;
+      *) return 1 ;;
+    esac
+    case "$old_mode $new_mode" in
+      "100644 100644" | "100644 100755" | "100755 100644" | "100755 100755" | "000000 100644" | "000000 100755" | "100644 000000" | "100755 000000") ;;
+      *) return 1 ;;
+    esac
+    case "$path" in
+      crates/ebpf-probes/ebpf/src/*.rs) ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
+ANDROID_GATE="${ANDROID_GATE:-android/dpc/gate.sh}"
+ANDROID_GATE_TIMEOUT_DEFAULT=3600
+ANDROID_GATE_TIMEOUT_SECONDS="${ANDROID_GATE_TIMEOUT_SECONDS:-$ANDROID_GATE_TIMEOUT_DEFAULT}"
+ANDROID_GATE_KILL_AFTER_SECONDS=60
+
+android_touched() {
+  local path
+  local -a staged
+  if [ "${GATE_SCOPE:-}" = full ]; then return 0; fi
+  mapfile -d '' staged < <(changed --name-only -z --no-renames)
+  for path in "${staged[@]+"${staged[@]}"}"; do
+    case "$path" in
+      android/* | .githooks/*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+android_gate() {
+  local status=0
+  low timeout --kill-after="$ANDROID_GATE_KILL_AFTER_SECONDS" "$ANDROID_GATE_TIMEOUT_SECONDS" "$ANDROID_GATE" --offline || status=$?
+  case "$status" in
+    124 | 137) echo "pre-commit: android gate timed out after $ANDROID_GATE_TIMEOUT_SECONDS s" >&2 ;;
+  esac
+  return "$status"
+}
+
+android_stage() {
+  if android_touched; then
+    step "android dpc: gate.sh --offline" android_gate
+  else
+    echo "pre-commit: android step skipped (no android path in scope)" >&2
+  fi
+}
+
+android_unreferenced() {
+  local status=0
+  if [ -n "$GATE_BASE_SHA" ]; then
+    git grep -q -F android/ HEAD -- crates tools lab || status=$?
+  else
+    git grep --cached -q -F android/ -- crates tools lab || status=$?
+  fi
+  [ "$status" = 1 ]
+}
+
+android_only_commit() {
+  local path
+  local -a staged
+  if [ "${GATE_SCOPE:-}" = full ]; then return 1; fi
+  mapfile -d '' staged < <(changed --name-only -z --no-renames)
+  [ "${#staged[@]}" -gt 0 ] || return 1
+  for path in "${staged[@]}"; do
+    case "$path" in
+      android/*) ;;
+      *) return 1 ;;
+    esac
+  done
+  android_unreferenced
+}
+
+if [ "$ANDROID_GATE" != android/dpc/gate.sh ]; then
+  echo "pre-commit: override ANDROID_GATE=$ANDROID_GATE" >&2
+fi
+if [ "$ANDROID_GATE_TIMEOUT_SECONDS" != "$ANDROID_GATE_TIMEOUT_DEFAULT" ]; then
+  echo "pre-commit: override ANDROID_GATE_TIMEOUT_SECONDS=$ANDROID_GATE_TIMEOUT_SECONDS" >&2
+fi
+
+if android_only_commit; then
+  echo "pre-commit: android-only commit, the Rust steps are skipped" >&2
+  step "custom_lint" lint
+  android_stage
+  echo "pre-commit: all steps passed" >&2
+  exit 0
+fi
+
+if [ "$EBPF_NO_PANIC" != lab/ebpf-no-panic.sh ]; then
+  echo "pre-commit: override EBPF_NO_PANIC=$EBPF_NO_PANIC" >&2
+fi
+
+if kernel_only_commit; then
+  echo "pre-commit: kernel-only commit, the workspace steps (fmt, clippy, llvm-cov, coverage_gate, doc tests) are skipped" >&2
+  step "custom_lint" lint
+  kernel_stage
+  echo "pre-commit: all steps passed" >&2
+  exit 0
+fi
+
+compute_scope
+if [ -n "$NO_PACKAGE" ]; then
+  step "custom_lint" lint
+  kernel_stage
+  android_stage
+  echo "pre-commit: all steps passed" >&2
+  exit 0
+fi
+prepare_gate_dir
+package_args
+if [ "$GATE_LIGHT" = light-cov ]; then
+  if [ "${#SCOPE_PKGS[@]}" -gt 0 ]; then echo "pre-commit: level: light-cov (packages $(printf '%s, ' "${SCOPE_PKGS[@]}" | sed 's/, $//'))" >&2
+  else echo "pre-commit: level: light-cov (packages: whole workspace)" >&2; fi
+  step "1/5 cargo +nightly fmt --check" low cargo +nightly fmt --check "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}"
+  step "2/5 cargo clippy" low cargo clippy --offline "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --all-targets -- -D warnings
+  step "3/5 custom_lint" lint
+  step "4/5 cargo llvm-cov" covered_tests
+  step "5/5 coverage_gate" gate
+elif [ -n "$GATE_LIGHT" ]; then
+  step "1/4 cargo +nightly fmt --check" low cargo +nightly fmt --check "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}"
+  step "2/4 cargo clippy" low cargo clippy --offline "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --all-targets -- -D warnings
+  step "3/4 custom_lint" lint
+  step "4/4 cargo test" light_tests
+else
+  step "1/6 cargo +nightly fmt --check" low cargo +nightly fmt --check "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}"
+  step "2/6 cargo clippy" low cargo clippy --offline "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --all-targets -- -D warnings
+  step "3/6 custom_lint" lint
+  step "4/6 cargo llvm-cov" covered_tests
+  step "5/6 coverage_gate" gate
+  step "6/6 cargo test --doc" doc_tests
+fi
+kernel_stage
+android_stage
+echo "pre-commit: all steps passed" >&2

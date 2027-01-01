@@ -1,0 +1,13 @@
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -738,4 +738,10 @@
+         meta: ConnectionMeta,
+     ) -> ResultType<()> {
++        let pinned_relay = Config::get_option("relay-server");
++        if pinned_relay.is_empty() || check_port(&relay_server, config::RELAY_PORT) != check_port(&pinned_relay, config::RELAY_PORT) {
++            hbb_common::throttled_log!(PUNCH_LOG_INTERVAL, warn, "refused a relay: not the pinned relay-server (offered length {})", relay_server.len());
++            return Ok(());
++        }
++        let relay_server = pinned_relay;
+         let peer_addr = AddrMangle::decode(&socket_addr);
+         log::info!(

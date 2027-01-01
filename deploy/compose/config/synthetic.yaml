@@ -1,0 +1,7 @@
+tenant: default
+location: compose
+checks_file: /etc/ostyr/synthetic-checks.yaml
+pg_settings: /etc/ostyr/synthetic-pg.yaml
+audit_file: /var/lib/ostyr-synthetic/audit.log
+clickhouse_settings: /etc/ostyr/synthetic-ch.yaml
+heartbeat_file: /run/ostyr-heartbeat/synthetic

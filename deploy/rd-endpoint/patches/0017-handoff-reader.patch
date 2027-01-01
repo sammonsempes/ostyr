@@ -1,0 +1,151 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index f6e48a1..28fe5b4 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -18,2 +18,3 @@ mod lan;
+ #[cfg(not(any(target_os = "ios")))]
++mod ostyr_handoff;
+ mod rendezvous_mediator;
+diff --git a/src/ostyr_handoff.rs b/src/ostyr_handoff.rs
+new file mode 100644
+index 0000000..3f3a192
+--- /dev/null
++++ b/src/ostyr_handoff.rs
+@@ -0,0 +1,99 @@
++//! The one-use handoff file the Ostyr agent writes for this endpoint (RD3B-S4A contract): three ASCII lines, a session id of 32 lowercase hex, a
++//! base64url token of 1 to 512 characters, a password of 32 lowercase hex. The file is read and unlinked once; no value is ever logged.
++use hbb_common::{libc, password_security::TEMPORARY_PASSWORD, tokio};
++use std::{
++    fs::{self, File, Metadata, OpenOptions},
++    io::Read,
++    os::unix::fs::{MetadataExt, OpenOptionsExt},
++    path::Path,
++    sync::Mutex,
++    time::Duration,
++};
++
++const RUNTIME_ROOT: &str = "/run/user";
++const HANDOFF_NAME: &str = "ostyr-rd-handoff";
++const SESSION_HEX_BYTES: usize = 32;
++const MAX_TOKEN_BYTES: usize = 512;
++const PASSWORD_HEX_BYTES: usize = 32;
++const HANDOFF_LINES: usize = 3;
++const MAX_HANDOFF_BYTES: u64 = (SESSION_HEX_BYTES + MAX_TOKEN_BYTES + PASSWORD_HEX_BYTES + HANDOFF_LINES) as u64;
++const UNUSED_PASSWORD_SECONDS: u64 = 65;
++const OPEN_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
++
++static READER: Mutex<()> = Mutex::new(());
++
++fn is_lower_hex(text: &str, length: usize) -> bool {
++    text.len() == length && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
++}
++
++fn is_token(text: &str) -> bool {
++    (1..=MAX_TOKEN_BYTES).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
++}
++
++fn parse(bytes: &[u8]) -> Option<(String, String)> {
++    let text = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?;
++    let lines: Vec<&str> = text.split('\n').collect();
++    match lines.as_slice() {
++        [session, token, password] if is_lower_hex(session, SESSION_HEX_BYTES) && is_token(token) && is_lower_hex(password, PASSWORD_HEX_BYTES) => {
++            Some((token.to_string(), password.to_string()))
++        }
++        _ => None,
++    }
++}
++
++fn is_ours(metadata: &Metadata, euid: u32) -> bool {
++    metadata.is_file() && metadata.uid() == euid && metadata.nlink() == 1 && metadata.len() > 0
++}
++
++fn same_inode(left: &Metadata, right: &Metadata) -> bool {
++    left.dev() == right.dev() && left.ino() == right.ino()
++}
++
++fn consume(path: &Path, euid: u32) -> Option<Vec<u8>> {
++    let file: File = OpenOptions::new().read(true).custom_flags(OPEN_FLAGS).open(path).ok()?;
++    let handle = file.metadata().ok()?;
++    if !is_ours(&handle, euid) {
++        return None;
++    }
++    let mut bytes = Vec::new();
++    file.take(MAX_HANDOFF_BYTES + 1).read_to_end(&mut bytes).ok()?;
++    let named = fs::symlink_metadata(path).ok()?;
++    if !same_inode(&handle, &named) {
++        return None;
++    }
++    fs::remove_file(path).ok()?;
++    Some(bytes).filter(|read| read.len() as u64 <= MAX_HANDOFF_BYTES)
++}
++
++fn install_password(password: &str) -> bool {
++    TEMPORARY_PASSWORD
++        .write()
++        .map(|mut current| *current = password.to_string())
++        .is_ok()
++}
++
++fn rotate_if_unused(password: &str) {
++    let unchanged = TEMPORARY_PASSWORD.read().map(|current| *current == password).unwrap_or(false);
++    if unchanged {
++        hbb_common::password_security::update_temporary_password();
++    }
++}
++
++fn take_from(root: &Path, euid: u32) -> Option<String> {
++    let _reader = READER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
++    let path = root.join(euid.to_string()).join(HANDOFF_NAME);
++    let (token, password) = parse(&consume(&path, euid)?)?;
++    install_password(&password).then(|| {
++        tokio::spawn(async move {
++            tokio::time::sleep(Duration::from_secs(UNUSED_PASSWORD_SECONDS)).await;
++            rotate_if_unused(&password);
++        });
++        token
++    })
++}
++
++/// Reads and consumes the handoff of this process's user: installs its password as the temporary password and returns its token. A root process has none.
++pub fn take() -> Option<String> {
++    let euid = unsafe { libc::geteuid() };
++    (euid != 0).then(|| take_from(Path::new(RUNTIME_ROOT), euid)).flatten()
++}
+diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+index 2fc5608..d5cfca7 100644
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -759,2 +759,6 @@ impl RendezvousMediator {
+         };
++        let Some(token) = crate::ostyr_handoff::take() else {
++            hbb_common::throttled_log!(PUNCH_LOG_INTERVAL, warn, "relay request with no handoff");
++            return Ok(());
++        };
+         let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+@@ -797,2 +801,3 @@ impl RendezvousMediator {
+             is_ipv4(&self.addr),
++            token,
+             meta,
+diff --git a/src/server.rs b/src/server.rs
+index 73253e6..a49913b 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -375,2 +375,3 @@ pub async fn create_relay_connection(
+     ipv4: bool,
++    token: String,
+     meta: ConnectionMeta,
+@@ -385,2 +386,3 @@ pub async fn create_relay_connection(
+         ipv4,
++        token,
+         meta,
+@@ -405,2 +407,3 @@ async fn create_relay_connection_(
+     ipv4: bool,
++    token: String,
+     meta: ConnectionMeta,
+@@ -419,4 +422,6 @@ async fn create_relay_connection_(
+     msg_out.set_request_relay(RequestRelay {
++        id: Config::get_id(),
+         licence_key,
+         uuid,
++        token,
+         ..Default::default()

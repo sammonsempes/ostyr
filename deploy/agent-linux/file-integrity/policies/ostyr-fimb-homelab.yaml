@@ -1,0 +1,67 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimb-homelab
+spec:
+  kprobes:
+  - call: security_path_rename
+    syscall: false
+    args:
+    - index: 2
+      type: path
+    - index: 3
+      type: dentry
+    - index: 0
+      type: path
+    - index: 1
+      type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 2
+        operator: Equal
+        values:
+        - /
+        - /etc
+        - /root
+        - /etc/ssh
+        - /etc/systemd
+      - index: 3
+        operator: Postfix
+        values:
+        - /etc
+        - /ssh
+        - /root
+        - /.ssh
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 2
+        operator: Equal
+        values:
+        - /
+        - /etc
+        - /root
+        - /etc/ssh
+        - /etc/systemd
+      - index: 3
+        operator: Postfix
+        values:
+        - /sudoers.d
+        - /sshd_config.d
+        - /systemd
+        - /system
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"

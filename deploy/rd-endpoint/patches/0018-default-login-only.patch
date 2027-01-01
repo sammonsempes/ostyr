@@ -1,0 +1,11 @@
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -2907,2 +2907,8 @@ impl Connection {
+         if let Some(message::Union::LoginRequest(lr)) = msg.union {
++            if lr.union.is_some() {
++                hbb_common::throttled_log!(std::time::Duration::from_secs(60), warn, "refused a login: not a plain remote session");
++                self.send_login_error("Only a remote control session is allowed").await;
++                sleep(1.).await;
++                return false;
++            }
+             if !self.check_login_scope(&lr).await {

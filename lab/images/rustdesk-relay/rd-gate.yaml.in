@@ -1,0 +1,5 @@
+listen: 0.0.0.0:21117
+upstream: @NODE_IP@:21127
+tenant: lab
+keys_file: /etc/ostyr/rd-relay-keys.yaml
+relay_public_key_file: /etc/ostyr/rd-relay.pub

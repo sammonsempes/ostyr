@@ -1,0 +1,26 @@
+name: ostyr-platform
+version: 0.0.0
+tenant: default
+listen: 0.0.0.0:8443
+settings:
+  modules: alerts, cases, cmdb, risk, hunts, certificates, oncall, dhcp, compliance, vulnerabilities, remote_shell, posture, status, grc, attack_paths, playbooks, events, commands, sla, metrics
+  pg_settings: /etc/ostyr/pg.yaml
+  risk.weights_file: /etc/ostyr/risk-weights.yaml
+  status.page_file: /etc/ostyr/status-page.yaml
+  events.settings_file: /etc/ostyr/events-fetch.yaml
+  metrics.fetch_settings: /etc/ostyr/metrics-fetch.yaml
+  commands.nats_file: /etc/ostyr/commands-nats.yaml
+  commands.keys_file: /run/secrets/command_keys
+  commands.routine_seed_file: /run/secrets/command_routine_seed
+  commands.key_id: routine-1
+  tls_certificate: /run/secrets/api_tls_cert
+  tls_key: /run/secrets/api_tls_key
+  accounts_store: /var/lib/ostyr/accounts.json
+  audit_log: /var/lib/ostyr/audit.log
+  trusted_forwarders: 172.29.63.10, 172.29.71.10
+  rate_max_requests: 600
+  rate_max_anonymous_requests: 30
+  oidc: /etc/ostyr-zitadel/oidc.yaml
+  oidc_secret_file: /etc/ostyr-zitadel/oidc-client-secret
+  zitadel_login: /etc/ostyr-zitadel/zitadel-platform.yaml
+  oidc_ca_file: /run/secrets/pg_ca

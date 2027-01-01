@@ -1,0 +1,50 @@
+[package]
+name = "cloud-cost"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+alerts = { version = "0.0.0", path = "../alerts" }
+axum = "0.8"
+core-api = { version = "0.0.0", path = "../core-api" }
+core-audit = { version = "0.0.0", path = "../core-audit" }
+core-auth = { version = "0.0.0", path = "../core-auth" }
+core-config = { version = "0.0.0", path = "../core-config" }
+core-pg = { version = "0.0.0", path = "../core-pg" }
+csv = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+log = { version = "0.4", features = ["max_level_debug", "release_max_level_debug"] }
+metrics-ingest = { version = "0.0.0", path = "../metrics-ingest" }
+percent-encoding = "2"
+quick-xml = "0.41"
+rusty-s3 = { version = "0.11", default-features = false, features = ["rustcrypto"] }
+rust_decimal = { version = "1", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+siem-ingest = { version = "0.0.0", path = "../siem-ingest" }
+siem-schema = { version = "0.0.0", path = "../siem-schema" }
+thiserror = "2"
+time = { version = "0.3", features = ["parsing"] }
+tokio = { version = "1", features = ["rt", "time", "net", "sync"] }
+tokio-postgres = "0.7"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+url = "2"
+utoipa = { version = "5", features = ["axum_extras"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4.6"
+
+[dev-dependencies]
+pg-fake = { version = "0.0.0", path = "../pg-fake" }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+tempfile = "3"
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "macros"] }
+
+[lints]
+workspace = true

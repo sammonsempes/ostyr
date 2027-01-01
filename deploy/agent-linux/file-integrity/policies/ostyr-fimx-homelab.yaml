@@ -1,0 +1,210 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimx-homelab
+spec:
+  kprobes:
+  - call: security_inode_setxattr
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Postfix
+        values:
+        - /passwd
+        - /shadow
+        - /group
+        - /sudoers
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 1
+        operator: Postfix
+        values:
+        - /sshd_config
+        - /authorized_keys
+        - /ld.so.preload
+        - /crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+  - call: security_inode_removexattr
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Postfix
+        values:
+        - /passwd
+        - /shadow
+        - /group
+        - /sudoers
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 1
+        operator: Postfix
+        values:
+        - /sshd_config
+        - /authorized_keys
+        - /ld.so.preload
+        - /crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+  - call: security_inode_set_acl
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
+    ignore:
+      callNotFound: true
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Postfix
+        values:
+        - /passwd
+        - /shadow
+        - /group
+        - /sudoers
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 1
+        operator: Postfix
+        values:
+        - /sshd_config
+        - /authorized_keys
+        - /ld.so.preload
+        - /crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+  - call: security_inode_remove_acl
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
+    ignore:
+      callNotFound: true
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Postfix
+        values:
+        - /passwd
+        - /shadow
+        - /group
+        - /sudoers
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 1
+        operator: Postfix
+        values:
+        - /sshd_config
+        - /authorized_keys
+        - /ld.so.preload
+        - /crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"

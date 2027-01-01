@@ -1,0 +1,59 @@
+name: gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Free disk space from unused preinstalled toolsets
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/.ghcup
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Install the pinned stable toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install the nightly pinned to the date of the development host
+        run: .github/gate-nightly.sh 2026-11-08
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941
+        with:
+          tool: cargo-llvm-cov
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ runner.os }}-
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: target
+          key: cargo-target-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+      - name: Allow unprivileged ping sockets, like the development host
+        run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+      - name: Run the gate as root, like the development host
+        run: sudo env "HOME=$HOME" "PATH=$PATH" "COVERAGE_EXPORT=$PWD/target/gate-coverage.json" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" .github/gate-run.sh "$(id -un)" "$PWD" "$HOME"
+      - name: Upload the coverage export
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gate-coverage
+          path: target/gate-coverage.json
+          retention-days: 7
+          if-no-files-found: ignore

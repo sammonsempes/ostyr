@@ -1,0 +1,1 @@
+{"dst_host": "", "dst_port": -1, "local_time": "2026-12-23 03:40:39.261498", "local_time_adjusted": "2026-12-23 03:40:39.261512", "logdata": {"msg": {"logdata": "Canary running!!! (OpenCanary version 0.9.10)"}}, "logtype": 1001, "node_id": "ostyr-canary", "src_host": "", "src_port": -1, "utc_time": "2026-12-23 03:40:39.261508"}

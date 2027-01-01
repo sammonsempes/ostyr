@@ -1,0 +1,14 @@
+listen: 0.0.0.0:9443
+tls:
+  certificate: /run/secrets/api_tls_cert
+  key: /run/secrets/api_tls_key
+api:
+  base_url: https://platform:8443
+  ca: /run/secrets/pg_ca
+  timeout_seconds: 10
+audit_file: /var/lib/ostyr/web-audit.log
+login: passkey
+meanings_file: /etc/ostyr/alert-meanings.yaml
+trusted_forwarders: 172.29.72.10
+hidden_links: [/backups, /remote-desktop, /deployments]
+absent_pages: [/backups, /remote-desktop, /deployments]

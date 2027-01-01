@@ -1,0 +1,11 @@
+name	version	evidence
+base	0.1.0	path crate of the pinned RustDesk tree; no licence field; the tree root LICENCE is the GNU Affero GPL v3 and no crate directory holds another licence file
+clipboard	0.1.0	path crate of the pinned RustDesk tree; no licence field; covered by the tree root LICENCE (AGPL-3.0), no other licence file in libs/clipboard
+dylib_virtual_display	0.1.0	path crate of the pinned RustDesk tree; no licence field; covered by the tree root LICENCE (AGPL-3.0)
+hbb_common	0.1.0	path crate (submodule libs/hbb_common at its gitlink); no licence field; covered by the tree root LICENCE (AGPL-3.0)
+remote_printer	0.1.0	path crate of the pinned RustDesk tree; no licence field; covered by the tree root LICENCE (AGPL-3.0)
+rustdesk	1.5.3	the product crate of the pinned RustDesk tree; no licence field; the tree root LICENCE is the GNU Affero GPL v3
+rustdesk-portable-packer	1.5.3	path crate of the pinned RustDesk tree (libs/portable); no licence field; covered by the tree root LICENCE (AGPL-3.0)
+virtual_display	0.1.0	path crate of the pinned RustDesk tree; no licence field; covered by the tree root LICENCE (AGPL-3.0)
+default_net	0.1.0	UNRESOLVED upstream (git crate rustdesk-org/default_net at 78f8f70cd85): no licence field, no licence file, README silent; accepted as a named residual of RD3B-S6B2, the owner confirms the upstream licence
+impersonate_system	0.1.0	UNRESOLVED upstream (git crate rustdesk-org/impersonate-system at 2f429010a5a): no licence field, no licence file, README silent; web search found no licence either; accepted as a named residual of RD3B-S6B2, the owner confirms the upstream licence

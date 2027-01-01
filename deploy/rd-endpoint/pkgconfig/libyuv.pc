@@ -1,0 +1,5 @@
+Name: libyuv
+Description: libyuv
+Version: 0.0.1
+Libs: -lyuv
+Cflags: -I/usr/include

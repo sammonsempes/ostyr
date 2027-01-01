@@ -1,0 +1,24 @@
+mod av_scan;
+mod cli;
+mod common;
+mod deploy;
+mod desktop;
+mod desktop_claim;
+#[cfg(windows)]
+mod judged_keys;
+mod keys;
+mod lookalike;
+mod openshell;
+mod patch;
+mod property;
+mod quarantine;
+mod release;
+mod release_ledger;
+mod scope;
+mod shell_claim;
+mod shell_frame;
+mod shell_surface;
+mod sign;
+mod store;
+mod update_policy;
+mod verify;

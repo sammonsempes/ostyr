@@ -1,0 +1,1 @@
+tcp LISTEN 0      4096                     *:6789       *:* users:(("tetragon",pid=PID,fd=19))

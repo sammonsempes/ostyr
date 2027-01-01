@@ -1,0 +1,66 @@
+{
+  "lldp": [
+    {
+      "interface": [
+        {
+          "name": "vx0",
+          "via": "CDPv1",
+          "rid": "1",
+          "age": "0 day, 00:02:24",
+          "chassis": [
+            {
+              "id": [
+                {
+                  "type": "local",
+                  "value": "client"
+                }
+              ],
+              "name": [
+                {
+                  "value": "client"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "Linux running on\nUbuntu 24.04.5 LTS Linux 6.8.0-151-generic #151-Ubuntu SMP PREEMPT_DYNAMIC Wed Nov 11 01:28:36 UTC 2026 x86_64"
+                }
+              ],
+              "mgmt-ip": [
+                {
+                  "value": "192.168.100.213"
+                }
+              ],
+              "capability": [
+                {
+                  "type": "Station",
+                  "enabled": true
+                }
+              ]
+            }
+          ],
+          "port": [
+            {
+              "id": [
+                {
+                  "type": "ifname",
+                  "value": "vx0"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "vx0"
+                }
+              ],
+              "ttl": [
+                {
+                  "value": "120"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+

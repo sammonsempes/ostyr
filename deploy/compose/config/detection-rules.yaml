@@ -1,0 +1,1543 @@
+title: Process run from tmp, dev shm or var tmp
+id: tmp-process
+level: high
+logsource:
+  category: process_creation
+detection:
+  selection:
+    Image|startswith:
+      - /tmp/
+      - /dev/shm/
+      - /var/tmp/
+  condition: selection
+---
+title: Process run from tmp seen
+id: tmp-process-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - tmp-process
+  group-by:
+    - host.name
+    - process.executable
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, process.executable]
+    window_seconds: 3600
+---
+title: Decoy file opened
+id: decoy-file-opened
+level: high
+logsource:
+  category: file_event
+detection:
+  selection:
+    Decoy: 1
+  condition: selection
+---
+title: Decoy file opened seen
+id: decoy-file-opened-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - decoy-file-opened
+  timespan: 5m
+  condition:
+    gte: 1
+---
+title: Suricata alert of the highest severity
+id: ids-alert-high
+level: high
+logsource:
+  category: ids_alert
+detection:
+  named:
+    RuleName|exists: true
+  worst:
+    Severity: 1
+  ordinary:
+    RuleCategory:
+      - Potential Corporate Privacy Violation
+      - Web Application Attack
+  condition: named and worst and not ordinary
+---
+title: Suricata alert of the highest severity seen
+id: ids-alert-high-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - ids-alert-high
+  group-by:
+    - host.name
+    - rule.name
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, rule.name]
+    window_seconds: 86400
+---
+title: Suricata intrusion detection alert
+id: ids-alert
+level: medium
+logsource:
+  category: ids_alert
+detection:
+  named:
+    RuleName|exists: true
+  worst:
+    Severity: 1
+  ordinary:
+    RuleCategory:
+      - Potential Corporate Privacy Violation
+      - Web Application Attack
+  condition: named and not (worst and not ordinary)
+---
+title: Suricata intrusion detection alert seen
+id: ids-alert-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - ids-alert
+  group-by:
+    - host.name
+    - rule.name
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, rule.name]
+    window_seconds: 3600
+---
+title: nsenter, chroot or unshare run inside a container
+id: container-escape-tool
+level: high
+logsource:
+  category: process_creation
+detection:
+  selection:
+    ProcessName:
+      - nsenter
+      - chroot
+      - unshare
+    ContainerId|exists: true
+  condition: selection
+---
+title: nsenter, chroot or unshare run inside a container seen
+id: container-escape-tool-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - container-escape-tool
+  group-by:
+    - host.name
+    - container.id
+    - process.name
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, container.id, process.name]
+    window_seconds: 3600
+---
+title: Package manager run inside a container
+id: container-package-manager
+level: medium
+logsource:
+  category: process_creation
+detection:
+  selection:
+    ProcessName:
+      - apt
+      - apt-get
+      - dpkg
+      - pip
+      - pip3
+      - apk
+      - dnf
+      - yum
+      - microdnf
+    ContainerId|exists: true
+  condition: selection
+---
+title: Package manager run inside a container seen
+id: container-package-manager-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - container-package-manager
+  group-by:
+    - host.name
+    - container.id
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, container.id]
+    window_seconds: 3600
+---
+title: Shell started inside a container
+id: container-shell
+level: low
+logsource:
+  category: process_creation
+detection:
+  selection:
+    ProcessName:
+      - sh
+      - bash
+      - ash
+      - dash
+      - zsh
+    ContainerId|exists: true
+  condition: selection
+---
+title: Shell started inside a container seen
+id: container-shell-seen
+level: low
+correlation:
+  type: event_count
+  rules:
+    - container-shell
+  group-by:
+    - host.name
+    - container.id
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, container.id]
+    window_seconds: 3600
+---
+title: Account or scheduled job tool run on a host
+id: account-change
+level: medium
+logsource:
+  category: process_creation
+detection:
+  selection:
+    ProcessName:
+      - useradd
+      - usermod
+      - adduser
+      - crontab
+      - at
+      - passwd
+      - chpasswd
+      - gpasswd
+      - groupadd
+      - systemd-run
+  condition: selection
+---
+title: Account or scheduled job tool run on a host seen
+id: account-change-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - account-change
+  group-by:
+    - host.name
+  timespan: 5m
+  condition:
+    gte: 1
+---
+title: Network canary contacted
+id: canary-hit
+level: high
+logsource:
+  category: network_connection
+detection:
+  selection:
+    Dataset: collector.canary_hit
+  condition: selection
+---
+title: Network canary contacted seen
+id: canary-hit-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - canary-hit
+  group-by:
+    - source.ip
+    - destination.port
+  timespan: 5m
+  condition:
+    gte: 1
+---
+title: Network canary summary
+id: canary-summary
+level: medium
+logsource:
+  category: network_connection
+detection:
+  selection:
+    Dataset: collector.canary_summary
+  condition: selection
+---
+title: Network canary summary seen, a device may be hidden and the counts are a minimum
+id: canary-summary-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - canary-summary
+  timespan: 5m
+  condition:
+    gte: 1
+---
+title: A collector or canary service failed
+id: site-collector-failed
+level: high
+logsource:
+  category: host_log
+detection:
+  selection:
+    Dataset: journald.journal
+    ProcessId: 1
+    Message|startswith:
+      - ostyr-site-collector-health@
+      - 'ostyr-site-canary.service: '
+      - 'ostyr-site-opencanary.service: '
+      - 'ostyr-site-kea.service: '
+    Message|contains: ": Failed with result '"
+  condition: selection
+---
+title: A site collector or canary service failed, its events may be missing
+id: site-collector-failed-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - site-collector-failed
+  group-by:
+    - host.name
+    - message
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, message]
+    window_seconds: 86400
+---
+title: SSH password refused
+id: ssh-password-refused
+level: medium
+logsource:
+  category: authentication
+detection:
+  selection:
+    Dataset|startswith: journald.
+    Action: ssh_login_password
+    Outcome: failure
+  condition: selection
+---
+title: SSH password accepted
+id: ssh-password-accepted
+level: informational
+logsource:
+  category: authentication
+detection:
+  selection:
+    Dataset|startswith: journald.
+    Action: ssh_login_password
+    Outcome: success
+  condition: selection
+---
+title: SSH password refused many times seen
+id: ssh-password-refused-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - ssh-password-refused
+  group-by:
+    - host.name
+    - source.ip
+  timespan: 10m
+  condition:
+    gte: 10
+  dedupe:
+    key: [host.name, source.ip]
+    window_seconds: 3600
+---
+title: SSH password accepted after repeated refusals
+id: ssh-password-guessed
+level: high
+correlation:
+  type: temporal_ordered
+  rules:
+    - ssh-password-refused
+    - ssh-password-refused
+    - ssh-password-refused
+    - ssh-password-refused
+    - ssh-password-refused
+    - ssh-password-accepted
+  group-by:
+    - host.name
+    - source.ip
+  timespan: 10m
+  dedupe:
+    key: [host.name, source.ip]
+    window_seconds: 3600
+---
+title: A settings file of Ostyr was refused
+id: setting-refused
+level: high
+logsource:
+  category: host_log
+detection:
+  text:
+    Dataset: docker.log
+    ContainerName:
+      - ostyr-attackpaths-1
+      - ostyr-certs-1
+      - ostyr-detection-1
+      - ostyr-gateway-1
+      - ostyr-grc-1
+      - ostyr-hunt-1
+      - ostyr-intel-1
+      - ostyr-metricalerts-1
+      - ostyr-metrics-1
+      - ostyr-oncall-1
+      - ostyr-playbooks-1
+      - ostyr-relay-1
+      - ostyr-siem-1
+      - ostyr-sla-1
+      - ostyr-statuspage-1
+      - ostyr-synthetic-1
+      - ostyr-vuln-1
+      - ostyr-wafapply-1
+    Message|contains: 'core_config::reload: configuration reload refused, old configuration kept'
+  json:
+    Dataset: docker.log
+    ContainerName:
+      - ostyr-passkeyenrol-1
+      - ostyr-platform-1
+      - ostyr-web-1
+    Message|contains: '"message":"configuration reload refused, old configuration kept"'
+  condition: text or json
+---
+title: The checks of the synthetic prober were refused
+id: synthetic-checks-refused
+level: high
+logsource:
+  category: host_log
+detection:
+  selection:
+    Dataset: docker.log
+    ContainerName: ostyr-synthetic-1
+    Message|contains: checks reload refused, old checks kept
+  condition: selection
+---
+title: A settings file of Ostyr was refused seen
+id: setting-refused-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - setting-refused
+    - synthetic-checks-refused
+  group-by:
+    - host.name
+    - container.name
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, container.name]
+    window_seconds: 600
+---
+title: Watched system file changed
+id: file-changed
+level: high
+logsource:
+  category: file_event
+detection:
+  selection:
+    Dataset: ostyr.fim
+    Action:
+      - fim_change
+      - fim_honeytoken
+  service:
+    TargetFilename|startswith: /etc/systemd/system
+  unpacked:
+    FimType: write
+    TargetFilename|endswith:
+      - .dpkg-new
+      - .dpkg-tmp
+  condition: selection and not service and not unpacked
+---
+title: Watched system file changed seen
+id: file-changed-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - file-changed
+  group-by:
+    - host.name
+    - file.path
+    - process.executable
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, file.path, process.executable]
+    window_seconds: 300
+---
+title: File that starts services changed
+id: service-file-changed
+level: high
+logsource:
+  category: file_event
+detection:
+  selection:
+    Dataset: ostyr.fim
+    Action:
+      - fim_change
+      - fim_honeytoken
+  service:
+    TargetFilename|startswith: /etc/systemd/system
+  condition: selection and service
+---
+title: File that starts services changed seen
+id: service-file-changed-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - service-file-changed
+  group-by:
+    - host.name
+    - process.executable
+    - file.path
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, process.executable]
+    window_seconds: 300
+---
+title: Watched system file of the machine changed from a container
+id: file-changed-from-container
+level: high
+logsource:
+  category: file_event
+detection:
+  selection:
+    Dataset: ostyr.fim
+    Action: fim_container_host
+  condition: selection
+---
+title: Watched system file of the machine changed from a container seen
+id: file-changed-from-container-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - file-changed-from-container
+  group-by:
+    - host.name
+    - container.id
+    - file.path
+    - process.executable
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, container.id]
+    window_seconds: 3600
+---
+title: Watched system file changed by the program of a user who is not root
+id: file-changed-by-user
+level: high
+logsource:
+  category: file_event
+detection:
+  selection:
+    Dataset: ostyr.fim
+    Action: fim_non_root
+  condition: selection
+---
+title: Watched system file changed by the program of a user who is not root seen
+id: file-changed-by-user-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - file-changed-by-user
+  group-by:
+    - host.name
+    - user.id
+    - file.path
+    - process.executable
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, user.id]
+    window_seconds: 3600
+---
+title: The watch of system files lost something
+id: file-watch-lost
+level: high
+logsource:
+  category: file_event
+detection:
+  selection:
+    Dataset: ostyr.fim
+    Action:
+      - fim_blind
+      - fim_line_too_long
+      - fim_line_unreadable
+      - fim_spool_full
+      - fim_file_missed
+  condition: selection
+---
+title: The sensor of the watch of system files stopped
+id: file-watch-sensor
+level: high
+logsource:
+  category: agent_sensor
+detection:
+  selection:
+    Dataset: ostyr.sensor
+    Action:
+      - sensor_stopped
+      - sensor_stalled
+      - sensor_unknown
+      - sensor_restarted
+  condition: selection
+---
+title: The watch of system files may have missed something seen
+id: file-watch-blind-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - file-watch-lost
+    - file-watch-sensor
+  group-by:
+    - host.name
+    - event.action
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, event.action]
+    window_seconds: 3600
+---
+title: Doubtful file events were cut
+id: file-records-cut
+level: medium
+logsource:
+  category: file_event
+detection:
+  selection:
+    Dataset: ostyr.fim
+    Action: fim_records_cut
+  condition: selection
+---
+title: Doubtful file events were cut seen
+id: file-records-cut-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - file-records-cut
+  group-by:
+    - host.name
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name]
+    window_seconds: 3600
+---
+title: Watched system file perhaps changed
+id: file-change-uncertain
+level: low
+logsource:
+  category: file_event
+detection:
+  selection:
+    Dataset: ostyr.fim
+    Action: fim_uncertain
+  condition: selection
+---
+title: Watched system file perhaps changed seen
+id: file-change-uncertain-seen
+level: low
+correlation:
+  type: event_count
+  rules:
+    - file-change-uncertain
+  group-by:
+    - host.name
+    - process.executable
+    - file.path
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, process.executable]
+    window_seconds: 3600
+---
+title: The network rules of Suricata are old or of unknown age
+id: suricata-rules-old
+level: high
+logsource:
+  category: agent_sensor
+detection:
+  selection:
+    Dataset: ostyr.suricata_rules
+    Action:
+      - rules_old
+      - rules_unknown
+  condition: selection
+---
+title: The network rules of Suricata are old or of unknown age seen
+id: suricata-rules-old-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - suricata-rules-old
+  group-by:
+    - host.name
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name]
+    window_seconds: 82800
+---
+title: The watch of the programs does not work
+id: probe-blind-programs
+level: high
+logsource:
+  category: process_creation
+detection:
+  selection:
+    Dataset: ostyr.exec_probe.status
+    ProbeState:
+      - stalled
+      - unavailable
+      - not_built
+      - disabled
+  condition: selection
+---
+title: The watch of the files does not work
+id: probe-blind-files
+level: high
+logsource:
+  category: file_event
+detection:
+  selection:
+    Dataset: ostyr.file_probe.status
+    ProbeState:
+      - stalled
+      - unavailable
+      - not_built
+      - disabled
+  condition: selection
+---
+title: A machine no longer sees programs or files seen
+id: probe-blind-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - probe-blind-programs
+    - probe-blind-files
+  group-by:
+    - host.name
+    - event.dataset
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, event.dataset]
+    window_seconds: 86400
+---
+title: The watch of the programs cannot prove that it works
+id: probe-unsure-programs
+level: medium
+logsource:
+  category: process_creation
+detection:
+  selection:
+    Dataset: ostyr.exec_probe.status
+    ProbeState: unconfirmed
+  condition: selection
+---
+title: The watch of the files cannot prove that it works
+id: probe-unsure-files
+level: medium
+logsource:
+  category: file_event
+detection:
+  selection:
+    Dataset: ostyr.file_probe.status
+    ProbeState: unconfirmed
+  condition: selection
+---
+title: A machine cannot prove that it still sees everything seen
+id: probe-unsure-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - probe-unsure-programs
+    - probe-unsure-files
+  group-by:
+    - host.name
+    - event.dataset
+  timespan: 15m
+  condition:
+    gte: 10
+  dedupe:
+    key: [host.name, event.dataset]
+    window_seconds: 86400
+---
+title: The watch of the programs loses events
+id: probe-loses-programs
+level: medium
+logsource:
+  category: process_creation
+detection:
+  status:
+    Dataset: ostyr.exec_probe.status
+  loss_limited:
+    ProbeLimited|re: '^[0-9]{4,}$'
+  loss_spool_full:
+    ProbeSpoolFull|re: '^[0-9]{4,}$'
+  loss_kernel_dropped:
+    ProbeKernelDropped|re: '^[1-9]'
+  loss_refused:
+    ProbeRefused|re: '^[1-9]'
+  loss_bad_time:
+    ProbeBadTime|re: '^[1-9]'
+  loss_recursion_missed:
+    ProbeRecursionMissed|re: '^[1-9]'
+  condition: status and 1 of loss_*
+---
+title: The watch of the files loses events
+id: probe-loses-files
+level: medium
+logsource:
+  category: file_event
+detection:
+  status:
+    Dataset: ostyr.file_probe.status
+  loss_limited:
+    ProbeLimited|re: '^[0-9]{5,}$'
+  loss_kernel_dropped:
+    ProbeKernelDropped|re: '^[0-9]{5,}$'
+  loss_spool_full:
+    ProbeSpoolFull|re: '^[0-9]{5,}$'
+  loss_refused:
+    ProbeRefused|re: '^[1-9]'
+  loss_bad_time:
+    ProbeBadTime|re: '^[1-9]'
+  loss_recursion_missed:
+    ProbeRecursionMissed|re: '^[1-9]'
+  loss_oversized:
+    ProbeOversized|re: '^[1-9]'
+  loss_decoy_lost:
+    ProbeDecoyLost|re: '^[1-9]'
+  loss_decoy_ring_dropped:
+    ProbeDecoyRingDropped|re: '^[1-9]'
+  loss_groups_full:
+    ProbeGroupsFull|re: '^[1-9]'
+  condition: status and 1 of loss_*
+---
+title: A machine is losing events seen
+id: probe-loses-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - probe-loses-programs
+    - probe-loses-files
+  group-by:
+    - host.name
+    - event.dataset
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, event.dataset]
+    window_seconds: 3600
+---
+title: Writes to sensitive files were lost
+id: probe-loses-watched
+level: high
+logsource:
+  category: file_event
+detection:
+  selection:
+    Dataset: ostyr.file_probe.status
+    ProbeWatchedSpoolFull|re: '^[1-9]'
+  condition: selection
+---
+title: Writes to sensitive files were lost seen
+id: probe-loses-watched-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - probe-loses-watched
+  group-by:
+    - host.name
+    - event.dataset
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, event.dataset]
+    window_seconds: 3600
+---
+title: The agent holds too many events of one source
+id: source-refused
+level: medium
+logsource:
+  category: agent_sensor
+detection:
+  selection:
+    Dataset: ostyr.agent.source
+    Action: source_refused
+  condition: selection
+---
+title: The agent holds too many events of one source seen
+id: source-refused-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - source-refused
+  group-by:
+    - host.name
+    - ostyr.agent.source.name
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, ostyr.agent.source.name]
+    window_seconds: 3600
+---
+title: Lines of a log were lost unread
+id: source-gap
+level: medium
+logsource:
+  category: agent_sensor
+detection:
+  selection:
+    Dataset: ostyr.agent.source
+    Action: source_gap
+  condition: selection
+---
+title: Lines of a log were lost unread seen
+id: source-gap-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - source-gap
+  group-by:
+    - host.name
+    - ostyr.agent.source.name
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, ostyr.agent.source.name]
+    window_seconds: 3600
+---
+title: The list of contacted addresses is not complete
+id: remote-addresses-cut
+level: medium
+logsource:
+  category: network_connection
+detection:
+  selection:
+    Dataset: suricata.remote_capped
+    Action:
+      - remote_out_capped
+      - remote_unconfirmed_capped
+      - remote_lines_unread
+  condition: selection
+---
+title: The list of contacted addresses is not complete seen
+id: remote-addresses-cut-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - remote-addresses-cut
+  group-by:
+    - host.name
+    - event.action
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, event.action]
+    window_seconds: 86400
+---
+title: The list of addresses that came to a machine is not complete
+id: remote-addresses-in-cut
+level: low
+logsource:
+  category: network_connection
+detection:
+  selection:
+    Dataset: suricata.remote_capped
+    Action: remote_in_capped
+  condition: selection
+---
+title: The list of addresses that came to a machine is not complete seen
+id: remote-addresses-in-cut-seen
+level: low
+correlation:
+  type: event_count
+  rules:
+    - remote-addresses-in-cut
+  group-by:
+    - host.name
+    - event.action
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, event.action]
+    window_seconds: 86400
+---
+title: Scheduled task, login setting or accepted SSH key written
+id: start-up-file-written
+level: high
+logsource:
+  category: file_event
+detection:
+  written:
+    Action:
+      - file_created
+      - file_rewritten
+  places:
+    TargetFilename|startswith:
+      - /etc/cron.d/
+      - /etc/cron.hourly/
+      - /etc/cron.daily/
+      - /etc/cron.weekly/
+      - /etc/cron.monthly/
+      - /etc/pam.d/
+      - /etc/profile.d/
+      - /etc/update-motd.d/
+  names:
+    TargetFilename|re:
+      - '^/(home|var/lib)/[^/]+/\.ssh/authorized_keys2?$'
+      - '^/var/www/\.ssh/authorized_keys2?$'
+      - '^/root/\.ssh/authorized_keys2?$'
+      - '^/var/spool/cron/(crontabs/)?[^/]+$'
+  temporary:
+    TargetFilename|endswith:
+      - .dpkg-new
+      - .dpkg-tmp
+      - .pam-new
+  crontab_temporary:
+    TargetFilename|re: '^/var/spool/cron/crontabs/tmp\.[A-Za-z0-9]+$'
+  other_mount:
+    OtherMount: 1
+  condition: written and (places or names) and not temporary and not crontab_temporary and not other_mount
+---
+title: Scheduled task, login setting or accepted SSH key written seen
+id: start-up-file-written-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - start-up-file-written
+  group-by:
+    - host.name
+    - file.path
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, file.path]
+    window_seconds: 300
+---
+title: Shell start file written
+id: shell-start-file-written
+level: medium
+logsource:
+  category: file_event
+detection:
+  written:
+    Action:
+      - file_created
+      - file_rewritten
+  names:
+    TargetFilename|re: '^/(root|home/[^/]+)/\.(bashrc|bash_profile|bash_login|profile|zshrc|zprofile|zshenv)$'
+  other_mount:
+    OtherMount: 1
+  condition: written and names and not other_mount
+---
+title: Shell start file written seen
+id: shell-start-file-written-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - shell-start-file-written
+  group-by:
+    - host.name
+    - file.path
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, file.path]
+    window_seconds: 300
+---
+title: Start-up file written by a container in a folder that looks like the disk of its host
+id: container-wrote-start-up-file
+level: high
+logsource:
+  category: file_event
+detection:
+  other_mount:
+    OtherMount: 1
+  written:
+    Action:
+      - file_created
+      - file_rewritten
+  rewritten:
+    Action: file_rewritten
+  places:
+    TargetFilename|contains:
+      - /etc/cron.d/
+      - /etc/cron.hourly/
+      - /etc/cron.daily/
+      - /etc/cron.weekly/
+      - /etc/cron.monthly/
+      - /etc/pam.d/
+      - /etc/profile.d/
+      - /etc/update-motd.d/
+  names:
+    TargetFilename|re:
+      - '^/.+/(home|var/lib)/[^/]+/\.ssh/authorized_keys2?$'
+      - '^/.+/(var/www|root)/\.ssh/authorized_keys2?$'
+      - '^/.+/var/spool/cron/(crontabs/)?[^/]+$'
+      - '^/.+/etc/(crontab|ld\.so\.preload)$'
+      - '^/.+/etc/(sudoers\.d|ssh/sshd_config\.d|systemd/system)/.+$'
+  accounts:
+    TargetFilename|re: '^/.+/etc/(passwd|shadow|group|sudoers|ssh/sshd_config)$'
+  own_or_unpacked:
+    TargetFilename|startswith:
+      - /etc/cron.d/
+      - /etc/cron.hourly/
+      - /etc/cron.daily/
+      - /etc/cron.weekly/
+      - /etc/cron.monthly/
+      - /etc/pam.d/
+      - /etc/profile.d/
+      - /etc/update-motd.d/
+      - /tmp/containerd-mount
+      - /var/lib/docker/
+      - /var/lib/containerd/
+      - /var/lib/buildkit/
+      - /var/lib/containers/
+      - /var/snap/docker/
+      - /var/snap/lxd/
+  condition: other_mount and ((written and (places or names)) or (rewritten and accounts)) and not own_or_unpacked
+---
+title: Start-up file written by a container in a folder that looks like the disk of its host seen
+id: container-wrote-start-up-file-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - container-wrote-start-up-file
+  group-by:
+    - host.name
+    - file.path
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name]
+    window_seconds: 3600
+---
+title: Start-up file written from a private view of the disk
+id: start-up-file-in-private-view
+level: medium
+logsource:
+  category: file_event
+detection:
+  written:
+    Action:
+      - file_created
+      - file_rewritten
+  places:
+    TargetFilename|startswith:
+      - /etc/cron.d/
+      - /etc/cron.hourly/
+      - /etc/cron.daily/
+      - /etc/cron.weekly/
+      - /etc/cron.monthly/
+      - /etc/pam.d/
+      - /etc/profile.d/
+      - /etc/update-motd.d/
+  names:
+    TargetFilename|re:
+      - '^/(home|var/lib)/[^/]+/\.ssh/authorized_keys2?$'
+      - '^/var/www/\.ssh/authorized_keys2?$'
+      - '^/root/\.ssh/authorized_keys2?$'
+      - '^/var/spool/cron/(crontabs/)?[^/]+$'
+  temporary:
+    TargetFilename|endswith:
+      - .dpkg-new
+      - .dpkg-tmp
+      - .pam-new
+  crontab_temporary:
+    TargetFilename|re: '^/var/spool/cron/crontabs/tmp\.[A-Za-z0-9]+$'
+  other_mount:
+    OtherMount: 1
+  condition: written and (places or names) and not temporary and not crontab_temporary and other_mount
+---
+title: Start-up file written from a private view of the disk seen
+id: start-up-file-in-private-view-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - start-up-file-in-private-view
+  group-by:
+    - host.name
+    - file.path
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name]
+    window_seconds: 3600
+---
+title: Program of a temporary folder started under a name that hides the folder
+id: tmp-process-resolved
+level: high
+logsource:
+  category: process_creation
+detection:
+  resolved:
+    ResolvedImage|startswith:
+      - /tmp/
+      - /dev/shm/
+      - /var/tmp/
+  typed:
+    Image|startswith:
+      - /tmp/
+      - /dev/shm/
+      - /var/tmp/
+  condition: resolved and not typed
+---
+title: Program of a temporary folder started under a name that hides the folder seen
+id: tmp-process-resolved-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - tmp-process-resolved
+  group-by:
+    - host.name
+    - ostyr.exec.paths
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, ostyr.exec.paths]
+    window_seconds: 3600
+---
+title: Tool of an intruder started by the account of a web server
+id: web-user-ran-tool
+level: high
+logsource:
+  category: process_creation
+detection:
+  user:
+    UserId:
+      - '33'
+      - '82'
+  tools:
+    ProcessName:
+      - id
+      - whoami
+      - hostname
+      - ncat
+      - socat
+      - ssh
+      - scp
+      - sudo
+      - su
+      - crontab
+      - ps
+      - ss
+      - netstat
+      - nmap
+      - gcc
+  host_only:
+    ProcessName:
+      - bash
+      - curl
+      - wget
+      - nc
+      - uname
+  in_container:
+    ContainerId|exists: true
+  condition: user and (tools or (host_only and not in_container))
+---
+title: Tool of an intruder started by the account of a web server seen
+id: web-user-ran-tool-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - web-user-ran-tool
+  group-by:
+    - host.name
+    - process.name
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, process.name]
+    window_seconds: 3600
+---
+title: SSH login with a key from the Internet
+id: ssh-key-login-from-internet
+level: medium
+logsource:
+  category: authentication
+detection:
+  login:
+    Dataset|startswith: journald.
+    Action: ssh_login_key
+    Outcome: success
+  own_network:
+    SourceIp|cidr:
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      - 127.0.0.0/8
+      - 169.254.0.0/16
+      - 100.64.0.0/10
+      - ::1/128
+      - fc00::/7
+      - fe80::/10
+  condition: login and not own_network
+---
+title: SSH login with a key from the Internet seen
+id: ssh-key-login-from-internet-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - ssh-key-login-from-internet
+  group-by:
+    - host.name
+    - source.ip
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, source.ip]
+    window_seconds: 3600
+---
+title: Network sensor or watched service stopped
+id: watched-unit-stopped
+level: high
+logsource:
+  category: agent_sensor
+detection:
+  selection:
+    Dataset: ostyr.watched_unit
+    Action:
+      - suricata_stopped
+      - watched_unit_stopped
+  condition: selection
+---
+title: Network sensor or watched service stopped seen
+id: watched-unit-stopped-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - watched-unit-stopped
+  group-by:
+    - host.name
+    - event.action
+    - service.name
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, event.action, service.name]
+    window_seconds: 3600
+---
+title: State of the network sensor or of a watched service cannot be read
+id: watched-unit-unknown
+level: high
+logsource:
+  category: agent_sensor
+detection:
+  selection:
+    Dataset: ostyr.watched_unit
+    Action:
+      - suricata_unknown
+      - watched_unit_unknown
+  condition: selection
+---
+title: State of the network sensor or of a watched service cannot be read seen
+id: watched-unit-unknown-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - watched-unit-unknown
+  group-by:
+    - host.name
+    - event.action
+    - service.name
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, event.action, service.name]
+    window_seconds: 3600
+---
+title: A disk of a machine is not measured
+id: disks-unread
+level: medium
+logsource:
+  category: agent_sensor
+detection:
+  selection:
+    Dataset: ostyr.agent.disks
+    Action:
+      - disks_unread
+      - disk_covered
+  condition: selection
+---
+title: A disk of a machine is not measured seen
+id: disks-unread-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - disks-unread
+  group-by:
+    - host.name
+    - event.action
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, event.action]
+    window_seconds: 86400
+---
+title: The agent could not carry out a stop order or found a forged mark of one
+id: agent-tamper
+level: high
+logsource:
+  category: agent_sensor
+detection:
+  selection:
+    Dataset: ostyr.tamper
+    Action:
+      - stop_refused
+      - marker_invalid
+  condition: selection
+---
+title: The agent could not carry out a stop order or found a forged mark of one seen
+id: agent-tamper-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - agent-tamper
+  group-by:
+    - event.action
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [event.action]
+    window_seconds: 3600
+---
+title: The agent says that a disk is failing or that an array misses a disk
+id: disk-failing
+level: high
+logsource:
+  category: host_log
+detection:
+  selection:
+    Dataset: ostyr.disks
+    Action:
+      - disk_failing
+      - raid_degraded
+  condition: selection
+---
+title: A disk is failing, or an array has lost a disk
+id: disk-failing-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - disk-failing
+  group-by:
+    - host.name
+    - message
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, message]
+    window_seconds: 82800
+---
+title: The agent says that a disk shows wear or past errors
+id: disk-worn
+level: medium
+logsource:
+  category: host_log
+detection:
+  selection:
+    Dataset: ostyr.disks
+    Action: disk_worn
+  condition: selection
+---
+title: A disk shows wear or past errors
+id: disk-worn-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - disk-worn
+  group-by:
+    - host.name
+    - message
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name, message]
+    window_seconds: 86400

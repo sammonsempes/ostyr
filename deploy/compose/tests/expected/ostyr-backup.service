@@ -1,0 +1,10 @@
+[Unit]
+Description=Ostyr backup of the platform
+
+[Service]
+Type=oneshot
+ExecStart=/srv/ostyr/deploy/compose/backup.sh
+ExecStopPost=/srv/ostyr/deploy/compose/backup.sh --unpause
+TimeoutStartSec=17400
+TimeoutStopSec=900
+UMask=0077

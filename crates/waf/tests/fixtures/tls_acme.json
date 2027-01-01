@@ -1,0 +1,265 @@
+{
+  "logging": {
+    "logs": {
+      "default": {
+        "encoder": {
+          "format": "filter",
+          "wrap": {
+            "format": "json"
+          },
+          "fields": {
+            "request>headers": {
+              "filter": "delete"
+            },
+            "request>uri": {
+              "filter": "regexp",
+              "regexp": "\\?.*",
+              "value": ""
+            },
+            "resp_headers": {
+              "filter": "delete"
+            }
+          }
+        }
+      }
+    }
+  },
+  "apps": {
+    "http": {
+      "servers": {
+        "main": {
+          "listen": [
+            ":443"
+          ],
+          "protocols": [
+            "h1"
+          ],
+          "read_header_timeout": "10s",
+          "read_timeout": "30s",
+          "write_timeout": "120s",
+          "idle_timeout": "30s",
+          "max_header_bytes": 65536,
+          "automatic_https": {
+            "disable_redirects": true
+          },
+          "tls_connection_policies": [
+            {
+              "protocol_min": "tls1.2"
+            }
+          ],
+          "routes": [
+            {
+              "match": [
+                {
+                  "header": {
+                    "X-Ostyr-Proxied": [
+                      "1"
+                    ]
+                  }
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 508
+                }
+              ]
+            },
+            {
+              "handle": [
+                {
+                  "handler": "headers",
+                  "request": {
+                    "replace": {
+                      "Upgrade": [
+                        {
+                          "search_regexp": "(?i)^(?:[ \\t]*(websocket)[ \\t]*|.*)$",
+                          "replace": "$1"
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "app.example.test"
+                  ],
+                  "path": [
+                    "/api",
+                    "/api/*"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "127.0.0.1:9001"
+                    }
+                  ],
+                  "health_checks": {
+                    "active": {
+                      "uri": "/",
+                      "interval": "10s",
+                      "headers": {
+                        "Forwarded": [
+                          "for=0.0.0.0"
+                        ]
+                      }
+                    }
+                  },
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "Forwarded": [
+                          "for={http.request.remote.host}"
+                        ],
+                        "X-Ostyr-Proxied": [
+                          "1"
+                        ]
+                      },
+                      "delete": [
+                        "X-Forwarded-For"
+                      ]
+                    },
+                    "response": {
+                      "set": {
+                        "Strict-Transport-Security": [
+                          "max-age=63072000; includeSubDomains"
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "web.example.test",
+                    "www.example.test"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "127.0.0.1:9002"
+                    }
+                  ],
+                  "health_checks": {
+                    "active": {
+                      "uri": "/",
+                      "interval": "10s",
+                      "headers": {
+                        "Forwarded": [
+                          "for=0.0.0.0"
+                        ]
+                      }
+                    }
+                  },
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "Forwarded": [
+                          "for={http.request.remote.host}"
+                        ],
+                        "X-Ostyr-Proxied": [
+                          "1"
+                        ]
+                      },
+                      "delete": [
+                        "X-Forwarded-For"
+                      ]
+                    },
+                    "response": {
+                      "set": {
+                        "Strict-Transport-Security": [
+                          "max-age=63072000; includeSubDomains"
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 404
+                }
+              ]
+            }
+          ]
+        },
+        "redirect80": {
+          "listen": [
+            ":80"
+          ],
+          "protocols": [
+            "h1"
+          ],
+          "read_header_timeout": "10s",
+          "read_timeout": "30s",
+          "write_timeout": "120s",
+          "idle_timeout": "30s",
+          "max_header_bytes": 65536,
+          "automatic_https": {
+            "disable": true
+          },
+          "routes": [
+            {
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 308,
+                  "headers": {
+                    "Location": [
+                      "https://{http.request.host}{http.request.uri}"
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "tls": {
+      "automation": {
+        "policies": [
+          {
+            "subjects": [
+              "app.example.test",
+              "web.example.test",
+              "www.example.test"
+            ],
+            "issuers": [
+              {
+                "module": "acme",
+                "ca": "https://acme.example.test:14000/dir",
+                "email": "ops@example.test"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "pki": {
+      "certificate_authorities": {
+        "local": {
+          "install_trust": false
+        }
+      }
+    }
+  }
+}

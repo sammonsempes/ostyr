@@ -1,0 +1,26 @@
+[1797083913] unbound[2328:0] notice: init module 0: subnetcache
+[1797083913] unbound[2328:0] info: start of service (unbound 1.19.2).
+[1797083916] unbound[2328:0] query: 127.0.0.1 a.example.test. A IN
+[1797083916] unbound[2328:0] reply: 127.0.0.1 a.example.test. A IN NOERROR 0.000000 1 48
+[1797083916] unbound[2328:0] query: 127.0.0.1 A.ExAmPlE.TEST. A IN
+[1797083916] unbound[2328:0] reply: 127.0.0.1 A.ExAmPlE.TEST. A IN NOERROR 0.000000 1 48
+[1797083916] unbound[2328:0] query: 127.0.0.1 nx.example.test. A IN
+[1797083916] unbound[2328:0] reply: 127.0.0.1 nx.example.test. A IN NXDOMAIN 0.000000 1 33
+[1797083916] unbound[2328:0] query: 127.0.0.1 x.refuse.test. A IN
+[1797083916] unbound[2328:0] reply: 127.0.0.1 x.refuse.test. A IN REFUSED 0.000000 1 31
+[1797083916] unbound[2328:0] query: ::1 a.example.test. A IN
+[1797083916] unbound[2328:0] reply: ::1 a.example.test. A IN NOERROR 0.000000 1 48
+[1797083916] unbound[2328:0] query: 127.0.0.1 a?b.example.test. A IN
+[1797083916] unbound[2328:0] reply: 127.0.0.1 a?b.example.test. A IN NXDOMAIN 0.000000 1 34
+[1797083916] unbound[2328:0] query: 127.0.0.1 caf??.example.test. A IN
+[1797083916] unbound[2328:0] query: 127.0.0.1 a?b?c.example.test. A IN
+[1797083916] unbound[2328:0] reply: 127.0.0.1 - - - FORMERR - - -
+[1797083916] unbound[2328:0] query: 127.0.0.1 a. TYPE65280 IN
+[1797083916] unbound[2328:0] reply: 127.0.0.1 a. TYPE65280 IN SERVFAIL 0.001182 0 19
+[1797083916] unbound[2328:0] query: 127.0.0.1 a.example.test. AAAA IN
+[1797083916] unbound[2328:0] query: 127.0.0.1 a.example.test. A CH
+[1797083916] unbound[2328:0] reply: 127.0.0.1 a.example.test. A CH REFUSED 0.000000 0 32
+[1797083916] unbound[2328:0] query: 127.0.0.1 a.example.test. A CLASS77
+[1797083916] unbound[2328:0] query: 127.0.0.1 . NS IN
+[1797083916] unbound[2328:0] reply: 127.0.0.1 . NS IN SERVFAIL 0.001165 0 17
+[1797083950] unbound[2457:0] query: 127.0.0.1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.& A IN

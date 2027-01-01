@@ -1,0 +1,41 @@
+rules:
+  - id: machine.down
+    metric: system.uptime
+    for_each: [host.id]
+    except: {host.id: []}
+    condition: {kind: absence, interval: 60}
+    close_after: 300
+    severity: high
+    runbook: deploy/compose/README.md
+  - id: host.disk.low
+    metric: system.filesystem.free
+    for_each: [host.id, mountpoint]
+    share_of: system.filesystem.limit
+    condition: {kind: threshold, direction: below, threshold: 0.05, clear: 0.08}
+    for: 300
+    close_after: 300
+    severity: high
+    runbook: deploy/compose/README.md
+  - id: host.memory.low
+    metric: system.memory.available
+    for_each: [host.id]
+    condition: {kind: threshold, direction: below, threshold: 268435456, clear: 402653184}
+    for: 300
+    close_after: 300
+    severity: medium
+    runbook: deploy/compose/README.md
+  - id: host.cpu.high
+    metric: system.cpu.utilization
+    for_each: [host.id]
+    condition: {kind: threshold, direction: above, threshold: 0.9, clear: 0.8}
+    for: 600
+    close_after: 300
+    severity: medium
+    runbook: deploy/compose/README.md
+  - id: host.metrics.refused
+    metric: ostyr.agent.metrics_refused
+    for_each: [host.id]
+    condition: {kind: threshold, direction: above, threshold: 0.5, clear: 0.5}
+    close_after: 900
+    severity: medium
+    runbook: deploy/compose/README.md

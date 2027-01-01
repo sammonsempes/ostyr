@@ -1,0 +1,10 @@
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -747,6 +747,5 @@ impl RendezvousMediator {
+         log::info!(
+-            "create_relay requested from {:?}, relay_server: {}, uuid: {}, secure: {}",
++            "create_relay requested from {:?}, relay_server: {}, secure: {}",
+             peer_addr,
+             relay_server,
+-            uuid,
+             secure,

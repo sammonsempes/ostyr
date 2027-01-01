@@ -1,0 +1,7 @@
+url: "https://clickhouse:8443"
+user: synthetic
+password_file: /run/secrets/clickhouse_synthetic_password
+ca_file: /run/secrets/pg_ca
+database: ostyr
+table: metric_samples
+timeout_ms: 10000

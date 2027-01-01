@@ -1,0 +1,14 @@
+tls:
+  issuer: internal
+crowdsec:
+  enabled: true
+forward_auth:
+  backend: "127.0.0.1:9443"
+  ca_file: "@AUTH_CA@"
+  server_name: auth.internal
+routes:
+  - hosts: [app.example.test]
+    backends: ["127.0.0.1:9002"]
+    forward_auth: true
+  - hosts: [open.example.test]
+    backends: ["127.0.0.1:9004"]

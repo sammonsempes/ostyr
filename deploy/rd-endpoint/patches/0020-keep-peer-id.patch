@@ -1,0 +1,21 @@
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -1330,14 +1330,6 @@ impl RendezvousMediator {
+     async fn handle_uuid_mismatch(&mut self, socket: Sink<'_>) -> ResultType<()> {
+-        {
+-            let mut solving = SOLVING_PK_MISMATCH.lock().await;
+-            if solving.is_empty() || *solving == self.host {
+-                log::info!("UUID_MISMATCH received from {}", self.host);
+-                Config::set_key_confirmed(false);
+-                Config::update_id();
+-                *solving = self.host.clone();
+-            } else {
+-                return Ok(());
+-            }
+-        }
+-        self.register_pk(socket).await
++        hbb_common::throttled_log!(PUNCH_LOG_INTERVAL, warn, "refused an id change asked by hbbs, the id is kept");
++        Config::set_key_confirmed(false);
++        let _ = socket;
++        Ok(())
+     }

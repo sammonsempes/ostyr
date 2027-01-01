@@ -1,0 +1,7 @@
+Last metadata expiration check: 0:02:04 ago on Mon Nov  9 19:11:05 2026.
+
+curl.x86_64                        7.76.1-40.el9_8.9                      zzbase
+libcurl.x86_64                     7.76.1-40.el9_8.9                      zzbase
+sudo.x86_64                        1.9.17p2-3.el9_8.3                     zzbase
+tzdata.noarch                      2026f-1.el9_8                          zzbase
+vim-minimal.x86_64                 2:8.2.2637-26.el9_8.23                 zzbase

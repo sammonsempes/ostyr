@@ -1,0 +1,200 @@
+{
+  "logging": {
+    "logs": {
+      "default": {
+        "encoder": {
+          "format": "filter",
+          "wrap": {
+            "format": "json"
+          },
+          "fields": {
+            "request>headers": {
+              "filter": "delete"
+            },
+            "request>uri": {
+              "filter": "regexp",
+              "regexp": "\\?.*",
+              "value": ""
+            },
+            "resp_headers": {
+              "filter": "delete"
+            }
+          }
+        }
+      }
+    }
+  },
+  "apps": {
+    "http": {
+      "servers": {
+        "main": {
+          "listen": [
+            ":443"
+          ],
+          "protocols": [
+            "h1"
+          ],
+          "read_header_timeout": "10s",
+          "read_timeout": "30s",
+          "write_timeout": "120s",
+          "idle_timeout": "30s",
+          "max_header_bytes": 65536,
+          "automatic_https": {
+            "disable_certificates": true,
+            "disable_redirects": true
+          },
+          "tls_connection_policies": [
+            {
+              "protocol_min": "tls1.2"
+            }
+          ],
+          "routes": [
+            {
+              "match": [
+                {
+                  "header": {
+                    "X-Ostyr-Proxied": [
+                      "1"
+                    ]
+                  }
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 508
+                }
+              ]
+            },
+            {
+              "handle": [
+                {
+                  "handler": "headers",
+                  "request": {
+                    "replace": {
+                      "Upgrade": [
+                        {
+                          "search_regexp": "(?i)^(?:[ \\t]*(websocket)[ \\t]*|.*)$",
+                          "replace": "$1"
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "rsa.example.test"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "127.0.0.1:9001"
+                    }
+                  ],
+                  "health_checks": {
+                    "active": {
+                      "uri": "/",
+                      "interval": "10s",
+                      "headers": {
+                        "Forwarded": [
+                          "for=0.0.0.0"
+                        ]
+                      }
+                    }
+                  },
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "Forwarded": [
+                          "for={http.request.remote.host}"
+                        ],
+                        "X-Ostyr-Proxied": [
+                          "1"
+                        ]
+                      },
+                      "delete": [
+                        "X-Forwarded-For"
+                      ]
+                    },
+                    "response": {
+                      "set": {
+                        "Strict-Transport-Security": [
+                          "max-age=31536000"
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 404
+                }
+              ]
+            }
+          ]
+        },
+        "redirect80": {
+          "listen": [
+            ":80"
+          ],
+          "protocols": [
+            "h1"
+          ],
+          "read_header_timeout": "10s",
+          "read_timeout": "30s",
+          "write_timeout": "120s",
+          "idle_timeout": "30s",
+          "max_header_bytes": 65536,
+          "automatic_https": {
+            "disable": true
+          },
+          "routes": [
+            {
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 308,
+                  "headers": {
+                    "Location": [
+                      "https://{http.request.host}{http.request.uri}"
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "tls": {
+      "automation": {
+        "policies": [
+          {
+            "disable_ocsp_stapling": true
+          }
+        ]
+      },
+      "certificates": {
+        "load_pem": [
+          {
+            "certificate": "-----BEGIN CERTIFICATE-----\nMIIDMzCCAhugAwIBAgIUWhguM8UTdkI6aQpTtSBWMnUMgUAwDQYJKoZIhvcNAQEL\nBQAwGzEZMBcGA1UEAwwQcnNhLmV4YW1wbGUudGVzdDAgFw0yNjEyMDYyMzI3MTla\nGA8yMTI2MTExMjIzMjcxOVowGzEZMBcGA1UEAwwQcnNhLmV4YW1wbGUudGVzdDCC\nASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAMhGpRKmaXLy5OWmIjb7/JWA\nuqwpK0AndJ8rcP9GsfWyXsNpUWE2kwQ52TgqhvutYBHjzM4WMPd+/0f4yZ4chj5y\nTbMj87AmeJVHfU5WNgEtLfFWRnQQEoAngfYEqpDMAMPtQxagpyWvAN6T6v9Elk3N\nEX2jll6gMJ9TLOZI2nR1dn3K4KStkw9cTpQ1Q5CrgazienyXzr8yv9+XXLJ/enoP\nqPcHwQcr7foxH4I2MsxGoeodY3xWDF9h26HUyiOU2U4TWbmt+rWdkHEN7XKBMtTP\nWl3j/PKc5xkIjMPJaFcHUJ989nKEELFP2/uQjWyjHk+SdMR/jjaJfWskuwcWFiEC\nAwEAAaNtMGswHQYDVR0OBBYEFMbiFMYXG6yCqOlzfWo45BW4cM0YMB8GA1UdIwQY\nMBaAFMbiFMYXG6yCqOlzfWo45BW4cM0YMBsGA1UdEQQUMBKCEHJzYS5leGFtcGxl\nLnRlc3QwDAYDVR0TAQH/BAIwADANBgkqhkiG9w0BAQsFAAOCAQEAN8tMcnbOjsfM\nc7U4zob/cW0Zr7DlD8KkNmxveAhSeNEEZHhZtbH86nX8fdmd33fJwwS2x8KfEkRQ\npjT0mOe+22/fxnF1OUV/sQBsTIosW2FIh7geAZ9mp3+PIW/ehGBHisKOSuHFXiMr\nWm/TOtZld0wYpTAAFYLVMkEOEwHLSHyQnRcSm+Al+8x12eXsAruxA7WnAp5ZZj7X\nUSARfbYTVGu8b6jizPn1GFZghdG44SLWD/yiO3Rhe7BlAHnwFv2e1XzkbKR5h0Pl\nYvjCS3Hege8QA+qqusLNUXnV6Y8yDStSI+6mya5b9a9Mr3rGFTY64pCBBFELiGfD\nwgceS91Usg==\n-----END CERTIFICATE-----\n",
+            "key": "[front key omitted]"
+          }
+        ]
+      },
+      "disable_ocsp_stapling": true
+    }
+  }
+}

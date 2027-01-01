@@ -1,0 +1,1453 @@
+name: ostyr
+services:
+  postgres:
+    image: postgres:16@sha256:dd2bf3ce2dc83a81674cf7f217fcfd8a5009a4b325dda5b843bfee82a06cff6f
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_password
+    entrypoint:
+      - /bin/bash
+      - -ec
+      - |
+        install -d -m 0700 -o postgres -g postgres /run/pgtls
+        install -m 0600 -o postgres -g postgres /run/secrets/pg_service_password /run/pgtls/service_password
+        install -m 0600 -o postgres -g postgres /run/secrets/zitadel_db_password /run/pgtls/zitadel_password
+        install -m 0600 -o postgres -g postgres /run/secrets/pg_server_key /run/pgtls/server.key
+        install -m 0644 -o postgres -g postgres /run/secrets/pg_server_cert /run/pgtls/server.crt
+        exec docker-entrypoint.sh "$$@"
+      - postgres-entrypoint
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/run/pgtls/server.crt
+      - -c
+      - ssl_key_file=/run/pgtls/server.key
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+      - -c
+      - max_connections=200
+    secrets: [pg_password, pg_service_password, pg_server_key, pg_server_cert, pg_ca, zitadel_db_password]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      default: {}
+      zitadel_pg: {}
+      passkey_pg: {}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./config/pg-init-service-role.sh:/docker-entrypoint-initdb.d/10-service-role.sh:ro
+    tmpfs:
+      - /run/pgtls:mode=0700
+      - /run/postgresql
+      - /tmp
+    healthcheck:
+      test: ["CMD", "/usr/lib/postgresql/16/bin/pg_isready", "-U", "ostyr_service", "-d", "ostyr"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 300s
+      start_interval: 5s
+  platform:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    command: ["/usr/local/bin/ostyr-platform", "/etc/ostyr/module.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      zitadelinit:
+        condition: service_completed_successfully
+    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, clickhouse_metricsread_password, zitadel_login_token, nats_platform_password, command_routine_seed, command_keys]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      default:
+        ipv4_address: 172.29.63.12
+      zitadel_net: {}
+      waf_api:
+        ipv4_address: 172.29.71.11
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - ./secrets/zitadel-settings:/etc/ostyr-zitadel:ro
+      - state:/var/lib/ostyr
+    ports:
+      - "127.0.0.1:18443:8443"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "https", "127.0.0.1:8443", "platform", "/run/secrets/pg_ca", "/health", "3000"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 1800s
+  web:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    command: ["/usr/local/bin/ostyr-web-ui", "/etc/ostyr/web-ui.yaml"]
+    depends_on:
+      - platform
+    secrets: [pg_ca, api_tls_key, api_tls_cert]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - webstate:/var/lib/ostyr
+    networks:
+      default:
+        ipv4_address: 172.29.63.10
+      waf_web:
+        ipv4_address: 172.29.72.11
+    ports:
+      - "127.0.0.1:19443:9443"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "https", "127.0.0.1:9443", "platform", "/run/secrets/pg_ca", "/health", "3000"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+  waf:
+    image: ostyr-waf:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 61183:61183
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["/usr/bin/caddy", "run", "--config", "/etc/ostyr-waf/bootstrap.json"]
+    depends_on:
+      crowdsecinit:
+        condition: service_completed_successfully
+      waflogkeep:
+        condition: service_healthy
+    environment:
+      XDG_DATA_HOME: /run/ostyr-waf-xdg/data
+      XDG_CONFIG_HOME: /run/ostyr-waf-xdg/config
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      waf_edge: {}
+      waf_api:
+        ipv4_address: 172.29.71.10
+      waf_web:
+        ipv4_address: 172.29.72.10
+      waf_passkey:
+        ipv4_address: 172.29.73.10
+      waf_cs:
+        ipv4_address: 172.29.75.10
+      waf_status:
+        ipv4_address: 172.29.76.10
+    volumes:
+      - wafadmin:/var/lib/ostyr-waf-admin
+      - type: volume
+        source: crowdsecstate
+        target: /etc/ostyr-waf/crowdsec
+        read_only: true
+        volume:
+          subpath: bouncer
+      - type: volume
+        source: waflog
+        target: /var/log/caddy
+        volume:
+          nocopy: true
+    tmpfs:
+      - /run/ostyr-waf-xdg:uid=61183,mode=0700
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    ports:
+      - "0.0.0.0:8443:8443"
+      - "0.0.0.0:9443:9443"
+      - "0.0.0.0:9445:9445"
+      - "0.0.0.0:9446:9446"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "tcp", "127.0.0.1:8443", "3000"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+  wafapply:
+    image: ostyr-waf:local
+    pull_policy: never
+    restart: unless-stopped
+    stop_grace_period: 150s
+    read_only: true
+    user: 61183:61183
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    command: ["/usr/local/bin/ostyr-waf", "/etc/ostyr-waf/routes/settings.yaml"]
+    depends_on:
+      - waf
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      waf_ctl: {}
+    volumes:
+      - ./secrets/waf:/etc/ostyr-waf/routes:ro
+      - ./config/waf-key-stand-in:/etc/ostyr-waf/crowdsec/bouncer.key:ro
+      - wafadmin:/var/lib/ostyr-waf-admin
+      - wafstate:/var/lib/ostyr-waf
+    tmpfs:
+      - /var/log/caddy:uid=61183,mode=0700,size=1m
+  waflogkeep:
+    image: ostyr-crowdsec:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 61183:61183
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    network_mode: none
+    command: ["/bin/sh", "/etc/ostyr-waf/log-keep.sh"]
+    volumes:
+      - ./config/waflog-keep.sh:/etc/ostyr-waf/log-keep.sh:ro
+      - type: volume
+        source: waflog
+        target: /var/log/caddy
+        volume:
+          nocopy: true
+    healthcheck:
+      test: ["CMD", "/usr/bin/test", "-f", "/var/log/caddy/access.log"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 300s
+      start_interval: 5s
+  wafownlogkeep:
+    image: ostyr-crowdsec:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 61183:61183
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    network_mode: none
+    command: ["/bin/sh", "/etc/ostyr-waf/log-keep.sh"]
+    volumes:
+      - ./config/waflog-keep.sh:/etc/ostyr-waf/log-keep.sh:ro
+      - type: volume
+        source: wafownlog
+        target: /var/log/caddy
+        volume:
+          nocopy: true
+    healthcheck:
+      test: ["CMD", "/usr/bin/test", "-f", "/var/log/caddy/access.log"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 300s
+      start_interval: 5s
+  crowdsecinit:
+    image: ostyr-crowdsec:local
+    pull_policy: never
+    read_only: true
+    user: 61182:61182
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    network_mode: none
+    command: ["/bin/sh", "/etc/ostyr-crowdsec/init.sh"]
+    volumes:
+      - ./config/crowdsec-init.sh:/etc/ostyr-crowdsec/init.sh:ro
+      - crowdsecstate:/var/lib/ostyr-crowdsec-state
+      - crowdsecownkey:/var/lib/ostyr-crowdsec-state/bouncer-own
+    tmpfs:
+      - /tmp
+  crowdsec:
+    image: ostyr-crowdsec:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 61182:61182
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      crowdsecinit:
+        condition: service_completed_successfully
+      waflogkeep:
+        condition: service_healthy
+      wafownlogkeep:
+        condition: service_healthy
+    group_add: ["61183"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      waf_cs:
+        ipv4_address: 172.29.75.11
+    volumes:
+      - ./config/crowdsec-health.sh:/etc/ostyr-crowdsec/health.sh:ro
+      - ./config/crowdsec-mode.yaml:/etc/crowdsec/appsec-configs/ostyr-mode.yaml:ro
+      - type: volume
+        source: crowdsecstate
+        target: /var/lib/ostyr-crowdsec-state/db
+        volume:
+          subpath: db
+      - type: volume
+        source: waflog
+        target: /var/log/caddy
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: wafownlog
+        target: /var/log/caddy-own
+        read_only: true
+        volume:
+          nocopy: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "/usr/bin/timeout", "-k", "1", "7", "/etc/ostyr-crowdsec/health.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 300s
+      start_interval: 5s
+  playbooks:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 65533:65533
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    command: ["/usr/local/bin/ostyr-playbooks", "/etc/ostyr/playbooks.yaml"]
+    depends_on:
+      - platform
+    secrets: [playbooks_pg_password, pg_ca]
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - playbooksstate:/var/lib/ostyr-playbooks
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65533,gid=65533,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/playbooks", "645"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 1800s
+  nats:
+    image: nats:2.15.2-scratch@sha256:965fc69c168a39f2bfd63a68361288beb0cc64ca60c8c308bf6c0eb74f463b1d
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    command: ["--config", "/run/secrets/nats_conf"]
+    secrets: [nats_conf, nats_server_key, nats_server_cert]
+    volumes:
+      - natsdata:/data
+  natsinit:
+    image: natsio/nats-box:0.19.7@sha256:ffce8bd103383f179f8c7f11cf645726acf5d17280706c530c3b342dbe16334c
+    read_only: true
+    user: 65525:65525
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    command: ["/bin/sh", "/etc/ostyr-nats/init.sh"]
+    depends_on:
+      nats:
+        condition: service_started
+    secrets: [pg_ca, nats_init_password]
+    volumes:
+      - ./config/nats-init.sh:/etc/ostyr-nats/init.sh:ro
+    tmpfs:
+      - /tmp
+  gateway:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 65534:65534
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    environment:
+      RUST_LOG: info
+    command: ["/usr/local/bin/ostyr-event-gateway", "/etc/ostyr/gateway-server.yaml", "/etc/ostyr/gateway.yaml"]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    depends_on:
+      natsinit:
+        condition: service_completed_successfully
+    secrets: [pg_ca, gateway_tls_key, gateway_tls_cert, agent_ca, nats_gateway_password]
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - gatewaystate:/var/lib/ostyr-gateway
+    networks:
+      default:
+        ipv4_address: 172.29.63.11
+      relay_net:
+        ipv4_address: 172.29.64.11
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65534,gid=65534,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/gateway", "125"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 125s
+  relay:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 65531:65531
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    command: ["/usr/local/bin/ostyr-relay", "/etc/ostyr/relay/relay.yaml", "/var/lib/ostyr-relay/relay-audit.log", "/run/ostyr-heartbeat/relay"]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    depends_on:
+      - gateway
+    volumes:
+      - ./config/relay:/etc/ostyr/relay:ro
+      - relaystate:/var/lib/ostyr-relay
+      - relayspool:/var/lib/ostyr-relay-spool
+    networks:
+      relay_edge:
+        ipv4_address: 172.29.65.10
+      relay_net:
+        ipv4_address: 172.29.64.12
+    ports:
+      - "0.0.0.0:7443:7443"
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65531,gid=65531,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/relay", "121"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.8.46@sha256:e49863ded96abdc0545bcd0320c1b99c979c18f27915eb6519a5546760d24cb9
+    restart: unless-stopped
+    read_only: true
+    user: 101:101
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    environment:
+      CLICKHOUSE_WATCHDOG_ENABLE: 0
+    command: ["clickhouse-server", "--config-file=/etc/clickhouse-server/ostyr-config.xml"]
+    secrets: [clickhouse_server_key, clickhouse_server_cert, clickhouse_users, pg_ca]
+    volumes:
+      - chdata:/var/lib/clickhouse
+      - ./config/clickhouse-config.xml:/etc/clickhouse-server/ostyr-config.xml:ro
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "/usr/bin/wget", "--no-verbose", "--tries=1", "--spider", "--no-check-certificate", "https://localhost:8443/ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 300s
+      start_interval: 5s
+  chschema:
+    image: clickhouse/clickhouse-server:26.8.46@sha256:e49863ded96abdc0545bcd0320c1b99c979c18f27915eb6519a5546760d24cb9
+    restart: on-failure:5
+    read_only: true
+    user: 65530:65530
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    command: ["/bin/bash", "/etc/ostyr-schema/apply.sh"]
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    secrets: [pg_ca, clickhouse_schema_password]
+    volumes:
+      - ./config/clickhouse-apply.sh:/etc/ostyr-schema/apply.sh:ro
+      - ./config/clickhouse-schema.sql:/etc/ostyr-schema/schema.sql:ro
+    tmpfs:
+      - /tmp
+      - /var/lib/clickhouse
+      - /var/log/clickhouse-server
+  siem:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 65529:65529
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    environment:
+      RUST_LOG: info
+    command: ["/usr/local/bin/ostyr-siem-ingest", "/etc/ostyr/siem-ingest.yaml"]
+    depends_on:
+      natsinit:
+        condition: service_completed_successfully
+      clickhouse:
+        condition: service_healthy
+      chschema:
+        condition: service_completed_successfully
+    secrets: [pg_ca, clickhouse_ingest_password, nats_siem_password]
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - siemstate:/var/lib/ostyr-siem
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65529,gid=65529,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/siem", "179"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 125s
+  metrics:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 65528:65528
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    environment:
+      RUST_LOG: info
+    command: ["/usr/local/bin/ostyr-metrics-ingest", "/etc/ostyr/metrics-ingest.yaml"]
+    depends_on:
+      natsinit:
+        condition: service_completed_successfully
+      clickhouse:
+        condition: service_healthy
+    secrets: [pg_ca, clickhouse_metrics_password, nats_metrics_password, metrics_pg_password]
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - metricsstate:/var/lib/ostyr-metrics
+      - relayspool:/var/lib/ostyr-relay-spool:ro
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65528,gid=65528,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/metrics", "179"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 125s
+  metricalerts:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 65527:65527
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    command: ["/usr/local/bin/ostyr-metric-alerts", "/etc/ostyr/metric-alerts.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    secrets: [pg_ca, metricalerts_pg_password, metricalerts_clickhouse_password]
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - alertsstate:/var/lib/ostyr-metric-alerts
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65527,gid=65527,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/metricalerts", "1200"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 1800s
+  detection:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 65526:65526
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    stop_grace_period: 60s
+    command: ["/usr/local/bin/ostyr-detect", "/etc/ostyr/detection.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      natsinit:
+        condition: service_completed_successfully
+    secrets: [pg_ca, detection_pg_password, nats_detection_password]
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - detectionstate:/var/lib/ostyr-detection
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65526,gid=65526,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/detection", "522"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 125s
+  certs:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 65524:65524
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    command: ["/usr/local/bin/ostyr-certs", "/etc/ostyr/certs.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    secrets:
+      - certs_pg_password
+      - source: api_tls_cert
+        target: /srv/certs/api_tls.crt
+      - source: gateway_tls_cert
+        target: /srv/certs/gateway_tls.crt
+      - source: nats_server_cert
+        target: /srv/certs/nats_server.crt
+      - source: clickhouse_server_cert
+        target: /srv/certs/clickhouse_server.crt
+      - source: pg_server_cert
+        target: /srv/certs/pg_server.crt
+      - source: zitadel_tls_cert
+        target: /srv/certs/zitadel_server.crt
+      - source: pg_ca
+        target: /srv/certs/pg_ca.crt
+      - source: agent_ca
+        target: /srv/certs/agent_ca.crt
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - certsstate:/var/lib/ostyr-certs
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65524,gid=65524,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/certs", "905"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 1800s
+  grc:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 65523:65523
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    stop_grace_period: 755s
+    command: ["/usr/local/bin/ostyr-grc", "/etc/ostyr/grc.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    secrets: [pg_ca, grc_pg_password]
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - grcstate:/var/lib/ostyr-grc
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65523,gid=65523,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/grc", "845"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 1800s
+  attackpaths:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 65522:65522
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    stop_grace_period: 60s
+    command: ["/usr/local/bin/ostyr-attack-paths", "/etc/ostyr/attack-paths.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    secrets: [pg_ca, attack_paths_pg_password]
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - attackpathsstate:/var/lib/ostyr-attack-paths
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65522,gid=65522,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/attackpaths", "150"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 1800s
+  hunt:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 65521:65521
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    stop_grace_period: 95s
+    command: ["/usr/local/bin/ostyr-hunt", "/etc/ostyr/hunt.yaml"]
+    depends_on:
+      platform:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      chschema:
+        condition: service_completed_successfully
+    secrets: [pg_ca, hunt_pg_password, hunt_clickhouse_password]
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - huntstate:/var/lib/ostyr-hunt
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65521,gid=65521,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/hunt", "5165"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 1800s
+  oncall:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 65520:65520
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    stop_grace_period: 40s
+    command: ["/usr/local/bin/ostyr-oncall", "/etc/ostyr/oncall.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    secrets:
+      - pg_ca
+      - oncall_pg_password
+      - source: oncall_discord_webhook
+        target: /run/secrets/oncall-channels/discord
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - oncallstate:/var/lib/ostyr-oncall
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65520,gid=65520,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/oncall", "3160"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 1800s
+  synthetic:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 61181:61181
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    stop_grace_period: 70s
+    command: ["/usr/local/bin/ostyr-synthetic", "/etc/ostyr/synthetic.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      chschema:
+        condition: service_completed_successfully
+      platform:
+        condition: service_started
+      relay:
+        condition: service_started
+    secrets: [pg_ca, synthetic_pg_password, clickhouse_synthetic_password]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      default: {}
+      relay_edge: {}
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - syntheticstate:/var/lib/ostyr-synthetic
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=61181,gid=61181,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/synthetic", "1100"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 1800s
+  statuspage:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 61180:61180
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    stop_grace_period: 45s
+    command: ["/usr/local/bin/ostyr-status-page", "/etc/ostyr/status-page-server.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      chschema:
+        condition: service_completed_successfully
+      platform:
+        condition: service_started
+    secrets: [pg_ca, statuspage_pg_password, clickhouse_statuspage_password]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      default: {}
+      waf_status:
+        ipv4_address: 172.29.76.11
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - statusstate:/var/lib/ostyr-status-page
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=61180,gid=61180,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/statuspage", "600"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 1800s
+  sla:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 61179:61179
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    stop_grace_period: 70s
+    command: ["/usr/local/bin/ostyr-sla-report", "/etc/ostyr/sla.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      chschema:
+        condition: service_completed_successfully
+    secrets: [pg_ca, sla_pg_password, sla_clickhouse_password]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - slastate:/var/lib/ostyr-sla
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=61179,gid=61179,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/sla", "5130"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 1800s
+  vuln:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 61178:61178
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    stop_grace_period: 180s
+    command: ["/usr/local/bin/ostyr-vuln", "/etc/ostyr/vuln.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      chschema:
+        condition: service_completed_successfully
+    secrets: [pg_ca, vuln_pg_password, vuln_clickhouse_password]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - vulnstate:/var/lib/ostyr-vuln
+      - ./feeds:/var/lib/ostyr-vuln-feeds:ro
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=61178,gid=61178,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/vuln", "4500"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 1800s
+  intel:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 61170:61170
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    stop_grace_period: 1500s
+    mem_limit: 1g
+    command: ["/usr/local/bin/ostyr-intel", "/etc/ostyr/intel.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      chschema:
+        condition: service_completed_successfully
+    secrets: [pg_ca, intel_pg_password, clickhouse_intelload_password, clickhouse_intelread_password]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - intelstate:/var/lib/ostyr-intel
+      - ./intel-feeds:/var/lib/ostyr-intel-feeds:ro
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=61170,gid=61170,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/intel", "5100"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 1800s
+  passkeyenrol:
+    image: ostyr-platform:local
+    pull_policy: never
+    profiles: [passkey]
+    restart: unless-stopped
+    read_only: true
+    user: 65532:65532
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    command: ["/usr/local/bin/ostyr-passkey-enrol", "/etc/ostyr/passkey-enrol-module.yaml", "/run/ostyr-passkey/passkey-enrol.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      zitadelinit:
+        condition: service_completed_successfully
+    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, enrol_store_key]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      passkey_pg: {}
+      zitadel_net: {}
+      waf_passkey:
+        ipv4_address: 172.29.73.11
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - ./secrets/zitadel-passkey:/run/ostyr-passkey:ro
+      - passkeystate:/var/lib/ostyr-passkey-enrol
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "https", "127.0.0.1:8443", "platform", "/run/secrets/pg_ca", "/health", "3000"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 1800s
+  zitadelschema:
+    image: ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363
+    read_only: true
+    user: 65532:65532
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    command: ["init", "zitadel", "--config", "/etc/zitadel/runtime.yaml", "--config", "/run/secrets/zitadel_db"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    secrets: [zitadel_db, pg_ca]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      zitadel_pg: {}
+    volumes:
+      - ./config/zitadel-runtime.yaml:/etc/zitadel/runtime.yaml:ro
+  zitadelsetup:
+    image: ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363
+    read_only: true
+    user: 65532:65532
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    command: ["setup", "--config", "/etc/zitadel/runtime.yaml", "--config", "/run/secrets/zitadel_db", "--masterkeyFile", "/run/secrets/zitadel_masterkey", "--steps", "/etc/zitadel/steps.yaml", "--tlsMode", "enabled"]
+    depends_on:
+      zitadelschema:
+        condition: service_completed_successfully
+    secrets: [zitadel_db, zitadel_masterkey, pg_ca]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      zitadel_pg: {}
+    volumes:
+      - ./config/zitadel-runtime.yaml:/etc/zitadel/runtime.yaml:ro
+      - ./config/zitadel-steps.yaml:/etc/zitadel/steps.yaml:ro
+      - ./secrets/zitadel-out:/run/zitadel-out
+  zitadel:
+    image: ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363
+    restart: unless-stopped
+    read_only: true
+    user: 65532:65532
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    command: ["start", "--config", "/etc/zitadel/runtime.yaml", "--config", "/run/secrets/zitadel_db", "--masterkeyFile", "/run/secrets/zitadel_masterkey", "--tlsMode", "enabled"]
+    depends_on:
+      zitadelsetup:
+        condition: service_completed_successfully
+    secrets: [zitadel_db, zitadel_masterkey, zitadel_tls_key, zitadel_tls_cert, pg_ca]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      zitadel_net: {}
+      zitadel_pg: {}
+    volumes:
+      - ./config/zitadel-runtime.yaml:/etc/zitadel/runtime.yaml:ro
+    healthcheck:
+      test: ["CMD", "/app/zitadel", "ready", "--config", "/etc/zitadel/runtime.yaml", "--config", "/run/secrets/zitadel_db"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 300s
+      start_interval: 5s
+  zitadelinit:
+    image: ostyr-zitadel-init:local
+    pull_policy: never
+    read_only: true
+    user: 65532:65532
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    command: ["/bin/sh", "/etc/ostyr-zitadel-init/init.sh"]
+    depends_on:
+      zitadel:
+        condition: service_healthy
+    secrets: [pg_ca]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      zitadel_net: {}
+    volumes:
+      - ./config/zitadel-init.sh:/etc/ostyr-zitadel-init/init.sh:ro
+      - ./config/zitadel.yaml:/etc/ostyr-zitadel-init/zitadel.yaml:ro
+      - ./secrets/zitadel-out:/run/zitadel-out
+      - ./secrets/zitadel-settings:/run/zitadel-settings
+      - ./secrets/zitadel-passkey:/run/zitadel-passkey
+      - ./secrets/passkey-rp:/run/passkey-rp:ro
+    tmpfs:
+      - /tmp:uid=65532,mode=0700
+  zitadeladmin:
+    image: ostyr-zitadel-init:local
+    pull_policy: never
+    profiles: [admin]
+    read_only: true
+    user: 65532:65532
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
+    command: ["/bin/sh", "/etc/ostyr-zitadel-init/admin.sh"]
+    secrets: [pg_ca]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      zitadel_net: {}
+    volumes:
+      - ./config/zitadel-admin.sh:/etc/ostyr-zitadel-init/admin.sh:ro
+      - ./secrets/zitadel-out/admin-key.json:/run/zitadel-out/admin-key.json:ro
+      - ./secrets/zitadel-settings:/run/zitadel-settings:ro
+      - ./secrets/admin-work:/run/admin-work
+    tmpfs:
+      - /tmp:uid=65532,mode=0700
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.29.63.0/24
+          ip_range: 172.29.63.128/25
+  relay_edge:
+    ipam:
+      config:
+        - subnet: 172.29.65.0/24
+          ip_range: 172.29.65.128/25
+  relay_net:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.64.0/24
+          ip_range: 172.29.64.128/25
+  zitadel_net:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.66.0/24
+  zitadel_pg:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.67.0/24
+  passkey_pg:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.69.0/24
+  waf_edge:
+    ipam:
+      config:
+        - subnet: 172.29.70.0/24
+  waf_api:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.71.0/24
+  waf_web:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.72.0/24
+  waf_passkey:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.73.0/24
+  waf_ctl:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.74.0/24
+  waf_cs:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.75.0/24
+  waf_status:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.76.0/24
+volumes:
+  pgdata: {}
+  state: {}
+  webstate: {}
+  playbooksstate: {}
+  natsdata: {}
+  gatewaystate: {}
+  relaystate: {}
+  relayspool:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=1m,uid=65531,mode=0755,nosuid,nodev,noexec
+  chdata: {}
+  siemstate: {}
+  metricsstate: {}
+  alertsstate: {}
+  detectionstate: {}
+  certsstate: {}
+  grcstate: {}
+  attackpathsstate: {}
+  huntstate: {}
+  oncallstate: {}
+  syntheticstate: {}
+  statusstate: {}
+  slastate: {}
+  vulnstate: {}
+  intelstate: {}
+  passkeystate: {}
+  wafadmin: {}
+  wafstate: {}
+  crowdsecstate: {}
+  crowdsecownkey: {}
+  waflog:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=40m,uid=61183,gid=61183,mode=0750
+  wafownlog:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=40m,uid=61183,gid=61183,mode=0750
+secrets:
+  pg_password:
+    file: ./secrets/pg_password
+  pg_service_password:
+    file: ./secrets/pg_service_password
+  pg_server_key:
+    file: ./secrets/pg_server.key
+  pg_server_cert:
+    file: ./secrets/pg_server.crt
+  pg_ca:
+    file: ./secrets/ca.crt
+  playbooks_pg_password:
+    file: ./secrets/playbooks_pg_password
+  api_tls_key:
+    file: ./secrets/api_tls.key
+  api_tls_cert:
+    file: ./secrets/api_tls.crt
+  gateway_tls_key:
+    file: ./secrets/gateway_tls.key
+  gateway_tls_cert:
+    file: ./secrets/gateway_tls.crt
+  nats_server_key:
+    file: ./secrets/nats_server.key
+  nats_server_cert:
+    file: ./secrets/nats_server.crt
+  nats_conf:
+    file: ./secrets/nats.conf
+  agent_ca:
+    file: ./secrets/agent_ca.crt
+  nats_gateway_password:
+    file: ./secrets/nats_gateway_password
+  nats_platform_password:
+    file: ./secrets/nats_platform_password
+  command_routine_seed:
+    file: ./secrets/command_routine_seed
+  command_keys:
+    file: ./secrets/command-keys.yaml
+  clickhouse_server_key:
+    file: ./secrets/clickhouse_server.key
+  clickhouse_server_cert:
+    file: ./secrets/clickhouse_server.crt
+  clickhouse_users:
+    file: ./secrets/clickhouse_users
+  clickhouse_schema_password:
+    file: ./secrets/clickhouse_schema_password
+  clickhouse_ingest_password:
+    file: ./secrets/clickhouse_ingest_password
+  clickhouse_metrics_password:
+    file: ./secrets/clickhouse_metrics_password
+  clickhouse_events_password:
+    file: ./secrets/clickhouse_events_password
+  clickhouse_metricsread_password:
+    file: ./secrets/clickhouse_metricsread_password
+  nats_siem_password:
+    file: ./secrets/nats_siem_password
+  nats_metrics_password:
+    file: ./secrets/nats_metrics_password
+  metrics_pg_password:
+    file: ./secrets/metrics_pg_password
+  metricalerts_pg_password:
+    file: ./secrets/metricalerts_pg_password
+  metricalerts_clickhouse_password:
+    file: ./secrets/metricalerts_clickhouse_password
+  detection_pg_password:
+    file: ./secrets/detection_pg_password
+  nats_detection_password:
+    file: ./secrets/nats_detection_password
+  nats_init_password:
+    file: ./secrets/nats_init_password
+  certs_pg_password:
+    file: ./secrets/certs_pg_password
+  grc_pg_password:
+    file: ./secrets/grc_pg_password
+  attack_paths_pg_password:
+    file: ./secrets/attack_paths_pg_password
+  hunt_pg_password:
+    file: ./secrets/hunt_pg_password
+  hunt_clickhouse_password:
+    file: ./secrets/hunt_clickhouse_password
+  oncall_pg_password:
+    file: ./secrets/oncall_pg_password
+  oncall_discord_webhook:
+    file: ./secrets/oncall_discord_webhook
+  synthetic_pg_password:
+    file: ./secrets/synthetic_pg_password
+  statuspage_pg_password:
+    file: ./secrets/statuspage_pg_password
+  clickhouse_synthetic_password:
+    file: ./secrets/clickhouse_synthetic_password
+  clickhouse_statuspage_password:
+    file: ./secrets/clickhouse_statuspage_password
+  sla_pg_password:
+    file: ./secrets/sla_pg_password
+  sla_clickhouse_password:
+    file: ./secrets/sla_clickhouse_password
+  vuln_pg_password:
+    file: ./secrets/vuln_pg_password
+  vuln_clickhouse_password:
+    file: ./secrets/vuln_clickhouse_password
+  intel_pg_password:
+    file: ./secrets/intel_pg_password
+  clickhouse_intelload_password:
+    file: ./secrets/clickhouse_intelload_password
+  clickhouse_intelread_password:
+    file: ./secrets/clickhouse_intelread_password
+  zitadel_db_password:
+    file: ./secrets/zitadel_db_password
+  zitadel_db:
+    file: ./secrets/zitadel_db.yaml
+  zitadel_masterkey:
+    file: ./secrets/zitadel_masterkey
+  zitadel_tls_key:
+    file: ./secrets/zitadel_server.key
+  zitadel_tls_cert:
+    file: ./secrets/zitadel_server.crt
+  zitadel_login_token:
+    file: ./secrets/zitadel-out/login-client.pat
+  enrol_store_key:
+    file: ./secrets/enrol_store.key

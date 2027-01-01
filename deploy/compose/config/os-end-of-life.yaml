@@ -1,0 +1,26 @@
+checked: 2026-12-27
+entries:
+  - product: debian
+    cycle: "11"
+    end_date: 2026-08-31
+    source: https://www.debian.org/releases/
+  - product: debian
+    cycle: "12"
+    end_date: 2028-06-30
+    source: https://www.debian.org/releases/
+  - product: debian
+    cycle: "13"
+    end_date: 2030-06-30
+    source: https://www.debian.org/releases/
+  - product: ubuntu
+    cycle: "22.04"
+    end_date: 2027-05-01
+    source: https://ubuntu.com/about/release-cycle
+  - product: ubuntu
+    cycle: "24.04"
+    end_date: 2029-05-01
+    source: https://ubuntu.com/about/release-cycle
+  - product: ubuntu
+    cycle: "26.04"
+    end_date: 2031-05-01
+    source: https://ubuntu.com/about/release-cycle

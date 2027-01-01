@@ -1,0 +1,15 @@
+--- a/src/core_main.rs
++++ b/src/core_main.rs
+@@ -387,12 +387,6 @@ pub fn core_main() -> Option<CoreMainAction> {
+             #[cfg(target_os = "linux")]
+             {
+                 hbb_common::allow_err!(crate::platform::check_autostart_config());
+-                std::process::Command::new("pkill")
+-                    .arg("-f")
+-                    .arg(&format!("{} --tray", crate::get_app_name().to_lowercase()))
+-                    .status()
+-                    .ok();
+-                hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
+             }
+             #[cfg(windows)]
+             crate::privacy_mode::restore_reg_connectivity(true, false);

@@ -1,0 +1,20 @@
+diff --git a/src/socket_client.rs b/src/socket_client.rs
+index 096a2e5..d439753 100644
+--- a/src/socket_client.rs
++++ b/src/socket_client.rs
+@@ -257,10 +257,11 @@ pub async fn new_udp_for(
+     } else {
+         (true, target.into_target_addr()?)
+     };
+-    Ok((
+-        new_udp(Config::get_any_listen_addr(ipv4), ms_timeout).await?,
+-        target.to_owned(),
+-    ))
++    let socket = new_udp(Config::get_any_listen_addr(ipv4), ms_timeout).await?;
++    if let (FramedSocket::Direct(framed), TargetAddr::Ip(peer)) = (&socket, &target) {
++        framed.get_ref().connect(*peer).await?;
++    }
++    Ok((socket, target.to_owned()))
+ }
+ 
+ async fn new_udp<T: ToSocketAddrs>(local: T, ms_timeout: u64) -> ResultType<FramedSocket> {

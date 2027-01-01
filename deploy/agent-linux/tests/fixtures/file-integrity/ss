@@ -1,0 +1,7 @@
+udp UNCONN 0      0               127.0.0.54:53 0.0.0.0:* users:(("systemd-resolve",pid=789,fd=16))
+udp UNCONN 0      0            127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=789,fd=14))
+udp UNCONN 0      0      192.168.104.25%ens3:68 0.0.0.0:* users:(("systemd-network",pid=829,fd=21))
+tcp LISTEN 0      4096         127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=789,fd=15))
+tcp LISTEN 0      4096               0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1102,fd=3),("systemd",pid=1,fd=109))
+tcp LISTEN 0      4096            127.0.0.54:53 0.0.0.0:* users:(("systemd-resolve",pid=789,fd=17))
+tcp LISTEN 0      4096                  [::]:22    [::]:* users:(("sshd",pid=1102,fd=4),("systemd",pid=1,fd=113))

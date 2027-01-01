@@ -1,0 +1,1 @@
+UPDATE agent_enrolment_codes SET claimed_until = now() + $3::int * interval '1 second', claims = claims + 1 WHERE tenant = $1 AND code_digest = $2::bytea AND spent_at IS NULL AND expires_at > now() AND (claimed_until IS NULL OR claimed_until < now()) AND claims < $4::int RETURNING claims

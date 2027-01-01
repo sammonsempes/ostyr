@@ -1,0 +1,10 @@
+--- a/src/socket_client.rs
++++ b/src/socket_client.rs
+@@ -219,7 +219,2 @@ async fn resolve_target(target: &str) -> ResultType<SocketAddr> {
+ async fn test_target(target: &str) -> ResultType<SocketAddr> {
+-    if let Ok(Ok(s)) = super::timeout(1000, tokio::net::TcpStream::connect(target)).await {
+-        if let Ok(addr) = s.peer_addr() {
+-            return Ok(addr);
+-        }
+-    }
+     resolve_target(target).await

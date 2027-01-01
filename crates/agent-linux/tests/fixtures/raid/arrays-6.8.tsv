@@ -1,0 +1,73 @@
+measure	raid1 just created	md0	raid1$	clean$	0$	?
+measure	raid1 clean	md0	raid1$	clean$	0$	?
+measure	raid1 one failed	md0	raid1$	write-pending$	1$	?
+measure	raid1 one removed	md0	raid1$	clean$	1$	?
+measure	raid1 during rebuild	md0	raid1$	clean$	1$	?
+measure	raid1 rebuilt	md0	raid1$	clean$	0$	?
+measure	raid1 after a write	md0	raid1$	active$	0$	?
+measure	raid1 readonly	md0	raid1$	readonly$	0$	?
+measure	raid1 both failed	md0	raid1$	clean$	1$	?
+measure	raid1 both failed after a write	md0	raid1$	active$	1$	?
+measure	raid1 stopped	md0	-	-	-	?
+measure	raid1 assembled without one disk (--run)	md0	raid1$	clean$	1$	?
+measure	raid6 one failed	md0	raid6$	clean$	1$	?
+measure	raid10 one failed	md0	raid10$	clean$	1$	?
+measure	raid4 one failed	md0	raid4$	clean$	1$	?
+measure	raid1 named my-array.x	md127	raid1$	clean$	0$	?
+measure	new_array md_my-array.x	md_my-array.x		clear$	-	?
+measure	new_array md7 (empty device)	md7		clear$	-	?
+measure	new_array md7 (empty device)	md_my-array.x		clear$	-	?
+measure	empty device 5 s later	md7		clear$	-	?
+measure	empty device 5 s later	md_my-array.x		clear$	-	?
+measure	opened node of md9	md7		clear$	-	?
+measure	opened node of md9	md9		clear$	-	?
+measure	opened node of md9	md_my-array.x		clear$	-	?
+measure	md9 closed	md7		clear$	-	?
+measure	md9 closed	md9		clear$	-	?
+measure	md9 closed	md_my-array.x		clear$	-	?
+measure2	raid5 first build	md0	raid5$	clean$	1$	1.2$
+measure2	raid5 built	md0	raid5$	clean$	0$	1.2$
+measure2	raid5 one failed	md0	raid5$	write-pending$	1$	1.2$
+measure2	raid5 two failed, before a write	md0	raid5$	clean$	1$	1.2$
+measure2	raid5 two failed, after a write	md0	raid5$	active$	1$	1.2$
+measure2	raid5 incremental one of three	md0		inactive$	-	1.2$
+measure2	raid1 made with a missing disk	md0	raid1$	clean$	1$	1.2$
+measure2	raid0 created	md0	raid0$	clean$	-	1.2$
+measure2	raid0 incremental one of two	md0		inactive$	-	1.2$
+measure2	ddf container alone	md127		inactive$	-	external:ddf$
+measure2	ddf container and its raid1	md126	raid1$	clean$	0$	external:/md127/0$
+measure2	ddf container and its raid1	md127		inactive$	-	external:ddf$
+measure2	imsm container alone	md127		inactive$	-	external:imsm$
+measure2	imsm container and its raid1	md127		inactive$	-	external:imsm$
+measure2	raid0 of scsi disks	md0	raid0$	clean$	-	1.2$
+measure2	raid0 member gone, before a write	md0	raid0$	broken$	-	1.2$
+measure2	raid0 member gone, after a write	md0	raid0$	broken$	-	1.2$
+measure2	raid0 member gone, 3 s later	md0	raid0$	broken$	-	1.2$
+measure2	raid1 member gone, before a write	md0	raid1$	read-auto$	1$	1.2$
+measure2	raid1 member gone, after a write	md0	raid1$	active$	1$	1.2$
+measure3	raid1: 1 of 2 disks at boot, before the last-resort timer	md0		inactive$	-	1.2$
+measure3	raid1: 1 of 2 disks at boot, after mdadm-last-resort	md0	raid1$	read-auto$	1$	1.2$
+measure3	raid5: 2 of 3 disks at boot, before the last-resort timer	md0		inactive$	-	1.2$
+measure3	raid5: 2 of 3 disks at boot, after mdadm-last-resort	md0	raid5$	read-auto$	1$	1.2$
+measure3	raid5: 1 of 3 disks at boot, before the last-resort timer	md0		inactive$	-	1.2$
+measure3	raid5: 1 of 3 disks at boot, after mdadm-last-resort	md0	raid5$	inactive$	-	1.2$
+measure3	raid5 of scsi disks	md0	raid5$	clean$	0$	1.2$
+measure3	raid5 one disk gone, after a write	md0	raid5$	active$	1$	1.2$
+measure3	raid5 two disks gone, before a write	md0	raid5$	read-auto$	2$	1.2$
+measure3	raid5 two disks gone, after a write	md0	raid5$	read-auto$	2$	1.2$
+measure3	ddf raid1, one of two disks at boot	md126	raid1$	inactive$	-	external:/md127/0$
+measure3	ddf raid1, one of two disks at boot	md127		inactive$	-	external:ddf$
+measure3	same, --run	md126	raid1$	inactive$	-	external:/md127/0$
+measure3	same, --run	md127		inactive$	-	external:ddf$
+boot	before the reboot	md10	raid1$	clean$	0$	1.2$
+boot	before the reboot	md11	raid5$	clean$	0$	1.2$
+boot	before the reboot	md12	raid0$	clean$	-	1.2$
+boot	before the reboot	md13	raid1$	clean$	0$	1.2$
+boot	249.95 s after the boot	md10		inactive$	-	1.2$
+boot	249.95 s after the boot	md11		inactive$	-	1.2$
+boot	249.95 s after the boot	md12		inactive$	-	1.2$
+boot	249.95 s after the boot	md13	raid1$	clean$	0$	1.2$
+boot	330.02 s after the boot	md10	raid1$	read-auto$	1$	1.2$
+boot	330.02 s after the boot	md11		inactive$	-	1.2$
+boot	330.02 s after the boot	md12		inactive$	-	1.2$
+boot	330.02 s after the boot	md13	raid1$	clean$	0$	1.2$

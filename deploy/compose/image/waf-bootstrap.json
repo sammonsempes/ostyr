@@ -1,0 +1,1 @@
+{"admin":{"listen":"unix//var/lib/ostyr-waf-admin/admin/caddy-admin.sock","config":{"persist":false}}}

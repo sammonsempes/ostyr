@@ -1,0 +1,44 @@
+[package]
+name = "site-collector"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+agent-channel = { path = "../agent-channel" }
+arc-swap = "1.9.3"
+core-audit = { path = "../core-audit" }
+core-config = { path = "../core-config" }
+core-pg = { path = "../core-pg" }
+core-export = { path = "../core-export" }
+ecs-normalise = { path = "../ecs-normalise" }
+chrono = { version = "0.4", default-features = false }
+crc32fast = "1"
+dhcp-kea = { path = "../dhcp-kea" }
+hardware-health = { path = "../hardware-health" }
+ndr = { path = "../ndr" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+syslog_loose = "0.23"
+thiserror = "2"
+time = "0.3"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+snmp-parser = "0.11.0"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4.6"
+rustix = { version = "1.1", features = ["fs", "process", "rand"] }
+
+[dev-dependencies]
+alerts = { path = "../alerts" }
+core-pg = { path = "../core-pg" }
+proptest = "1"
+rand = "0.8"
+tempfile = "3"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[lints]
+workspace = true

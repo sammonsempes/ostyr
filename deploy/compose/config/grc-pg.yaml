@@ -1,0 +1,7 @@
+host: postgres
+database: ostyr
+user: ostyr_service
+password_file: /run/secrets/grc_pg_password
+ca_file: /run/secrets/pg_ca
+connect_timeout_secs: 5
+statement_timeout_secs: 10

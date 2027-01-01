@@ -1,0 +1,66 @@
+{
+  "lldp": [
+    {
+      "interface": [
+        {
+          "name": "vx0",
+          "via": "CDPv2",
+          "rid": "1",
+          "age": "0 day, 00:00:01",
+          "chassis": [
+            {
+              "id": [
+                {
+                  "type": "local",
+                  "value": "sw-lab-1"
+                }
+              ],
+              "name": [
+                {
+                  "value": "sw-lab-1"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "LAB-SW running on\nLab Software 1.0"
+                }
+              ],
+              "mgmt-ip": [
+                {
+                  "value": "10.9.9.9"
+                }
+              ],
+              "capability": [
+                {
+                  "type": "Bridge",
+                  "enabled": true
+                }
+              ]
+            }
+          ],
+          "port": [
+            {
+              "id": [
+                {
+                  "type": "ifname",
+                  "value": "GigabitEthernet0/1"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "GigabitEthernet0/1"
+                }
+              ],
+              "ttl": [
+                {
+                  "value": "180"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+

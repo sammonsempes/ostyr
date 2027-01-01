@@ -1,0 +1,8 @@
+{"log":"a\n","stream":"stdout","time":"2026-12-20T21:32:06.601088994Z"}
+{"log":"b","stream":"stdout","time":"2026-12-20T21:32:06.652072738Z"}
+{"log":"bad\ufffd\ufffd end\n","stream":"stdout","time":"2026-12-20T21:32:06.940580935Z"}
+{"log":"esc\u001b[31m rlo\u202e end\n","stream":"stdout","time":"2026-12-20T21:32:07.257095028Z"}
+{"log":"nul\u0000 tab\u0009here\r\n","stream":"stdout","time":"2026-12-20T21:32:07.577153954Z"}
+{"log":"err\n","stream":"stderr","time":"2026-12-20T21:32:07.861161704Z"}
+{"log":"tagged\n","stream":"stdout","attrs":{"foo":"bar","tag":"x"},"time":"2026-12-20T21:32:08.22319617Z"}
+{"log":"envd\n","stream":"stdout","attrs":{"FOO":"1"},"time":"2026-12-20T21:32:08.557462266Z"}

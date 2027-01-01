@@ -1,0 +1,10 @@
+[Unit]
+Description=Ostyr feeds of known vulnerabilities and threats, every day
+
+[Timer]
+OnCalendar=*-*-* 05:00:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

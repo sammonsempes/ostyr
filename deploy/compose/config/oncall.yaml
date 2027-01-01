@@ -1,0 +1,27 @@
+pg_settings: /etc/ostyr/oncall-pg.yaml
+label: compose
+audit_file: /var/lib/ostyr-oncall/audit.log
+heartbeat_file: /run/ostyr-heartbeat/oncall
+language: en
+meanings_file: /etc/ostyr/alert-meanings.yaml
+source:
+  tenants: [default]
+  max_per_poll: 100
+  interval_seconds: 10
+  severity_map:
+    informational: info
+    low: info
+    medium: ticket
+    high: page
+    critical: page-now
+notify:
+  enabled: false
+  channels_dir: /etc/ostyr/oncall-channels
+  channels: [discord.yaml]
+  send_names: [page, page-now]
+  max_per_round: 5
+  max_attempts: 3
+  transport:
+    timeout_millis: 2000
+    secret_dirs:
+      default: /run/secrets/oncall-channels

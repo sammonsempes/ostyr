@@ -1,0 +1,20 @@
+diff --git a/src/socket_client.rs b/src/socket_client.rs
+index 096a2e5..f7c6e65 100644
+--- a/src/socket_client.rs
++++ b/src/socket_client.rs
+@@ -288,10 +288,11 @@ pub async fn rebind_udp_for(
+     }
+     let addr = test_target(target).await?;
+     let v4 = addr.is_ipv4();
+-    Ok(Some((
+-        FramedSocket::new(Config::get_any_listen_addr(v4)).await?,
+-        addr.into_target_addr()?.to_owned(),
+-    )))
++    let socket = FramedSocket::new(Config::get_any_listen_addr(v4)).await?;
++    if let FramedSocket::Direct(framed) = &socket {
++        framed.get_ref().connect(addr).await?;
++    }
++    Ok(Some((socket, addr.into_target_addr()?.to_owned())))
+ }
+ 
+ #[cfg(test)]

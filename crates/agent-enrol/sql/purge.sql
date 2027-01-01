@@ -1,0 +1,1 @@
+DELETE FROM agent_enrolment_codes WHERE tenant = $1 AND ((spent_at IS NULL AND (expires_at <= clock_timestamp() OR (claims >= $2::int AND (claimed_until IS NULL OR claimed_until <= clock_timestamp())))) OR (spent_at IS NOT NULL AND spent_at <= clock_timestamp() - $3::int * interval '1 day'))

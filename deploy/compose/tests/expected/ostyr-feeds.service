@@ -1,0 +1,7 @@
+[Unit]
+Description=Ostyr feeds of known vulnerabilities and threats
+
+[Service]
+Type=oneshot
+ExecStart=/srv/ostyr/deploy/compose/fetch-feeds.sh
+TimeoutStartSec=14400

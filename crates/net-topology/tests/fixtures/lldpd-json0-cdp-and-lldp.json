@@ -1,0 +1,146 @@
+{
+  "lldp": [
+    {
+      "interface": [
+        {
+          "name": "vx0",
+          "via": "LLDP",
+          "rid": "2",
+          "age": "0 day, 00:00:03",
+          "chassis": [
+            {
+              "id": [
+                {
+                  "type": "mac",
+                  "value": "52:54:00:a6:57:c2"
+                }
+              ],
+              "name": [
+                {
+                  "value": "client"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "Ubuntu 24.04.5 LTS Linux 6.8.0-151-generic #151-Ubuntu SMP PREEMPT_DYNAMIC Wed Nov 11 01:28:36 UTC 2026 x86_64"
+                }
+              ],
+              "mgmt-ip": [
+                {
+                  "value": "192.168.100.213"
+                },
+                {
+                  "value": "fe80::5054:ff:fea6:57c2"
+                }
+              ],
+              "mgmt-iface": [
+                {
+                  "value": "2"
+                },
+                {
+                  "value": "2"
+                }
+              ],
+              "capability": [
+                {
+                  "type": "Bridge",
+                  "enabled": false
+                },
+                {
+                  "type": "Router",
+                  "enabled": false
+                },
+                {
+                  "type": "Wlan",
+                  "enabled": false
+                },
+                {
+                  "type": "Station",
+                  "enabled": true
+                }
+              ]
+            }
+          ],
+          "port": [
+            {
+              "id": [
+                {
+                  "type": "mac",
+                  "value": "7e:2a:49:70:77:b8"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "vx0"
+                }
+              ],
+              "ttl": [
+                {
+                  "value": "120"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "vx0",
+          "via": "CDPv2",
+          "rid": "3",
+          "age": "0 day, 00:00:01",
+          "chassis": [
+            {
+              "id": [
+                {
+                  "type": "local",
+                  "value": "sw-lab-1"
+                }
+              ],
+              "name": [
+                {
+                  "value": "sw-lab-1"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "LAB-SW running on\nLab Software 1.0"
+                }
+              ],
+              "mgmt-ip": [
+                {
+                  "value": "10.9.9.9"
+                }
+              ],
+              "capability": [
+                {
+                  "type": "Bridge",
+                  "enabled": true
+                }
+              ]
+            }
+          ],
+          "port": [
+            {
+              "id": [
+                {
+                  "type": "ifname",
+                  "value": "GigabitEthernet0/1"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "GigabitEthernet0/1"
+                }
+              ],
+              "ttl": [
+                {
+                  "value": "180"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+

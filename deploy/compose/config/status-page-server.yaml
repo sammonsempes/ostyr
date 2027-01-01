@@ -1,0 +1,7 @@
+page_file: /etc/ostyr/status-page.yaml
+settings_file: /etc/ostyr/status-page-settings.yaml
+audit_file: /var/lib/ostyr-status-page/audit.log
+pg_file: /etc/ostyr/status-page-pg.yaml
+checks_fetch: /etc/ostyr/status-page-fetch.yaml
+listen_address: "172.29.76.11:8081"
+heartbeat_file: /run/ostyr-heartbeat/statuspage

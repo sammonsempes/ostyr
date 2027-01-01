@@ -1,0 +1,184 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimp-homelab
+spec:
+  kprobes:
+  - call: security_path_rename
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    - index: 0
+      type: path
+    - index: 3
+      type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/group
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+  - call: security_path_unlink
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    - index: 0
+      type: path
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/group
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"

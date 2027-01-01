@@ -1,0 +1,248 @@
+name: images
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Released version to publish, as MAJOR.MINOR.PATCH (the tag without its v)
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: images
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  VERSION: ${{ inputs.version }}
+  IMAGES: ostyr-platform ostyr-waf ostyr-zitadel-init ostyr-crowdsec
+  REGISTRY: ghcr.io
+  REGISTRY_URL: https://ghcr.io
+  REGISTRY_OWNER: sammonsempes
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+    env:
+      BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Refuse another ref than main and a malformed version
+        env:
+          LC_ALL: C
+        run: |
+          if [[ "$GITHUB_REPOSITORY $GITHUB_REF" != "sammonsempes/ostyr refs/heads/main" ]]; then
+            echo "::error::start this workflow from main of sammonsempes/ostyr"
+            exit 1
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::the version is not MAJOR.MINOR.PATCH in digits"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the commit of the tag
+        id: tag
+        run: |
+          if ! commit="$(git rev-parse --verify --quiet "refs/tags/v$VERSION^{commit}")"; then
+            echo "::error::there is no tag v$VERSION"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$commit" "$GITHUB_SHA"; then
+            echo "::error::the commit of the tag v$VERSION is not in main"
+            exit 1
+          fi
+          git checkout --quiet --detach "$commit"
+          echo "commit=$commit" >>"$GITHUB_OUTPUT"
+      - name: Refuse an image the runner already holds under one of the four names
+        run: |
+          for name in $IMAGES; do
+            if docker image inspect "$name:local" >/dev/null 2>&1; then
+              echo "::error::the runner already holds $name:local"
+              exit 1
+            fi
+          done
+      - name: Free disk space from unused preinstalled toolsets
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h /
+      - name: Install the pinned stable toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build the four images
+        run: deploy/compose/build.sh
+      - name: Collect the licence texts of what each image holds, and the program of the host
+        run: |
+          out="$RUNNER_TEMP/added" context=target/deploy-compose/image host=target/deploy-compose/host/ostyr-stack-watch
+          platform="$out/ostyr-platform/licenses/ostyr" waf="$out/ostyr-waf/licenses/ostyr"
+          copy_texts() {
+            while IFS=$'\t' read -r name version licence directory; do
+              mkdir -p "$1/$name-$version"
+              printf '%s %s %s\n' "$name" "$version" "$licence" >>"$1/PACKAGES"
+              (cd "$directory" && find . -type f -regextype posix-extended ! -name '*.rs' ! -name '*.go' \
+                -iregex '.*/(un)?(licen[sc]e|copying|notice|copyright)[^/]*(/[^/]+)?' -exec cp --parents --target-directory "$1/$name-$version" {} +)
+            done <"$RUNNER_TEMP/linked"
+            find "$1" -type d -empty -printf 'no licence text in %P\n' | tee "$RUNNER_TEMP/missing"
+            echo "$1: $(wc -l <"$1/PACKAGES") packages, $(wc -l <"$RUNNER_TEMP/missing") without a text"
+          }
+          for name in $IMAGES; do install -D LICENSE "$out/$name/licenses/ostyr/LICENSE"; done
+          cargo metadata --locked --format-version 1 >"$RUNNER_TEMP/metadata.json"
+          programs=("$context"/ostyr-* "$context"/waf/ostyr-* "$host")
+          jq --raw-output '.packages[] | select(any(.targets[]; .kind == ["bin"] and IN(.name; $ARGS.positional[]))) | "--package=\(.name)"' \
+            "$RUNNER_TEMP/metadata.json" --args "${programs[@]##*/}" >"$RUNNER_TEMP/packages"
+          mapfile -t packages <"$RUNNER_TEMP/packages"
+          cargo tree --locked --edges normal --target x86_64-unknown-linux-gnu --prefix none --format '{p}' "${packages[@]}" >"$RUNNER_TEMP/tree"
+          jq --raw-output --rawfile tree "$RUNNER_TEMP/tree" '($tree | split("\n") | map(split(" ")[:2] | join(" "))) as $linked
+            | .packages[] | select(.source != null and IN("\(.name) v\(.version)"; $linked[]))
+            | [.name, .version, .license // "see its text", (.manifest_path | rtrimstr("/Cargo.toml"))] | @tsv' "$RUNNER_TEMP/metadata.json" >"$RUNNER_TEMP/linked"
+          install -D "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$platform/rust/standard-library.html"
+          copy_texts "$platform/rust"
+          cp --recursive "$platform/rust" "$waf/"
+          docker build --target caddy-build --tag caddy-build:local "$context/waf"
+          container="$(docker create caddy-build:local)"
+          mkdir "$waf/go"
+          docker cp "$container:/opt/go/LICENSE" "$waf/go/standard-library"
+          docker cp "$container:/build/work/gopath/pkg/mod" - | tar --extract --directory "$RUNNER_TEMP" --exclude 'mod/cache'
+          chmod -R u+w "$RUNNER_TEMP/mod"
+          docker run --rm caddy-build:local /opt/go/bin/go version -m /out/caddy | awk '$1 == "dep" {print $2, $3}' \
+            | sed --regexp-extended "h; s/[A-Z]/!\L&/g; s|(.*) (.*)|$RUNNER_TEMP/mod/\1@\2|; x; G; s/ (.*)\n/\t\1\tsee its text\t/" >"$RUNNER_TEMP/linked"
+          copy_texts "$waf/go"
+          cp deploy/compose/config/crowdsec/LICENSES/* "$out/ostyr-crowdsec/licenses/ostyr/"
+          find "$out" -type d -exec chmod 0755 {} + -o -exec chmod 0644 {} +
+          install -D --mode 0755 "$host" "$out/ostyr-platform/ostyr/ostyr-stack-watch"
+      - name: Add the licence texts, the program of the host and the labels, and no other change
+        env:
+          COMMIT: ${{ steps.tag.outputs.commit }}
+          LC_ALL: C
+        run: |
+          finish() {
+            local layers layer outside expected="" image="$RUNNER_TEMP/$1" program=usr/share/ostyr/ostyr-stack-watch
+            if [[ "$1" == ostyr-platform ]]; then
+              expected="$(printf 'drwxr-xr-x 0/0 %s/\n-rwxr-xr-x 0/0 %s' "${program%/*}" "$program")"
+            fi
+            layers="$(docker image inspect --format '{{json .RootFS.Layers}}' "$1:local")"
+            printf 'FROM %s:local\nCOPY --chown=0:0 . /usr/share/\n' "$1" | docker build --file - --tag "$1:local" \
+              --label "org.opencontainers.image.source=https://github.com/sammonsempes/ostyr" \
+              --label "org.opencontainers.image.revision=$COMMIT" \
+              --label "org.opencontainers.image.version=$VERSION" \
+              --label "org.opencontainers.image.licenses=$2" "$RUNNER_TEMP/added/$1"
+            mkdir "$image"
+            docker save "$1:local" | tar --extract --directory "$image"
+            layer="$image/$(jq --raw-output '.[0].Layers[-1]' "$image/manifest.json")"
+            tar --list --verbose --numeric-owner --file "$layer" >"$image/list"
+            outside="$(sed --regexp-extended '\,^(-rw-r--r-- 0/0 +[0-9]+ [0-9-]+ [0-9:]+ usr/share/licenses/ostyr/.+|drwxr-xr-x 0/0 +0 [0-9-]+ [0-9:]+ usr/(share/(licenses/(ostyr/.*)?)?)?)$,d
+              s/^([^ ]+ [^ ]+) +[0-9]+ [^ ]+ [^ ]+ /\1 /' "$image/list")"
+            if [[ "$(docker image inspect --format '{{json .RootFS.Layers}}' "$1:local" | jq --compact-output '.[:-1]')" != "$layers" || "$outside" != "$expected" ]]; then
+              printf '%s\n' "$outside"
+              echo "::error::$1 is not the layers of before, then one with the licence texts and, for ostyr-platform only, ostyr-stack-watch"
+              exit 1
+            fi
+            if [[ -n "$expected" ]] \
+              && ! diff <(sha256sum <"target/deploy-compose/host/${program##*/}") <(tar --extract --to-stdout --file "$layer" "$program" | sha256sum); then
+              echo "::error::the ostyr-stack-watch of $1 is not the program that was built"
+              exit 1
+            fi
+            rm -rf "$image"
+          }
+          finish ostyr-platform "AGPL-3.0-only"
+          finish ostyr-waf "AGPL-3.0-only AND Apache-2.0"
+          finish ostyr-zitadel-init "PostgreSQL AND curl AND MIT AND Apache-2.0"
+          finish ostyr-crowdsec "MIT AND Apache-2.0 AND AGPL-3.0-only"
+      - name: Save the images
+        run: |
+          read -ra names <<<"$IMAGES"
+          docker save --output "$RUNNER_TEMP/images.tar" "${names[@]/%/:local}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: images
+          path: ${{ runner.temp }}/images.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  push:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: images
+          path: ${{ runner.temp }}/artifact
+      - name: Load the images and refuse anything but the four names
+        env:
+          COMMIT: ${{ needs.build.outputs.commit }}
+          LC_ALL: C
+        run: |
+          if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the commit of the build job is not a commit id"
+            exit 1
+          fi
+          list() {
+            docker image ls --all --no-trunc --format '{{.Repository}}:{{.Tag}} {{.ID}}' | sort
+          }
+          list >"$RUNNER_TEMP/before"
+          docker load --input "$RUNNER_TEMP/artifact/images.tar"
+          list >"$RUNNER_TEMP/after"
+          comm -13 "$RUNNER_TEMP/before" "$RUNNER_TEMP/after" | cut -d' ' -f1 >"$RUNNER_TEMP/loaded"
+          read -ra names <<<"$IMAGES"
+          if ! printf '%s:local\n' "${names[@]}" | sort | diff - "$RUNNER_TEMP/loaded"; then
+            echo "::error::the artifact does not hold exactly the four images"
+            exit 1
+          fi
+          for name in $IMAGES; do
+            labels="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$name:local")"
+            if [[ "$labels" != "$VERSION $COMMIT" ]]; then
+              echo "::error::$name is not labelled with this version and commit"
+              exit 1
+            fi
+          done
+      - name: Refuse a version the registry already holds
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          refused=0
+          for name in $IMAGES; do
+            bearer="$(echo "user = \"$GITHUB_ACTOR:$TOKEN\"" \
+              | curl --config - --fail --silent --show-error --max-time 60 "$REGISTRY_URL/token?service=$REGISTRY&scope=repository:$REGISTRY_OWNER/$name:pull,push" \
+              | jq --exit-status --raw-output .token)"
+            status="$(echo "header = \"Authorization: Bearer $bearer\"" \
+              | curl --config - --silent --show-error --max-time 60 --output /dev/null --write-out '%{http_code}' \
+                --header "Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json" \
+                "$REGISTRY_URL/v2/$REGISTRY_OWNER/$name/manifests/$VERSION")"
+            if [[ "$status" == 200 ]]; then
+              echo "::error::$name:$VERSION is already published, a published version never changes"
+              refused=1
+            elif [[ "$status" != 404 ]]; then
+              echo "::error::the registry answered $status for $name:$VERSION, only 404 lets the run go on"
+              refused=1
+            fi
+          done
+          exit "$refused"
+      - name: Push the images and write their digests in the summary
+        env:
+          COMMIT: ${{ needs.build.outputs.commit }}
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login "$REGISTRY" --username "$GITHUB_ACTOR" --password-stdin
+          printf 'Version %s, commit %s\n\n' "$VERSION" "$COMMIT" >>"$GITHUB_STEP_SUMMARY"
+          for name in $IMAGES; do
+            reference="$REGISTRY/$REGISTRY_OWNER/$name"
+            docker tag "$name:local" "$reference:$VERSION"
+            docker push "$reference:$VERSION"
+            docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$reference:$VERSION" \
+              | grep --fixed-strings "$reference@sha256:" | sed 's/^/- /' >>"$GITHUB_STEP_SUMMARY"
+          done

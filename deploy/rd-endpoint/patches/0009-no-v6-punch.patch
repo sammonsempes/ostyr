@@ -1,0 +1,7 @@
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -1135,3 +1135,3 @@
+         let punch_tcp = !relay_v4 && ph.udp_port <= 0 && ph.webrtc_sdp_offer.is_empty();
+-        let punch_v6 = peer_addr_v6.port() > 0 && !relay;
++        let punch_v6 = false;
+         let (slot_udp, slot_v6) = UDP_PUNCHES.take_pair(punch_udp, punch_v6);

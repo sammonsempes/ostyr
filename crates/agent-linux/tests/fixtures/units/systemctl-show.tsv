@@ -1,0 +1,96 @@
+ubuntu2204	zz-run.service	0	Type=simple	LoadState=loaded	ActiveState=active
+ubuntu2204	zz-stop.service	0	Type=simple	LoadState=loaded	ActiveState=inactive
+ubuntu2204	zz-disabled.service	0	Type=simple	LoadState=loaded	ActiveState=inactive
+ubuntu2204	zz-masked.service	0	Type=	LoadState=masked	ActiveState=inactive
+ubuntu2204	zz-failed.service	0	Type=simple	LoadState=loaded	ActiveState=failed
+ubuntu2204	zz-absent.service	0	Type=	LoadState=not-found	ActiveState=inactive
+ubuntu2204	zz-one.service	0	Type=oneshot	LoadState=loaded	ActiveState=inactive
+ubuntu2204	zz-oneremain.service	0	Type=oneshot	LoadState=loaded	ActiveState=active
+ubuntu2204	zz-loop.service	0	Type=simple	LoadState=loaded	ActiveState=activating
+ubuntu2204	zz-on.timer	0	LoadState=loaded	ActiveState=active
+ubuntu2204	zz-off.timer	0	LoadState=loaded	ActiveState=inactive
+ubuntu2204	zz-absent.timer	0	LoadState=not-found	ActiveState=inactive
+ubuntu26	zz-run.service	0	LoadState=loaded	ActiveState=active	Type=simple
+ubuntu26	zz-stop.service	0	LoadState=loaded	ActiveState=inactive	Type=simple
+ubuntu26	zz-disabled.service	0	LoadState=loaded	ActiveState=inactive	Type=simple
+ubuntu26	zz-masked.service	0	LoadState=masked	ActiveState=inactive	Type=
+ubuntu26	zz-failed.service	0	LoadState=loaded	ActiveState=failed	Type=simple
+ubuntu26	zz-absent.service	0	LoadState=not-found	ActiveState=inactive	Type=
+ubuntu26	zz-one.service	0	LoadState=loaded	ActiveState=inactive	Type=oneshot
+ubuntu26	zz-oneremain.service	0	LoadState=loaded	ActiveState=active	Type=oneshot
+ubuntu26	zz-loop.service	0	LoadState=loaded	ActiveState=activating	Type=simple
+ubuntu26	zz-on.timer	0	LoadState=loaded	ActiveState=active
+ubuntu26	zz-off.timer	0	LoadState=loaded	ActiveState=inactive
+ubuntu26	zz-absent.timer	0	LoadState=not-found	ActiveState=inactive
+rocky9	zz-run.service	0	Type=simple	LoadState=loaded	ActiveState=active
+rocky9	zz-stop.service	0	Type=simple	LoadState=loaded	ActiveState=inactive
+rocky9	zz-disabled.service	0	Type=simple	LoadState=loaded	ActiveState=inactive
+rocky9	zz-masked.service	0	Type=	LoadState=masked	ActiveState=inactive
+rocky9	zz-failed.service	0	Type=simple	LoadState=loaded	ActiveState=failed
+rocky9	zz-absent.service	0	Type=	LoadState=not-found	ActiveState=inactive
+rocky9	zz-one.service	0	Type=oneshot	LoadState=loaded	ActiveState=inactive
+rocky9	zz-oneremain.service	0	Type=oneshot	LoadState=loaded	ActiveState=active
+rocky9	zz-loop.service	0	Type=simple	LoadState=loaded	ActiveState=activating
+rocky9	zz-on.timer	0	LoadState=loaded	ActiveState=active
+rocky9	zz-off.timer	0	LoadState=loaded	ActiveState=inactive
+rocky9	zz-absent.timer	0	LoadState=not-found	ActiveState=inactive
+rocky8	zz-run.service	0	Type=simple	LoadState=loaded	ActiveState=active
+rocky8	zz-stop.service	0	Type=simple	LoadState=loaded	ActiveState=inactive
+rocky8	zz-disabled.service	0	Type=simple	LoadState=loaded	ActiveState=inactive
+rocky8	zz-masked.service	0	Type=	LoadState=masked	ActiveState=inactive
+rocky8	zz-failed.service	0	Type=simple	LoadState=loaded	ActiveState=failed
+rocky8	zz-absent.service	0	Type=	LoadState=not-found	ActiveState=inactive
+rocky8	zz-one.service	0	Type=oneshot	LoadState=loaded	ActiveState=inactive
+rocky8	zz-oneremain.service	0	Type=oneshot	LoadState=loaded	ActiveState=active
+rocky8	zz-loop.service	0	Type=simple	LoadState=loaded	ActiveState=activating
+rocky8	zz-on.timer	0	LoadState=loaded	ActiveState=active
+rocky8	zz-off.timer	0	LoadState=loaded	ActiveState=inactive
+rocky8	zz-absent.timer	0	LoadState=not-found	ActiveState=inactive
+debian	zz-run.service	0	Type=simple	LoadState=loaded	ActiveState=active
+debian	zz-stop.service	0	Type=simple	LoadState=loaded	ActiveState=inactive
+debian	zz-disabled.service	0	Type=simple	LoadState=loaded	ActiveState=inactive
+debian	zz-masked.service	0	Type=	LoadState=masked	ActiveState=inactive
+debian	zz-failed.service	0	Type=simple	LoadState=loaded	ActiveState=failed
+debian	zz-absent.service	0	Type=	LoadState=not-found	ActiveState=inactive
+debian	zz-one.service	0	Type=oneshot	LoadState=loaded	ActiveState=inactive
+debian	zz-oneremain.service	0	Type=oneshot	LoadState=loaded	ActiveState=active
+debian	zz-loop.service	0	Type=simple	LoadState=loaded	ActiveState=activating
+debian	zz-on.timer	0	LoadState=loaded	ActiveState=active
+debian	zz-off.timer	0	LoadState=loaded	ActiveState=inactive
+debian	zz-absent.timer	0	LoadState=not-found	ActiveState=inactive
+ubuntu2404	zz-run.service	0	Type=simple	LoadState=loaded	ActiveState=active
+ubuntu2404	zz-stop.service	0	Type=simple	LoadState=loaded	ActiveState=inactive
+ubuntu2404	zz-disabled.service	0	Type=simple	LoadState=loaded	ActiveState=inactive
+ubuntu2404	zz-masked.service	0	Type=	LoadState=masked	ActiveState=inactive
+ubuntu2404	zz-failed.service	0	Type=simple	LoadState=loaded	ActiveState=failed
+ubuntu2404	zz-absent.service	0	Type=	LoadState=not-found	ActiveState=inactive
+ubuntu2404	zz-one.service	0	Type=oneshot	LoadState=loaded	ActiveState=inactive
+ubuntu2404	zz-oneremain.service	0	Type=oneshot	LoadState=loaded	ActiveState=active
+ubuntu2404	zz-loop.service	0	Type=simple	LoadState=loaded	ActiveState=activating
+ubuntu2404	zz-on.timer	0	LoadState=loaded	ActiveState=active
+ubuntu2404	zz-off.timer	0	LoadState=loaded	ActiveState=inactive
+ubuntu2404	zz-absent.timer	0	LoadState=not-found	ActiveState=inactive
+debian11	zz-run.service	0	Type=simple	LoadState=loaded	ActiveState=active
+debian11	zz-stop.service	0	Type=simple	LoadState=loaded	ActiveState=inactive
+debian11	zz-disabled.service	0	Type=simple	LoadState=loaded	ActiveState=inactive
+debian11	zz-masked.service	0	Type=	LoadState=masked	ActiveState=inactive
+debian11	zz-failed.service	0	Type=simple	LoadState=loaded	ActiveState=failed
+debian11	zz-absent.service	0	Type=	LoadState=not-found	ActiveState=inactive
+debian11	zz-one.service	0	Type=oneshot	LoadState=loaded	ActiveState=inactive
+debian11	zz-oneremain.service	0	Type=oneshot	LoadState=loaded	ActiveState=active
+debian11	zz-loop.service	0	Type=simple	LoadState=loaded	ActiveState=activating
+debian11	zz-on.timer	0	LoadState=loaded	ActiveState=active
+debian11	zz-off.timer	0	LoadState=loaded	ActiveState=inactive
+debian11	zz-absent.timer	0	LoadState=not-found	ActiveState=inactive
+debian13	zz-run.service	0	Type=simple	LoadState=loaded	ActiveState=active
+debian13	zz-stop.service	0	Type=simple	LoadState=loaded	ActiveState=inactive
+debian13	zz-disabled.service	0	Type=simple	LoadState=loaded	ActiveState=inactive
+debian13	zz-masked.service	0	Type=	LoadState=masked	ActiveState=inactive
+debian13	zz-failed.service	0	Type=simple	LoadState=loaded	ActiveState=failed
+debian13	zz-absent.service	0	Type=	LoadState=not-found	ActiveState=inactive
+debian13	zz-one.service	0	Type=oneshot	LoadState=loaded	ActiveState=inactive
+debian13	zz-oneremain.service	0	Type=oneshot	LoadState=loaded	ActiveState=active
+debian13	zz-loop.service	0	Type=simple	LoadState=loaded	ActiveState=activating
+debian13	zz-on.timer	0	LoadState=loaded	ActiveState=active
+debian13	zz-off.timer	0	LoadState=loaded	ActiveState=inactive
+debian13	zz-absent.timer	0	LoadState=not-found	ActiveState=inactive

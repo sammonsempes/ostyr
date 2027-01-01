@@ -1,0 +1,108 @@
+products:
+  windows: windows
+  linux: linux
+categories:
+  process_creation:
+    event_category: process
+    fields:
+      Image: process.executable
+      ResolvedImage: ostyr.exec.paths
+      ProcessName: process.name
+      CommandLine: process.command_line
+      ParentImage: process.parent.executable
+      ParentCommandLine: process.parent.command_line
+      User: user.name
+      UserId: process.real_user.id
+      ProcessId: process.pid
+      ParentProcessId: process.parent.pid
+      OriginalFileName: process.pe.original_file_name
+      CurrentDirectory: process.working_directory
+      ContainerId: container.id
+      Dataset: event.dataset
+      ProbeState: ostyr.exec_probe.state
+      ProbeLimited: ostyr.exec_probe.limited
+      ProbeSpoolFull: ostyr.exec_probe.spool_full
+      ProbeKernelDropped: ostyr.exec_probe.kernel_dropped
+      ProbeRefused: ostyr.exec_probe.refused
+      ProbeBadTime: ostyr.exec_probe.bad_time
+      ProbeRecursionMissed: ostyr.exec_probe.recursion_missed
+  file_event:
+    event_category: file
+    fields:
+      Image: process.executable
+      TargetFilename: file.path
+      Decoy: ostyr.file.decoy
+      OtherMount: ostyr.file.other_mount
+      ProcessId: process.pid
+      User: user.name
+      Dataset: event.dataset
+      Action: event.action
+      FimType: agent.fim.type
+      ProbeState: ostyr.file_probe.state
+      ProbeLimited: ostyr.file_probe.limited
+      ProbeKernelDropped: ostyr.file_probe.kernel_dropped
+      ProbeSpoolFull: ostyr.file_probe.spool_full
+      ProbeRefused: ostyr.file_probe.refused
+      ProbeBadTime: ostyr.file_probe.bad_time
+      ProbeRecursionMissed: ostyr.file_probe.recursion_missed
+      ProbeOversized: ostyr.file_probe.oversized
+      ProbeDecoyLost: ostyr.file_probe.decoy_lost
+      ProbeDecoyRingDropped: ostyr.file_probe.decoy_ring_dropped
+      ProbeGroupsFull: ostyr.file_probe.groups_full
+      ProbeWatchedSpoolFull: ostyr.file_probe.watched_spool_full
+  network_connection:
+    event_category: network
+    fields:
+      Dataset: event.dataset
+      Action: event.action
+      Image: process.executable
+      DestinationIp: destination.ip
+      DestinationPort: destination.port
+      DestinationHostname: destination.domain
+      SourceIp: source.ip
+      SourcePort: source.port
+      Initiated: network.direction
+      User: user.name
+      ProcessId: process.pid
+  ids_alert:
+    event_category: network
+    fields:
+      RuleName: rule.name
+      RuleId: rule.id
+      RuleCategory: rule.category
+      Severity: event.severity
+      Signature: rule.name
+      DestinationIp: destination.ip
+      SourceIp: source.ip
+  host_log:
+    event_category: host
+    fields:
+      Dataset: event.dataset
+      Action: event.action
+      Message: message
+      ProcessId: process.pid
+      ContainerName: container.name
+  agent_sensor:
+    event_category: host
+    fields:
+      Dataset: event.dataset
+      Action: event.action
+  authentication:
+    event_category: authentication
+    fields:
+      Dataset: event.dataset
+      Action: event.action
+      Outcome: event.outcome
+      SourceIp: source.ip
+services:
+  security:
+    provider: Microsoft-Windows-Security-Auditing
+    fields:
+      EventID: event.code
+      TargetUserName: user.name
+      SubjectUserName: user.name
+      TargetDomainName: user.domain
+      SubjectDomainName: user.domain
+      IpAddress: source.ip
+      IpPort: source.port
+      Computer: host.name

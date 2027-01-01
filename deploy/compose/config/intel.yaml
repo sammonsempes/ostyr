@@ -1,0 +1,5 @@
+feeds_file: /etc/ostyr/intel-feeds.yaml
+audit_file: /var/lib/ostyr-intel/audit.log
+interval_seconds: 3600
+heartbeat_file: /run/ostyr-heartbeat/intel
+retro_state_file: /var/lib/ostyr-intel/retro.state

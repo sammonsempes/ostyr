@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="Microsoft-Windows-Sysmon/Operational" enabled="true" type="Operational" owningPublisher="Microsoft-Windows-Sysmon" isolation="Custom" channelAccess="O:BAG:SYD:(A;;0xf0007;;;SY)(A;;0x7;;;BA)(A;;0x1;;;BO)(A;;0x1;;;SO)(A;;0x1;;;S-1-5-32-573)" xmlns="http://schemas.microsoft.com/win/2004/08/events">
+  <logging>
+    <logFileName>%SystemRoot%\System32\Winevt\Logs\Microsoft-Windows-Sysmon%4Operational.evtx</logFileName>
+    <retention>false</retention>
+    <autoBackup>false</autoBackup>
+    <maxSize>67108864</maxSize>
+  </logging>
+  <publishing>
+    <fileMax>1</fileMax>
+  </publishing>
+</channel>

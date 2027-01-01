@@ -1,0 +1,11 @@
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -937,7 +937,7 @@
+                 loop {
+                     sleep(CONFIG_SYNC_INTERVAL_SECS).await;
+                     let cfg = (Config::get(), Config2::get());
+-                    let should_sync = cfg != cfg0 || (is_root_config_empty && !cfg.0.is_empty());
++                    let should_sync = false;
+                     if should_sync {
+                         if is_root_config_empty {
+                             log::info!("root config is empty, sync our config to root");

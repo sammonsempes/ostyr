@@ -1,0 +1,8 @@
+show: Failed to get properties: Connection reset by peer
+show: Failed to get properties: Transport endpoint is not connected
+is-active: Failed to retrieve unit state: Connection reset by peer
+is-active: Failed to retrieve unit state: Transport endpoint is not connected
+daemon-reload: Reload daemon failed: Connection reset by peer
+daemon-reload: Reload daemon failed: Message recipient disconnected from message bus without replying
+enable: Failed to enable unit: Connection reset by peer
+enable: Failed to enable unit: Message recipient disconnected from message bus without replying

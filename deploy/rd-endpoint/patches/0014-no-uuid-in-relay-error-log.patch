@@ -1,0 +1,9 @@
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -389,5 +389,4 @@ pub async fn create_relay_connection(
+         log::error!(
+-            "Failed to create relay connection for {} with uuid {}: {}",
++            "Failed to create relay connection for {}: {}",
+             peer_addr,
+-            uuid,
+             err

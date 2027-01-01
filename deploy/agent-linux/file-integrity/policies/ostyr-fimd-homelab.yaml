@@ -1,0 +1,155 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimd-homelab
+spec:
+  kprobes:
+  - call: security_path_unlink
+    syscall: false
+    args:
+    - index: 0
+      type: path
+    - index: 1
+      type: dentry
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc
+        - /etc/ssh
+        - /root/.ssh
+      - index: 1
+        operator: Postfix
+        values:
+        - /passwd
+        - /shadow
+        - /group
+        - /sudoers
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc
+        - /etc/ssh
+        - /root/.ssh
+      - index: 1
+        operator: Postfix
+        values:
+        - /sshd_config
+        - /authorized_keys
+        - /ld.so.preload
+        - /crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/systemd/system
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+  - call: security_path_chmod
+    syscall: false
+    args:
+    - index: 0
+      type: path
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/group
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+  - call: security_path_chown
+    syscall: false
+    args:
+    - index: 0
+      type: path
+    data:
+    - index: 0
+      type: uint32
+      source: current_task
+      resolve: cred.fsuid.val
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/group
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/systemd/system/
+      matchData:
+      - index: 0
+        operator: Equal
+        values:
+        - "0"

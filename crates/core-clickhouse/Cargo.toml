@@ -1,0 +1,18 @@
+[package]
+name = "core-clickhouse"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+core-config = { version = "0.0.0", path = "../core-config" }
+log = { version = "0.4", features = ["max_level_debug", "release_max_level_debug"] }
+thiserror = "2"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+socket2 = "0.6"
+
+[lints]
+workspace = true
