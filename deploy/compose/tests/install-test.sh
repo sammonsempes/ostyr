@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: deploy/compose/tests/install-test.sh            (as root in a lab VM only: runs install.sh in a scratch directory under target/ against stub docker, curl, init.sh, build.sh, stack-watch.sh, backup.sh and feeds-timer.sh)
+# Usage: deploy/compose/tests/install-test.sh            (as root in a lab VM only: runs install.sh in a scratch directory under target/ against stub docker, curl, init.sh, take-images.sh, build.sh, stack-watch.sh, backup.sh and feeds-timer.sh)
 #        deploy/compose/tests/install-test.sh mutants    (each mutated copy of install.sh must fail the check named for it; INSTALL_TEST_ONLY=<regex on the mutant name> runs some)
 # INSTALL_TEST_CHECK=<text of a check> runs that check alone. The hand-over of the key inside install.sh runs the real backup.sh at a real terminal: age and python3-pexpect are needed.
 # Checks the host grammar, the step order and names, the admin bootstrap (secret never on the terminal, never in an argument), the rerun and a failure in each step.
@@ -229,6 +229,16 @@ here="$(dirname "$0")/.."
 echo "build.sh COMPOSE_FILE=${COMPOSE_FILE:-unset}" >>"$here/calls.log"
 [ "$(cat "$here/fail" 2>/dev/null || true)" != build ] || exit 1
 STUB
+    cat >"$work/compose/take-images.sh" <<'STUB'
+#!/bin/bash
+here="$(dirname "$0")/.."
+echo "take-images.sh${*:+ $*} COMPOSE_FILE=${COMPOSE_FILE:-unset}" >>"$here/images-calls.log"
+[ "${1:-}" = --check ] || echo "take-images.sh COMPOSE_FILE=${COMPOSE_FILE:-unset}" >>"$here/calls.log"
+case "$(cat "$here/fail" 2>/dev/null || true):${1:-run}" in
+    imagesrefused:--check) echo "take-images: error: the way out" >&2; exit 1 ;;
+    images:run) exit 1 ;;
+esac
+STUB
     cat >"$work/compose/stack-watch.sh" <<'STUB'
 #!/bin/bash
 here="$(dirname "$0")/.."
@@ -263,7 +273,7 @@ echo "feeds-timer.sh$* COMPOSE_FILE=${COMPOSE_FILE:-unset}" >>"$here/calls.log"
 [ "$(cat "$here/fail" 2>/dev/null || true)" != feedsfail ] || exit 1
 STUB
     chmod 0755 "$work/compose/backup.sh" "$work/compose/feeds-timer.sh"
-    chmod 0755 "$work/docker-stub" "$work/curl-stub" "$work/nft-stub" "$work/systemctl-stub" "$work/compose/init.sh" "$work/compose/build.sh" "$work/compose/stack-watch.sh"
+    chmod 0755 "$work/docker-stub" "$work/curl-stub" "$work/nft-stub" "$work/systemctl-stub" "$work/compose/init.sh" "$work/compose/build.sh" "$work/compose/take-images.sh" "$work/compose/stack-watch.sh"
     sed -e "s|^readonly DOCKER=/usr/bin/docker\$|readonly DOCKER=$work/docker-stub|" -e "s|^readonly CURL=/usr/bin/curl\$|readonly CURL=$work/curl-stub|" -e "s|^readonly NFT=/usr/sbin/nft\$|readonly NFT=$work/nft-stub|" \
         -e "s|^readonly CONNCAP_DIR=/etc/ostyr\$|readonly CONNCAP_DIR=$work/etc-ostyr|" -e "s|^readonly CONNCAP_INSTALLED=/etc/ostyr/waf-conncap.nft\$|readonly CONNCAP_INSTALLED=$work/etc-ostyr/waf-conncap.nft|" \
         -e "s|^readonly SYSTEMCTL=/usr/bin/systemctl\$|readonly SYSTEMCTL=$work/systemctl-stub|" -e "s|^readonly SYSTEMD_RUN_DIR=/run/systemd/system\$|readonly SYSTEMD_RUN_DIR=$work/run-systemd|" \
@@ -306,10 +316,25 @@ refuses_hostile_hosts() {
         grep -qF 'the public host must be' <<<"$log" || ok=1
         nothing_ran || ok=1
     done
-    log="$(run_install "$GOOD_HOST" a b)" && ok=1
+    log="$(run_install "$GOOD_HOST" a b c)" && ok=1
     grep -qF 'usage: install.sh' <<<"$log" || ok=1
     log="$(run_install "$GOOD_HOST" --other)" && ok=1
     grep -qF 'usage: install.sh' <<<"$log" || ok=1
+    while read -r flags; do
+        # shellcheck disable=SC2086
+        log="$(run_install "$GOOD_HOST" $flags)" && ok=1
+        grep -qF 'usage: install.sh <public-host> [--new-admin-link | [--from-source] [--small-disk]]' <<<"$log" || { printf 'accepted: %s\n' "$flags" >&2; ok=1; }
+    done <<'CASES'
+--from-source --from-source
+--small-disk --small-disk
+--from-source --new-admin-link
+--new-admin-link --from-source
+--new-admin-link --small-disk
+--small-disk --new-admin-link
+--from-source --small-disk --from-source
+--from-source x
+--from-sourc
+CASES
     nothing_ran || ok=1
     [[ "$ok" -eq 0 ]]
 }
@@ -324,7 +349,7 @@ happy_path() {
     local ok=0 log steps link code
     log="$(run_install "$GOOD_HOST")" || ok=1
     steps="$(grep '^install: step' <<<"$log" | tr '\n' ' ')"
-    [[ "$steps" == "install: step backup-key install: step init install: step build install: step up install: step wait-healthy install: step stack-watch install: step decoy install: step bootstrap-admin install: step backup install: step feeds install: step admin-link " ]] || ok=1
+    [[ "$steps" == "install: step backup-key install: step init install: step images install: step up install: step wait-healthy install: step stack-watch install: step decoy install: step bootstrap-admin install: step backup install: step feeds install: step admin-link " ]] || ok=1
     grep -qx "web: https://$GOOD_HOST:9443/login" <<<"$log" || ok=1
     grep -qx "ca_file_to_trust: $secrets/ca.crt" <<<"$log" || ok=1
     grep -qx "admin_user_file: $secrets/admin-user (root 0600: the user id, no secret)" <<<"$log" || ok=1
@@ -345,14 +370,14 @@ happy_path() {
     grep -qF -- 'run --rm -T --no-deps zitadeladmin /bin/sh /etc/ostyr-zitadel-init/admin.sh create' "$work/calls.log" || ok=1
     ! grep -qF 'ostyr-auth' "$work/calls.log" || ok=1
     grep -qF "init.sh $GOOD_HOST" "$work/calls.log" || ok=1
-    grep -qF 'build.sh' "$work/calls.log" || ok=1
+    [[ "$(cat "$work/images-calls.log")" == $'take-images.sh --check COMPOSE_FILE=unset\ntake-images.sh COMPOSE_FILE=unset' ]] || ok=1
     [[ "$(cat "$work/watch-calls.log")" == $'stack-watch.sh --check COMPOSE_FILE=unset\nstack-watch.sh COMPOSE_FILE=unset' ]] || ok=1
     [[ "$(grep -n '^stack-watch.sh' "$work/calls.log" | cut -d: -f1)" -gt "$(grep -n ' up -d ' "$work/calls.log" | cut -d: -f1)" ]] || ok=1
     grep -qxF 'install: the first run of the feeds is in progress: journalctl -fu ostyr-feeds.service follows it' <<<"$log" || ok=1
     grep -qxF 'intel: remove from config/intel-feeds.yaml each feed without a key, or it is reported every day' <<<"$log" || ok=1
     ! grep -qF 'NO BACKUP' <<<"$log" || ok=1
-    [[ "$(grep -oE '^(backup.sh --[a-z]+|feeds-timer.sh|init.sh|build.sh)|admin.sh create|passkey-enrol issue' "$work/calls.log" | tr '\n' ';')" == \
-        'backup.sh --key;init.sh;build.sh;admin.sh create;backup.sh --install;feeds-timer.sh;passkey-enrol issue;' ]] || ok=1
+    [[ "$(grep -oE '^(backup.sh --[a-z]+|feeds-timer.sh|init.sh|build.sh|take-images.sh)|admin.sh create|passkey-enrol issue' "$work/calls.log" | tr '\n' ';')" == \
+        'backup.sh --key;init.sh;take-images.sh;admin.sh create;backup.sh --install;feeds-timer.sh;passkey-enrol issue;' ]] || ok=1
     ! grep -v 'COMPOSE_FILE=unset$' "$work/calls.log" || ok=1
     ! grep -qE '^(OSTYR_INSTALL_CLEAN|LC_ALL)=' "$work/curl.log" "$work/init.env" "$work/docker.env" || ok=1
     [[ "$(stat -c %u:%a:%h "$secrets/admin-user")" == 0:600:1 ]] || ok=1
@@ -376,7 +401,7 @@ rerun_changes_nothing() {
     grep -qF "install: already installed for $GOOD_HOST, decoy passkey present or registered" <<<"$log" || ok=1
     [[ "$(grep -c '^install: step' <<<"$log")" -eq 1 ]] && grep -qx 'install: step decoy' <<<"$log" || ok=1
     [[ "$(grep -c ' exec ' "$work/calls.log")" -eq 1 && "$(grep -c ' decoy ' "$work/calls.log")" -eq 1 ]] || ok=1
-    ! grep -qE ' (up|run|build)|init.sh|build.sh' <<<"$(grep -v ' exec \| ps \| version' "$work/calls.log")" || ok=1
+    ! grep -qE ' (up|run|build)|init.sh|build.sh|take-images' <<<"$(grep -v ' exec \| ps \| version' "$work/calls.log")" || ok=1
     grep -qx "web: https://$GOOD_HOST:9443/login" <<<"$log" || ok=1
     grep -qF "install.sh $GOOD_HOST --new-admin-link" <<<"$log" || ok=1
     ! grep -qF 'admin_enrolment_link' <<<"$log" || ok=1
@@ -411,7 +436,7 @@ refused_for_space() {
         && grep -qF 'To install all the same, add --small-disk at the end of the command.' <<<"$log" \
         && grep -qF "Place libre insuffisante : 24 Gio sur le disque de $1, le guide demande un disque de 60 Go dont 40 Go libres. Rien n'a été modifié." <<<"$log" \
         && grep -qF 'Pour installer quand même, ajoutez --small-disk à la fin de la commande.' <<<"$log" \
-        && [[ ! -e "$secrets" && ! -e "$work/etc-ostyr" && ! -e "$work/dropin-dir" && ! -e "$work/recipient" && ! -e "$work/nft-calls.log" ]] && ! grep -qE 'init.sh|build.sh|backup.sh| up ' "$work/calls.log"
+        && [[ ! -e "$secrets" && ! -e "$work/etc-ostyr" && ! -e "$work/dropin-dir" && ! -e "$work/recipient" && ! -e "$work/nft-calls.log" ]] && ! grep -qE 'init.sh|build.sh|take-images|backup.sh| up ' "$work/calls.log"
 }
 
 stops_on_a_small_disk() {
@@ -448,7 +473,7 @@ small_disk_flag_goes_on() {
 # The first run fills the disk: an update, a new link and the second run after a failed step are never stopped for it.
 later_runs_ignore_the_disk() {
     local ok=0 log
-    echo build >"$work/fail"
+    echo images >"$work/fail"
     run_install "$GOOD_HOST" >/dev/null && ok=1
     rm -f "$work/fail"
     echo 1 >"$work/free-docker"
@@ -525,12 +550,15 @@ vuln_and_intel_are_waited_for_running_only() {
 
 failed_step_is_named() {
     local ok=0 step name log later
-    for entry in backupkey:backup-key init:init build:build up:up wait:wait-healthy stackwatch:stack-watch decoyfail:decoy bootstrap:bootstrap-admin; do
+    local -a way
+    for entry in backupkey:backup-key init:init images:images build:build up:up wait:wait-healthy stackwatch:stack-watch decoyfail:decoy bootstrap:bootstrap-admin; do
         step="${entry%%:*}"
         name="${entry#*:}"
         rm -rf "$work/compose/secrets" "$work/calls.log" "$work/fail"
         printf '%s' "$step" >"$work/fail"
-        log="$(run_install "$GOOD_HOST")" && ok=1
+        way=()
+        [[ "$step" != build ]] || way=(--from-source)
+        log="$(run_install "$GOOD_HOST" "${way[@]}")" && ok=1
         grep -qxF "install: step $name failed" <<<"$log" || ok=1
         later="$(grep -A9 "^install: step $name\$" <<<"$log" | grep -c '^install: step [a-z-]*$' || true)"
         [[ "$later" -eq 1 ]] || ok=1
@@ -549,6 +577,10 @@ words_of() {
     local logs='sudo docker compose --profile passkey logs --tail 50 <service>'
     case "$1" in
     init) printf '%s\n' 'Often: a file or a right named above.' 'Souvent : un fichier ou un droit nommé plus haut.' ;;
+    images)
+        printf '%s\n' 'Often: no network, a full disk (df -h), or a registry that does not answer. Without it, the images can be built: add --from-source.' \
+            'Souvent : pas de réseau, un disque plein (df -h), ou un registre qui ne répond pas. Sans lui, les images peuvent être construites : ajoutez --from-source.'
+        ;;
     build) printf '%s\n' 'Often: no network, or a full disk (df -h).' 'Souvent : pas de réseau, ou un disque plein (df -h).' ;;
     up)
         printf '%s\n' "Often: a port already in use, a full disk, or the service named above; its log, in deploy/compose: $logs" \
@@ -569,12 +601,15 @@ readonly CONNCAP_LINE="install: conncap failed: the per-source connection cap in
 # Each step fails in the real install.sh, then the advice it printed is followed.
 a_failed_step_tells_the_next_action() {
     local ok=0 entry mode name log pinned
-    for entry in nftload:conncap backupkey:backup-key init:init build:build up:up wait:wait-healthy stackwatch:stack-watch decoyfail:decoy pending:bootstrap-admin; do
+    local -a way
+    for entry in nftload:conncap backupkey:backup-key init:init images:images build:build up:up wait:wait-healthy stackwatch:stack-watch decoyfail:decoy pending:bootstrap-admin; do
         mode="${entry%%:*}"
         name="${entry#*:}"
         rm -rf "$secrets" "$work/calls.log" "$work/recipient" "$work/backup-stamp" "$work/timer-enabled"
         printf '%s' "$mode" >"$work/fail"
-        log="$(run_install "$GOOD_HOST")" && { printf 'exit 0 after %s\n' "$name" >&2; ok=1; }
+        way=()
+        [[ "$mode" != build ]] || way=(--from-source)
+        log="$(run_install "$GOOD_HOST" "${way[@]}")" && { printf 'exit 0 after %s\n' "$name" >&2; ok=1; }
         pinned="install: step $name failed"
         [[ "$name" != conncap ]] || pinned="$CONNCAP_LINE"
         [[ "$(tail -n 5 <<<"$log")" == "$pinned"$'\n'"$(words_of "$name")" ]] || { printf 'other words after %s:\n%s\n' "$name" "$(tail -n 5 <<<"$log")" >&2; ok=1; }
@@ -584,7 +619,7 @@ a_failed_step_tells_the_next_action() {
             log="$(run_install "$GOOD_HOST")" && ok=1
             [[ "$(tail -n 2 <<<"$log")" == 'The installation stopped just before the end. Your administrator account may already exist. Follow "Administrator recovery", state 2, in deploy/compose/README.md.'$'\n'"L'installation s'est arrêtée juste avant la fin. Votre compte administrateur existe peut-être déjà. Suivez « Administrator recovery », cas 2, dans deploy/compose/README.md." ]] || ok=1
         else
-            log="$(run_install "$GOOD_HOST")" || { printf 'the advice after %s does not work\n' "$name" >&2; ok=1; }
+            log="$(run_install "$GOOD_HOST" "${way[@]}")" || { printf 'the advice after %s does not work\n' "$name" >&2; ok=1; }
             [[ "$(grep -cxF 'install: done' <<<"$log")" -eq 1 && -e "$secrets/install-done" ]] || ok=1
         fi
     done
@@ -797,7 +832,7 @@ refuses_a_missing_relying_party_file() {
         grep -qF 'init.sh wrote no passkey relying party file' <<<"$log" || ok=1
         ! grep -qF 'passkey enrolment service is off' <<<"$log" || ok=1
         [[ ! -e "$secrets/install-done" ]] || ok=1
-        ! grep -qF 'build.sh' "$work/calls.log" || ok=1
+        ! grep -qE 'build.sh|take-images' "$work/calls.log" || ok=1
     done
     rm -f "$work/passkey"
     [[ "$ok" -eq 0 ]]
@@ -851,7 +886,7 @@ new_admin_link_issues_a_fresh_link() {
     [[ "$(grep -c ' exec ' "$work/calls.log")" -eq 2 && "$(grep -c ' decoy ' "$work/calls.log")" -eq 1 ]] || ok=1
     [[ "$(grep -n ' decoy ' "$work/calls.log" | cut -d: -f1)" -lt "$(grep -n ' issue ' "$work/calls.log" | cut -d: -f1)" ]] || ok=1
     ! grep -qE ' (up|run|build|--profile passkey init)' <<<"$(grep -v ' exec \| ps ' "$work/calls.log")" || ok=1
-    ! grep -qE 'init.sh|build.sh' "$work/calls.log" || ok=1
+    ! grep -qE 'init.sh|build.sh|take-images' "$work/calls.log" || ok=1
     ! grep -rqF -- "${link##*.}" "$work/compose" "$work/calls.log" || ok=1
     [[ "$(cksum "$secrets/admin-user" "$secrets/install-done" "$secrets/ca.crt")" == "$before" ]] || ok=1
     [[ "$ok" -eq 0 ]]
@@ -970,7 +1005,7 @@ systemctl show -p ExecStartPre docker.service"
 }
 
 no_step_ran() {
-    [[ ! -e "$secrets" ]] && ! grep -qE '^(backup.sh|init.sh|build.sh|docker compose.* up)' "$work/calls.log"
+    [[ ! -e "$secrets" ]] && ! grep -qE '^(backup.sh|init.sh|build.sh|take-images.sh|docker compose.* up)' "$work/calls.log"
 }
 
 refused_watch_changes_nothing() {
@@ -987,6 +1022,51 @@ refused_watch_changes_nothing() {
     printf 'watchrefused' >"$work/fail"
     run_install "$GOOD_HOST" >/dev/null || ok=1
     rm -f "$work/fail"
+    [[ "$ok" -eq 0 ]]
+}
+
+# A clone that no image fits: nothing is changed, and nothing is built unless he asks.
+refused_images_change_nothing() {
+    local ok=0 log
+    printf 'imagesrefused' >"$work/fail"
+    log="$(run_install "$GOOD_HOST")" && ok=1
+    [[ "$log" == $'take-images: error: the way out\ninstall: the images of a release do not fit this clone, and nothing is built without --from-source: nothing was changed' ]] || ok=1
+    [[ "$(cat "$work/images-calls.log")" == 'take-images.sh --check COMPOSE_FILE=unset' ]] && no_step_ran || ok=1
+    [[ ! -e "$secrets" && ! -e "$work/nft-calls.log" && ! -e "$work/order.log" && ! -e "$work/etc-ostyr" && ! -e "$work/dropin-dir" ]] || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
+# The clone of an installed stack may stand anywhere: his way back in, and the end of a restore, never look at the images.
+installed_stack_ignores_the_images() {
+    local ok=0 log
+    run_install "$GOOD_HOST" >/dev/null || return 1
+    rm -f "$work/images-calls.log"
+    printf 'imagesrefused' >"$work/fail"
+    log="$(run_install "$GOOD_HOST")" || ok=1
+    grep -qF 'install: already installed for' <<<"$log" || ok=1
+    log="$(run_install "$GOOD_HOST" --new-admin-link)" || ok=1
+    [[ "$(grep -c '^admin_enrolment_link: ' <<<"$log")" -eq 1 && ! -e "$work/images-calls.log" ]] || ok=1
+    : >"$work/calls.log"
+    log="$(run_install "$GOOD_HOST" --from-source)" && ok=1
+    grep -qxF 'install: --from-source is for a first installation: on an installed stack run ./build.sh, then docker compose --profile passkey up -d: nothing was changed' <<<"$log" && [[ ! -s "$work/calls.log" ]] || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
+from_source_builds() {
+    local ok=0 log
+    local -a flags
+    printf 'imagesrefused' >"$work/fail"
+    echo 1 >"$work/free-docker"
+    for flags in "--from-source --small-disk" "--small-disk --from-source"; do
+        rm -rf "$secrets" "$work/calls.log" "$work/df.log" "$work/recipient"
+        # shellcheck disable=SC2128,SC2086
+        log="$(run_install "$GOOD_HOST" $flags)" || ok=1
+        grep -qx 'install: step build' <<<"$log" && ! grep -qx 'install: step images' <<<"$log" && [[ -e "$secrets/install-done" && ! -e "$work/images-calls.log" && ! -e "$work/df.log" ]] || ok=1
+        [[ "$(grep -oE '^(init.sh|build.sh)|compose --profile passkey up' "$work/calls.log" | tr '\n' ';')" == 'init.sh;build.sh;compose --profile passkey up;' ]] || ok=1
+    done
+    rm -rf "$secrets"
+    log="$(run_install "$GOOD_HOST" --from-source)" && ok=1
+    grep -qF 'too little free space' <<<"$log" || ok=1
     [[ "$ok" -eq 0 ]]
 }
 
@@ -1157,7 +1237,7 @@ only_status_3_goes_on_without_a_key() {
         rm -rf "$secrets" "$work/calls.log" "$work/recipient"
         printf 'keystatus%s' "$status" >"$work/fail"
         log="$(run_install "$GOOD_HOST")" && ok=1
-        grep -qxF 'install: step backup-key failed' <<<"$log" && ! grep -qE '^(init|build)' "$work/calls.log" && [[ ! -e "$secrets" ]] || { printf 'status %s went on\n' "$status" >&2; ok=1; }
+        grep -qxF 'install: step backup-key failed' <<<"$log" && ! grep -qE '^(init|build|take)' "$work/calls.log" && [[ ! -e "$secrets" ]] || { printf 'status %s went on\n' "$status" >&2; ok=1; }
     done
     rm -rf "$secrets" "$work/calls.log"
     printf 'keystatus3' >"$work/fail"
@@ -1258,7 +1338,7 @@ lost_hand_over_stops_the_install() {
         else
             [[ "$(cat "$work/out/status")" -ne 0 ]] || ok=1
         fi
-        [[ ! -e "$secrets" && ! -e "$work/etc-backup/recipient" ]] && ! grep -qE '^(init|build)' "$work/calls.log" || { printf 'the install went on after: %s\n' "$way" >&2; ok=1; }
+        [[ ! -e "$secrets" && ! -e "$work/etc-backup/recipient" ]] && ! grep -qE '^(init|build|take)' "$work/calls.log" || { printf 'the install went on after: %s\n' "$way" >&2; ok=1; }
     done
     [[ "$ok" -eq 0 ]]
 }
@@ -1377,6 +1457,15 @@ run_checks() {
     expect "a clone that stack-watch.sh --check refuses stops the first install before the cap table, init.sh, build.sh and up, and never an installed stack" refused_watch_changes_nothing
     rm -rf "$work"
     setup
+    expect "a clone that take-images.sh --check refuses stops the first install before anything is changed" refused_images_change_nothing
+    rm -rf "$work"
+    setup
+    expect "an installed stack never looks at the images: a rerun and --new-admin-link pass, --from-source is refused" installed_stack_ignores_the_images
+    rm -rf "$work"
+    setup
+    expect "--from-source builds and never asks for the images, with or without --small-disk" from_source_builds
+    rm -rf "$work"
+    setup
     expect "a failed check, load or read back of the cap table or of the Docker drop-in, a missing or linked file changes nothing else" conncap_failure_changes_nothing
     rm -rf "$work"
     setup
@@ -1412,7 +1501,7 @@ run_conncap
         'space_french_dropped@@too little free space@@Place libre insuffisante@@Not enough space'
         'space_bound_x1000@@exactly 25 GiB@@readonly MIN_INSTALL_FREE_BYTES=26843545600@@readonly MIN_INSTALL_FREE_BYTES=26843545600000'
         'space_bound_refused@@exactly 25 GiB@@[ "$free" -lt "$MIN_INSTALL_FREE_BYTES" ]@@[ "$free" -le "$MIN_INSTALL_FREE_BYTES" ]'
-        'space_flag_ignored@@--small-disk installs@@    "$SMALL_DISK_FLAG") small_disk=1 ;;@@    "$SMALL_DISK_FLAG") ;;'
+        'space_flag_ignored@@--small-disk installs@@    "$SMALL_DISK_FLAG:00"?) small_disk=1 ;;@@    "$SMALL_DISK_FLAG:00"?) ;;'
         'space_on_an_update@@never look at the disk@@[ "$installed" -eq 1 ] || [ "$small_disk" -eq 1 ] || [ -e "$SECRETS_DIR/ca.crt" ] || check_free_space@@[ "$small_disk" -eq 1 ] || check_free_space'
         'space_on_a_second_run@@never look at the disk@@ || [ -e "$SECRETS_DIR/ca.crt" ] || check_free_space@@ || check_free_space'
         'host_leading_dash@@a hostile public host@@readonly HOST_RE='"'"'^[A-Za-z0-9]@@readonly HOST_RE='"'"'^[-A-Za-z0-9]'
@@ -1424,7 +1513,7 @@ run_conncap
         'ipv4_check_removed@@an IPv4 install host is refused@@if [[ $PUBLIC_HOST =~ $ADDRESS_PATTERN ]]; then@@if false; then'
         'ipv4_refused_only_when_fresh@@an IPv4 install host is refused@@if [[ $PUBLIC_HOST =~ $ADDRESS_PATTERN ]]; then@@if [[ $PUBLIC_HOST =~ $ADDRESS_PATTERN && ! -e "$DONE_FILE" ]]; then'
         'ipv4_pattern_drifted@@the IPv4 pattern of install.sh is byte-equal@@(\.[0123456789]+){3}$'"'"'@@(\.[0123456789]+){3,4}$'"'"
-        'show_flag_accepted@@--show-credentials is refused by name@@"$SHOW_FLAG") fail "$SHOW_FLAG is gone@@"$SHOW_FLAG") new_link=0 ;; "$SHOW_FLAG"x) fail "$SHOW_FLAG is gone'
+        'show_flag_accepted@@--show-credentials is refused by name@@"$SHOW_FLAG":*) fail "$SHOW_FLAG is gone@@"$SHOW_FLAG":*) new_link=0 ;; "$SHOW_FLAG"x) fail "$SHOW_FLAG is gone'
         'unwritten_done_file_kept@@an install-done that cannot be written is removed@@    rm -f "$DONE_FILE" || echo "install: $DONE_FILE could not be removed" >&2@@    true'
         'done_check_removed@@a rerun on an installed stack@@if [ -e "$DONE_FILE" ] || [ -L "$DONE_FILE" ]; then@@if false; then'
         'other_host_allowed@@a rerun on an installed stack@@= "host: $PUBLIC_HOST" ]@@!= "" ]'
@@ -1583,15 +1672,39 @@ step stack-watch run_stack_watch'
         'watch_check_after_build@@a clone that stack-watch.sh --check refuses@@[ "$installed" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail "this clone cannot be watched: nothing was changed"@@step() {
     echo "install: step $1"
     "${@:2}" || fail "step $1 failed"
-    [ "$1" != build ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail "this clone cannot be watched: nothing was changed"
+    [ "$1" != images ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail "this clone cannot be watched: nothing was changed"
 }'
         'watch_check_after_conncap@@a clone that stack-watch.sh --check refuses@@[ "$installed" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail "this clone cannot be watched: nothing was changed"
+[ "$installed" -eq 1 ] || [ "$from_source" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/take-images.sh" --check || fail "the images of a release do not fit this clone, and nothing is built without $SOURCE_FLAG: nothing was changed"
 [ "$installed" -eq 1 ] || [ "$small_disk" -eq 1 ] || [ -e "$SECRETS_DIR/ca.crt" ] || check_free_space
 [ "$installed" -eq 0 ] || trap tell_no_backup EXIT
 run_conncap@@[ "$installed" -eq 1 ] || [ "$small_disk" -eq 1 ] || [ -e "$SECRETS_DIR/ca.crt" ] || check_free_space
 [ "$installed" -eq 0 ] || trap tell_no_backup EXIT
 run_conncap
 [ "$installed" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail "this clone cannot be watched: nothing was changed"'
+        'images_check_removed@@a clone that take-images.sh --check refuses@@"$COMPOSE_DIR/take-images.sh" --check ||@@"$COMPOSE_DIR/take-images.sh" --check || true ||'
+        'images_check_silent_build@@a clone that take-images.sh --check refuses@@"$COMPOSE_DIR/take-images.sh" --check || fail@@"$COMPOSE_DIR/take-images.sh" --check || from_source=1 || fail'
+        'images_check_after_conncap@@a clone that take-images.sh --check refuses@@[ "$installed" -eq 1 ] || [ "$from_source" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/take-images.sh" --check || fail "the images of a release do not fit this clone, and nothing is built without $SOURCE_FLAG: nothing was changed"
+[ "$installed" -eq 1 ] || [ "$small_disk" -eq 1 ] || [ -e "$SECRETS_DIR/ca.crt" ] || check_free_space
+[ "$installed" -eq 0 ] || trap tell_no_backup EXIT
+run_conncap@@[ "$installed" -eq 1 ] || [ "$small_disk" -eq 1 ] || [ -e "$SECRETS_DIR/ca.crt" ] || check_free_space
+[ "$installed" -eq 0 ] || trap tell_no_backup EXIT
+run_conncap
+[ "$installed" -eq 1 ] || [ "$from_source" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/take-images.sh" --check || fail "the images of a release do not fit this clone, and nothing is built without $SOURCE_FLAG: nothing was changed"'
+        'images_check_on_an_installed_stack@@an installed stack never looks at the images@@[ "$installed" -eq 1 ] || [ "$from_source" -eq 1 ] || clean@@[ "$from_source" -eq 1 ] || clean'
+        'images_check_with_from_source@@--from-source builds@@[ "$installed" -eq 1 ] || [ "$from_source" -eq 1 ] || clean@@[ "$installed" -eq 1 ] || clean'
+        'from_source_on_an_installed_stack@@an installed stack never looks at the images@@    [ "$from_source" -eq 0 ] || fail@@    true || fail'
+        'from_source_ignored@@--from-source builds@@    "$SOURCE_FLAG:0"?0) from_source=1 ;;@@    "$SOURCE_FLAG:0"?0) ;;'
+        'from_source_twice@@a hostile public host@@    "$SOURCE_FLAG:0"?0)@@    "$SOURCE_FLAG:0"??)'
+        'small_disk_twice@@a hostile public host@@    "$SMALL_DISK_FLAG:00"?)@@    "$SMALL_DISK_FLAG:0"??)'
+        'new_link_with_another_flag@@a hostile public host@@    "$NEW_LINK_FLAG:000")@@    "$NEW_LINK_FLAG:0"??)'
+        'ways_swapped@@the happy path@@if [ "$from_source" -eq 1 ]; then@@if [ "$from_source" -eq 0 ]; then'
+        'images_step_skipped@@a failed step is named@@step images run_images@@step images true'
+        'build_step_skipped@@--from-source builds@@step build run_build@@step build true'
+        'images_words_dropped@@each failed step prints its cause@@    images)
+        echo "Often@@    imagesx)
+        echo "Often'
+        'images_french_dropped@@each failed step prints its cause@@        echo "Souvent : pas de réseau, un disque plein (df -h), ou un registre@@        echo "Sometimes: un registre'
         'key_after_init@@the happy path@@step backup-key run_backup_key
 step init run_init@@step init run_init
 step backup-key run_backup_key'

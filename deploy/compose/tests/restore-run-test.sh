@@ -163,7 +163,7 @@ fresh() {
     echo "$HERE STREAM lab.example" >"$case_dir/getent"
     git clone -q "$rig/clone.git" "$case_dir/clone" 2>/dev/null
     cp "$COMPOSE_DIR/config/restore-repair.sql" "$compose/config/"
-    for script in init.sh build.sh install.sh stack-watch.sh feeds-timer.sh backup.sh; do
+    for script in init.sh take-images.sh build.sh install.sh stack-watch.sh feeds-timer.sh backup.sh; do
         printf '#!/bin/bash\ncase_dir=%s\nline="script %s $*"\necho "$line" >>"$case_dir/log"\nif [ -e "$case_dir/when" ] && [[ $line =~ $(<"$case_dir/when") ]]; then . "$case_dir/do"; fi\n' "$case_dir" "$script" >"$compose/$script"
         chmod 0755 "$compose/$script"
     done
@@ -286,8 +286,10 @@ calls_in_order() {
     grep -E '^script|compose --profile passkey (create|up|stop)|pg_restore|psql|^docker (volume )?rm' "$case_dir/log" | sed -E 's/docker compose --profile passkey/compose/; s/docker exec (-i )?-u postgres 1+/exec/; s/-v id=[0-9a-f]{32}/-v id=X/' >"$case_dir/calls"
     diff - "$case_dir/calls" >&2 <<'CALLS' || because "the calls or their order differ" || return 1
 script stack-watch.sh --check
+script take-images.sh --check
+script take-images.sh --pull
 script init.sh lab.example
-script build.sh 
+script take-images.sh 
 compose create
 compose up -d --no-deps postgres
 exec pg_restore -U ostyr_service -d ostyr --no-owner --exit-on-error
@@ -302,6 +304,40 @@ script feeds-timer.sh
 script backup.sh --install
 CALLS
     [[ "$(tail -n 1 "$case_dir/marker_at_up")" == running ]] || because "the marker did not say running at the start"
+}
+
+# way_of <calls of the two scripts> <text>: up to the end, and the way was said before the first question.
+way_of() {
+    restored && [[ "$(sed -nE 's/^script (take-images|build)[.]sh ?/\1 /p' "$case_dir/log" | xargs)" == "$1" ]] || because "the calls: $(grep -E 'take-images|build' "$case_dir/log" | xargs)" || return 1
+    said "$2" && [[ "$(cat "$case_dir/out/stdout" "$case_dir/out/stderr" | grep -nF -- "$2" | head -n 1 | cut -d: -f1)" -lt "$(cat "$case_dir/out/stdout" "$case_dir/out/stderr" | grep -nF 'this puts the backup of' | cut -d: -f1)" ]] || because "the way was said late"
+}
+
+readonly WAY_IMAGES="the programs come from the published images"
+readonly WAY_SOURCE="the programs are built from the source of this clone"
+readonly NO_RUST="the Rust toolchain of root is not installed: build.sh needs it"
+readonly OTHER_COMMIT='[[ $line != *--check* ]] || { echo "sudo git checkout -B main 0123" >&2; exit 1; }'
+
+without_rust() {
+    sed -i 's|^readonly CARGO_FILE=.*|readonly CARGO_FILE=/none|' "$compose/restore.sh"
+}
+
+# Rust is asked for on the way of the source alone, and the commit that take-images.sh names is never shown: the right one is that of the backup.
+way_is_chosen() {
+    fresh && without_rust && restore restore yes "$rig/good.age" && way_of "take-images --check take-images --pull take-images" "$WAY_IMAGES" || because "a clone that fits" || return 1
+    fresh && hook '^script take-images.sh' "$OTHER_COMMIT" && restore restore yes "$rig/good.age" && way_of "take-images --check build" "$WAY_SOURCE" && unsaid "checkout -B" || because "a clone that does not fit" || return 1
+    fresh && restore restore yes "$rig/good.age" --from-source && way_of "build" "$WAY_SOURCE" || because "--from-source" || return 1
+    fresh && without_rust && before="$(picture)" && stopped_early "$rig/good.age" --from-source && refused "$NO_RUST" || because "--from-source without Rust" || return 1
+    fresh && without_rust && hook '^script take-images.sh' "$OTHER_COMMIT" && before="$(picture)" && stopped_early "$rig/good.age" && refused "$NO_RUST" && unsaid "checkout -B" || because "no fit, without Rust" || return 1
+    patched_backup && fresh && git -C "$case_dir/clone" apply --index "$work/patch_of_the_backup" && before="$(picture)" && to_question "$work/patched.age" && refused "stopped: nothing was changed" && said "$WAY_SOURCE" && unsaid "$WAY_IMAGES" || because "a backup with changes of the clone" || return 1
+    fresh && at_terminal -- --start --from-source && [[ "$status" -eq 1 ]] && said "usage:" || because "--start --from-source"
+}
+
+# The registry does not answer: the server is as empty as before.
+failed_pull_changes_nothing() {
+    fresh && hook '^script take-images.sh --pull' 'echo PLANTED-SECRET >&2; exit 1' && before="$(picture)" && at_terminal "wait:$KEY_PROMPT" "send:$rig/typed" "wait:$FIRST_QUESTION" "send:$rig/restore" -- "$rig/good.age" \
+        && refused "the images cannot be taken, and nothing was changed: run the same command again, or add --from-source" && unsaid PLANTED-SECRET && [[ ! -e "$case_dir/lib/started" && ! -e "$compose/secrets" ]] || because "a pull that fails" || return 1
+    unhook
+    restore restore yes "$rig/good.age" && restored || because "the same command again"
 }
 
 existing_platform_is_refused() {
@@ -470,8 +506,10 @@ addresses_are_checked() {
 
 space_is_checked() {
     # shellcheck disable=SC2016
-    fresh && hook '^df ' '[[ $line != *clone* ]] || { printf "Avail\n1000\n"; exit 0; }' && before="$(picture)" && stopped_early "$rig/good.age" && refused "too little free space on the disk of" || return 1
-    fresh && hook '^df ' 'printf "Avail\n%s\n" 16106127360; exit 0' && before="$(picture)" && stopped_early "$rig/good.age" && refused "too little free space on the disk of" || because "the sum of one disk"
+    fresh && hook '^df ' '[[ $line != *clone* ]] || { printf "Avail\n1000\n"; exit 0; }' && before="$(picture)" && stopped_early "$rig/good.age" --from-source && refused "too little free space on the disk of" || return 1
+    fresh && hook '^df ' 'printf "Avail\n%s\n" 16106127360; exit 0' && before="$(picture)" && stopped_early "$rig/good.age" --from-source && refused "too little free space on the disk of" || because "the sum of one disk" || return 1
+    fresh && hook '^df ' 'printf "Avail\n%s\n" 5368709120; exit 0' && before="$(picture)" && stopped_early "$rig/good.age" && refused "too little free space on the disk of" || because "the room of the images" || return 1
+    fresh && hook '^df ' 'printf "Avail\n%s\n" 6442450944; exit 0' && before="$(picture)" && to_question "$rig/good.age" && refused "stopped: nothing was changed" || because "the room of a build asked for images"
 }
 
 volumes_are_checked() {
@@ -542,10 +580,13 @@ readonly START_NEXT="restore.sh --start goes on from here, restore.sh --discard-
 
 failures_name_the_way_on() {
     local when
-    for when in '^script init.sh' '^script build.sh' 'compose --profile passkey create' 'compose --profile passkey up -d --no-deps' 'pg_isready' 'pg_restore -U ostyr_service' 'pg_restore -U zitadel' 'psql .* -f -$'; do
+    local -a way
+    for when in '^script init.sh' '^script take-images.sh $' '^script build.sh' 'compose --profile passkey create' 'compose --profile passkey up -d --no-deps' 'pg_isready' 'pg_restore -U ostyr_service' 'pg_restore -U zitadel' 'psql .* -f -$'; do
         # shellcheck disable=SC2016
         fresh && hook "$when" 'echo PLANTED-SECRET >&2; exit 1' || return 1
-        at_terminal "wait:$KEY_PROMPT" "send:$rig/typed" "wait:$FIRST_QUESTION" "send:$rig/restore" -- "$rig/good.age" && way_on "$DISCARD_NEXT" && unsaid PLANTED-SECRET || because "failure of $when" || return 1
+        way=()
+        [[ "$when" != *build* ]] || way=(--from-source)
+        at_terminal "wait:$KEY_PROMPT" "send:$rig/typed" "wait:$FIRST_QUESTION" "send:$rig/restore" -- "$rig/good.age" "${way[@]}" && way_on "$DISCARD_NEXT" && unsaid PLANTED-SECRET || because "failure of $when" || return 1
         unhook
         at_terminal -- --start && [[ "$status" -eq 1 ]] && ! grep -q 'passkey up -d$' "$case_dir/log" || because "--start after a failure of $when" || return 1
         before="$(picture)"
@@ -657,13 +698,15 @@ CASES
 # A TERM while the step runs: the directory with the clear copies is empty, and the stack is down.
 left_run_is_clean() {
     local when
-    local -a answer
-    for when in '^tar -x --no-same-owner' '^script init.sh' '^script build.sh' 'passkey create' 'pg_restore -U zitadel' 'psql .* -f -$' 'passkey up -d$'; do
+    local -a answer way
+    for when in '^tar -x --no-same-owner' '^script take-images.sh --pull' '^script init.sh' '^script take-images.sh $' '^script build.sh' 'passkey create' 'pg_restore -U zitadel' 'psql .* -f -$' 'passkey up -d$'; do
         answer=()
+        way=()
+        [[ "$when" != *build* ]] || way=(--from-source)
         [[ "$when" != 'passkey up -d$' ]] || answer=("wait:$SECOND_QUESTION" "send:$rig/yes")
         # shellcheck disable=SC2016
         fresh && hook "$when" ': >"$case_dir/out/reached"; exec /usr/bin/sleep 60' || return 1
-        at_terminal "wait:$KEY_PROMPT" "send:$rig/typed" "wait:$FIRST_QUESTION" "send:$rig/restore" "${answer[@]}" exists:reached signal:TERM -- "$rig/good.age"
+        at_terminal "wait:$KEY_PROMPT" "send:$rig/typed" "wait:$FIRST_QUESTION" "send:$rig/restore" "${answer[@]}" exists:reached signal:TERM -- "$rig/good.age" "${way[@]}"
         [[ -e "$case_dir/out/reached" ]] || because "the restore never came to $when: $(tail -n 1 "$case_dir/out/stderr")" || return 1
         [[ "$status" -eq 1 && -z "$(running_now)" ]] && work_is_empty || because "TERM at $when: status $status, running $(running_now)" || return 1
     done
@@ -673,6 +716,8 @@ run_checks() {
     setup
     expect whole_restore whole_restore
     expect order calls_in_order
+    expect way way_is_chosen
+    expect failed_pull failed_pull_changes_nothing
     expect existing existing_platform_is_refused
     expect place backup_place_is_checked
     expect caller caller_is_checked

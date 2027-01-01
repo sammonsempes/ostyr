@@ -30,6 +30,26 @@ count=0
 setup
 run_mutant loss_unsaid whole_restore '    say "- all events and all measurements are lost, those before the backup too: no backup holds them"' '    true'
 run_mutant loss_of_the_events_since_only whole_restore 'are lost, those before the backup too: no backup' 'since the backup are lost: no backup'
+run_mutant rust_always_asked way $'    if [ "$from_source" -eq 0 ] && [ "${sizes[-1]}" -eq 0 ]' $'    [ -x "$CARGO_FILE" ] || fail "the Rust toolchain of root is not installed: build.sh needs it"\n    if [ "$from_source" -eq 0 ] && [ "${sizes[-1]}" -eq 0 ]'
+run_mutant rust_never_asked way '    [ -x "$CARGO_FILE" ] || fail "the Rust' '    true || fail "the Rust'
+run_mutant patch_not_read way ' && [ "${sizes[-1]}" -eq 0 ]' ''
+run_mutant fit_always_true way '&& run_script take-images.sh --check >/dev/null; then' '&& { run_script take-images.sh --check >/dev/null || true; }; then'
+run_mutant from_source_ignored way '        "$SOURCE_FLAG") from_source=1 ;;' '        "$SOURCE_FLAG") ;;'
+run_mutant ways_swapped way $'make_images() {\n    if [ "$from_source" -eq 1 ]' $'make_images() {\n    if [ "$from_source" -eq 0 ]'
+run_mutant way_unsaid way '        say "the programs come from the published images"' '        true'
+run_mutant other_commit_shown way '        say "the programs come from the published images"
+        return
+    fi' '        say "the programs come from the published images"
+        return
+    fi
+    cat "$ERRORS_FILE" >&2 || true'
+run_mutant pull_dropped order $'    pull_images\n' ''
+run_mutant pull_after_the_marker failed_pull $'    pull_images\n    open_file\n    check_contents\n    refuse_existing\n    write_marker\n' $'    open_file\n    check_contents\n    refuse_existing\n    write_marker\n    pull_images\n'
+run_mutant pull_failure_ignored failed_pull '|| failed $? "the images cannot be taken' '|| true "the images cannot be taken'
+run_mutant images_failure_ignored failures '|| failed $? "the images cannot be put in place"' '|| true'
+run_mutant images_before_init order $'    run_init\n    make_images\n' $'    make_images\n    run_init\n'
+run_mutant images_room_unchecked space '        need "$root" "$IMAGES_BYTES"' '        true'
+run_mutant build_room_for_images space $'    if [ "$from_source" -eq 1 ]; then\n        need "$REPO_DIR"' $'    if true; then\n        need "$REPO_DIR"'
 run_mutant containers_ignored existing 'for kind in containers volumes networks' 'for kind in volumes networks'
 run_mutant volumes_ignored existing 'for kind in containers volumes networks' 'for kind in containers networks'
 run_mutant networks_ignored existing 'for kind in containers volumes networks' 'for kind in containers volumes'

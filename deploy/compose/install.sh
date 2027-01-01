@@ -1,7 +1,7 @@
 #!/bin/bash -p
-# Usage: sudo deploy/compose/install.sh <public-host> [--new-admin-link | --small-disk]      (root, on a fresh Ubuntu 24.04 host with Docker)
-# One first run: the key of the backups is given to the owner (backup.sh --key: without a terminal the install goes on and ends with NO BACKUP), init.sh, build.sh,
-# docker compose up -d, wait until every service is running (healthy where it has a check) or completed, install the watch of the platform services (stack-watch.sh, whose refusals are checked before anything is changed), create the first
+# Usage: sudo deploy/compose/install.sh <public-host> [--new-admin-link | [--from-source] [--small-disk]]      (root, on a fresh Ubuntu 24.04 host with Docker)
+# One first run: the key of the backups is given to the owner (backup.sh --key: without a terminal the install goes on and ends with NO BACKUP), init.sh, take-images.sh (or build.sh with --from-source),
+# docker compose up -d, wait until every service is running (healthy where it has a check) or completed, install the watch of the platform services (stack-watch.sh, whose refusals are checked before anything is changed, as are those of take-images.sh), create the first
 # administrator in Zitadel through the instance machine key (a one-shot container, no password and no TOTP) and print one single-use passkey enrolment link
 # (issued by ostyr-passkey-enrol) with the web URL and the CA file to trust. The link reaches the terminal only, never a file. Before the link, the first backup is made and the timers of the
 # backup and of the feeds are installed (backup.sh --install, feeds-timer.sh): a failure there is named and the link is printed all the same.
@@ -81,6 +81,7 @@ readonly TENANT_RE='^tenant: [A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
 readonly ADMIN_USER_RE=$'^user: admin\nuser_id: [0-9]{1,32}\n$'
 readonly NEW_LINK_FLAG=--new-admin-link
 readonly SMALL_DISK_FLAG=--small-disk
+readonly SOURCE_FLAG=--from-source
 readonly DF=/usr/bin/df
 readonly BACKUP_DISK_PATH=/var/lib/ostyr-backup
 readonly MIN_INSTALL_FREE_BYTES=26843545600
@@ -106,20 +107,22 @@ for exported_name in $(compgen -e); do
     [[ $ALLOWED_ENVIRONMENT == *" $exported_name "* ]] || fail "the environment holds $exported_name after the clean restart: refusing to go on"
 done
 
-readonly USAGE="usage: install.sh <public-host> [$NEW_LINK_FLAG | $SMALL_DISK_FLAG]"
-[ $# -ge 1 ] && [ $# -le 2 ] || fail "$USAGE"
+readonly USAGE="usage: install.sh <public-host> [$NEW_LINK_FLAG | [$SOURCE_FLAG] [$SMALL_DISK_FLAG]]"
+[ $# -ge 1 ] && [ $# -le 3 ] || fail "$USAGE"
 readonly PUBLIC_HOST="$1"
 new_link=0
 small_disk=0
-if [ $# -eq 2 ]; then
-    case "$2" in
-    "$NEW_LINK_FLAG") new_link=1 ;;
-    "$SMALL_DISK_FLAG") small_disk=1 ;;
-    "$SHOW_FLAG") fail "$SHOW_FLAG is gone: the first administrator has no password and no TOTP secret, the enrolment link replaces them (see the README)" ;;
+from_source=0
+for flag in "${@:2}"; do
+    case "$flag:$new_link$small_disk$from_source" in
+    "$NEW_LINK_FLAG:000") new_link=1 ;;
+    "$SMALL_DISK_FLAG:00"?) small_disk=1 ;;
+    "$SOURCE_FLAG:0"?0) from_source=1 ;;
+    "$SHOW_FLAG":*) fail "$SHOW_FLAG is gone: the first administrator has no password and no TOTP secret, the enrolment link replaces them (see the README)" ;;
     *) fail "$USAGE" ;;
     esac
-fi
-readonly new_link small_disk
+done
+readonly new_link small_disk from_source
 [ "$(id -u)" -eq 0 ] || fail "run as root"
 if [ -e "$RESTORE_MARKER" ] || [ -L "$RESTORE_MARKER" ]; then
     fail "a restore was begun here and is not finished: run restore.sh --start or restore.sh --discard-failed-restore, nothing was changed"
@@ -148,6 +151,10 @@ often() {
     init)
         echo "Often: a file or a right named above."
         echo "Souvent : un fichier ou un droit nommé plus haut."
+        ;;
+    images)
+        echo "Often: no network, a full disk (df -h), or a registry that does not answer. Without it, the images can be built: add $SOURCE_FLAG."
+        echo "Souvent : pas de réseau, un disque plein (df -h), ou un registre qui ne répond pas. Sans lui, les images peuvent être construites : ajoutez $SOURCE_FLAG."
         ;;
     build)
         echo "Often: no network, or a full disk (df -h)."
@@ -213,6 +220,7 @@ if [ -e "$DONE_FILE" ] || [ -L "$DONE_FILE" ]; then
     fi
     [ "$(head -n 1 "$DONE_FILE")" = "host: $PUBLIC_HOST" ] || fail "this stack was installed for another public host ($(head -n 1 "$DONE_FILE")): nothing was changed"
     installed=1
+    [ "$from_source" -eq 0 ] || fail "$SOURCE_FLAG is for a first installation: on an installed stack run ./build.sh, then docker compose --profile $PASSKEY_PROFILE up -d: nothing was changed"
 fi
 if [ "$new_link" -eq 1 ]; then
     [ "$installed" -eq 1 ] || fail "$NEW_LINK_FLAG needs an installed stack: $DONE_FILE is absent, nothing was changed"
@@ -512,6 +520,7 @@ check_free_space() {
 
 [ -x "$NFT" ] || fail "nft is missing (apt install nftables)"
 [ "$installed" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail "this clone cannot be watched: nothing was changed"
+[ "$installed" -eq 1 ] || [ "$from_source" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/take-images.sh" --check || fail "the images of a release do not fit this clone, and nothing is built without $SOURCE_FLAG: nothing was changed"
 [ "$installed" -eq 1 ] || [ "$small_disk" -eq 1 ] || [ -e "$SECRETS_DIR/ca.crt" ] || check_free_space
 [ "$installed" -eq 0 ] || trap tell_no_backup EXIT
 run_conncap
@@ -570,6 +579,10 @@ run_init() {
 
 run_build() {
     clean "$BASH_BIN" -p "$COMPOSE_DIR/build.sh" >/dev/null
+}
+
+run_images() {
+    clean "$BASH_BIN" -p "$COMPOSE_DIR/take-images.sh"
 }
 
 run_stack_watch() {
@@ -653,7 +666,11 @@ feeds_line=""
 feeds_line_fr=""
 step backup-key run_backup_key
 step init run_init
-step build run_build
+if [ "$from_source" -eq 1 ]; then
+    step build run_build
+else
+    step images run_images
+fi
 echo "install: the services are started, then checked: this can take 15 minutes"
 echo "Les services démarrent, puis sont vérifiés : cela peut prendre 15 minutes"
 step up compose up -d

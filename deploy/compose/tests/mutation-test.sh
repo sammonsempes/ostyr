@@ -42,6 +42,7 @@ readonly RELAY_HOUSE="the relay admits 64 connections from one address"
 readonly TIMER_COPIES="backup.sh and feeds-timer.sh install their units with the same text as stack-watch.sh"
 readonly UNIT_LIMITS="the units of the backup and of the feeds give the scripts more time than they may take"
 readonly INSTALL_ORDER="install.sh gives the key first, makes the first backup once the installation is marked, and shows the link last"
+readonly TAKE_PINNED="take-images.sh pins the registry, the limits and the files that may differ, forces nothing, and images.digests names the four images"
 readonly WATCH_STAMPS="the stack watch reads the date of the last backup and of the last feeds where the scripts write it"
 readonly BACKUP_VOLUMES="every volume of compose.yaml is saved by backup.sh or left out by name"
 readonly BACKUP_COPIES="backup.sh judges directories, files and the clone with the same text as stack-watch.sh"
@@ -88,6 +89,7 @@ readonly HUNT_WAITS="hunt starts only after platform is healthy"
 readonly NETDEV_BUILT="ostyr-netdev-sync is built, copied, admitted in the build context and in the platform image"
 readonly STEP_WORDS="every step of install.sh has its words in the table of causes, and no other name has"
 readonly HEADINGS="every README heading that install.sh and stack-watch.sh name exists"
+readonly UPGRADE_STOPS="a failure of init.sh or take-images.sh in the block of Upgrade starts no container"
 readonly LOSS_FIRST="the README tells what a way back costs before its first step, and starts an upgrade with a backup that was opened"
 readonly LINK_MINUTES="the minutes of the administrator link are written from LINK_TTL_MINUTES"
 readonly MENU_AGREES="the menu of the web interface hides exactly the pages whose module is off"
@@ -769,6 +771,9 @@ quiet_checks_runs() {
     launch file_static_run way_back_without_proof STATIC_TEST_README_FILE "$COMPOSE_DIR/README.md" '/^1\. \*\*Before you remove anything/d' "$LOSS_FIRST"
     launch file_static_run upgrade_without_backup STATIC_TEST_README_FILE "$COMPOSE_DIR/README.md" '/^\.\/backup\.sh$/d' "$LOSS_FIRST"
     launch file_static_run upgrade_without_check STATIC_TEST_README_FILE "$COMPOSE_DIR/README.md" '/^\.\/restore\.sh --check/d' "$LOSS_FIRST"
+    launch file_static_run upgrade_goes_on_after_init STATIC_TEST_README_FILE "$COMPOSE_DIR/README.md" 's/^\.\/init\.sh <public-host> &&$/.\/init.sh <public-host>/' "$UPGRADE_STOPS"
+    launch file_static_run upgrade_goes_on_after_the_images STATIC_TEST_README_FILE "$COMPOSE_DIR/README.md" 's/^\.\/take-images\.sh &&$/.\/take-images.sh/' "$UPGRADE_STOPS"
+    launch file_static_run upgrade_goes_on_after_the_first_up STATIC_TEST_README_FILE "$COMPOSE_DIR/README.md" 's/^\(docker compose .*--force-recreate platform.*\) &&$/\1/' "$UPGRADE_STOPS"
     launch file_static_run restart_during_a_backup STATIC_TEST_README_FILE "$COMPOSE_DIR/README.md" 's/an update, a backup or a restore/an update/' "$LOSS_FIRST"
     launch file_static_run heading_renamed STATIC_TEST_README_FILE "$COMPOSE_DIR/README.md" 's/^### Administrator recovery$/### Recovery of the administrator/' "$HEADINGS"
     launch file_static_run link_minutes_written STATIC_TEST_INSTALL_FILE "$install" 's/for $LINK_TTL_MINUTES minutes. First/for 60 minutes. First/' "$LINK_MINUTES"
@@ -858,6 +863,7 @@ backup_runs() {
 }
 
 backup_timer_runs() {
+    local take="$COMPOSE_DIR/take-images.sh"
     local backup="$COMPOSE_DIR/backup.sh" feeds="$COMPOSE_DIR/feeds-timer.sh" fetch="$COMPOSE_DIR/fetch-feeds.sh" install="$COMPOSE_DIR/install.sh" name
     for name in NO_KEY_STATUS HANDOVER_SECONDS PASTE_TRIES UNIT_START_SECONDS UNIT_STOP_SECONDS FIRST_RUN_SECONDS JOURNAL_LINES; do
         launch file_static_run "backup_long_$name" STATIC_TEST_BACKUP_SCRIPT "$backup" "s/^readonly $name=[0-9]*\$/&000/" "$BACKUP_PINNED"
@@ -887,6 +893,16 @@ backup_timer_runs() {
     launch file_static_run install_backup_before_the_mark STATIC_TEST_INSTALL_FILE "$install" '/^run_backup$/d; s/^step bootstrap-admin bootstrap_admin$/&\nrun_backup/' "$INSTALL_ORDER"
     launch file_static_run install_link_first STATIC_TEST_INSTALL_FILE "$install" '/^run_admin_link$/d; s/^trap tell_no_backup EXIT$/&\nrun_admin_link/' "$INSTALL_ORDER"
     launch file_static_run install_trap_dropped STATIC_TEST_INSTALL_FILE "$install" '/^trap tell_no_backup EXIT$/d' "$INSTALL_ORDER"
+    launch file_static_run install_images_after_up STATIC_TEST_INSTALL_FILE "$install" 's/^    step images run_images$/    true/; s/^step up compose up -d$/&\nstep images run_images/' "$INSTALL_ORDER"
+    launch file_static_run take_plain_bash STATIC_TEST_TAKE_FILE "$take" '1s/ -p$//' "$TAKE_PINNED"
+    launch file_static_run take_other_registry STATIC_TEST_TAKE_FILE "$take" 's#^readonly REGISTRY=.*#readonly REGISTRY=ghcr.io/other#' "$TAKE_PINNED"
+    launch file_static_run take_settings_may_differ STATIC_TEST_TAKE_FILE "$take" 's#|tests/\.\*#|config/.*&#' "$TAKE_PINNED"
+    launch file_static_run take_limit_x1000 STATIC_TEST_TAKE_FILE "$take" 's/^readonly PULL_SECONDS=1800$/&000/' "$TAKE_PINNED"
+    launch file_static_run take_removal_forced STATIC_TEST_TAKE_FILE "$take" 's/image rm "/image rm -f "/' "$TAKE_PINNED"
+    launch file_static_run take_heading_renamed STATIC_TEST_TAKE_FILE "$take" 's/Follow \\"Upgrade\\"/Follow \\"Updates\\"/' "$TAKE_PINNED"
+    launch file_static_run digests_line_dropped STATIC_TEST_DIGESTS_FILE "$COMPOSE_DIR/images.digests" '/^ostyr-waf /d' "$TAKE_PINNED"
+    launch file_static_run digests_digit_short STATIC_TEST_DIGESTS_FILE "$COMPOSE_DIR/images.digests" '6s/.$//' "$TAKE_PINNED"
+    launch file_static_run digests_lines_swapped STATIC_TEST_DIGESTS_FILE "$COMPOSE_DIR/images.digests" '3{h;d};4{G}' "$TAKE_PINNED"
     launch config_static_run watch_backup_elsewhere stack-watch.yaml 's#ostyr-backup/last-success#ostyr-backup/last#' "$WATCH_STAMPS"
     launch config_static_run watch_feeds_dropped stack-watch.yaml '/^  - name: feeds$/,$d' "$WATCH_STAMPS"
     launch config_static_run watch_backup_age stack-watch.yaml 's/129600/&0/' "$WATCH_STAMPS"
@@ -903,8 +919,8 @@ restore_runs() {
     launch file_static_run restore_key_from_the_input STATIC_TEST_RESTORE_SCRIPT "$script" 's/ key <&"$terminal"/ key/' "$RESTORE_PINNED"
     launch file_static_run restore_temporary_file STATIC_TEST_RESTORE_SCRIPT "$script" '$a work="$(mktemp -d)"' "$RESTORE_PINNED"
     launch file_static_run restore_core_allowed STATIC_TEST_RESTORE_SCRIPT "$script" '/^ulimit -c 0$/d' "$RESTORE_PINNED"
-    for name in PASTE_LINES PASTE_LINE_BYTES MANIFEST_BYTES TAR_SPARE_BYTES TAR_MEMORY_KIB LISTED_LINE_BYTES AGE_SECONDS AHEAD_SECONDS BUILD_BYTES DEFAULT_MARGIN MOST_MARGIN LEDGER_BYTES MARKER_BYTES PROBE_SECONDS PROBES SHOWN_LINES \
-        KILL_AFTER_SECONDS PREPARE_SECONDS OPEN_SECONDS FILES_SECONDS INIT_SECONDS BUILD_SECONDS CREATE_SECONDS VOLUMES_SECONDS POSTGRES_SECONDS DATABASES_SECONDS REPAIR_SECONDS UP_SECONDS AFTER_SECONDS STOP_SECONDS STOP_GRACE_SECONDS \
+    for name in PASTE_LINES PASTE_LINE_BYTES MANIFEST_BYTES TAR_SPARE_BYTES TAR_MEMORY_KIB LISTED_LINE_BYTES AGE_SECONDS AHEAD_SECONDS BUILD_BYTES IMAGES_BYTES DEFAULT_MARGIN MOST_MARGIN LEDGER_BYTES MARKER_BYTES PROBE_SECONDS PROBES SHOWN_LINES \
+        KILL_AFTER_SECONDS PREPARE_SECONDS OPEN_SECONDS FILES_SECONDS INIT_SECONDS BUILD_SECONDS IMAGES_SECONDS CREATE_SECONDS VOLUMES_SECONDS POSTGRES_SECONDS DATABASES_SECONDS REPAIR_SECONDS UP_SECONDS AFTER_SECONDS STOP_SECONDS STOP_GRACE_SECONDS \
         COMPOSE_CALL_SECONDS DISCARD_SECONDS POSTGRES_ROUNDS; do
         launch file_static_run "restore_long_$name" STATIC_TEST_RESTORE_SCRIPT "$script" "s/^readonly $name=[0-9]*\$/&000/" "$RESTORE_PINNED"
     done

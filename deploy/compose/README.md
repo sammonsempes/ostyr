@@ -6,13 +6,42 @@ See [docs/quickstart.md](../../docs/quickstart.md) for the whole path from a bar
 
 ## Install in one command
 
-On a fresh Ubuntu 24.04 host with Docker, the Docker compose plugin, `curl`, `age` and a Rust toolchain for root (`build.sh` builds with `cargo`; a host behind a proxy sets it in root's `~/.cargo/config.toml`), from a clone whose whole path is root-owned (for example `/srv/ostyr`). The server needs a disk of 60 GB, with at least 40 GB of it free, for 90 days of events. A first installation stops before it changes anything when less than 25 GiB are free; `--small-disk` at the end of the command installs all the same (then lower the bound of the disk message: "The disk is nearly full" below):
+On a fresh Ubuntu 24.04 host with Docker, the Docker compose plugin, `curl`, `git` and `age`, from a clone whose whole path is root-owned (for example `/srv/ostyr`) and that stands on a release ("Images of a release, or built from source" below). The server needs a disk of 60 GB, with at least 40 GB of it free, for 90 days of events. A first installation stops before it changes anything when less than 25 GiB are free; `--small-disk` at the end of the command installs all the same (then lower the bound of the disk message: "The disk is nearly full" below):
 
 ```sh
 sudo ./install.sh ostyr.example.org
 ```
 
-`install.sh <public-host> [--new-admin-link | --small-disk]` runs, as root, restarts itself under `env -i` (fixed `PATH`, `HOME=/root`, `LC_ALL=C`: nothing of the caller's environment survives), gives you the private key of the backups at the terminal (step `backup-key`, see "Backup"), then runs `init.sh`, `build.sh`, `docker compose --profile passkey up -d`, waits (up to 15 minutes) until every service is running (healthy where it has a check) or has completed (`natsinit`, `chschema`) and the API and the passkey enrolment page answer over TLS, then installs the watch of the platform services (`stack-watch.sh`, step `stack-watch`, see "Watch of the platform services"; what it refuses is checked before anything is changed), then registers the login decoy's passkey (`ostyr-passkey-enrol decoy`, step `decoy`, before any real account exists), then creates the first administrator in Zitadel (see "Administrator" below), makes the first backup and turns on its timer (step `backup`), turns on the timer of the feeds (step `feeds`) and prints one single-use enrolment link. The steps `backup` and `feeds` do not stop the installation when they fail: they name the command to run. Without a backup, the last line says `NO BACKUP`. It prints the web URL (`https://<public-host>:9443/login`), the CA file to trust (`secrets/ca.crt`) and the file holding the administrator's user id, `secrets/admin-user` (root 0600: `user` and `user_id`, no secret). There is no password and no TOTP secret anywhere: the administrator logs in with a passkey only. `<public-host>` must be a DNS name (letters, digits, `.` and `-`): a passkey is bound to a domain, so an IPv4 address is refused before any step with a fixed message (an `/etc/hosts` line naming the server is enough for a lab); `-x`, spaces, `;` or a newline are refused too. Every failure stops with the step named (`install: step build failed`), then says in English and in French what usually causes it and what to do next. Up to the step `decoy` that is: fix the cause and run the same command again, what is done is kept. From the step `bootstrap-admin` on the administrator may exist, and the message sends you to "Administrator recovery" below. A rerun on an installed stack (`secrets/install-done` names its host) runs the `decoy` step again (the decoy passkey is present or gets registered; it needs `passkeyenrol` running and says so by name), prints no link and names the flag `--new-admin-link`; another host name is refused. `--new-admin-link` runs the same `decoy` step before the link; if it fails (`install: step decoy failed`) no link is issued.
+`install.sh <public-host> [--new-admin-link | [--from-source] [--small-disk]]` runs, as root, restarts itself under `env -i` (fixed `PATH`, `HOME=/root`, `LC_ALL=C`: nothing of the caller's environment survives), gives you the private key of the backups at the terminal (step `backup-key`, see "Backup"), then runs `init.sh`, `take-images.sh` (step `images`; `build.sh`, step `build`, with `--from-source`), `docker compose --profile passkey up -d`, waits (up to 15 minutes) until every service is running (healthy where it has a check) or has completed (`natsinit`, `chschema`) and the API and the passkey enrolment page answer over TLS, then installs the watch of the platform services (`stack-watch.sh`, step `stack-watch`, see "Watch of the platform services"; what it refuses is checked before anything is changed), then registers the login decoy's passkey (`ostyr-passkey-enrol decoy`, step `decoy`, before any real account exists), then creates the first administrator in Zitadel (see "Administrator" below), makes the first backup and turns on its timer (step `backup`), turns on the timer of the feeds (step `feeds`) and prints one single-use enrolment link. The steps `backup` and `feeds` do not stop the installation when they fail: they name the command to run. Without a backup, the last line says `NO BACKUP`. It prints the web URL (`https://<public-host>:9443/login`), the CA file to trust (`secrets/ca.crt`) and the file holding the administrator's user id, `secrets/admin-user` (root 0600: `user` and `user_id`, no secret). There is no password and no TOTP secret anywhere: the administrator logs in with a passkey only. `<public-host>` must be a DNS name (letters, digits, `.` and `-`): a passkey is bound to a domain, so an IPv4 address is refused before any step with a fixed message (an `/etc/hosts` line naming the server is enough for a lab); `-x`, spaces, `;` or a newline are refused too. Every failure stops with the step named (`install: step images failed`), then says in English and in French what usually causes it and what to do next. Up to the step `decoy` that is: fix the cause and run the same command again, what is done is kept. From the step `bootstrap-admin` on the administrator may exist, and the message sends you to "Administrator recovery" below. A rerun on an installed stack (`secrets/install-done` names its host) runs the `decoy` step again (the decoy passkey is present or gets registered; it needs `passkeyenrol` running and says so by name), prints no link and names the flag `--new-admin-link`; another host name is refused. `--new-admin-link` runs the same `decoy` step before the link; if it fails (`install: step decoy failed`) no link is issued.
+
+### Images of a release, or built from source
+
+`images.digests` names the version, the commit and the SHA-256 of the four images of a release. `take-images.sh` takes exactly these from `ghcr.io/sammonsempes`, and the third-party images of `compose.yaml`, all by digest: no Rust and no compiler on the server. Nothing signs them: you trust the clone, and the clone names the bytes. **The agents are still built from source**, on the build host (`docs/quickstart.md`).
+
+The images fit one commit. The clone must stand on it; only guides, tests, `images.digests`, `install.sh`, `restore.sh`, `upgrade.sh` and `take-images.sh` may differ. Your changes in `config/` do not count as long as you make no commit. `take-images.sh --check` says whether the clone fits and changes nothing. When it does not fit, nothing is taken and nothing is built: the script names the way on. This puts a new clone on the last release:
+
+```sh
+sudo git -C /srv/ostyr checkout -B main "$(sudo git -C /srv/ostyr log -1 --format=%H refs/remotes/origin/main -- deploy/compose/images.digests)"
+```
+
+Use it before the first installation only: on an installed platform follow "Upgrade".
+
+- **From source**: `sudo ./install.sh <public-host> --from-source` builds everything on the server, which needs the packages, the Rust toolchain and the proxy lines of "Build from source" in `docs/quickstart.md`. It is the way for a clone between two releases, for your own commits, and for the day the registry is gone. It then still needs crates.io, `packagecloud.io`, the Ubuntu packages and the third-party images.
+- **A copy of the images**, beside your backup, for a server that loses them when no registry answers. As root in `deploy/compose`, the first line makes it, the two others put it back (Docker forgets the names of images taken by digest, so the last one gives them again):
+
+  ```sh
+  docker save $(docker compose --profile passkey config --images | sort -u) | gzip > /root/ostyr-images.tar.gz
+  gunzip -c /root/ostyr-images.tar.gz | docker load
+  for image in $(docker compose --profile passkey config --images | sort -u | grep @); do docker tag "sha256:${image##*:}" "${image%@*}"; done
+  ```
+
+  Then `docker compose --profile passkey up -d` needs no registry. A first installation and a restore do not use this copy: they take the images, or build them.
+- **Which one runs?** `sudo docker image inspect --format '{{.RepoDigests}}' ostyr-platform:local` prints `ghcr.io/sammonsempes/ostyr-platform@sha256:...` for an image of a release. It is the one of your version when `images.digests` holds the same digest; look before you update the clone. With anything else, it was built here.
+- **To change from one to the other**: `./take-images.sh`, or `./build.sh`, as root in `deploy/compose`, then `docker compose --profile passkey up -d`.
+- With images, a file that you edit under `crates/` has no effect. A commit in `lab/`, `docs/` or `.github/` also makes the clone unfit: `--from-source`, or go back to the release.
+- `take-images.sh` starts and stops no container. Between it and the `up -d` of an update, start nothing by hand: `docker compose up -d` would start the new programs before `init.sh` has run.
+- After a cut of the power or of the network, run the same command again. The images that were taken whole are kept (`target/deploy-compose/images-taken`); the others are taken again. A cut in the last second can leave one stopped container that no service uses: `sudo docker container prune` removes it.
+- The images of the versions before stay on the disk. `sudo docker image prune -a` removes those that no container uses; run it only while the platform runs.
 
 **WAF files.** The services `waf` and `wafapply` run them and hold the public ports. `build.sh` also builds the image `ostyr-waf:local` (Caddy 2.11.9 built from source at image build time, checked by `go.sum`, the Go checksum database and a SHA-256 of the binary, and `ostyr-waf`: the Go tarball named by `lab/images/pins.tsv` is downloaded into `target/deploy-compose/downloads` and the build fetches modules from proxy.golang.org, so the host needs Internet access at build time; behind a proxy put `go1.26.11.linux-amd64.tar.gz` there first and pass the proxy to `docker build`) and `init.sh` writes `secrets/waf/` once for a DNS host: `front.key` and `front.crt` (P-256, valid for the public host name only, signed by the compose CA), `upstream-ca.crt`, `routes.yaml` and `settings.yaml`. A `secrets/` made before this step is refused by name: the front certificate needs the CA key, which `init.sh` deletes, so the only fix is to remove every TLS file and rerun, which changes the CA and breaks every agent bundle.
 
@@ -81,7 +110,7 @@ sudo rm -rf secrets/admin-work secrets/admin-user secrets/admin-credentials secr
 sudo env -i PATH=/usr/bin:/bin HOME=/root ./install.sh <public-host>
 ```
 
-   (`env -i` keeps a hostile `COMPOSE_PROJECT_NAME` or `COMPOSE_FILE` of your shell from acting on another project.) The rerun creates a new user and prints a new link. Deleting `install-done` is only needed if it exists; the stack and its other data stay.
+   Add `--from-source` to the last line if your images were built on this server. (`env -i` keeps a hostile `COMPOSE_PROJECT_NAME` or `COMPOSE_FILE` of your shell from acting on another project.) The rerun creates a new user and prints a new link. Deleting `install-done` is only needed if it exists; the stack and its other data stay.
 3. A lost passkey, or a link that may have been seen by someone else and was used, is the same recovery: run the `delete` command, remove `secrets/admin-work`, `secrets/admin-user`, `secrets/admin-credentials` and `secrets/install-done`, then rerun `install.sh` as in item 2.
 4. The one-shot prints its refusals as `error: <text>`, each Zitadel reply cut to 200 characters with the omitted-byte count and non-printable bytes replaced by `?`.
 
@@ -91,14 +120,14 @@ The same steps by hand:
 
 ```sh
 sudo ./init.sh ostyr.example.org
-./build.sh
-docker compose up -d
+sudo ./take-images.sh
+sudo docker compose up -d
 ```
 
 Run `docker compose up -d` from `deploy/compose` with no `COMPOSE_FILE`, `COMPOSE_PROFILES` or `-f`: the checks cover that command only.
 
 - `init.sh <public-host-name>` runs once, as root: it creates `secrets/` (mode 0700) with a throwaway CA (its key is deleted after signing), the PostgreSQL and API certificates, a random PostgreSQL superuser password, a random password for the unprivileged service role `ostyr_service`, and the account store key. It never overwrites a file, so a rerun changes nothing. The host name goes into the API certificate; it may use `A-Z a-z 0-9 . -` only. To use your own API certificate, replace `secrets/api_tls.crt` and `secrets/api_tls.key` (the key owned by uid 65532, mode 0600); the service reloads it on change. A replaced `api_tls.crt` must still carry `DNS:platform` in its SAN and chain to `secrets/ca.crt`, or the web interface cannot reach the API.
-- `build.sh` builds `ostyr-platform` and the other service binaries, then the image `ostyr-platform:local` (distroless, user 65532) and `ostyr-zitadel-init:local` (the pinned PostgreSQL base image plus `curl`, `jq` and `openssl` from the distribution, unpinned packages) when Docker is present. Without Docker it leaves the build context in `target/deploy-compose/image`.
+- `take-images.sh` takes the images of the release. `build.sh` takes its place when you build from source: it builds `ostyr-platform` and the other service binaries, then the image `ostyr-platform:local` (distroless, user 65532) and `ostyr-zitadel-init:local` (the pinned PostgreSQL base image plus `curl`, `jq` and `openssl` from the distribution, unpinned packages) when Docker is present. Without Docker it leaves the build context in `target/deploy-compose/image`.
 - Only the WAF's ports `8443` (API), `9443` (web interface), `9445` (passkey enrolment, routed to `passkeyenrol:8443`) and `9446` (the public status page, routed to `statuspage:8081`) and the relay's agent port `7443` are published on every interface; the platform and the web service publish `127.0.0.1:18443` and `127.0.0.1:19443` for break-glass use on the host only, and the browser reaches the public host name through the WAF (`secrets/waf/`).
 - `deploy/compose` and its `secrets/` must be writable by root only, and so must the whole ancestor chain of the clone from `/` down (a clone under `/home/<user>` is refused, use for example `/srv/ostyr`): `init.sh` and the compose file run as root on this host, and the scripts and config mounted into the containers decide what runs there.
 
@@ -911,29 +940,34 @@ Its last lines give the name of the file and its SHA-256. Then this command, alo
 
 If one of the two fails, stop here: the version that runs goes on. **Copy the file to another machine**: this server deletes its oldest backups, so in a week this one is gone. The backup holds no event and no measurement ("Going back to the previous version" below).
 
-Then update the clone. This one command works whether you changed settings or not. It puts your changes aside, brings the new version, then puts your changes back:
+Then update the clone, from a root shell (`sudo -i`). These lines work whether you changed settings or not. They find the last release, put your changes aside, bring the release, then put your changes back:
 
 ```sh
 cd /srv/ostyr/deploy/compose
-sudo git pull --autostash
+git fetch origin
+release="$(git log -1 --format=%H refs/remotes/origin/main -- :/deploy/compose/images.digests)"
+LC_ALL=C git merge --ff-only --autostash "$release"
 ```
 
-Look at the last lines that it prints:
+**If your images are built on this server** ("Images of a release, or built from source" above says how to see it), use `LC_ALL=C git pull --autostash` in place of the last three lines, and `./build.sh` everywhere this section says `./take-images.sh`.
+
+Look at the last lines that Git prints:
 
 - `Applied autostash.`: the new version is there, and your changes are in it.
 - `1 file changed, ...` or the like: the new version is there. You had changed nothing.
 - `Already up to date.`: there is no new version. Stop here.
+- `not something we can merge`: this clone knows no release with images. Nothing has changed.
 - `You can run "git stash pop" or "git stash drop" at any time.`, after `Applying autostash resulted in conflicts.`: the update and you changed the same place of a file. Do not run what this line proposes. Follow "The update and you changed the same line" below, **before** you go on.
-- `fatal: Need to specify how to reconcile divergent branches.`: you made a commit in the clone. Nothing has changed yet. Follow "You made a commit in the clone" below.
+- `fatal: Not possible to fast-forward, aborting.` (`fatal: Need to specify how to reconcile divergent branches.` after `git pull`): you made a commit in the clone. Nothing has changed yet. Follow "You made a commit in the clone" below.
 
 For less than a second the files of `config/` are those of the new version without your changes. A service that looks at that moment reads them so, and reads yours again right after.
 
 Then run in `deploy/compose`, as root (`sudo -i` first, then `cd /srv/ostyr/deploy/compose`) and in this order. `init.sh` refuses a clone that does not belong to root, or that others can write:
 
 ```sh
-./init.sh <public-host>
-./build.sh
-docker compose --profile passkey up -d --force-recreate platform
+./init.sh <public-host> &&
+./take-images.sh &&
+docker compose --profile passkey up -d --force-recreate platform &&
 docker compose --profile passkey up -d
 docker compose --profile passkey ps
 ./stack-watch.sh
@@ -941,11 +975,13 @@ docker compose --profile passkey ps
 ./backup.sh --install
 ```
 
+The `&&` at the end of a line keeps the old programs away from the new settings: when `init.sh` or `take-images.sh` (or `build.sh`) fails, no container is started or made again. Repair what it names, then run the whole block again.
+
 Run the whole block right after the update of the clone. During an update the page `/alerts` shows some low and medium alerts about the server itself, for instance a shell inside a container, or a machine that loses events. They are normal then, and no Discord message comes for them. The files of `config/` are live at once, the containers only follow at `up -d`. The version that starts health checks without a shell no longer ships exceptions: until its `up -d`, the old checks of `postgres` and `clickhouse` give one low alert an hour each.
 
 That version recreates every container once, with a short outage of the databases. The second `up -d` then waits until `platform` is healthy before it starts `hunt`, so the command itself can last as long as the migration, 30 minutes at most: let it run.
 
-`init.sh` makes the secrets a newer release needs, and names any file it refuses and what to do with it. `build.sh` rebuilds the local images. The first `up -d` names the platform because a plain `up -d` leaves it on the old copy of a secret file that `init.sh` replaced (a compose file secret is a bind mount of the old inode). It comes before the other `up -d`, which then recreates every other service whose image or definition changed and leaves the platform alone: recreating the platform afterwards would kill it in the middle of a migration. Migrations run when the services start: repeat `docker compose --profile passkey ps` until every service that shows a health is `healthy` (see the next section); `nats` and `wafapply` have no healthcheck and only read `Up`. Never paste this block again while a service migrates: wait for `platform` to be healthy.
+`init.sh` makes the secrets a newer release needs, and names any file it refuses and what to do with it. `take-images.sh` takes the images of the new release and changes nothing that runs; if it fails, the old version goes on: run the block again. The first `up -d` names the platform because a plain `up -d` leaves it on the old copy of a secret file that `init.sh` replaced (a compose file secret is a bind mount of the old inode). It comes before the other `up -d`, which then recreates every other service whose image or definition changed and leaves the platform alone: recreating the platform afterwards would kill it in the middle of a migration. Migrations run when the services start: repeat `docker compose --profile passkey ps` until every service that shows a health is `healthy` (see the next section); `nats` and `wafapply` have no healthcheck and only read `Up`. Never paste this block again while a service migrates: wait for `platform` to be healthy.
 
 - The message "A change to an Ostyr settings file was refused" can come between the update of the clone and the end of the last `up -d`: the old programs read the new files. Finish the block first, then read it ("A change to a settings file" below).
 - After updating from a release without `reload.sh`, run `docker compose restart vuln` once: the old `fetch-feeds.sh` may have left Docker's "stopped by hand" flag on it.
@@ -954,19 +990,19 @@ That version recreates every container once, with a short outage of the database
 
   1. `rm secrets/clickhouse_users`
   2. `./init.sh <public-host>` at once: until it has run, `clickhouse` cannot start again, because the file it mounts is gone.
-  3. `docker compose --profile passkey up -d --force-recreate platform clickhouse` as the first `up -d` (after `./build.sh`).
+  3. `docker compose --profile passkey up -d --force-recreate platform clickhouse` as the first `up -d` (after `./take-images.sh`).
 
   Nothing else changes: the password files stay, two new ones are made. A run interrupted after any of the steps goes on with the next one. A `clickhouse_users` you edited by hand is refused the same way.
 - When `init.sh` prints `command keys upgraded`, issue and install every agent bundle again afterwards. After a key leak, also destroy every old agent bundle: reinstalling one puts the leaked keys back.
 - `--profile passkey` also starts the enrolment page (port 9445 through the WAF). If you do not use it, leave the profile out of these commands; a page that already runs is then left as it is, so stop it once with `docker compose --profile passkey stop passkeyenrol` (`install.sh` needs it running).
-- `./stack-watch.sh` installs the new watch and its units; it can run while the services migrate. **A stack installed before the watch existed gets it this way**: `install.sh` changes nothing on an installed stack. A new `config/stack-watch.yaml` is read as soon as the clone is updated, by the old program too: a key it does not know makes it refuse the file, keep the last accepted settings, and report the file (`config/stack-watch.yaml is refused`) only after 35 minutes, a new service that does not run yet too. So run `./build.sh` first, then `./stack-watch.sh`. To go back to an older version, put the old file back with the old program.
+- `./stack-watch.sh` installs the new watch and its units; it can run while the services migrate. **A stack installed before the watch existed gets it this way**: `install.sh` changes nothing on an installed stack. A new `config/stack-watch.yaml` is read as soon as the clone is updated, by the old program too: a key it does not know makes it refuse the file, keep the last accepted settings, and report the file (`config/stack-watch.yaml is refused`) only after 35 minutes, a new service that does not run yet too. So run `./take-images.sh` first, then `./stack-watch.sh`. To go back to an older version, put the old file back with the old program.
 - `./feeds-timer.sh` and `./backup.sh --install` install the two timers, or refresh them. **Run them on a stack installed before the timers existed**: `install.sh` changes nothing on an installed stack. `./backup.sh --install` first shows you the key of the backups when none was given, so have your password manager ready; it then makes one backup, which pauses some services for some seconds. Run it last, once every service is healthy. It needs `age` (`apt install age`).
 - When `config/clickhouse-config.xml` changed, run `docker compose --profile passkey up -d --force-recreate --wait clickhouse` once: the running server still holds the old version of the file, and a plain `up -d` leaves it alone. The version that hides the searched text of the events page from the ClickHouse log needs it.
 - An enrolment link made before the upgrade no longer works: make a new one.
 - When `meanings_file` was added to `config/web-ui.yaml` while `web` runs, the page of an alert uses the table at once, but later changes of `config/alert-meanings.yaml` are not seen until `sudo docker compose restart web`. The block above restarts it.
 - If you edited the `config/detection-exceptions.yaml` that an older version shipped, do this before the update of the clone: copy it aside, put it back with `git checkout -- config/detection-exceptions.yaml`, update the clone, then follow "Exceptions to a rule" with your copy: the file and its line in `config/detection.yaml` are yours now.
 - The version that watches each machine by its name replaces the three rules on measurements ("Metrics, reports and findings" above). Three things to do:
-  1. **Right after the pull, before `./build.sh`**, put the computers that you switch off at night in `except` of `machine.down`, or each of them sends a message every evening.
+  1. **Right after the update of the clone, before `./take-images.sh`**, put the computers that you switch off at night in `except` of `machine.down`, or each of them sends a message every evening.
   2. Rules for one server that you had added (`host.down.pc01` and the like) no longer fit in the file, which is refused with them: leave them out. The new rules watch that server too.
   3. Afterwards, close by hand on `/alerts` what is still open of `metric.fleet.disk.root.low`, `metric.fleet.memory.low` and the old `metric.host.cpu.high`, the ones that name no machine: nothing else will.
 - The demonstration rule `whoami-run` is gone. An exception in your `config/detection-exceptions.yaml` that names it stops the detection at its next start (`unknown base rule`): remove that entry first.
@@ -1013,7 +1049,7 @@ Then go on with the block of "Upgrade". Git keeps a copy of your old changes asi
 
 ### You made a commit in the clone
 
-The guides ask for no commit. If you made one all the same, use this command in place of `sudo git pull --autostash`, at this update and at each later one:
+The guides ask for no commit. No published image holds yours, so your server builds from source from now on: it needs what "Build from source" in `docs/quickstart.md` lists, and `./build.sh` in place of `./take-images.sh`. Use this command to update the clone, at this update and at each later one:
 
 ```sh
 cd /srv/ostyr/deploy/compose
@@ -1118,7 +1154,7 @@ Then remove the entry `backup` of `files` in `config/stack-watch.yaml`, or the w
 
 **A restore does not bring back the events and the measurements**: the backup does not hold them. On a server where Ostyr still runs, read "Going back to the previous version" above before you remove anything.
 
-`restore.sh <file>` puts a file of `backup.sh` back on an empty server, repairs the order numbers, ends every open link, asks, then starts the platform. You need the file, its private key (`AGE-SECRET-KEY-1...`) and about an hour. The host name stays the one of the backup: certificates and passkeys accept no other.
+`restore.sh <file>` puts a file of `backup.sh` back on an empty server, repairs the order numbers, ends every open link, asks, then starts the platform. You need the file, its private key (`AGE-SECRET-KEY-1...`) and about a quarter of an hour, an hour from source. The host name stays the one of the backup: certificates and passkeys accept no other.
 
 **Switch the old server off first, and leave it off.** Two platforms with the same keys give the same order numbers, and the agents then refuse one of them. The restore refuses to start while the old platform answers, but it cannot see one that is silent.
 
@@ -1138,14 +1174,14 @@ It asks for the key, reads the whole file, writes nothing, and prints the SHA-25
 
 ### On an empty Ubuntu 24.04
 
-1. Install the packages, and Rust for root (behind a proxy, do first what `docs/quickstart.md`, "Requirements", says):
+1. Install the packages (behind a proxy, do first what `docs/quickstart.md`, "Requirements", says):
 
    ```sh
    sudo apt-get update
-   sudo apt-get install -y docker.io docker-compose-v2 curl build-essential protobuf-compiler cmake pkg-config git nftables jq age
-   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o rustup-init.sh
-   sudo -H sh rustup-init.sh -y --profile minimal
+   sudo apt-get install -y docker.io docker-compose-v2 curl git nftables jq age
    ```
+
+   The restore takes the published images when the commit of the backup is that of a release and the old clone had no change outside `config/` and `compose.yaml`. Otherwise it builds the programs, and says so before it changes anything: it then needs what "Build from source" in `docs/quickstart.md` lists. `--from-source` at the end of the command makes it build in every case, for the day the registry does not answer.
 
 2. Point the name of the platform to this server, in your DNS. The best is to give the server the address of the old one: the agents call that address.
 3. Clone as root, and do not run `install.sh`:
@@ -1157,7 +1193,7 @@ It asks for the key, reads the whole file, writes nothing, and prints the SHA-25
    ```
 
 4. Paste the key. The script checks everything before it changes anything, and prints the command to run when something is missing: another commit to check out, or the changes that your old clone had. Run that command, then the restore again.
-5. Read the date and the host, and type `restore`. The build takes most of the time, up to half an hour.
+5. Read the date and the host, and type `restore`. The images are taken first, in some minutes: if that fails, nothing was changed, and the same command begins again. From source, the build takes most of the time, up to half an hour.
 6. Read what came back (next section), and type `yes`. If you close the terminal at that question, nothing is lost: `sudo ./restore.sh --start` asks again.
 
 7. Wait for the end: the script then turns on the two timers and makes the first backup of the new server, for the key you typed.
@@ -1364,7 +1400,8 @@ docker compose exec postgres psql -U postgres -d postgres -c 'ALTER DATABASE ost
 - `tests/restore-sql-test.sh` (as root in a lab VM with Docker; `mutants`): `config/restore-repair.sql` and the restore of a hostile dump on the PostgreSQL image of `compose.yaml`.
 - `tests/reload-test.sh` (as root; `mutants` runs the mutated copies): `reload.sh` in a scratch directory under `target/` against a stub docker and a `kill` that only writes its arguments.
 - `tests/reload-proof.sh <nats-box image>` (run by `tests/compose-lab.sh`, as root in the lab VM only): a reload, then a crash and a restart of Docker, and the same with the signal sent through Docker, which must leave the service down.
-- `tests/install-test.sh` (as root in a lab VM only, with `age` and `python3-pexpect`; `mutants` runs the mutated copies): `install.sh` against stub docker, curl, `init.sh`, `build.sh`, `backup.sh`, `feeds-timer.sh` and `stack-watch.sh` in a scratch directory under `target/`.
+- `tests/take-images-test.sh` (as root in a lab VM only; `mutants` runs the mutated copies): `take-images.sh` in scratch clones made by the real `git`, against a stub docker.
+- `tests/install-test.sh` (as root in a lab VM only, with `age` and `python3-pexpect`; `mutants` runs the mutated copies): `install.sh` against stub docker, curl, `init.sh`, `take-images.sh`, `build.sh`, `backup.sh`, `feeds-timer.sh` and `stack-watch.sh` in a scratch directory under `target/`.
 - `tests/stack-watch-test.sh` (as root; `mutants` runs the mutated copies): `stack-watch.sh` in a scratch clone under `target/` against a stub `systemctl`, the two units compared with `tests/expected/`.
 - `tests/install-proof.sh <public-host> <link-file>` (as root in the compose directory after `install.sh`, in a lab VM, `<link-file>` holding the printed link): reads the administrator back in Zitadel (active, no authentication method), enrols a software passkey through the link, reads it back (exactly one passkey), checks the used, a superseded and a wrong-tenant link are refused, and scans the compose directory, the Docker volumes, `docker inspect` and the container logs for the enrolment code.
 - `tests/zitadel-users.sh`, `tests/lab-enrol.sh`, `tests/lab-passkey.py`, `tests/lab-login.sh`, `tests/login-proof.sh`, `tests/web-proof.sh`, `tests/module-proof.sh`, `tests/passkey-login-proof.sh` and `tests/zitadel-decoy.sh` (run by `tests/compose-lab.sh` in the lab VM): seven test humans without password (one per role, a second analyst, an inactive one and one that never enrols) are created in Zitadel through the machine key and enrolled with a software authenticator through `ostyr-passkey-enrol issue` links, then core-api `/auth/passkey/start` and `/finish`, the web service passkey sign-in and every mounted module's OpenAPI listing, 401, owner and reader codes are proved through them; the administrator `install.sh` creates signs in on 9443, the three password refusals, the decoy equality (an unknown, an inactive and a passkey-less human get the replies of the administrator) and the negative control of the decoy warning are proved by `passkey-login-proof.sh`. The keys of the lab authenticator sit in a root-only directory of the lab VM, removed by a trap.

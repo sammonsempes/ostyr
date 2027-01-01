@@ -4,43 +4,14 @@ Take a server with a disk of 60 GB: it holds 90 days of events. Most server and 
 
 ## Requirements
 
-Server (Ubuntu 24.04, root, 4 GB RAM, a disk of 60 GB with at least 40 GB of it free, internet access to Docker Hub and crates.io):
+Server (Ubuntu 24.04, root, 4 GB RAM, a disk of 60 GB with at least 40 GB of it free, internet access to `ghcr.io` and Docker Hub):
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y docker.io docker-compose-v2 curl build-essential protobuf-compiler cmake pkg-config git nftables jq age
+sudo apt-get install -y docker.io docker-compose-v2 curl git nftables jq age
 ```
 
-- A Rust toolchain for root (`rustup`, the channel named in `rust-toolchain.toml`, with `cargo` on root's `~/.cargo/bin`): `install.sh` builds the images from source. Behind a proxy, root's `~/.cargo/config.toml` must carry it, because `install.sh` runs its children with an empty environment:
-
-  ```toml
-  [http]
-  proxy = "http://<proxy>:3128"
-  ```
-
-- Behind a proxy, the image builds (`apt` inside the `zitadel-init` image) need root's `~/.docker/config.json` to carry it too, with the compose service names in `noProxy` (Docker injects these variables into every container, and the services reach each other by name):
-
-  ```json
-  {"proxies":{"default":{"httpProxy":"http://<proxy>:3128","httpsProxy":"http://<proxy>:3128","noProxy":"localhost,127.0.0.1,172.29.0.0/16,postgres,platform,web,waf,wafapply,waflogkeep,wafownlogkeep,crowdsecinit,crowdsec,playbooks,nats,natsinit,gateway,relay,clickhouse,chschema,siem,metrics,metricalerts,detection,certs,grc,attackpaths,hunt,oncall,synthetic,statuspage,sla,vuln,intel,passkeyenrol,zitadelschema,zitadelsetup,zitadel,zitadelinit,zitadeladmin"}}}
-  ```
-
-  `172.29.0.0/16` covers the networks of the compose file: the services also call each other by address. Without the file `install.sh` stops at `install: step build failed` on that `apt-get`.
-
-  Containers keep the proxy variables they were created with. When a first install failed and you then change this file, remove the containers before you run `install.sh` again:
-
-  ```sh
-  cd /srv/ostyr/deploy/compose
-  sudo docker compose --profile passkey down
-  sudo ./install.sh <server-name>
-  ```
-
-  `down` keeps the data volumes. Never add `-v` here: it deletes them.
-- Behind a proxy, the build also downloads Go from `go.dev` and the CrowdSec package from `packagecloud.io` with `curl`, as root. Put the proxy in `/root/.curlrc`:
-
-  ```sh
-  echo 'proxy = "http://<proxy>:3128"' | sudo tee -a /root/.curlrc
-  ```
-
+- The server takes the published images of the platform: it needs no Rust and no compiler. The agents are still built from source, on the build host below. To build the platform on the server instead, see "Build from source".
 - Behind a proxy, the Docker daemon needs its own setting to pull images. Do this before the first run:
 
   ```sh
@@ -51,13 +22,25 @@ sudo apt-get install -y docker.io docker-compose-v2 curl build-essential protobu
   ```
 - The daily feeds do not use a proxy: behind one, `vuln` and `intel` stay unhealthy.
 - Keep to the disk size asked above, a reinstall over the old `target/` included. A first installation stops before it changes anything when less than 25 GiB are free; `--small-disk` at the end of the command installs all the same. Then lower `min_free_bytes` in `deploy/compose/config/stack-watch.yaml`, never below 4294967296 (4 GiB), and expect the message about the disk early.
-- The checkout must be owned by root and not group- or other-writable, along its whole path (`init.sh` refuses it otherwise): `sudo git clone <repository> /srv/ostyr`, or `sudo chmod -R go-w /srv/ostyr` on a copy.
+- The checkout must be owned by root and not group- or other-writable, along its whole path (`init.sh` refuses it otherwise): the clone below is, and `sudo chmod -R go-w /srv/ostyr` repairs a copy.
+- Clone the public repository:
+
+  ```sh
+  sudo git clone https://github.com/sammonsempes/ostyr.git /srv/ostyr
+  ```
+- The images belong to one version, so put the new clone on the last release, on the build host too:
+
+  ```sh
+  sudo git -C /srv/ostyr checkout -B main "$(sudo git -C /srv/ostyr log -1 --format=%H refs/remotes/origin/main -- deploy/compose/images.digests)"
+  ```
+
+  Only on a clone that never installed anything: later, follow "Upgrade" in `deploy/compose/README.md`. This page describes the newest version; the one in your clone is that of your release.
 
 Endpoint: Ubuntu 24.04 or another systemd Linux with eBPF, root, no other software. No Tetragon.
 
 ### Build host
 
-The build host makes the agent stage, which you then copy to each endpoint. Use an Ubuntu 24.04 machine that reaches crates.io and the Rust download servers directly. `deploy/agent-linux/build.sh` refuses any cargo config file, so it cannot run on a server whose `~/.cargo/config.toml` carries the proxy above.
+The build host makes the agent stage, which you then copy to each endpoint. Use an Ubuntu 24.04 machine that reaches crates.io and the Rust download servers directly. `deploy/agent-linux/build.sh` refuses any cargo config file, so it cannot run on a server whose `~/.cargo/config.toml` carries the proxy of "Build from source".
 
 ```sh
 sudo apt-get update
@@ -70,13 +53,46 @@ The next commands run in that root shell. They install `rustup`, the Rust versio
 ```sh
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
 . "$HOME/.cargo/env"
-git clone <repository> /srv/ostyr
+git clone https://github.com/sammonsempes/ostyr.git /srv/ostyr
 cd /srv/ostyr
+git checkout -B main "$(git log -1 --format=%H refs/remotes/origin/main -- deploy/compose/images.digests)"
 rustup toolchain install 1.99.1 --profile minimal --component clippy --component rustfmt --component llvm-tools-preview --target x86_64-unknown-linux-musl
 lab/ebpf-toolchain.sh 2026-11-08
 ```
 
-`lab/ebpf-toolchain.sh` installs `nightly-2026-11-08` and builds `bpf-linker`, which takes a few minutes. Skip the `git clone` line when the checkout is already there.
+`lab/ebpf-toolchain.sh` installs `nightly-2026-11-08` and builds `bpf-linker`, which takes a few minutes. Skip the `git clone` and `git checkout` lines when the checkout is already there.
+
+### Build from source
+
+Only for a server that builds the platform itself: a clone between two releases, your own commits, or a registry that does not answer. The build takes about 30 minutes more. The server also needs:
+
+```sh
+sudo apt-get install -y build-essential protobuf-compiler cmake pkg-config
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o rustup-init.sh
+sudo -H sh rustup-init.sh -y --profile minimal
+```
+
+Then add `--from-source` to the command of section 1: `sudo ./install.sh <server-name> --from-source`. Behind a proxy, do this first, besides the setting of the Docker daemon above:
+
+- `/root/.cargo/config.toml`, because `install.sh` runs its children with an empty environment:
+
+  ```toml
+  [http]
+  proxy = "http://<proxy>:3128"
+  ```
+
+- Behind a proxy, the image builds (`apt` inside the `zitadel-init` image) need root's `~/.docker/config.json` to carry it too, with the compose service names in `noProxy` (Docker injects these variables into every container, and the services reach each other by name):
+
+  ```json
+  {"proxies":{"default":{"httpProxy":"http://<proxy>:3128","httpsProxy":"http://<proxy>:3128","noProxy":"localhost,127.0.0.1,172.29.0.0/16,postgres,platform,web,waf,wafapply,waflogkeep,wafownlogkeep,crowdsecinit,crowdsec,playbooks,nats,natsinit,gateway,relay,clickhouse,chschema,siem,metrics,metricalerts,detection,certs,grc,attackpaths,hunt,oncall,synthetic,statuspage,sla,vuln,intel,passkeyenrol,zitadelschema,zitadelsetup,zitadel,zitadelinit,zitadeladmin"}}}
+  ```
+
+  `172.29.0.0/16` covers the networks of the compose file: the services also call each other by address. Without the file `install.sh` stops at `install: step build failed` on that `apt-get`. Containers keep the proxy variables they were created with: if a first install failed and you then change this file, run `sudo docker compose --profile passkey down` in `deploy/compose` before `install.sh` (never with `-v`, which deletes the data).
+- Behind a proxy, the build also downloads Go from `go.dev` and the CrowdSec package from `packagecloud.io` with `curl`, as root. Put the proxy in `/root/.curlrc`:
+
+  ```sh
+  echo 'proxy = "http://<proxy>:3128"' | sudo tee -a /root/.curlrc
+  ```
 
 ## 1. Install the server
 
@@ -100,13 +116,13 @@ If this server has made backups, keep their key: only it opens them.
 
 Without a key the installation goes on and ends with `NO BACKUP`: run the command that this line names when you are ready.
 
-The first run took about 30 minutes cold (a release build of the whole platform, the image builds and pulls, the Zitadel start); the services themselves have 15 minutes to start. The end of its output holds these lines, among others:
+The first run took about 4 minutes cold on a fast line (3.9 GB of images, then the Zitadel start); from source it takes about 30 minutes. The services themselves have 15 minutes to start. The end of its output holds these lines, among others:
 
 ```
 install: conncap loaded (table inet ostyr_waf_conncap, 8 connections per source to the WAF ports; /etc/systemd/system/docker.service.d/ostyr-waf-conncap.conf reloads it before every Docker start)
 install: step backup-key
 install: step init
-install: step build
+install: step images
 install: the services are started, then checked: this can take 15 minutes
 install: step up
 install: step wait-healthy
@@ -173,7 +189,7 @@ sudo rm -rf secrets/admin-work secrets/admin-user secrets/admin-credentials secr
 sudo env -i PATH=/usr/bin:/bin HOME=/root ./install.sh <server-name>
 ```
 
-What it costs: every passkey of the administrator is gone, the spare one included, and you enrol again. The installer runs all its steps again, the build included, and creates the new administrator only when every service is healthy: until then you have no account. The other data stays. The same recovery is described under "Administrator recovery" in `deploy/compose/README.md`, which also covers an install that stopped on an administrator that cannot be completed.
+Add `--from-source` to the last line if your images were built on the server. What it costs: every passkey of the administrator is gone, the spare one included, and you enrol again. The installer runs all its steps again and creates the new administrator only when every service is healthy: until then you have no account. The other data stays. The same recovery is described under "Administrator recovery" in `deploy/compose/README.md`, which also covers an install that stopped on an administrator that cannot be completed.
 
 **The server's name cannot be changed today.** Passkeys are bound to it, and `install.sh` refuses another name. A new name means removing the server (section 6), then `secrets/`, and installing again: alerts, events and accounts are lost, and every endpoint needs a new bundle.
 
@@ -186,7 +202,7 @@ sudo curl --noproxy '*' --cacert secrets/ca.crt --resolve <server-name>:18443:12
 
 ### Two steps left
 
-**Copy your backups to another machine.** One is made each night, in `/var/backups/ostyr` on this server: it dies with the server's disk. "Backup" in `deploy/compose/README.md` says how to write them to a NAS, and "Restore" how to come back on an empty server. If the installer ended with `NO BACKUP` or the backup says `too little free space`, follow "Too little free space" under "Backup" there.
+**Copy your backups to another machine.** One is made each night, in `/var/backups/ostyr` on this server: it dies with the server's disk. The one the installer made is older than your passkey and your first alert: once your passkey works, run `sudo ./backup.sh` in `deploy/compose` and copy the new file to another machine. "Backup" in `deploy/compose/README.md` says how to write them to a NAS, and "Restore" how to come back on an empty server. If the installer ended with `NO BACKUP` or the backup says `too little free space`, follow "Too little free space" under "Backup" there.
 
 The feeds of known vulnerabilities and threats are fetched each day, also by a timer: there is nothing to run. If you have no key for ThreatFox, follow "First use" under "Threat-intel feeds" in the same file.
 
@@ -212,19 +228,23 @@ The bundle holds five files, the fifth being `command-keys.yaml` (the three publ
 
 ## 3. Install the agent
 
-Build the stage once (on the build host, from the clone) and copy it to the endpoint into a root-owned directory, never `/tmp`:
+Build the stage once (on the build host, from the clone) and copy it to the endpoint into a root-owned directory, never `/tmp`. The files first go to `ostyr-copy`, a directory of your account on the endpoint that only you can read; `ssh -t` then lets `sudo` ask its password, and `ostyr-copy` is removed whether `sudo` succeeds or not. If a copy fails, paste its lines again, from the first `tar`:
 
 ```sh
 cd /srv/ostyr
 sudo deploy/agent-linux/build.sh /srv/ostyr-stage
-tar -C /srv/ostyr-stage -cf - . | ssh <endpoint> 'sudo install -d -m 0755 /srv/ostyr-stage && sudo tar -C /srv/ostyr-stage -xpf -'
-tar -C deploy/agent-linux -cf - install.sh | ssh <endpoint> 'sudo install -d -m 0755 /srv/ostyr-agent && sudo tar -C /srv/ostyr-agent -xpf -'
+tar -C /srv/ostyr-stage -cf - . | ssh <endpoint> 'install -d -m 0700 ostyr-copy && umask 077 && cat > ostyr-copy/stage.tar' &&
+tar -C deploy/agent-linux -cf - install.sh | ssh <endpoint> 'umask 077 && cat > ostyr-copy/agent.tar' &&
+ssh -t <endpoint> 'trap "rm -rf ostyr-copy" EXIT; sudo install -d -m 0755 /srv/ostyr-stage /srv/ostyr-agent && sudo tar -C /srv/ostyr-stage -xpf ostyr-copy/stage.tar && sudo tar -C /srv/ostyr-agent -xpf ostyr-copy/agent.tar'
 ```
 
-Move the bundle straight into a root 0700 directory on the endpoint (from the server, any directory). The bundle holds the agent's private key, so the same command deletes the server's copy once the transfer succeeded:
+Move the bundle into a root 0700 directory on the endpoint (from the server, any directory). The bundle holds the agent's private key: it goes through `ostyr-copy` as above, and the server's copy is deleted only once root's copy is in place. `sudo true` asks the server's password, if it has one, before the pipe starts:
 
 ```sh
-sudo tar -C /root/bundle-pc01 -cf - . | ssh <endpoint> 'sudo install -d -m 0700 /root/ostyr-bundle && sudo tar -C /root/ostyr-bundle -xpf -' && sudo rm -rf /root/bundle-pc01
+sudo true &&
+sudo tar -C /root/bundle-pc01 -cf - . | ssh <endpoint> 'install -d -m 0700 ostyr-copy && umask 077 && cat > ostyr-copy/bundle.tar' &&
+ssh -t <endpoint> 'trap "rm -rf ostyr-copy" EXIT; sudo install -d -m 0700 /root/ostyr-bundle && sudo tar -C /root/ostyr-bundle -xpf ostyr-copy/bundle.tar' &&
+sudo rm -rf /root/bundle-pc01
 ```
 
 **Updates ordered from the page.** In this version a new installation cannot order one: the page answers `This order is not set up on the platform`. So install the agent now without release keys. An agent without them refuses every update (`release_keys_invalid`): to add them later, follow "Release keys" in [deploy/agent-linux/README.md](../deploy/agent-linux/README.md). It needs a bundle again: issue a new one under the same name (step 2), move it to the endpoint as above, and run `install.sh` with the two release keys options.
@@ -272,8 +292,10 @@ The agent alone watches neither the system files nor the network. Three scripts 
 ```sh
 cd /srv/ostyr
 sudo deploy/agent-linux/file-integrity-stage.sh /srv/ostyr-fim-stage
-tar -C /srv/ostyr-fim-stage -cf - . | ssh <endpoint> 'sudo install -d -m 0755 /srv/ostyr-fim-stage && sudo tar -C /srv/ostyr-fim-stage -xpf -'
-tar -C deploy/agent-linux -cf - file-integrity.sh tetragon.pin tetragon.service suricata.sh docker-logs.sh | ssh <endpoint> 'sudo tar -C /srv/ostyr-agent -xpf -'
+sudo true &&
+sudo tar -C /srv/ostyr-fim-stage -cf - . | ssh <endpoint> 'install -d -m 0700 ostyr-copy && umask 077 && cat > ostyr-copy/fim.tar' &&
+tar -C deploy/agent-linux -cf - file-integrity.sh tetragon.pin tetragon.service suricata.sh docker-logs.sh | ssh <endpoint> 'umask 077 && cat > ostyr-copy/scripts.tar' &&
+ssh -t <endpoint> 'trap "rm -rf ostyr-copy" EXIT; sudo install -d -m 0755 /srv/ostyr-fim-stage && sudo tar -C /srv/ostyr-fim-stage -xpf ostyr-copy/fim.tar && sudo tar -C /srv/ostyr-agent -xpf ostyr-copy/scripts.tar'
 ```
 
 The first command downloads about 90 MB and refuses a directory that exists already: to run it again, give it another name. Then, on the endpoint:
@@ -343,7 +365,8 @@ If this endpoint is the only machine with an agent, the alert still names it. Wi
 Once the first machine works, give the server that runs Ostyr an agent too. The stage is the one of step 3, on the server itself. If you built it on another machine, first bring it to the server:
 
 ```sh
-tar -C /srv/ostyr-stage -cf - . | ssh <server> 'sudo install -d -m 0755 /srv/ostyr-stage && sudo tar -C /srv/ostyr-stage -xpf -'
+tar -C /srv/ostyr-stage -cf - . | ssh <server> 'install -d -m 0700 ostyr-copy && umask 077 && cat > ostyr-copy/stage.tar' &&
+ssh -t <server> 'trap "rm -rf ostyr-copy" EXIT; sudo install -d -m 0755 /srv/ostyr-stage && sudo tar -C /srv/ostyr-stage -xpf ostyr-copy/stage.tar'
 ```
 
 Then, on the server, with `smartmontools` installed as on the endpoint:
@@ -537,6 +560,7 @@ Then the stack and the connection cap `install.sh` loaded in front of the WAF; k
 cd /srv/ostyr/deploy/compose
 sudo docker compose --profile passkey down -v
 sudo docker rmi ostyr-platform:local ostyr-waf:local ostyr-crowdsec:local ostyr-zitadel-init:local
+sudo docker image ls --digests --format '{{.Repository}}@{{.Digest}}' 'ghcr.io/sammonsempes/ostyr-*' | xargs -r sudo docker rmi
 sudo rm -f /etc/systemd/system/docker.service.d/ostyr-waf-conncap.conf
 sudo systemctl daemon-reload
 sudo nft delete table inet ostyr_waf_conncap
@@ -545,7 +569,7 @@ sudo rmdir --ignore-fail-on-non-empty /etc/ostyr /etc/systemd/system/docker.serv
 }
 ```
 
-The third-party images that were pulled or used by the build (PostgreSQL, ClickHouse, NATS, Zitadel and the base images) and Docker's build cache stay: remove them with `docker image rm` and `docker builder prune` if nothing else on the host uses them.
+The second `rmi` removes the images of Ostyr under their registry names (`ghcr.io/sammonsempes/ostyr-...@sha256:...`), which the first leaves. The images of others that were taken or used by a build (PostgreSQL, ClickHouse, NATS, Zitadel and the base images) and Docker's build cache stay: remove them with `docker image rm` and `docker builder prune` if nothing else on the host uses them.
 
 `secrets/` stays: it holds the CA, the keys, the administrator's user id and `install-done`, so a later `install.sh` on the same checkout reports `already installed` and starts nothing. For a fresh install, remove the stack first (above), then `sudo rm -rf secrets` in `deploy/compose`: the new install creates a new administrator and a new enrolment link. Delete `secrets/` (and the checkout) last. If a bundle is still on the server or on an endpoint (`/root/bundle-pc01`, `/root/ostyr-bundle`), delete it with `sudo rm -rf`.
 

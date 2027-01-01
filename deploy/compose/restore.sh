@@ -1,10 +1,11 @@
 #!/bin/bash -p
 # Usage: ./restore.sh --check <file>      (any user, any Linux machine with age and GNU tar: a copy of this script alone is enough)
-#        sudo deploy/compose/restore.sh <file> [--accept-age] [--accept-images] [--orders-margin <0..899>]      (root, in a fresh clone on a server without a platform)
+#        sudo deploy/compose/restore.sh <file> [--accept-age] [--accept-images] [--orders-margin <0..899>] [--from-source]      (root, in a fresh clone on a server without a platform)
 #        sudo deploy/compose/restore.sh --start                       (goes on with a restore whose databases are repaired)
 #        sudo deploy/compose/restore.sh --discard-failed-restore      (removes what a restore that never started a platform has made)
 # --check proves that the owner's private key, typed or pasted at the terminal, opens a file of backup.sh and that the file is whole. Writes nothing (a here-string would: bash can put it in a file), asks nothing of Docker or of the network.
 # It does not prove who made the file: compare the SHA-256 it prints with the one backup.sh printed, and read the date and the host.
+# The programs are the published images when this clone fits them and the backup holds no change of the clone (take-images.sh); else, or with --from-source, build.sh makes them.
 # A restore puts back the files, the volumes and both databases, raises the order numbers and kills the open links (config/restore-repair.sql), asks, then starts. The marker says how far it came.
 set -euo pipefail
 readonly CLEAN_PATH=/usr/local/bin:/usr/bin:/bin
@@ -43,9 +44,10 @@ readonly MEMBER_COMMAND='printf "%s %s " "$TAR_FILENAME" "$TAR_SIZE"; exec sha25
 readonly ACCEPT_AGE_FLAG=--accept-age
 readonly ACCEPT_IMAGES_FLAG=--accept-images
 readonly MARGIN_FLAG=--orders-margin
+readonly SOURCE_FLAG=--from-source
 readonly START_FLAG=--start
 readonly DISCARD_FLAG=--discard-failed-restore
-readonly USAGE="usage: restore.sh --check <file>, or as root restore.sh <file> [$ACCEPT_AGE_FLAG] [$ACCEPT_IMAGES_FLAG] [$MARGIN_FLAG <0..899>], restore.sh $START_FLAG, restore.sh $DISCARD_FLAG"
+readonly USAGE="usage: restore.sh --check <file>, or as root restore.sh <file> [$ACCEPT_AGE_FLAG] [$ACCEPT_IMAGES_FLAG] [$MARGIN_FLAG <0..899>] [$SOURCE_FLAG], restore.sh $START_FLAG, restore.sh $DISCARD_FLAG"
 readonly RECIPIENT_FILE=/etc/ostyr-backup/recipient
 readonly RECIPIENT_RE='^age1[02-9ac-hj-np-z]{58}$'
 readonly STATE_DIR=/var/lib/ostyr-restore
@@ -82,6 +84,7 @@ readonly LEDGER_BYTES=1048576
 readonly AGE_SECONDS=604800
 readonly AHEAD_SECONDS=300
 readonly BUILD_BYTES=16106127360
+readonly IMAGES_BYTES=5368709120
 readonly DEFAULT_MARGIN=500
 readonly MOST_MARGIN=899
 readonly PROBE_SECONDS=5
@@ -93,6 +96,7 @@ readonly OPEN_SECONDS=7200
 readonly FILES_SECONDS=600
 readonly INIT_SECONDS=300
 readonly BUILD_SECONDS=10800
+readonly IMAGES_SECONDS=21600
 readonly CREATE_SECONDS=3600
 readonly VOLUMES_SECONDS=3600
 readonly POSTGRES_SECONDS=600
@@ -574,6 +578,7 @@ read_arguments() {
         case "$1" in
         "$ACCEPT_AGE_FLAG") accept_age=1 ;;
         "$ACCEPT_IMAGES_FLAG") accept_images=1 ;;
+        "$SOURCE_FLAG") from_source=1 ;;
         "$MARGIN_FLAG")
             [[ ${2:-} =~ $MARGIN_RE ]] && (( $2 <= MOST_MARGIN )) || fail "$MARGIN_FLAG takes a number from 0 to $MOST_MARGIN"
             margin="$2"
@@ -628,7 +633,6 @@ check_tools() {
         command -v "$tool" >/dev/null || fail "$tool is not installed (see the README, Restore)"
     done
     [ -x "$NFT_FILE" ] || fail "nft is not installed (apt install nftables)"
-    [ -x "$CARGO_FILE" ] || fail "the Rust toolchain of root is not installed: build.sh needs it"
     check_docker
 }
 
@@ -777,6 +781,17 @@ check_commit() {
     fail "this clone has not the changes that the backup has: with a clean clone, run git -C $REPO_DIR apply --index $PATCH_FILE"
 }
 
+# choose_way: the patch of the backup is in no image. The refusal of take-images.sh is not shown: it can name another commit, and the right one is that of the backup.
+choose_way() {
+    if [ "$from_source" -eq 0 ] && [ "${sizes[-1]}" -eq 0 ] && run_script take-images.sh --check >/dev/null; then
+        say "the programs come from the published images"
+        return
+    fi
+    from_source=1
+    say "the programs are built from the source of this clone, which takes about half an hour: you asked for it, or no published image fits this clone, or the backup holds changes of the clone"
+    [ -x "$CARGO_FILE" ] || fail "the Rust toolchain of root is not installed: build.sh needs it"
+}
+
 # need <path> <bytes>
 need() {
     local device
@@ -795,7 +810,11 @@ check_space() {
     done
     need "$STATE_DIR" "$members_bytes"
     need "$root" $((volumes_bytes + 2 * database_bytes))
-    need "$REPO_DIR" "$BUILD_BYTES"
+    if [ "$from_source" -eq 1 ]; then
+        need "$REPO_DIR" "$BUILD_BYTES"
+    else
+        need "$root" "$IMAGES_BYTES"
+    fi
     for device in "${!needed[@]}"; do
         free="$(bounded df --output=avail -B1 -- "${place[$device]}" | tail -n 1 | tr -d ' ')" && [[ $free =~ $NUMBER_RE ]] || failed $? "the free space of ${place[$device]} cannot be read"
         (( free >= needed[$device] )) || fail "too little free space on the disk of ${place[$device]}: $free bytes, ${needed[$device]} are needed; nothing was changed"
@@ -993,6 +1012,23 @@ run_init() {
     [ "$before" = "$after" ] || fail "init.sh changed secrets/ or config/: they are no longer those of the backup"
 }
 
+# pull_images: before the first change, so that a registry that does not answer leaves an empty server.
+pull_images() {
+    [ "$from_source" -eq 0 ] || return 0
+    phase "taking of the images" "$IMAGES_SECONDS"
+    run_script take-images.sh --pull >&2 || failed $? "the images cannot be taken, and nothing was changed: run the same command again, or add $SOURCE_FLAG"
+}
+
+# make_images: compose.yaml is now that of the backup, so an image can still be missing.
+make_images() {
+    if [ "$from_source" -eq 1 ]; then
+        run_build
+        return
+    fi
+    phase "taking of the images" "$IMAGES_SECONDS"
+    run_script take-images.sh >&2 || failed $? "the images cannot be put in place"
+}
+
 run_build() {
     phase build.sh "$BUILD_SECONDS"
     say "build.sh runs now, which can take half an hour; its output goes to $BUILD_LOG"
@@ -1146,18 +1182,20 @@ restore_all() {
     check_other_images
     check_recipient
     check_commit
+    choose_way
     check_space
     check_addresses
     say "this puts the backup of $made_at, of the platform $public_host, on this server, $(uname -n)"
-    say "a second question comes after about half an hour, before the start; closing the terminal at that question loses nothing"
+    say "a second question comes before the start, once all is copied; closing the terminal at that question loses nothing"
     ask_word restore "Type restore to go on: " || fail "stopped: nothing was changed"
+    pull_images
     open_file
     check_contents
     refuse_existing
     write_marker
     put_files
     run_init
-    run_build
+    make_images
     fill_volumes
     start_postgres
     restore_databases
@@ -1221,6 +1259,7 @@ trap 'exit 1' HUP INT QUIT TERM
 backup_path=""
 accept_age=0
 accept_images=0
+from_source=0
 margin=$DEFAULT_MARGIN
 read_arguments "$@"
 manifest=""

@@ -19,6 +19,8 @@ readonly BUILD_FILE="${STATIC_TEST_BUILD_FILE:-$COMPOSE_DIR/build.sh}"
 readonly RBAC_SOURCE="${STATIC_TEST_RBAC_SOURCE:-$COMPOSE_DIR/../../crates/core-auth/src/rbac.rs}"
 readonly MAPPING_SOURCE="${STATIC_TEST_MAPPING_SOURCE:-$COMPOSE_DIR/../../crates/sigma-sql/mappings/ecs.yaml}"
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
+readonly TAKE_FILE="${STATIC_TEST_TAKE_FILE:-$COMPOSE_DIR/take-images.sh}"
+readonly DIGESTS_FILE="${STATIC_TEST_DIGESTS_FILE:-$COMPOSE_DIR/images.digests}"
 readonly INSTALL_FILE="${STATIC_TEST_INSTALL_FILE:-$COMPOSE_DIR/install.sh}"
 readonly PROJECT_DIR="${STATIC_TEST_PROJECT_DIR:-$COMPOSE_DIR}"
 readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate relayspool gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password nats_platform_password command_routine_seed command_keys RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password clickhouse_metricsread_password synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password oncall_discord_webhook stop_grace_period start_period start_interval passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafownlogkeep wafadmin wafstate waflog wafownlog crowdsecownkey group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs waf_status synthetic statuspage syntheticstate statusstate synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password sla slastate sla_pg_password sla_clickhouse_password vuln vulnstate vuln_pg_password vuln_clickhouse_password mem_limit intel intelstate intel_pg_password clickhouse_intelload_password clickhouse_intelread_password network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
@@ -995,6 +997,42 @@ readme_tells_the_loss_first() {
         && [[ "$(grep -m 1 '^1[.] ' <<<"$back")" == '1. **Before you remove anything**, prove the backup again, with `./restore.sh --check '* ]] \
         && [[ "$(grep -oE '^[.]/(backup|restore|init)[.]sh|^Then update the clone' <<<"$upgrade" | xargs)" == './backup.sh ./restore.sh Then update the clone ./init.sh' ]] \
         && [[ "$(grep -c 'an update, a backup or a restore' "$README_FILE")" -eq 1 ]]
+}
+
+# A command that fails in the block of an upgrade ends the starts that follow: old programs never start on new settings.
+readme_upgrade_stops_at_a_failure() {
+    local block
+    block="$(sed -n '/^## Upgrade$/,/^### /p' "$README_FILE" | sed -n '/^[.]\/init[.]sh /,/^```$/p' | sed '/^```$/,$d')"
+    [[ "$(sed -E 's/ --force-recreate platform .*&&$/ --force-recreate platform \&\&/' <<<"$block" | head -n 5)" == './init.sh <public-host> &&
+./take-images.sh &&
+docker compose --profile passkey up -d --force-recreate platform &&
+docker compose --profile passkey up -d
+docker compose --profile passkey ps' ]]
+}
+
+# The four lines of "Upgrade" that update the clone, run as written on a scratch clone: they end on the release, not on the commit after it, and a changed setting stays in a file that the release changes too.
+readme_upgrade_finds_the_release() {
+    local work block release outcome=0
+    local -a git_test=(git -c user.name=test -c user.email=test@example.invalid)
+    block="$(sed -n '/^## Upgrade$/,/^### /p' "$README_FILE")"
+    block="$(sed -n '/^cd \/srv\/ostyr\/deploy\/compose$/,/^```$/p' <<<"$block" | sed '/^```$/,$d')"
+    [[ "$(wc -l <<<"$block")" -eq 4 ]] || return 1
+    mkdir -p "$COMPOSE_DIR/../../target"
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/upgrade-lines.XXXXXX")" || return 1
+    work="$(cd "$work" && pwd)"
+    printf '%s\n' "${block//\/srv\/ostyr\//$work/clone/}" >"$work/lines.sh"
+    (
+        export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+        git init -q -b main "$work/origin" && mkdir -p "$work/origin/deploy/compose/config" && cd "$work/origin" \
+            && seq 1 9 >deploy/compose/config/setting.yaml && git add -A && "${git_test[@]}" commit -qm older \
+            && git clone -q -c user.name=test -c user.email=test@example.invalid "$work/origin" "$work/clone" && sed -i '1s/$/ mine/' "$work/clone/deploy/compose/config/setting.yaml" \
+            && echo release >deploy/compose/images.digests && sed -i '9s/$/ newer/' deploy/compose/config/setting.yaml && git add -A && "${git_test[@]}" commit -qm release && git rev-parse HEAD >"$work/release" \
+            && echo later >later.txt && git add -A && "${git_test[@]}" commit -qm later && bash "$work/lines.sh" && git -C "$work/clone" rev-parse HEAD >"$work/head"
+    ) >"$work/log" 2>&1 || outcome=1
+    release="$(cat "$work/release")" || outcome=1
+    [[ "$outcome" -eq 0 && -n "$release" && "$(cat "$work/head")" == "$release" && "$(sed -n '1p;9p' "$work/clone/deploy/compose/config/setting.yaml")" == $'1 mine\n9 newer' ]] || { cat "$work/log" >&2; outcome=1; }
+    rm -rf "$work"
+    return "$outcome"
 }
 
 # Every name given to step has its own words, and only those names do.
@@ -2198,8 +2236,24 @@ unit_limits_leave_the_scripts_theirs() {
 # A backup made before the end of the installation would hold a platform that cannot be given back; the link comes last because it lives one hour.
 install_keeps_its_order() {
     local steps
-    steps="$(sed -nE 's/^step ([a-z-]+) .*/\1/p; s/^(run_backup|run_feeds|run_admin_link)$/\1/p; s/^write_done_file \|\| \{$/done/p; s/^trap tell_no_backup EXIT$/trap/p' "$INSTALL_FILE" | tr '\n' ' ')"
-    [[ "$steps" == *"backup-key init build up wait-healthy stack-watch decoy bootstrap-admin done trap run_backup run_feeds run_admin_link " ]] || { printf 'the steps are: %s\n' "$steps" >&2; return 1; }
+    steps="$(sed -nE 's/^ *step ([a-z-]+) .*/\1/p; s/^(run_backup|run_feeds|run_admin_link)$/\1/p; s/^write_done_file \|\| \{$/done/p; s/^trap tell_no_backup EXIT$/trap/p' "$INSTALL_FILE" | tr '\n' ' ')"
+    [[ "$steps" == *"backup-key init build images up wait-healthy stack-watch decoy bootstrap-admin done trap run_backup run_feeds run_admin_link " ]] || { printf 'the steps are: %s\n' "$steps" >&2; return 1; }
+}
+
+# The digests are those of one release, for the images that build.sh makes; nothing but what no image holds may differ from its commit; both headings it names are in the README.
+take_images_is_pinned() {
+    local line names
+    [[ -x "$COMPOSE_DIR/take-images.sh" && "$(head -n 1 "$TAKE_FILE")" == '#!/bin/bash -p' ]] || return 1
+    for line in 'readonly REGISTRY=ghcr.io/sammonsempes' 'readonly IMAGES=(ostyr-platform ostyr-waf ostyr-zitadel-init ostyr-crowdsec)' 'readonly DIGESTS_BYTES=1024' 'readonly PULL_SECONDS=1800' 'readonly CALL_SECONDS=300' 'readonly KILL_SECONDS=10' 'readonly NO_IMAGE_LABEL=ostyr.no-image-has-it' \
+        "readonly HOST_FILES_RE='^(README\\.md|docs/quickstart\\.md|deploy/compose/(README\\.md|images\\.digests|take-images\\.sh|install\\.sh|restore\\.sh|upgrade\\.sh|tests/.*))\$'" \
+        'readonly WATCH_IN_IMAGE=/usr/share/ostyr/ostyr-stack-watch' 'readonly BUILD_DIR="$REPO_DIR/target/deploy-compose"' 'readonly WATCH_BIN="$BUILD_DIR/host/ostyr-stack-watch"'; do
+        grep -qxF -- "$line" "$TAKE_FILE" || { printf 'missing: %s\n' "$line" >&2; return 1; }
+    done
+    ! grep -vE '^ *#' "$TAKE_FILE" | grep -E ':latest|--force|image rm -f|docker_call (run|start|stop|restart)' || return 1
+    names="$(sed -E '1s/ [0-9.]+$//; 2s/ [0-9a-f]{40}$//; 3,6s/ sha256:[0-9a-f]{64}$//' "$DIGESTS_FILE")"
+    [[ "$names" == $'version\ncommit\nostyr-platform\nostyr-waf\nostyr-zitadel-init\nostyr-crowdsec' && "$(tail -c 1 "$DIGESTS_FILE" | od -An -tx1)" == ' 0a' ]] || return 1
+    names="$(sed -n -e 's/^.*\(Follow\|Read\) \\"\([A-Z][^"\\]*\)\\".*/\2/p' -e 's/^.*\(Suivez\|Lisez\) « \([^»]*\) ».*/\2/p' "$TAKE_FILE" | sort -u)"
+    [[ "$names" == $'Upgrade\nYou made a commit in the clone' ]] && grep -qxF '## Upgrade' "$README_FILE" && grep -qxF '### You made a commit in the clone' "$README_FILE"
 }
 
 # The watch reads the very files that the two scripts write, with the limits of a night and a day missed.
@@ -2227,8 +2281,8 @@ restore_script_is_pinned() {
     # A here-string can lie in a file: only the functions copied from backup.sh and install.sh have one, on names, modes and states.
     ! grep -qF '<<' <<<"$(sed -E '/^(check_clone|refuse_unsafe_destination|all_ready|service_line)\(\) \{$/,/^\}$/d' "$RESTORE_SCRIPT")" || return 1
     for line in STATE_DIR=/var/lib/ostyr-restore 'WORK_DIR="$STATE_DIR/work"' 'MARKER_FILE="$STATE_DIR/started"' RECIPIENT_FILE=/etc/ostyr-backup/recipient RUN_DIR=/run/ostyr-backup UPTIME_FILE=/proc/uptime CARGO_FILE=/root/.cargo/bin/cargo NFT_FILE=/usr/sbin/nft \
-        AGE_SECONDS=604800 AHEAD_SECONDS=300 BUILD_BYTES=16106127360 DEFAULT_MARGIN=500 MOST_MARGIN=899 LEDGER_BYTES=1048576 MARKER_BYTES=65536 PROBE_SECONDS=5 PROBES=8 SHOWN_LINES=20 KILL_AFTER_SECONDS=10 PREPARE_SECONDS=600 OPEN_SECONDS=7200 \
-        FILES_SECONDS=600 INIT_SECONDS=300 BUILD_SECONDS=10800 CREATE_SECONDS=3600 VOLUMES_SECONDS=3600 POSTGRES_SECONDS=600 DATABASES_SECONDS=14400 REPAIR_SECONDS=600 UP_SECONDS=3600 AFTER_SECONDS=900 STOP_SECONDS=300 STOP_GRACE_SECONDS=60 \
+        AGE_SECONDS=604800 AHEAD_SECONDS=300 BUILD_BYTES=16106127360 IMAGES_BYTES=5368709120 DEFAULT_MARGIN=500 MOST_MARGIN=899 LEDGER_BYTES=1048576 MARKER_BYTES=65536 PROBE_SECONDS=5 PROBES=8 SHOWN_LINES=20 KILL_AFTER_SECONDS=10 PREPARE_SECONDS=600 OPEN_SECONDS=7200 \
+        FILES_SECONDS=600 INIT_SECONDS=300 BUILD_SECONDS=10800 IMAGES_SECONDS=21600 CREATE_SECONDS=3600 VOLUMES_SECONDS=3600 POSTGRES_SECONDS=600 DATABASES_SECONDS=14400 REPAIR_SECONDS=600 UP_SECONDS=3600 AFTER_SECONDS=900 STOP_SECONDS=300 STOP_GRACE_SECONDS=60 \
         COMPOSE_CALL_SECONDS=60 DISCARD_SECONDS=600 POSTGRES_ROUNDS=300; do
         grep -qxF -- "readonly $line" "$RESTORE_SCRIPT" || return 1
     done
@@ -4916,6 +4970,7 @@ expect "backup.sh and feeds-timer.sh install their units with the same text as s
 expect "the units of the backup and of the feeds give the scripts more time than they may take" unit_limits_leave_the_scripts_theirs
 expect "install.sh gives the key first, makes the first backup once the installation is marked, and shows the link last" install_keeps_its_order
 expect "the stack watch reads the date of the last backup and of the last feeds where the scripts write it" watch_reads_the_stamps
+expect "take-images.sh pins the registry, the limits and the files that may differ, forces nothing, and images.digests names the four images" take_images_is_pinned
 expect "restore.sh is executable, starts with bash -p, keeps its limits, gives tar one constant command and takes the key at the terminal only" restore_script_is_pinned
 expect "server-agent.sh keeps its calls, its limits and the shared checks, and gives the agent no release key and no shell" server_agent_is_pinned
 expect "the installer of the agent writes no isolation section" agent_installer_writes_no_isolation
@@ -4935,7 +4990,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/server-agent.sh" "$TESTS_DIR/server-agent-test.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/intel-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/stack-watch.sh" "$TESTS_DIR/stack-watch-test.sh" "$COMPOSE_DIR/reload.sh" "$TESTS_DIR/reload-test.sh" "$TESTS_DIR/reload-proof.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh" "$COMPOSE_DIR/backup.sh" "$TESTS_DIR/backup-test.sh" "$TESTS_DIR/backup-key-test.sh" "$COMPOSE_DIR/feeds-timer.sh" "$TESTS_DIR/feeds-timer-test.sh" "$TESTS_DIR/backup-proof.sh" "$COMPOSE_DIR/restore.sh" "$TESTS_DIR/restore-test.sh" "$TESTS_DIR/restore-run-test.sh" "$TESTS_DIR/restore-run-mutants.sh" "$TESTS_DIR/restore-sql-test.sh" "$TESTS_DIR/at-terminal.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/server-agent.sh" "$TESTS_DIR/server-agent-test.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/intel-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/take-images.sh" "$TESTS_DIR/take-images-test.sh" "$COMPOSE_DIR/stack-watch.sh" "$TESTS_DIR/stack-watch-test.sh" "$COMPOSE_DIR/reload.sh" "$TESTS_DIR/reload-test.sh" "$TESTS_DIR/reload-proof.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh" "$COMPOSE_DIR/backup.sh" "$TESTS_DIR/backup-test.sh" "$TESTS_DIR/backup-key-test.sh" "$COMPOSE_DIR/feeds-timer.sh" "$TESTS_DIR/feeds-timer-test.sh" "$TESTS_DIR/backup-proof.sh" "$COMPOSE_DIR/restore.sh" "$TESTS_DIR/restore-test.sh" "$TESTS_DIR/restore-run-test.sh" "$TESTS_DIR/restore-run-mutants.sh" "$TESTS_DIR/restore-sql-test.sh" "$TESTS_DIR/at-terminal.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -5043,6 +5098,8 @@ expect "ostyr-netdev-sync is built, copied, admitted in the build context and in
 expect "every step of install.sh has its words in the table of causes, and no other name has" installer_steps_have_words
 expect "every README heading that install.sh and stack-watch.sh name exists" installer_headings_exist
 expect "the README tells what a way back costs before its first step, and starts an upgrade with a backup that was opened" readme_tells_the_loss_first
+expect "a failure of init.sh or take-images.sh in the block of Upgrade starts no container" readme_upgrade_stops_at_a_failure
+expect "the four lines of Upgrade that update the clone end on the last release from deploy/compose, and keep a changed setting" readme_upgrade_finds_the_release
 expect "the minutes of the administrator link are written from LINK_TTL_MINUTES" installer_minutes_are_the_constant
 expect "the menu of the web interface hides exactly the pages whose module is off" menu_agrees_with_modules
 expect "the thirty-nine rules that fold repeats have the keys and the windows named here" detection_dedupes_are_the_thirty_nine_named
@@ -5129,6 +5186,11 @@ else
         expect "backup.sh passes its behaviour checks (order, failures, pause, signals, space, refusals)" "$TESTS_DIR/backup-test.sh"
     else
         printf 'skipped backup.sh behaviour checks: tests/backup-test.sh runs as root in a lab VM with age only\n'
+    fi
+    if [[ "$(id -u)" -eq 0 ]] && systemd-detect-virt --quiet --vm; then
+        expect "take-images.sh passes its behaviour checks (file, commits, pulls, power cuts, links, words)" "$TESTS_DIR/take-images-test.sh"
+    else
+        printf 'skipped take-images.sh behaviour checks: tests/take-images-test.sh runs as root in a lab VM only\n'
     fi
     if [[ "$(id -u)" -eq 0 ]] && command -v age >/dev/null && python3 -c 'import pexpect' 2>/dev/null && systemd-detect-virt --quiet --vm; then
         expect "install.sh passes its behaviour checks (host grammar, steps, bootstrap, rerun, failures)" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh"
