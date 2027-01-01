@@ -52,13 +52,22 @@ pub mod shell_open_unsupported;
 pub mod sla;
 pub mod software;
 #[cfg(unix)]
+pub mod software_list;
+#[cfg(unix)]
+pub mod terminal;
+#[cfg(unix)]
 pub mod terminal_bridge;
 #[cfg(unix)]
 pub mod terminal_caps;
 #[cfg(unix)]
+pub mod terminal_recheck;
 pub mod terminal_record;
 #[cfg(unix)]
+pub mod terminal_route;
+#[cfg(unix)]
 pub mod terminal_socket;
+#[cfg(unix)]
+pub mod terminal_sweeps;
 #[cfg(unix)]
 pub mod terminal_wire;
 pub mod traces;

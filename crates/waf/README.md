@@ -6,6 +6,16 @@
 
 `routes_file`, `out_dir`, `admin_socket` and `audit_file` are plain absolute paths. `deadline_seconds` is 1 to 120 (default 30). `recheck_seconds` is 5 to 300 (default 10, applied by a reload): see "Caddy restarts".
 
+`refused_hosts` (optional, at most 16 host names, applied by a reload) lists the names no route may use, such as the platform's own name: a route naming one is refused alone, `reserved host`.
+
+`open_hosts` (optional, at most 1 000 host names, applied by a reload) lists the only names a route may serve without `forward_auth: true`. A route without it is refused alone, `site without sign-in`, unless every one of its hosts is in the list, so a forgotten line closes a site instead of opening it. The list opens nothing that another route protects. Written with no value it is an empty list: every site needs the sign-in. **Without the key nothing is checked**: a route that forgets `forward_auth: true` is open to everyone.
+
+`crowdsec_instance` (optional, `platform` or `own`, fixed at the start: a change while running is refused and audited, restart the service) says which of two CrowdSec containers judges the requests. `platform`, the default, is `172.29.75.11`; `own` is `172.29.82.11`, the CrowdSec of the second firewall. It moves the local API and AppSec together, and it is a choice, never an address. The routes file cannot make it.
+
+- **With `own`, the routes file must hold `crowdsec: {enabled: true}`.** A file without it, or with `enabled: false`, is refused whole: the last good file is still served, and after a restart nothing is.
+- The key forgotten on the second firewall, with `enabled: true`: `172.29.75.11` does not answer it, so every request is answered 500. **The key forgotten and CrowdSec off in the routes file: the sites are served unjudged.**
+- No route may name either container as its backend, by name (`crowdsec`, `crowdsecown`) or by address.
+
 - `audit_file` must not be the settings file, the routes file, `<out_dir>/caddy.json` or any file in the routes file's directory (the service refuses to start; that directory is watched, and every `ca_file`, `certificate_file` and `key_file` must sit directly in it, except the front pair when `front_directory` is set). On every delivery the open audit file is compared by device and inode with `caddy.json` and the other files the delivery creates in `out_dir`, and must have one link: a symlink, bind mount or hard link made at any time refuses that delivery (audited `denied`, the old configuration kept).
 - The directories of the settings file, the routes file and `ca_root_file` must be owned by the service user (root under the shipped unit) and not writable by group or others.
 - Caddy must listen for its admin API on `admin_socket` (a Unix socket whose parent directory is 0700 and owned by the service user). With the CrowdSec bouncer (`crowdsec: {enabled: true}` in the routes file) the admin API must never be a TCP port: any local user could read the bouncer key through it. Run Caddy and `ostyr-waf` as the same user (`caddy`) with `RuntimeDirectory=ostyr-waf` and `RuntimeDirectoryMode=0700`.
@@ -55,4 +65,22 @@ Every proxied request carries `Forwarded: for=<TCP peer>` set by Caddy (IPv4 onl
 
 Every Caddy server a visitor reaches sets `read_header_timeout` 10s, `read_timeout` 30s, `write_timeout` 120s, `idle_timeout` 30s and `max_header_bytes` 65536 (consts in `limits.rs`, not settings). A client that hits a bound has its connection closed by Caddy (431 for oversized headers); requests are not audited. `write_timeout` bounds the whole answer from the end of the request headers, upstream wait included: a client that reads a response slower than the response size over 120 s allows (a 4 MiB export below about 47 KB/s) is cut. A request that needs more than 30 s to be read, such as an upload after raising core-api `body_read_timeout_seconds` above about 20 s, is cut.
 
+A route with `large_transfers: true` has bounds of its own: see "Long transfers".
+
 With `crowdsec: {enabled: true}` Caddy also listens on `127.0.0.1:7422`: its bouncer asks that server, which asks CrowdSec's AppSec. While CrowdSec refuses connections (a restart) a request waits up to 30 s, then is answered 500; it never passes unjudged. A request that AppSec cannot judge, such as one with more than about 490 header fields, is answered 500.
+
+## Long transfers
+
+`large_transfers: true` on a route is for a photo or file site: its uploads and downloads may last up to 2 hours. Absent or `false`, nothing changes; any other value refuses the route, `malformed route`. **It is accepted only when the settings hold `open_hosts`**, the firewall of your own sites; elsewhere the route is refused alone, `large transfers not allowed here`, so a line of the routes file never gives the platform's own firewall a two-hour bound. Deleting `open_hosts` closes these routes at once.
+
+- **Uploads up to 9 GB** (9 000 000 000 bytes): a larger one is answered 413. One sent without its size is cut when it passes that figure. A sender may pause 60 s, and must keep 4 096 bytes per second on average.
+- **Downloads have no size limit.** A reader may pause 120 s.
+- **The firewall inspects the address, the method, the headers and the first 16 KiB of a body, nothing after them.** The application must bound its own upload size and its disk.
+- **The price: a slow visitor can hold a connection to that site for 2 hours**, reading very slowly or after sending 29 MB in advance; each address holds at most as many as the host's connection cap lets it (8 with the shipped rules). The site needs enough workers for that. Other sites are still served, with the two exceptions below.
+- **First exception, for every site on the same port: an answer with no content can stay open for 2 hours.** A refusal, a page not found or an empty page does so when the visitor never reads it. Without long transfers it is cut after about 2 to 3 minutes. The limit of connections for each address still holds.
+- **Second exception, for the other sites on the same port: a reader who stops completely is cut after about 2 minutes**, instead of 1 minute.
+- With `forward_auth: true` the sign-in is asked before the body goes anywhere: without a session the site sees nothing, and a visitor who sends the body slowly is cut within about 100 s. A visitor who never reads the refusal falls under the first exception above.
+- A ban, a closed session or a withdrawn key ends no transfer under way, for up to 2 hours. A transfer is written in the access log only when it ends.
+- A change of the configuration cuts no transfer. Each change leaves one more connection to the site open for about 2 minutes.
+- In CrowdSec's blocking mode only browser forms go up: raw bodies, `PUT` and WebDAV are answered 403 at any size.
+- At each new version of Caddy or of the bouncer, run `tests/live-large-transfers.sh` in a lab VM: a test of the crate fails until its two versions are moved.

@@ -267,7 +267,7 @@ fn the_start_tells_a_cut_run_before_any_order_can_reach_the_executor() -> TestRe
 
 
 #[test]
-fn the_shipped_body_runs_through_the_service_start_and_names_a_missing_winget() -> TestResult {
+fn the_shipped_body_runs_through_the_service_start_and_runs_nothing_without_a_restart_key() -> TestResult {
     let root = tempdir()?;
     let made = release::site(root.path())?;
     let ended = run_agent(
@@ -280,6 +280,29 @@ fn the_shipped_body_runs_through_the_service_start_and_names_a_missing_winget() 
     assert!(matches!(ended, Err(ServeError::RoundCap)), "{ended:?}");
     let spool = text_of(&made.spool);
     let line = spool.lines().find(|line| line.contains("deploy_package")).ok_or("no line")?;
-    assert!(line.contains("\"apply_failed\""), "{line}");
+    assert!(line.contains("\"state_unwritable\""), "{line}");
+    Ok(())
+}
+
+
+#[test]
+fn the_production_environment_reads_through_the_registry_reader() -> TestResult {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let env = agent_windows::serve::deploy_env(std::path::Path::new("unused"), &stop);
+    let refused = (env.registry)("x", Duration::from_secs(1)).err().ok_or("no registry here")?;
+    assert_eq!(refused.to_string(), "registry key does not exist");
+    Ok(())
+}
+
+
+#[test]
+fn off_windows_the_production_environment_has_no_restart_key_and_installs_nothing() -> TestResult {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let keys = agent_windows::serve::deploy_env(std::path::Path::new("unused"), &stop).restart;
+    let wait = Duration::from_secs(1);
+    let said = [(keys.exists)("x", wait).map(drop), (keys.make)("x", wait), (keys.forget)("x", wait)]
+        .map(|refused| refused.err().map(|error| error.to_string()));
+    let missing = Some("restart key does not exist".to_owned());
+    assert_eq!(said, [missing.clone(), missing.clone(), missing]);
     Ok(())
 }

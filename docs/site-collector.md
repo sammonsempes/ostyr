@@ -68,11 +68,25 @@ Then check the disk, and replace it: a disk with an unreadable sector is likely 
 
 ## Sender address (`host.ip`)
 
-Every syslog, NetFlow and SNMP trap event carries `host.ip`: a one-element array holding the source address of the datagram as the socket reported it (an IPv4-mapped IPv6 address is written as IPv4 text). A syslog event keeps `host.name` as the claim of the message; the address is the sender. A NetFlow event keeps `source.ip` as the traffic source and names the exporter in `host.ip` (ECS would use `observer.ip`; no schema change is made because a new column does not reach an upgraded install). A UDP source address can be spoofed by a sender on the same network segment: it is "the datagram's source address", not an authenticated identity.
+Every syslog, NetFlow and SNMP trap event carries `host.ip`: a one-element array holding the source address of the datagram as the socket reported it (an IPv4-mapped IPv6 address is written as IPv4 text). A syslog event keeps `host.name` as the claim of the message; the address is the sender. A NetFlow event keeps `source.ip` as the traffic source and names the exporter in `host.ip` (ECS would use `observer.ip`, which the `events` table does not have). A UDP source address can be spoofed by a sender on the same network segment: it is "the datagram's source address", not an authenticated identity.
 
 Upgrade order: upgrade the agent first, then the collectors. A collector upgraded before its agent writes `host.ip`, which an old agent refuses (`field_not_allowed`): every line is counted and lost.
 
+The same order holds for the fields of an SSH login on a syslog line (`event.category`, `type`, `action`, `outcome`, `source`, `user.name`): an agent older than these fields refuses the line, counts it under `shape`, and the login line is lost.
+
 Rollback: before rolling a collector back, let its spool drain (the forward cursor equals the next sequence). A syslog record written by the new version starts with a framed header, which the old version cannot parse; it is counted `skipped_unparsable` and lost. This holds for the receipt-time frame (version 2) as well: a rollback loses the spooled backlog, so let the spool drain first. Deploy agents before collectors: a syslog event now carries `event.ingested`, the time the collector received the datagram (its own clock, never the sender's header time), which an agent older than the contract refuses. Flow and trap events carry no `ingested`.
+
+## Logins of a device without an agent
+
+A NAS, a router or a server without an agent can send its log to the syslog collector. When the line comes from `sshd`, a refused or accepted SSH login becomes a login event: `event.action` (`ssh_login_password`, `ssh_login_key` or `ssh_login_other`), `event.outcome` (`failure` or `success`), the address the login came from in `source.ip`, and the user name for a success only. A refusal never names the user, because that text was typed by the visitor.
+
+Only the lines of OpenSSH (`sshd`) are read. Many routers (OpenWrt with Dropbear) and some NAS write other words: their lines arrive as plain lines and no login is seen. **Check each device once**: type a wrong password, then look in `/events` for `ssh_login_password`, `failure`, with the address of the device.
+
+- **An alert about such a device is a claim, not a proof.** Syslog over UDP has no signature: any machine of the network can send a false line under the address and the name of another one, and a flood of false lines can make real ones be lost. Before you act, look at the log on the device itself. Naming your devices with `--source` when you install the collector keeps the lines sent from other addresses out, not those sent under a forged address.
+- **Tell the device by its address** (`host.ip`) when it sends no name (BusyBox) or an odd one. A name with a space, `my nas` for example, shifts the fields of the line: no login is read. Give the device a name of letters, digits and dashes.
+- **Set the device to UTC**, as the top of this page explains: else its logins show at the wrong hour.
+- **Several wrong passwords in one connection may count as one.** Some systems, Ubuntu among them, send one line, then `message repeated 2 times: [ ... ]`: this second line is read as one login event, not two. Repeats that the device sums up in other words (`last message repeated N times`) are not counted.
+- A refusal whose line was cut gives an event without `source.ip`. If the device itself cuts its lines short, the cut does not show, and `source.ip` may then be an address the visitor typed: go by `host.ip`.
 
 ## Network canary reader (`ostyr-site-canary`)
 

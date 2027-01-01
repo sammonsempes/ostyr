@@ -1,6 +1,6 @@
 use crate::commands_site::anchor;
 use crate::fixture::{body_json, call, config_in};
-use crate::types::{IssueOutcome, RequestCells, TestError, TestResult};
+use crate::types::{IssueOutcome, ReadsSeen, RequestCells, TestError, TestResult};
 use axum::body::Body;
 use axum::Router;
 use command_issue::issue::{IssueAction, Issued};
@@ -19,9 +19,10 @@ use core_auth::store::update_store_file;
 use core_auth::types::PendingMap;
 use core_pg::scope::{tenant_of, TenantScope};
 use hunt_packs::command_outcome::{window_of, OutcomeKey, OutcomePair, OutcomeReadError, OutcomeRows};
-use hunt_packs::events::FetchSettings;
+use hunt_packs::events::{EventsError, FetchSettings};
 use patch_rollout::deploy_file::parse_deployments;
 use patch_rollout::types::DeploymentFile;
+use platform::agents::{AgentsSource, Asked, SeenRequest, SeenRow, MILLIS_PER_SECOND};
 use platform::command_outcomes::OutcomeState;
 use platform::deployments::{
     deployments_access, deployments_document, deployments_router, DeploymentsBackend, MAX_RUN_ROWS_PER_TENANT, MAX_UNCONFIRMED_DEPLOYMENTS_PER_AGENT,
@@ -42,6 +43,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
@@ -177,6 +179,18 @@ pub struct World {
     /// The pool of the events module
     pub reads: Arc<Semaphore>,
     pub snapshots: Mutex<usize>,
+    /// The last heartbeat of a machine in milliseconds, or none at all; one that is not named here was heard now
+    pub heartbeats: Mutex<BTreeMap<String, Option<i64>>>,
+    /// Every read of the heartbeats: tenant, machines, clock and longest wait
+    pub asked: ReadsSeen,
+    /// The reader of the heartbeats fails with this
+    pub deaf: Mutex<Option<EventsError>>,
+    /// How far each read of the heartbeats moves the paused clock
+    pub slow_hearing: Mutex<Option<Duration>>,
+    /// The next read of the heartbeats says that it began, then waits to be let go
+    pub held_hearing: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    /// How far the use of the confirmation moves the paused clock
+    pub slow_use: Mutex<Option<Duration>>,
 }
 
 
@@ -682,8 +696,96 @@ pub fn store_of(world: &Arc<World>) -> SharedStore {
     let shared = Arc::clone(world);
     Arc::new(move |scope, statement| {
         let own = Arc::clone(&shared);
-        Box::pin(async move { answer(&own, tenant_of(&scope), &statement) })
+        Box::pin(async move {
+            let wait = locked(&own.slow_use).filter(|_wait| statement.sql == CONSUME_DEPLOYMENT_SQL);
+            if let Some(moved) = wait {
+                tokio::time::advance(moved).await;
+            }
+            answer(&own, tenant_of(&scope), &statement)
+        })
     })
+}
+
+
+/// The heartbeats the double holds, for the machines asked or for every machine of the file.
+fn heard_rows(world: &World, request: &SeenRequest) -> Vec<SeenRow> {
+    let machines: Vec<String> = match &request.asked {
+        Asked::Named(names) => names.clone(),
+        Asked::Everyone => locked(&world.file)
+            .iter()
+            .flat_map(|file| file.deployments.iter())
+            .flat_map(|entry| entry.waves.iter())
+            .flat_map(|wave| wave.devices.iter().cloned())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+    };
+    let beats = locked(&world.heartbeats);
+    machines
+        .into_iter()
+        .filter_map(|agent| {
+            let seen = beats.get(&agent).copied().unwrap_or(Some(request.now_ms));
+            seen.map(|seen_ms| SeenRow {
+                agent,
+                seen_ms,
+                version: "1.0.0".to_owned(),
+            })
+        })
+        .collect()
+}
+
+
+/// The double of `fetch_seen`: it logs its place among the statements, then holds, moves the clock, fails or answers.
+fn hear(world: &World, scope: &TenantScope, request: &SeenRequest, wait: Duration) -> Result<Vec<SeenRow>, EventsError> {
+    let line = match &request.asked {
+        Asked::Everyone => "heard".to_owned(),
+        Asked::Named(names) => format!("presence {}", names.len()),
+    };
+    locked(&world.log).push(line);
+    locked(&world.asked).push((tenant_of(scope).to_owned(), request.clone(), wait));
+    let held = locked(&world.held_hearing).take();
+    if let Some((began, release)) = held {
+        began.send(()).map_err(|_gone| EventsError::Setup)?;
+        release.recv_timeout(HANG_GUARD).map_err(|_late| EventsError::Setup)?;
+    }
+    let slow = *locked(&world.slow_hearing);
+    if let Some(moved) = slow {
+        tokio::runtime::Handle::current().block_on(tokio::time::advance(moved));
+    }
+    let failure = locked(&world.deaf).clone();
+    failure.map_or_else(|| Ok(heard_rows(world, request)), Err)
+}
+
+
+/// The next read of the heartbeats is held: the first end hears that it began, the second lets it go.
+pub fn hold_hearing(site: &Site) -> (Receiver<()>, Sender<()>) {
+    let (began, seen) = channel();
+    let (release, gate) = channel();
+    *locked(&site.world.held_hearing) = Some((began, gate));
+    (seen, release)
+}
+
+
+/// Waits outside the runtime until the held read began.
+pub async fn hearing_began(seen: Receiver<()>) -> TestResult {
+    Ok(tokio::task::spawn_blocking(move || seen.recv_timeout(HANG_GUARD)).await??)
+}
+
+
+/// The last heartbeat of this machine is `age` seconds old.
+pub fn heard_ago(site: &Site, device: &str, age: i64) {
+    locked(&site.world.heartbeats).insert(device.to_owned(), Some((NOW - age) * MILLIS_PER_SECOND));
+}
+
+
+/// These machines were never heard.
+pub fn silence(site: &Site, devices: &[&str]) {
+    locked(&site.world.heartbeats).extend(devices.iter().map(|device| ((*device).to_owned(), None)));
+}
+
+
+pub fn all_back(site: &Site) {
+    locked(&site.world.heartbeats).clear();
 }
 
 
@@ -781,16 +883,31 @@ pub fn reads_of(site: &Site) -> Vec<String> {
 }
 
 
-fn outcomes_of(world: &Arc<World>, dir: &Path) -> DeployOutcomes {
-    let counter = Arc::clone(world);
-    let settings = FetchSettings {
+fn reader_settings(dir: &Path) -> FetchSettings {
+    FetchSettings {
         url: "https://127.0.0.1:1".to_owned(),
         user: "reader".to_owned(),
         password_file: dir.to_path_buf(),
         ca_file: None,
         timeout_ms: 1,
         database: None,
-    };
+    }
+}
+
+
+fn agents_of(world: &Arc<World>, dir: &Path) -> AgentsSource {
+    let (own, settings) = (Arc::clone(world), reader_settings(dir));
+    AgentsSource {
+        settings: Arc::new(move || settings.clone()),
+        permits: Arc::clone(&world.reads),
+        read: Arc::new(move |_settings, scope, request, wait| hear(&own, scope, request, wait)),
+    }
+}
+
+
+fn outcomes_of(world: &Arc<World>, dir: &Path) -> DeployOutcomes {
+    let counter = Arc::clone(world);
+    let settings = reader_settings(dir);
     DeployOutcomes {
         state: OutcomeState {
             settings: Arc::new(move || {
@@ -815,7 +932,15 @@ fn backend_of(world: &Arc<World>, dir: &Path) -> DeploymentsBackend {
         }),
         read: Arc::new(move || {
             let store = store_of(&reads);
-            Box::pin(async move { Ok(store) })
+            let place = Arc::clone(&reads.pool).try_acquire_owned();
+            Box::pin(async move {
+                let held = place.map_err(|_full| StoreError::Lease(alerts::error::StoreError::Busy))?;
+                let leased: SharedStore = Arc::new(move |scope, statement| {
+                    let _connection = &held;
+                    store(scope, statement)
+                });
+                Ok(leased)
+            })
         }),
         advance: Arc::new(move || {
             let place = Arc::clone(&writes.pool).try_acquire_owned().ok()?;
@@ -853,6 +978,7 @@ fn backend_of(world: &Arc<World>, dir: &Path) -> DeploymentsBackend {
             })
         }),
         outcomes: outcomes_of(world, dir),
+        agents: agents_of(world, dir),
     }
 }
 
@@ -991,6 +1117,12 @@ pub fn site_in(mode: LoginMode) -> Result<Site, TestError> {
         pool: Arc::new(Semaphore::new(POOL)),
         reads: Arc::new(Semaphore::new(POOL)),
         snapshots: Mutex::new(0),
+        heartbeats: Mutex::new(BTreeMap::new()),
+        asked: ReadsSeen::default(),
+        deaf: Mutex::new(None),
+        slow_hearing: Mutex::new(None),
+        held_hearing: Mutex::new(None),
+        slow_use: Mutex::new(None),
     });
     let backend = backend_of(&world, dir.path());
     let router = build_router(Arc::clone(&state), deployments_router(backend.clone()));

@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 use thiserror::Error;
 use time::OffsetDateTime;
+use visible_text::{is_invisible, is_wide_space};
 
 
 pub const MAX_COLLECTOR_LINE_BYTES: usize = 65_536;
@@ -115,6 +116,26 @@ pub const CANARY_VALUE_MAX_CHARS: usize = 128;
 pub const CANARY_LOGTYPE_MAX_DIGITS: usize = 6;
 
 
+pub const LOGIN_CATEGORY: &str = "authentication";
+
+
+pub const LOGIN_TYPE: &str = "info";
+
+
+/// The words of `ecs-normalise` `sshd.rs`, repeated here because that crate depends on this one; a test of `site-collector` compares them.
+pub const LOGIN_ACTIONS: [&str; 3] = ["ssh_login_password", "ssh_login_key", "ssh_login_other"];
+
+
+pub const LOGIN_SUCCESS: &str = "success";
+
+
+pub const LOGIN_OUTCOMES: [&str; 2] = [LOGIN_SUCCESS, "failure"];
+
+
+/// A name cut at 256 characters by its producer, then the mark `[cut, N chars]`.
+pub const LOGIN_USER_MAX_CHARS: usize = 280;
+
+
 const QUOTE: char = '"';
 
 
@@ -207,6 +228,8 @@ pub struct CollectorEventFields {
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub category: Vec<String>,
     #[serde(default, rename = "type", skip_serializing_if = "Vec::is_empty")]
@@ -277,7 +300,15 @@ pub struct CollectorNetwork {
 }
 
 
-/// The only fields the collector producers emit; `agent`, `process`, `file`, `user`, `rule`, `sysmon` and `ostyr` are absent by type.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectorUser {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+
+/// The only fields the collector producers emit; `agent`, `process`, `file`, `rule`, `sysmon` and `ostyr` are absent by type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CollectorEvent {
@@ -289,6 +320,8 @@ pub struct CollectorEvent {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<CollectorHost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<CollectorUser>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<CollectorEndpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -564,6 +597,39 @@ pub fn canary_skeleton(event: &CollectorEvent, base: CollectorEvent) -> Collecto
 }
 
 
+/// The syslog arm of `kind_skeleton`: a line that states a category is a login and keeps the login fields, any other line keeps none of them.
+pub fn syslog_skeleton(event: &CollectorEvent, base: CollectorEvent) -> CollectorEvent {
+    let fields = &event.event;
+    let plain = CollectorEvent {
+        event: CollectorEventFields {
+            module: Some(SYSLOG_MODULE.to_owned()),
+            severity: fields.severity,
+            ingested: fields.ingested,
+            ..base.event.clone()
+        },
+        message: event.message.clone(),
+        host: event.host.as_ref().map(without_hostname),
+        ..base
+    };
+    if fields.category.is_empty() {
+        plain
+    } else {
+        CollectorEvent {
+            event: CollectorEventFields {
+                category: vec![LOGIN_CATEGORY.to_owned()],
+                types: vec![LOGIN_TYPE.to_owned()],
+                action: fields.action.clone(),
+                outcome: fields.outcome.clone(),
+                ..plain.event.clone()
+            },
+            source: event.source.as_ref().map(only_ip_port),
+            user: event.user.clone(),
+            ..plain
+        }
+    }
+}
+
+
 /// The event rebuilt from only the fields the kind's producer emits, with the constant values the producer writes: equal to the input or refused.
 pub fn kind_skeleton(kind: CollectorKind, event: &CollectorEvent) -> CollectorEvent {
     let fields = &event.event;
@@ -577,23 +643,14 @@ pub fn kind_skeleton(kind: CollectorKind, event: &CollectorEvent) -> CollectorEv
         },
         message: None,
         host: None,
+        user: None,
         source: None,
         destination: None,
         network: None,
         labels: event.labels.clone(),
     };
     match kind {
-        CollectorKind::Syslog => CollectorEvent {
-            event: CollectorEventFields {
-                module: Some(SYSLOG_MODULE.to_owned()),
-                severity: fields.severity,
-                ingested: fields.ingested,
-                ..base.event.clone()
-            },
-            message: event.message.clone(),
-            host: event.host.as_ref().map(without_hostname),
-            ..base
-        },
+        CollectorKind::Syslog => syslog_skeleton(event, base),
         CollectorKind::Netflow => CollectorEvent {
             event: CollectorEventFields {
                 module: Some(COLLECTOR_MODULE.to_owned()),
@@ -672,6 +729,41 @@ pub fn canary_endpoints_valid(event: &CollectorEvent) -> bool {
 }
 
 
+/// 1 to 280 characters as the producer cleans them: nothing invisible, no space but U+0020 and none at the end.
+pub fn login_user_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= LOGIN_USER_MAX_CHARS
+        && !name.ends_with(' ')
+        && !name.chars().any(|character| is_invisible(character) || is_wide_space(character))
+}
+
+
+/// The values of a syslog line that states a login, which the skeleton comparison leaves open; a line without a category holds none.
+pub fn login_valid(event: &CollectorEvent) -> bool {
+    let fields = &event.event;
+    let outcome = fields.outcome.as_deref();
+    let source = event.source.as_ref();
+    let user = event.user.as_ref();
+    fields.category.is_empty()
+        || (fields.action.as_deref().is_some_and(|action| LOGIN_ACTIONS.contains(&action))
+            && outcome.is_some_and(|word| LOGIN_OUTCOMES.contains(&word))
+            && (source.is_none() || has_ip(source))
+            && source.is_none_or(|endpoint| endpoint.port != Some(0))
+            && (user.is_none() || outcome == Some(LOGIN_SUCCESS))
+            && user.is_none_or(|found| found.name.as_deref().is_some_and(login_user_valid)))
+}
+
+
+/// Presence and form of the values the skeleton comparison leaves open, for the kinds that need it.
+pub fn kind_values_valid(kind: CollectorKind, event: &CollectorEvent) -> bool {
+    match kind {
+        CollectorKind::Syslog => login_valid(event),
+        CollectorKind::Canary => canary_endpoints_valid(event),
+        CollectorKind::Netflow | CollectorKind::SnmpTrap | CollectorKind::KeaLease | CollectorKind::RedfishHealth => true,
+    }
+}
+
+
 /// A `u64` in decimal with no sign and no leading zero.
 pub fn count_canonical(text: &str) -> bool {
     text.parse::<u64>().is_ok_and(|parsed| parsed.to_string() == text)
@@ -720,7 +812,7 @@ pub fn label_fault(key: &str) -> Option<CollectorLineError> {
 }
 
 
-/// One outbox line of a collector kind, checked in order: size, UTF-8, shape counts, typed decode, dataset, fields, label keys, canary labels.
+/// One outbox line of a collector kind, checked in order: size, UTF-8, shape counts, typed decode, dataset, fields, values, label keys, canary labels.
 pub fn check_collector_line(kind: CollectorKind, bytes: &[u8]) -> Result<CollectorEvent, CollectorLineError> {
     (bytes.len() <= MAX_COLLECTOR_LINE_BYTES)
         .then_some(())
@@ -737,15 +829,12 @@ pub fn check_collector_line(kind: CollectorKind, bytes: &[u8]) -> Result<Collect
         .is_some_and(|dataset| dataset_allowed(kind, dataset))
         .then_some(())
         .ok_or(CollectorLineError::DatasetNotAllowed)?;
-    let is_canary = kind == CollectorKind::Canary;
     (kind_skeleton(kind, &event) == event && event.host.as_ref().is_none_or(|host| host_ip_canonical(&host.ip)))
         .then_some(())
         .ok_or(CollectorLineError::FieldNotAllowed)?;
-    (!is_canary || canary_endpoints_valid(&event))
-        .then_some(())
-        .ok_or(CollectorLineError::FieldNotAllowed)?;
+    kind_values_valid(kind, &event).then_some(()).ok_or(CollectorLineError::FieldNotAllowed)?;
     event.labels.keys().find_map(|key| label_fault(key)).map_or(Ok(()), Err)?;
-    (!is_canary || canary_labels_valid(&event))
+    (kind != CollectorKind::Canary || canary_labels_valid(&event))
         .then_some(event)
         .ok_or(CollectorLineError::FieldNotAllowed)
 }

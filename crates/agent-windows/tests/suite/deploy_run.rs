@@ -4,9 +4,9 @@ mod support;
 
 use crate::types::TestResult;
 use agent_windows::deploy_run::{
-    deploy_environment, end_of_step, exit_wait, follow, keep_head, step_result, take_look, tree_runs, Capture, CaptureMode, Followed, Look, StepEnd,
-    StepWatch, DEPLOY_ENVIRONMENT, DEPLOY_ENVIRONMENT_PAIRS, DEPLOY_INSTALL_SECONDS, DEPLOY_TEMP, DEPLOY_TREE_SECONDS, DRAIN_GRACE_SECONDS,
-    MUTATING_CAP_BYTES, PROBE_CAP_BYTES, WINGET_PROBE_SECONDS,
+    deploy_environment, end_of_step, exit_wait, follow, keep_head, step_result, take_look, tree_runs, working_millis, Capture, CaptureMode, Followed,
+    Look, StepEnd, StepWatch, WorkTime, DEPLOY_ENVIRONMENT, DEPLOY_ENVIRONMENT_PAIRS, DEPLOY_INSTALL_SECONDS, DEPLOY_TEMP, DEPLOY_TREE_SECONDS,
+    DRAIN_GRACE_SECONDS, MAX_SLEEP_JUMPS, MUTATING_CAP_BYTES, PROBE_CAP_BYTES, SLEEP_JUMP_MILLIS, WINGET_PROBE_SECONDS,
 };
 use agent_windows::error::DeployRunError;
 use agent_windows::model::{MAX_READ_ROUNDS, STOP_POLL_MILLIS};
@@ -180,6 +180,7 @@ fn followed(end: StepEnd, capture: Capture) -> Followed {
         end,
         capture,
         tree_running: false,
+        sleeps: 0,
     }
 }
 
@@ -772,5 +773,271 @@ fn a_held_pipe_whose_reads_fail_paces_the_wait_keeps_its_bound_and_logs_once() -
     assert!(left.tree_running);
     assert_eq!(seen.get(), exited_at + TREE_MILLIS);
     assert_eq!(log.matches("deploy output read failed").count(), 1, "{log}");
+    Ok(())
+}
+
+
+const JUMP_LIMIT: u64 = 30_000;
+
+
+const JUMP_COUNT: u32 = 16;
+
+
+const HOUR_MILLIS: u64 = 3_600_000;
+
+
+const SLEEPS_AFTER: u64 = 100_000;
+
+
+const WORKS_FOR: u64 = 200_000;
+
+
+const INSTALL_MILLIS: u64 = 900_000;
+
+
+/// Of each kind: more looks than a step of `INSTALL_SECONDS` takes when each gap of the clock is a whole look.
+const MAX_LOOKS: u64 = 10_000;
+
+
+/// One long gap of the clock during the first look at the exit from `SLEEPS_AFTER` on; the whole look, its own wait included, is then no work.
+fn asleep_once(wait: Duration, now: &Cell<u64>, slept: &Cell<u64>, gap: u64) {
+    spend(now, wait);
+    if slept.get() == 0 && now.get() >= STARTED + SLEEPS_AFTER {
+        now.set(now.get() + gap);
+        slept.set(gap);
+    }
+}
+
+
+#[test]
+fn the_bounds_of_a_sleep_are_the_prescribed_ones() -> TestResult {
+    assert_eq!((SLEEP_JUMP_MILLIS, MAX_SLEEP_JUMPS), (JUMP_LIMIT, JUMP_COUNT));
+    Ok(())
+}
+
+
+#[test]
+fn an_install_that_sleeps_an_hour_and_ends_after_200_seconds_of_work_has_its_exit_code() -> TestResult {
+    let slept = Cell::new(0);
+    let exited = |wait: Duration, now: &Cell<u64>| {
+        asleep_once(wait, now, &slept, HOUR_MILLIS);
+        Ok((now.get() >= STARTED + slept.get() + WORKS_FOR).then_some(0))
+    };
+    let scene = Scene {
+        read: &at_end,
+        exited: &exited,
+        stopped: &never,
+    };
+    let mode = CaptureMode::Mutating(SMALL_CAP);
+    let done = play_with_tree(&scene, &|_now| Ok(0), mode, INSTALL_SECONDS)?;
+    assert_eq!(done.end, StepEnd::Exited { exit: 0, pipe_held: false });
+    assert_eq!(slept.get(), HOUR_MILLIS);
+    assert_eq!(step_result(mode, done)?.sleeps, 1);
+    Ok(())
+}
+
+
+#[test]
+fn an_install_that_sleeps_and_never_ends_is_cut_at_900_seconds_of_work() -> TestResult {
+    let slept = Cell::new(0);
+    let looks = Cell::new(0u64);
+    let ended_at = Cell::new(0);
+    let exited = |wait: Duration, now: &Cell<u64>| {
+        looks.set(looks.get() + 1);
+        assert!(looks.get() <= MAX_LOOKS, "nothing is counted any more");
+        asleep_once(wait, now, &slept, HOUR_MILLIS);
+        ended_at.set(now.get());
+        Ok(None)
+    };
+    let scene = Scene {
+        read: &at_end,
+        exited: &exited,
+        stopped: &never,
+    };
+    let mode = CaptureMode::Mutating(SMALL_CAP);
+    let cut = play_with_tree(&scene, &|_now| Ok(0), mode, INSTALL_SECONDS)?;
+    assert_eq!(cut.end, StepEnd::Deadline);
+    assert_eq!(ended_at.get(), STARTED + HOUR_MILLIS + STOP_POLL_MILLIS + INSTALL_MILLIS);
+    assert!(matches!(step_result(mode, cut), Err(DeployRunError::Deadline(1))));
+    Ok(())
+}
+
+
+#[test]
+fn a_gap_of_30_000_ms_is_work_and_one_more_is_sleep() -> TestResult {
+    let after = |gap: u64| {
+        let mut work = WorkTime {
+            last: STARTED,
+            jumps: 0,
+            asleep: 0,
+        };
+        let worked = working_millis(&mut work, STARTED + gap) - STARTED;
+        (worked, work.jumps, working_millis(&mut work, STARTED + gap + 1) - STARTED)
+    };
+    assert_eq!(after(JUMP_LIMIT - 1), (JUMP_LIMIT - 1, 0, JUMP_LIMIT));
+    assert_eq!(after(JUMP_LIMIT), (JUMP_LIMIT, 0, JUMP_LIMIT + 1));
+    assert_eq!(after(JUMP_LIMIT + 1), (0, 1, 1));
+    Ok(())
+}
+
+
+#[test]
+fn a_clock_that_goes_back_moves_nothing() -> TestResult {
+    let mut work = WorkTime {
+        last: STARTED,
+        jumps: 0,
+        asleep: 0,
+    };
+    let still = [STARTED + 1, STARTED, STARTED + HOUR_MILLIS, STARTED + 1].map(|now| working_millis(&mut work, now));
+    assert!(still.iter().all(|worked| *worked == STARTED + 1), "{still:?}");
+    let next = working_millis(&mut work, STARTED + HOUR_MILLIS + 1);
+    assert_eq!((next, work.jumps), (STARTED + 1 + 1, 1));
+    Ok(())
+}
+
+
+/// Every look at the exit lasts one gap, a machine too loaded to look in time or an agent somebody suspends.
+#[test]
+fn the_seventeenth_gap_counts_so_a_step_always_ends() -> TestResult {
+    let looks = Cell::new(0u64);
+    let ended_at = Cell::new(0);
+    let gap = JUMP_LIMIT + 1;
+    let exited = |_wait: Duration, now: &Cell<u64>| {
+        looks.set(looks.get() + 1);
+        assert!(looks.get() <= MAX_LOOKS, "the step never ends");
+        now.set(now.get() + gap);
+        ended_at.set(now.get());
+        Ok(None)
+    };
+    let scene = Scene {
+        read: &at_end,
+        exited: &exited,
+        stopped: &never,
+    };
+    let mode = CaptureMode::Mutating(SMALL_CAP);
+    let cut = play_with_tree(&scene, &|_now| Ok(0), mode, DEADLINE_SECONDS)?;
+    let counted = DEADLINE_MILLIS.div_ceil(gap);
+    assert_eq!((cut.end, cut.sleeps), (StepEnd::Deadline, JUMP_COUNT));
+    assert_eq!(looks.get(), u64::from(JUMP_COUNT) + counted);
+    assert_eq!(ended_at.get(), STARTED + looks.get() * gap);
+    Ok(())
+}
+
+
+/// Sixteen gaps before the exit of the program, one in the wait for its tree: the bound is the one of the step, so the last gap counts and ends the wait.
+#[test]
+fn the_wait_for_the_tree_goes_on_with_the_gaps_the_step_has_left() -> TestResult {
+    let sleep_in_the_tree = |before: u32| -> Result<(bool, u32), Box<dyn Error>> {
+        let looks = Cell::new(0u32);
+        let exited = |wait: Duration, now: &Cell<u64>| {
+            looks.set(looks.get() + 1);
+            if looks.get() <= before {
+                now.set(now.get() + HOUR_MILLIS);
+                Ok(None)
+            } else {
+                spend(now, wait);
+                Ok(Some(0))
+            }
+        };
+        let scene = Scene {
+            read: &at_end,
+            exited: &exited,
+            stopped: &never,
+        };
+        let seen = Cell::new(0u64);
+        let tree = |now: &Cell<u64>| {
+            seen.set(seen.get() + 1);
+            if seen.get() == 1 {
+                now.set(now.get() + HOUR_MILLIS);
+            }
+            Ok(usize::from(seen.get() <= FAILED_READS))
+        };
+        let done = play_with_tree(&scene, &tree, CaptureMode::Mutating(SMALL_CAP), INSTALL_SECONDS)?;
+        assert_eq!(done.end, StepEnd::Exited { exit: 0, pipe_held: false });
+        Ok((done.tree_running, done.sleeps))
+    };
+    assert_eq!(sleep_in_the_tree(0)?, (false, 1));
+    assert_eq!(sleep_in_the_tree(JUMP_COUNT - 1)?, (false, JUMP_COUNT));
+    assert_eq!(sleep_in_the_tree(JUMP_COUNT)?, (true, JUMP_COUNT));
+    Ok(())
+}
+
+
+/// The raw clock is far past the exit plus the tree bound, the work is not: the tree still gets its whole wait.
+#[test]
+fn a_sleep_after_the_exit_leaves_the_tree_its_whole_wait() -> TestResult {
+    let looks = Cell::new(0u64);
+    let seen = Cell::new(0);
+    let tree = |now: &Cell<u64>| {
+        looks.set(looks.get() + 1);
+        assert!(looks.get() <= MAX_TREE_LOOKS, "the bound is ignored");
+        if looks.get() == FAILED_READS {
+            now.set(now.get() + HOUR_MILLIS);
+        }
+        seen.set(now.get());
+        Ok(1)
+    };
+    let left = play_with_tree(&QUIET, &tree, CaptureMode::Mutating(SMALL_CAP), INSTALL_SECONDS)?;
+    assert!(left.tree_running);
+    assert_eq!(
+        (seen.get(), left.sleeps),
+        (STARTED + EXIT_AFTER + HOUR_MILLIS + STOP_POLL_MILLIS + TREE_MILLIS, 1)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_sleep_during_the_grace_of_a_held_pipe_does_not_end_the_grace() -> TestResult {
+    let slept = Cell::new(false);
+    let last = Cell::new(0);
+    let read = |chunk: &mut [u8], wait: Duration, now: &Cell<u64>| {
+        let look = idle(chunk, wait, now);
+        if !slept.get() && now.get() > STARTED + STOP_POLL_MILLIS {
+            slept.set(true);
+            now.set(now.get() + HOUR_MILLIS);
+        }
+        last.set(now.get());
+        look
+    };
+    let scene = Scene {
+        read: &read,
+        exited: &ended,
+        stopped: &never,
+    };
+    let done = play_with_tree(&scene, &|_now| Ok(0), CaptureMode::Mutating(SMALL_CAP), INSTALL_SECONDS)?;
+    assert_eq!(
+        done.end,
+        StepEnd::Exited {
+            exit: WINGET_EXIT,
+            pipe_held: true
+        }
+    );
+    assert_eq!(
+        (last.get(), done.sleeps),
+        (STARTED + STOP_POLL_MILLIS + HOUR_MILLIS + STOP_POLL_MILLIS + GRACE_MILLIS, 1)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_stop_asked_as_the_machine_wakes_up_ends_the_step_at_once() -> TestResult {
+    let slept = Cell::new(0);
+    let woke_at = Cell::new(0);
+    let exited = |wait: Duration, now: &Cell<u64>| {
+        asleep_once(wait, now, &slept, HOUR_MILLIS);
+        woke_at.set(now.get());
+        Ok(None)
+    };
+    let flagged = |now: &Cell<u64>| now.get() >= STARTED + HOUR_MILLIS;
+    let scene = Scene {
+        read: &at_end,
+        exited: &exited,
+        stopped: &flagged,
+    };
+    let stopped = play_with_tree(&scene, &|_now| Ok(0), CaptureMode::Mutating(SMALL_CAP), INSTALL_SECONDS)?;
+    assert_eq!((stopped.end, stopped.sleeps), (StepEnd::Stopped, 1));
+    assert_eq!(woke_at.get(), STARTED + SLEEPS_AFTER + HOUR_MILLIS);
     Ok(())
 }

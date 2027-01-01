@@ -1,6 +1,6 @@
 # Contributing
 
-Ostyr is pre-alpha. Open an issue to discuss a change before a large pull request.
+Ostyr is a young project (version 0.1). Open an issue to discuss a change before a large pull request.
 
 ## Build and test
 
@@ -9,7 +9,7 @@ cargo build
 cargo test
 ```
 
-The toolchain is pinned in `rust-toolchain.toml`. Formatting and coverage use a nightly toolchain (`cargo +nightly fmt`, `cargo +nightly llvm-cov`).
+The toolchain is pinned in `rust-toolchain.toml`. Formatting and coverage use `nightly-2026-11-08`, the date that `.github/workflows/gate.yml` pins, and `cargo-llvm-cov`. Run `cargo fetch` first: the gate runs offline.
 
 ## The pre-commit gate
 
@@ -19,7 +19,7 @@ Enable the gate once per clone:
 git config core.hooksPath .githooks
 ```
 
-Each commit then runs, in order: `cargo +nightly fmt --check`, `cargo clippy --all-targets -- -D warnings`, `custom_lint`, `cargo +nightly llvm-cov --branch --fail-under-lines 100`, `coverage_gate` and `cargo test --doc`. A change is accepted only when all of them pass; never skip the hook.
+Each commit then runs, in order, for the crates that it touches and those that depend on them (a change of a workspace file, such as the root `Cargo.toml`, `rust-toolchain.toml` or `.githooks/`, gates everything): `cargo +nightly fmt --check`, `cargo clippy --all-targets -- -D warnings`, `custom_lint`, `cargo +nightly llvm-cov --branch --fail-under-lines 100`, `coverage_gate` and `cargo test --doc`. A change is accepted only when all of them pass; never skip the hook.
 
 ## Code rules
 

@@ -111,13 +111,16 @@ setup() {
 
 # fresh: a finished installation without a key.
 fresh() {
+    local name
     rm -rf -- "${work:?}/case"
     compose="$d/clone/deploy/compose"
     mkdir -p "$compose/config" "$d/out" "$d/units" "$d/sys" "$d/run-systemd"
     install -d -m 0700 "$compose/secrets" "$d/lib" "$d/run"
     printf 'directory=/var/backups/ostyr\n' >"$compose/config/backup.conf"
     printf 'host: lab.example\n' >"$compose/secrets/install-done"
-    chmod 0600 "$compose/secrets/install-done"
+    printf '%37s' '' | tr ' ' '\n' >"$compose/secrets/command-keys.yaml"
+    for name in command_routine_seed command_update_seed command_policy_seed command_av_scan_seed command_deploy_seed command_shell_seed; do printf '%064d\n' 0 >"$compose/secrets/$name"; done
+    chmod 0600 "$compose"/secrets/*
     echo "1000.50 0.00" >"$d/uptime"
     : >"$d/calls"
     sed -e "s|^readonly RECIPIENT_FILE=.*|readonly RECIPIENT_FILE=$d/etc/recipient|" -e "s|^readonly STATE_DIR=.*|readonly STATE_DIR=$d/lib|" -e "s|^readonly RUN_DIR=.*|readonly RUN_DIR=$d/run|" \
@@ -530,6 +533,7 @@ unsafe_places_are_refused() {
     local before
     with_a_key && before="$(picture)" && without_a_terminal --check && ended 0 && [[ "$(picture)" == "$before" ]] && no_units || return 1
     with_a_key && rm "$compose/secrets/install-done" && refused "the installation is not finished" || return 1
+    with_a_key && rm "$compose/secrets/command_shell_seed" && refused "no backup is made: secrets/command_shell_seed is missing" || return 1
     with_a_key && rmdir "$d/run-systemd" && refused "does not run systemd" || return 1
     with_a_key && chmod 0775 "$d/units" && refused "units must be owned by root" || return 1
     with_a_key && ln -s /dev/null "$d/units/ostyr-backup.service" && refused "ostyr-backup.service exists and is not a regular file" || return 1
@@ -644,13 +648,14 @@ run_mutants() {
     run_mutant running_stopped running_backup $'    read_settings\n    refuse_running' $'    read_settings\n    stop_unit "$SERVICE"'
     run_mutant command_unread changed_command ' && reload_units && read_back_command' ' && reload_units'
     run_mutant timer_unread timer_read_back '    read_back_timer || outcome=1' '    true'
-    run_mutant files_always_written rerun '    if [ -f "$destination" ] && "$@" | cmp' '    if false && "$@" | cmp'
+    run_mutant files_always_written rerun '    if [ -f "$destination" ] && "$@" 2>/dev/null | cmp' '    if false && "$@" | cmp'
     run_mutant unpause_dropped install $'ExecStopPost=$EXEC_COMMAND $UNPAUSE_FLAG\n' ''
     run_mutant unit_limit_lowered install 'readonly UNIT_START_SECONDS=17400' 'readonly UNIT_START_SECONDS=1740'
     run_mutant stop_limit_lowered install 'readonly UNIT_STOP_SECONDS=900' 'readonly UNIT_STOP_SECONDS=300'
     run_mutant host_unchecked unsafe_places '    check_clone && check_host ||' '    check_clone ||'
     run_mutant clone_unchecked unsafe_places '    check_clone && check_host ||' '    check_host ||'
-    run_mutant install_unchecked unsafe_places $'    check_install\n    check_clone && check_host' '    check_clone && check_host'
+    run_mutant install_unchecked unsafe_places $'    check_install\n    check_command_keys\n    check_clone && check_host' $'    check_command_keys\n    check_clone && check_host'
+    run_mutant keys_unchecked unsafe_places $'    check_command_keys\n    check_clone && check_host' '    check_clone && check_host'
     run_mutant check_installs unsafe_places 'if [ "$task" = "$CHECK_FLAG" ]; then' 'if false; then'
     printf '%s mutants run\n' "$count"
 }

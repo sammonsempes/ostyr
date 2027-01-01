@@ -441,7 +441,7 @@ async fn a_request_without_a_live_session_is_a_401_before_every_other_check() ->
         refused(&post(&rig, &unknown, ASSERTION).await?, StatusCode::UNAUTHORIZED, part);
         for path in [
             format!("/step-up/deployment/zz/{part}"),
-            format!("/step-up/shell/{ID}/{part}"),
+            format!("/step-up/terminal/{ID}/{part}"),
             format!("/step-up/deployment/%ff/{part}"),
         ] {
             let bad_target = Shot {
@@ -468,7 +468,7 @@ async fn a_request_without_a_live_session_is_a_401_before_every_other_check() ->
 async fn a_kind_or_an_id_outside_the_grammar_is_a_404_before_the_token_check() -> TestResult {
     let rig = rig(ok(begun())).await?;
     let targets = [
-        ("shell", ID),
+        ("terminal", ID),
         ("desktop", ID),
         ("Deployment", ID),
         ("deployments", ID),
@@ -845,7 +845,8 @@ async fn the_script_is_served_in_both_login_modes_with_the_usual_headers() -> Te
             "/passkey.js",
             "/step-up/update",
             "/step-up/change_policy",
-            "/step-up/deployment"
+            "/step-up/deployment",
+            "/step-up/shell",
         ]
     );
     Ok(())
@@ -877,7 +878,7 @@ fn summary() -> StepUpSummary {
     StepUpSummary {
         kind: DEPLOYMENT_KIND,
         request_id: ID.to_owned(),
-        digest: DIGEST.to_owned(),
+        digest: Some(DIGEST.to_owned()),
         rows: vec![
             ("col_package", "firefox-esr (apt)".to_owned()),
             ("col_version", "140.6.0esr-1".to_owned()),
@@ -954,13 +955,40 @@ fn assert_no_page(summary: &StepUpSummary, what: &str) -> TestResult {
 }
 
 
+/// Each kind, and whether the platform gives a digest of its requests.
+const KINDS: [(&str, bool); 4] = [("deployment", true), ("update", true), ("change_policy", true), ("shell", false)];
+
+
+#[test]
+fn a_digest_is_there_exactly_when_the_kind_has_one() -> TestResult {
+    let known: Vec<(&str, bool)> = STEP_UP_KINDS.iter().map(|kind| (kind.word, kind.digest)).collect();
+    assert_eq!(known, KINDS);
+    for (kind, required) in KINDS {
+        for digest in [None, Some(DIGEST.to_owned()), Some(String::new()), Some(ID.to_owned())] {
+            let good = if required { digest.as_deref() == Some(DIGEST) } else { digest.is_none() };
+            let what = format!("{kind} {digest:?}");
+            let asked = StepUpSummary { kind, digest, ..summary() };
+            if good {
+                let body = page_of(&asked)?.0;
+                assert_eq!(body.contains("<th>Digest</th>"), required, "{what}");
+                assert_eq!(body.contains("name=\"digest\""), required, "{what}");
+            } else {
+                assert_no_page(&asked, &what)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+
 #[test]
 fn a_kind_outside_the_table_gives_no_page() -> TestResult {
     for kind in ["", "desktop", "Update", "updates", "access-requests/command/update"] {
         assert_no_page(&StepUpSummary { kind, ..summary() }, kind)?;
     }
-    for (kind, _) in STEP_UP_KINDS {
-        let body = page_of(&StepUpSummary { kind, ..summary() })?.0;
+    for (kind, required) in KINDS {
+        let digest = required.then(|| DIGEST.to_owned());
+        let body = page_of(&StepUpSummary { kind, digest, ..summary() })?.0;
         assert!(body.contains(&format!("data-kind=\"{kind}\"")), "{kind}");
     }
     Ok(())
@@ -988,7 +1016,7 @@ fn a_summary_with_a_bad_identity_or_action_gives_no_page() -> TestResult {
     let inner_digest = DIGEST.replacen('a', "g", 1);
     for digest in ["", ID, &DIGEST.to_uppercase(), &short_digest, &long_digest, &inner_digest] {
         let changed = StepUpSummary {
-            digest: digest.to_owned(),
+            digest: Some(digest.to_owned()),
             ..summary()
         };
         assert_no_page(&changed, digest)?;

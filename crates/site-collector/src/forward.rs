@@ -3,8 +3,9 @@ use crate::error::{FlowFrameError, ForwardError, TrapFrameError};
 use crate::event::{flow_events, trap_event};
 use crate::flow_frame::{decode_flow_frame, single_flow_batch};
 use crate::forward_model::{
-    EventLines, ForwardLimits, ForwardReport, CURSOR_FILE, CURSOR_MAX_BYTES, CURSOR_TEMPORARY, FACILITY_NAMES, MAX_FORWARD_BATCH_RECORDS,
-    MAX_FORWARD_HOST_BYTES, MAX_FORWARD_MESSAGE_BYTES, MAX_PASS_BATCHES, MAX_RAW_HOST_BYTES, MODULE, NANOS_PER_MILLI, UNKNOWN_FACILITY,
+    EventLines, ForwardLimits, ForwardReport, CURSOR_FILE, CURSOR_MAX_BYTES, CURSOR_TEMPORARY, FACILITY_NAMES, FOLD_CLOSE, FOLD_OPEN, FOLD_PREFIX,
+    MAX_FOLD_DIGITS, MAX_FORWARD_BATCH_RECORDS, MAX_FORWARD_HOST_BYTES, MAX_FORWARD_MESSAGE_BYTES, MAX_PASS_BATCHES, MAX_RAW_HOST_BYTES, MODULE,
+    NANOS_PER_MILLI, SSHD_APPS, UNKNOWN_FACILITY,
 };
 use crate::listen_model::ListenerKind;
 use crate::model::{SyslogRecord, FACILITY_WEIGHT, MAX_APP_BYTES};
@@ -15,9 +16,11 @@ use crate::syslog_frame::decode_syslog_frame;
 use crate::trap_frame::decode_trap_frame;
 use crate::types::{CursorWriter, DirHandle, SyncFn, UnixMillis};
 use agent_channel::spool::{append_back, suffixed, SENDING_SUFFIX};
-use core_export::ecs::{blank_event, to_json, EcsEvent, EventFields, HostFields};
+use core_export::collector_line::{LOGIN_CATEGORY, LOGIN_TYPE};
+use core_export::ecs::{blank_event, to_json, EcsEvent, EndpointFields, EventFields, HostFields, UserFields};
 use core_export::types::LabelMap;
-use ecs_normalise::suricata::is_unsafe;
+use ecs_normalise::sshd::{sshd_login, SshLogin};
+use ecs_normalise::suricata::{is_unsafe, non_empty};
 use std::fs;
 use std::io::{self, Read};
 use std::net::IpAddr;
@@ -137,12 +140,31 @@ pub fn receipt_moment(received: Option<UnixMillis>, absent: OffsetDateTime) -> O
 }
 
 
+/// The line inside `message repeated <1 to 4 digits> times: [ <line>]`, the space after the bracket optional; a folded line inside is not opened.
+pub fn folded_line(message: &str) -> Option<&str> {
+    let (count, rest) = message.strip_prefix(FOLD_PREFIX)?.split_once(FOLD_OPEN)?;
+    let line = rest
+        .strip_suffix(FOLD_CLOSE)
+        .filter(|_| (1..=MAX_FOLD_DIGITS).contains(&count.len()) && count.bytes().all(|symbol| symbol.is_ascii_digit()))?;
+    Some(line.strip_prefix(' ').unwrap_or(line))
+}
+
+
+/// The login attempt a line states when its app, as parsed, is `sshd`; `message` is the cleaned text, the one that is stored.
+pub fn syslog_login(app: Option<&str>, message: &str) -> Option<SshLogin> {
+    app.filter(|name| SSHD_APPS.contains(name))
+        .and_then(|_| sshd_login(folded_line(message).unwrap_or(message)))
+}
+
+
 pub fn build_event(sequence: u64, epoch: &str, parsed: &SyslogRecord, origin: (Option<IpAddr>, Option<UnixMillis>), now: OffsetDateTime) -> EcsEvent {
     let (peer, received) = origin;
     let facility = facility_name(parsed.priority);
     let valid_host = parsed.host.as_deref().filter(|host| valid_hostname(host));
     let raw_host = parsed.host.as_deref().filter(|host| !valid_hostname(host));
     let host_ip = peer.map(|address| address.to_canonical().to_string()).into_iter().collect::<Vec<_>>();
+    let message = clean_text(&parsed.message, MAX_FORWARD_MESSAGE_BYTES);
+    let login = syslog_login(parsed.app.as_deref(), &message);
     let labels: LabelMap = [
         Some(("syslog_facility", facility.to_owned())),
         Some(("syslog_severity", (parsed.priority % FACILITY_WEIGHT).to_string())),
@@ -159,17 +181,30 @@ pub fn build_event(sequence: u64, epoch: &str, parsed: &SyslogRecord, origin: (O
     EcsEvent {
         event: EventFields {
             kind: Some("event".to_owned()),
+            category: login.iter().map(|_| LOGIN_CATEGORY.to_owned()).collect(),
+            types: login.iter().map(|_| LOGIN_TYPE.to_owned()).collect(),
+            action: login.as_ref().map(|found| found.action.to_owned()),
+            outcome: login.as_ref().map(|found| found.outcome.to_owned()),
             module: Some(MODULE.to_owned()),
             dataset: Some(format!("{MODULE}.{facility}")),
             ingested: received.and_then(receipt_time),
             severity: Some(u32::from(parsed.priority % FACILITY_WEIGHT)),
             ..EventFields::default()
         },
-        message: Some(clean_text(&parsed.message, MAX_FORWARD_MESSAGE_BYTES)),
+        message: Some(message),
         host: (valid_host.is_some() || !host_ip.is_empty()).then(|| HostFields {
             name: valid_host.map(str::to_owned),
             ip: host_ip,
             ..HostFields::default()
+        }),
+        source: non_empty(EndpointFields {
+            ip: login.as_ref().and_then(|found| found.source).map(|address| address.to_string()),
+            port: login.as_ref().and_then(|found| found.port),
+            ..EndpointFields::default()
+        }),
+        user: non_empty(UserFields {
+            name: login.and_then(|found| found.user),
+            ..UserFields::default()
         }),
         labels,
         ..blank_event(event_time(parsed.timestamp, now))

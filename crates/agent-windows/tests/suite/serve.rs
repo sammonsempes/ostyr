@@ -472,7 +472,7 @@ fn serve_rounds_runs_the_metrics_hooks_it_is_given_in_its_rounds() -> TestResult
 }
 
 
-const DEFENDER_ANSWER: &[u8] = br#"{"status":{"AMServiceEnabled":true,"RealTimeProtectionEnabled":false},"preference":null}"#;
+const DEFENDER_ANSWER: &[u8] = br#"{"status":{"AMServiceEnabled":true,"RealTimeProtectionEnabled":true},"preference":null}"#;
 
 
 const LOST_WRITES: u64 = 4;
@@ -532,7 +532,7 @@ fn line_of_one_round(run: RunFn, dataset: &str, stopped: bool) -> Result<Value, 
 fn the_rounds_spool_defender_and_log_lines_the_platform_accepts_with_the_time_of_the_clock() -> TestResult {
     let good = line_of_one_round(answers_as_defender, "ostyr.windows.defender", false)?;
     assert_eq!(good.pointer("/ostyr/defender/service"), Some(&Value::from("on")));
-    assert_eq!(good.pointer("/ostyr/defender/real_time"), Some(&Value::from("off")));
+    assert_eq!(good.pointer("/ostyr/defender/real_time"), Some(&Value::from("on")));
     assert_eq!(good.pointer("/ostyr/defender/antivirus"), Some(&Value::from("unknown")));
     let failed = line_of_one_round(defender_fails, "ostyr.windows.defender", false)?;
     assert_eq!(failed.pointer("/ostyr/defender/refused"), Some(&Value::from("exit_nonzero")));
@@ -548,6 +548,38 @@ fn a_stop_during_the_defender_step_is_no_exit_code_not_a_defender_fault() -> Tes
     let stopped = line_of_one_round(answers_as_defender, "ostyr.windows.defender", true)?;
     assert_eq!(stopped.pointer("/ostyr/defender/refused"), Some(&Value::from("no_exit_code")));
     Ok(())
+}
+
+
+fn answers_defender_off(request: &RunRequest<'_>, sink: &mut dyn FnMut(&[u8])) -> Result<RunEnd, RunError> {
+    if request.program == POWERSHELL_PATH {
+        sink(br#"{"status":{"AMServiceEnabled":false},"preference":null}"#);
+    }
+    Ok(RunEnd::Done)
+}
+
+
+#[test]
+fn a_stop_before_the_second_reading_sends_nothing_and_the_next_start_begins_again() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    (0..TWO_ROUNDS).try_for_each(|_| -> TestResult {
+        let started = start_site(&made.state, &made.spool, accept_any_entries)?;
+        let (stop, receiver) = channel::<()>();
+        stop.send(())?;
+        let ended = serve_rounds(
+            &started,
+            (&made.state, &made.spool),
+            (MANY_ROUNDS, answers_defender_off, one_hour),
+            (&receiver, &AtomicBool::new(false)),
+            (None, no_hooks, &WingetLock::default()),
+        );
+        assert_eq!(ended, Stop::Interrupted);
+        let spooled = fs::read_to_string(&made.spool)?;
+        assert!(spooled.contains("ostyr.updates.summary"), "{spooled}");
+        assert!(!spooled.contains("ostyr.windows.defender"), "{spooled}");
+        Ok(())
+    })
 }
 
 

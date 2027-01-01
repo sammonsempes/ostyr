@@ -28,6 +28,9 @@ pub const SETTING_RELEASE_SEED_FILE: &str = "commands.release_seed_file";
 pub const SETTING_POLICY_SEED_FILE: &str = "commands.policy_seed_file";
 
 
+pub const SETTING_AV_SCAN_SEED_FILE: &str = "commands.av_scan_seed_file";
+
+
 pub const SETTING_APPROVAL_POLICY_FILE: &str = "commands.approval_policy_file";
 
 
@@ -75,7 +78,12 @@ pub fn open_commands(
 }
 
 
-pub fn commands_mounted(_runtime: &CommandsRuntime, _engine: &Arc<ReloadEngine<PgSettings>>, _permits: &Arc<Semaphore>) -> Router<SharedState> {
+pub fn commands_mounted(
+    _runtime: &CommandsRuntime,
+    _engine: &Arc<ReloadEngine<PgSettings>>,
+    _permits: &Arc<Semaphore>,
+    _events: Option<(&crate::events::EventsRuntime, &Arc<Semaphore>)>,
+) -> Router<SharedState> {
     Router::new()
 }
 
@@ -92,6 +100,21 @@ pub fn agents_access() -> AccessTable {
 
 pub fn agents_document() -> OpenApiDocument {
     OpenApiDocument::new(utoipa::openapi::Info::new("agents", "0"), utoipa::openapi::Paths::new())
+}
+
+
+pub fn software_list_mounted(_runtime: &crate::events::EventsRuntime, _permits: &Arc<Semaphore>) -> Router<SharedState> {
+    Router::new()
+}
+
+
+pub fn software_list_access() -> AccessTable {
+    AccessTable::new()
+}
+
+
+pub fn software_list_document() -> OpenApiDocument {
+    OpenApiDocument::new(utoipa::openapi::Info::new("software_list", "0"), utoipa::openapi::Paths::new())
 }
 
 

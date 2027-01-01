@@ -100,7 +100,7 @@ pub struct Seen {
 }
 
 
-/// The stub's memory: every request of any path, and two gates a request waits at.
+/// The stub's memory: every request of any path, two gates a request waits at, and what the terminals said and how many ended.
 pub struct Watch {
     pub reply: Reply,
     pub seen: Mutex<Vec<Seen>>,
@@ -108,6 +108,8 @@ pub struct Watch {
     pub dial_gate: Semaphore,
     pub pages: Semaphore,
     pub page_gate: Semaphore,
+    pub heard: Mutex<Vec<Vec<u8>>>,
+    pub ends: Semaphore,
 }
 
 
@@ -117,12 +119,18 @@ pub struct Platform {
 }
 
 
-async fn echo(socket: WebSocket) {
+async fn echo(socket: WebSocket, watch: Arc<Watch>) {
     let (sink_half, stream_half) = socket.split();
     let back = stream_half
+        .inspect(|message| {
+            if let Ok(Message::Binary(bytes)) = message {
+                watch.heard.lock().unwrap_or_else(PoisonError::into_inner).push(bytes.to_vec());
+            }
+        })
         .take_while(|message| ready(matches!(message, Ok(Message::Binary(_)))))
         .forward(sink_half)
         .await;
+    watch.ends.add_permits(1);
     tracing::debug!(ended = back.is_ok(), "echo");
 }
 
@@ -131,7 +139,10 @@ async fn terminal(State(watch): State<Arc<Watch>>, upgrade: Result<WebSocketUpgr
     watch.dials.add_permits(1);
     let passed = watch.dial_gate.acquire().await.map(tokio::sync::SemaphorePermit::forget).is_ok();
     match (&watch.reply, upgrade.ok().filter(|_socket| passed)) {
-        (Reply::Echo, Some(socket)) => socket.on_upgrade(echo),
+        (Reply::Echo, Some(socket)) => {
+            let noted = Arc::clone(&watch);
+            socket.on_upgrade(move |opened| echo(opened, noted))
+        }
         (Reply::Status(status), _) => (*status, "a body").into_response(),
         (Reply::Redirect(to), _) => (StatusCode::FOUND, [("location", to.clone())]).into_response(),
         (Reply::Echo, None) => StatusCode::BAD_REQUEST.into_response(),
@@ -171,6 +182,8 @@ pub fn start_platform(authority: &Authority, reply: Reply, dial_gate: usize, pag
         dial_gate: Semaphore::new(dial_gate),
         pages: Semaphore::new(0),
         page_gate: Semaphore::new(page_gate),
+        heard: Mutex::default(),
+        ends: Semaphore::new(0),
     });
     let router = Router::new()
         .route("/terminal/ws", get(terminal))

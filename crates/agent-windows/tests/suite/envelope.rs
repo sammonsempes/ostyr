@@ -3,7 +3,7 @@ use crate::winget::support::Answer;
 use agent_command::model::KeyClass;
 use agent_windows::agent_log::log_lost_line;
 use agent_windows::defender::MAX_ASR_RULES;
-use agent_windows::defender_run::{defender_line, defender_refused_line, parsed_line};
+use agent_windows::defender_run::{defender_line, defender_refused_line, parsed_reading};
 use agent_windows::dispatch::{AdminKind, AdminOrder};
 use agent_windows::envelope::{event_of, own_line, run_stamp, OwnLine};
 use agent_windows::lines::{channel_line, forged_line, gap_line, refused_line, HEALTH_UNKNOWN};
@@ -391,7 +391,7 @@ fn defender_samples() -> Vec<String> {
         br#"{"status":{"AMServiceEnabled":1}}"#.to_vec(),
         Vec::new(),
     ];
-    let read = answers.iter().map(|answer| parsed_line(answer, Some("WIN-01"), stamp));
+    let read = answers.iter().map(|answer| parsed_reading(answer, Some("WIN-01"), stamp).line);
     let failed = FAILURES.iter().map(|reason| defender_refused_line(reason, Some("WIN-01"), stamp));
     read.chain(failed).chain([defender_line(&Map::new(), None, stamp)]).collect()
 }

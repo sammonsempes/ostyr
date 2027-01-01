@@ -1,11 +1,11 @@
 use crate::advance::{deployment_advance_submit, deployment_confirm_submit, deployment_refresh_submit};
 use crate::api::{
     cert_filter, checked_observable, checked_status_incident, events_window, get_alert, get_asset, get_attack, get_case, get_cert, get_dhcp, get_grc,
-    get_grc_csv, get_oncall_alert, get_playbook_run, get_posture, get_risk_entity, get_shell_session, get_sla, get_sla_csv, get_state_asset,
-    get_vuln_asset, list_alerts, list_assets, list_attack, list_backups, list_case_links, list_case_observables, list_cases, list_certs,
-    list_desktop_sessions, list_events, list_findings, list_grc, list_groups, list_look, list_machines, list_oncall, list_playbook_runs, list_risk,
-    list_shell_sessions, list_sla, list_states, list_vulns, login, logout, look_date, machines_table, no_state, parse_dhcp_address, parse_dhcp_mac,
-    parse_dhcp_time, parse_dhcp_window, post_alert_triage, post_case_action, post_case_comment, post_case_link, post_case_observable,
+    get_grc_csv, get_oncall_alert, get_playbook_run, get_posture, get_risk_entity, get_shell_session, get_sla, get_sla_csv, get_software,
+    get_state_asset, get_vuln_asset, list_alerts, list_assets, list_attack, list_backups, list_case_links, list_case_observables, list_cases,
+    list_certs, list_desktop_sessions, list_events, list_findings, list_grc, list_groups, list_look, list_machines, list_oncall, list_playbook_runs,
+    list_risk, list_shell_sessions, list_sla, list_states, list_vulns, login, logout, look_date, machines_table, no_state, parse_dhcp_address,
+    parse_dhcp_mac, parse_dhcp_time, parse_dhcp_window, post_alert_triage, post_case_action, post_case_comment, post_case_link, post_case_observable,
     post_desktop_open, post_desktop_request, post_oncall_change, post_status_incident, probe_dhcp, probe_posture, probe_reports, read_hosts,
     read_network, read_workstations, risk_kind, search_events, shell_open_filter, system_cell, valid_asset_cursor, valid_case_id, valid_cert_cursor,
     valid_cursor, valid_desktop_cursor, valid_desktop_id, valid_events_cursor, valid_events_dataset, valid_events_host, valid_events_text,
@@ -21,8 +21,8 @@ use crate::forms::{
     LEASE_MAC_FORM, LINK_FORM, OBSERVABLE_FORM, POSTURE_FORM, REPORT_FORM, SEARCH_FORM, SHELL_FORM, STATE_FORM, STATUS_FORM, TRIAGE_FORM,
 };
 use crate::model::{
-    ApiClient, AssetPageView, DhcpQuery, EventsQuery, EventsSearch, Language, LinksPanel, MachinesTable, ObservablesPanel, OncallAction, Opened,
-    Principal, ReportState, ShellQuery, StateListView, WebLimits, WebState,
+    ApiClient, DhcpQuery, EventsQuery, EventsSearch, Language, LinksPanel, MachinesTable, ObservablesPanel, OncallAction, Opened, Principal,
+    ReportState, ShellQuery, StateListView, WebLimits, WebState,
 };
 use crate::orders::{policy_confirm_submit, policy_order_submit, show_orders, update_confirm_submit, update_order_submit};
 use crate::pages::{
@@ -30,16 +30,20 @@ use crate::pages::{
     compliance_asset_page, compliance_page, desktop_created_page, desktop_page, dhcp_page, error_body, events_page, events_stopped_body, grc_page,
     grc_report_page, groups_page, hosts_page, hunts_page, login_page, network_page, oncall_alert_page, oncall_page, passkey_login_page,
     playbook_page, playbook_run_page, posture_form_page, posture_page, posture_refused_body, risk_entity_page, risk_page, searching,
-    shell_detail_page, shell_page, sla_page, sla_report_page, status_incident_opened_page, status_incident_page, vuln_asset_page, vuln_never_body,
-    vulns_page, window_time, workstations_page, PASSKEY_SCRIPT, STEP_UP_SCRIPT, STYLESHEET,
+    shell_detail_page, shell_page, sla_page, sla_report_page, software_page, status_incident_opened_page, status_incident_page, vuln_asset_page,
+    vuln_never_body, vulns_page, window_time, workstations_page, PASSKEY_SCRIPT, STEP_UP_SCRIPT, STYLESHEET, TERMINAL_SCRIPT, XTERM_SCRIPT,
+    XTERM_STYLE,
 };
 use crate::passkey::{passkey_finish_submit, passkey_start_submit};
+use crate::scan::{scan_submit, show_scan};
 use crate::session::{
     admit_login, clear_cookie, cookie_value, create_session, csrf_matches, drop_session, find_session, menu_of, new_secret, set_cookie,
     LANGUAGE_COOKIE, LANGUAGE_COOKIE_SECONDS, LOGIN_COOKIE, LOGIN_COOKIE_SECONDS, SESSION_COOKIE,
 };
 use crate::step_up::{step_up_begin_submit, step_up_complete_submit};
 use crate::strings::{checked_action, checked_triage_status};
+use crate::terminal_page::{shell_confirm_submit, show_terminal, terminal_open_submit, terminal_policy, SHELL_CONFIRM_PATH, TERMINAL_OPEN_PATH};
+use crate::terminal_route::{terminal_socket, TERMINAL_WS_PATH};
 use crate::types::{Form, Refused, SharedWeb};
 use crate::way_out::{
     alert_asked, done_text, draw_refusals, keep_alert, known_alert, location_value, object_address, redirect_done, show_parent, ObjectPage, Refusal,
@@ -52,7 +56,7 @@ use axum::http::header::{
     STRICT_TRANSPORT_SECURITY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, StatusCode};
-use axum::middleware::{from_fn, from_fn_with_state, Next};
+use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -62,7 +66,6 @@ use secrecy::SecretString;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use tokio::time::{timeout, Instant};
 use url::form_urlencoded;
 
@@ -75,21 +78,21 @@ pub const LOGIN_CSP: &str =
 
 
 /// The exact addresses whose answer may run a script of ours.
-pub const LOGIN_CSP_PATHS: [&str; 5] = [
+pub const LOGIN_CSP_PATHS: [&str; 6] = [
     "/login",
     "/passkey.js",
     "/step-up/update",
     "/step-up/change_policy",
     "/step-up/deployment",
+    SHELL_CONFIRM_PATH,
 ];
 
 
-pub const SECURITY_HEADERS: [(HeaderName, HeaderValue); 6] = [
+pub const SECURITY_HEADERS: [(HeaderName, HeaderValue); 5] = [
     (STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000; includeSubDomains")),
     (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
     (X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
     (CACHE_CONTROL, HeaderValue::from_static("no-store")),
-    (CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP)),
     (REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
 ];
 
@@ -153,17 +156,33 @@ pub async fn forwarding(State(state): State<SharedWeb>, mut request: Request, ne
 }
 
 
-pub async fn harden(request: Request, next: Next) -> Response {
-    let scripted = LOGIN_CSP_PATHS.contains(&request.uri().path());
+/// A text no header can hold gives the policy that allows the least.
+pub fn policy_header(policy: &str) -> HeaderValue {
+    HeaderValue::from_str(policy).unwrap_or_else(|error| {
+        tracing::error!(%error, "a content policy is not a valid header value");
+        HeaderValue::from_static(CSP)
+    })
+}
+
+
+/// The policy of an answer: one snapshot of the origin, and only while the terminal is on does its page get its own.
+pub fn policy_of(state: &WebState, path: &str) -> HeaderValue {
+    let origin = state.public_origin.load_full();
+    match origin.as_deref() {
+        Some(public_origin) if path == TERMINAL_OPEN_PATH => policy_header(&terminal_policy(public_origin)),
+        _ if LOGIN_CSP_PATHS.contains(&path) => HeaderValue::from_static(LOGIN_CSP),
+        _ => HeaderValue::from_static(CSP),
+    }
+}
+
+
+pub async fn harden(State(state): State<SharedWeb>, request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_owned();
     let mut response = next.run(request).await;
     SECURITY_HEADERS.iter().for_each(|(name, value)| {
         response.headers_mut().insert(name.clone(), value.clone());
     });
-    if scripted {
-        response
-            .headers_mut()
-            .insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(LOGIN_CSP));
-    }
+    response.headers_mut().insert(CONTENT_SECURITY_POLICY, policy_of(&state, &path));
     response
 }
 
@@ -444,6 +463,22 @@ pub async fn passkey_script(State(state): State<SharedWeb>, headers: HeaderMap) 
 /// Served whatever the `login` setting is: with password login the API answers the step-up itself with a 503.
 pub async fn step_up_script() -> Response {
     (StatusCode::OK, [(CONTENT_TYPE, SCRIPT_TYPE)], STEP_UP_SCRIPT).into_response()
+}
+
+
+/// The library of the terminal, served whatever the settings are.
+pub async fn xterm_script() -> Response {
+    (StatusCode::OK, [(CONTENT_TYPE, SCRIPT_TYPE)], XTERM_SCRIPT).into_response()
+}
+
+
+pub async fn terminal_script() -> Response {
+    (StatusCode::OK, [(CONTENT_TYPE, SCRIPT_TYPE)], TERMINAL_SCRIPT).into_response()
+}
+
+
+pub async fn xterm_style() -> Response {
+    (StatusCode::OK, [(CONTENT_TYPE, CSS_TYPE)], XTERM_STYLE).into_response()
 }
 
 
@@ -883,36 +918,12 @@ pub async fn show_assets(
 }
 
 
-/// The first asset page of the caller, with the run both host pages read under; one fetch path for `/hosts` and `/workstations`.
-pub struct HostsFetch {
-    pub language: Language,
-    pub principal: Principal,
-    pub client: Arc<ApiClient>,
-    pub page: AssetPageView,
-}
-
-
-pub async fn fetch_hosts(state: &WebState, source: IpAddr, headers: &HeaderMap) -> Result<HostsFetch, Refused> {
-    let language = language_of(headers);
-    let principal = current_principal(state, headers)?;
-    let client = state.api.load_full();
-    let page = list_assets(&client, source, &principal.token, None, None)
-        .await
-        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(HostsFetch {
-        language,
-        principal,
-        client,
-        page,
-    })
-}
-
-
-pub fn hosts_run<'a>(state: &WebState, fetch: &'a HostsFetch, source: IpAddr) -> HostsRun<'a> {
+/// What every read of one hosts, workstations or network page shares; its deadline starts here, before the first read.
+pub fn hosts_run<'a>(state: &WebState, client: &'a ApiClient, token: &'a SecretString, source: IpAddr) -> HostsRun<'a> {
     HostsRun {
-        client: &fetch.client,
+        client,
         source,
-        token: &fetch.principal.token,
+        token,
         until: Instant::now() + HOSTS_DEADLINE,
         to: (state.wall)().max(0).unsigned_abs(),
     }
@@ -920,16 +931,13 @@ pub fn hosts_run<'a>(state: &WebState, fetch: &'a HostsFetch, source: IpAddr) ->
 
 
 pub async fn show_hosts_page(state: &WebState, source: IpAddr, headers: &HeaderMap) -> Result<Response, Refused> {
-    let fetch = fetch_hosts(state, source, headers).await?;
-    let rows = read_hosts(&hosts_run(state, &fetch, source), &fetch.page.items)
+    let language = language_of(headers);
+    let principal = current_principal(state, headers)?;
+    let client = state.api.load_full();
+    let view = read_hosts(&hosts_run(state, &client, &principal.token, source))
         .await
-        .map_err(|failure| Box::new(api_failure(state, &fetch.principal, fetch.language, &failure)))?;
-    let more = fetch.page.next_cursor.is_some();
-    Ok(html_response(
-        StatusCode::OK,
-        &hosts_page(fetch.language, menu_of(&fetch.principal), &rows, more),
-        &[],
-    ))
+        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
+    Ok(html_response(StatusCode::OK, &hosts_page(language, menu_of(&principal), &view), &[]))
 }
 
 
@@ -939,15 +947,16 @@ pub async fn show_hosts(State(state): State<SharedWeb>, ConnectInfo(peer): Conne
 
 
 pub async fn show_workstations_page(state: &WebState, source: IpAddr, headers: &HeaderMap) -> Result<Response, Refused> {
-    let fetch = fetch_hosts(state, source, headers).await?;
+    let language = language_of(headers);
+    let principal = current_principal(state, headers)?;
+    let client = state.api.load_full();
     let listed = state.workstations.load_full();
-    let rows = read_workstations(&hosts_run(state, &fetch, source), &listed, &fetch.page.items)
+    let view = read_workstations(&hosts_run(state, &client, &principal.token, source), &listed)
         .await
-        .map_err(|failure| Box::new(api_failure(state, &fetch.principal, fetch.language, &failure)))?;
-    let more = fetch.page.next_cursor.is_some();
+        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
     Ok(html_response(
         StatusCode::OK,
-        &workstations_page(fetch.language, menu_of(&fetch.principal), &rows, more),
+        &workstations_page(language, menu_of(&principal), &view),
         &[],
     ))
 }
@@ -958,19 +967,34 @@ pub async fn show_workstations(State(state): State<SharedWeb>, ConnectInfo(peer)
 }
 
 
+pub async fn show_software_page(state: &WebState, source: IpAddr, headers: &HeaderMap, agent: &str) -> Result<Response, Refused> {
+    let language = language_of(headers);
+    let principal = current_principal(state, headers)?;
+    let client = state.api.load_full();
+    let view = get_software(&client, source, &principal.token, agent)
+        .await
+        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
+    Ok(html_response(StatusCode::OK, &software_page(language, menu_of(&principal), &view), &[]))
+}
+
+
+/// No query is read: the platform refuses one.
+pub async fn show_software(
+    State(state): State<SharedWeb>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+) -> Response {
+    merge(show_software_page(&state, peer.ip(), &headers, &agent).await)
+}
+
+
 /// The asset listing is one of the reads under the page's deadline, so the run is built before it.
 pub async fn show_network_page(state: &WebState, source: IpAddr, headers: &HeaderMap) -> Result<Response, Refused> {
     let language = language_of(headers);
     let principal = current_principal(state, headers)?;
     let client = state.api.load_full();
-    let run = HostsRun {
-        client: &client,
-        source,
-        token: &principal.token,
-        until: Instant::now() + HOSTS_DEADLINE,
-        to: (state.wall)().max(0).unsigned_abs(),
-    };
-    let view = read_network(&run)
+    let view = read_network(&hosts_run(state, &client, &principal.token, source))
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
     Ok(html_response(StatusCode::OK, &network_page(language, menu_of(&principal), &view), &[]))
@@ -2243,14 +2267,23 @@ pub fn build_router(state: SharedWeb) -> Router {
         .route("/health", get(health))
         .route("/passkey.js", get(passkey_script))
         .route("/step-up.js", get(step_up_script))
+        .route("/xterm.js", get(xterm_script))
+        .route("/xterm.css", get(xterm_style))
+        .route("/terminal.js", get(terminal_script))
         .route("/step-up/{kind}/{id}/begin", post(step_up_begin_submit))
         .route("/step-up/{kind}/{id}/complete", post(step_up_complete_submit))
         .route("/step-up/update", post(update_confirm_submit))
         .route("/step-up/change_policy", post(policy_confirm_submit))
         .route("/step-up/deployment", post(deployment_confirm_submit))
+        .route("/step-up/shell", post(shell_confirm_submit))
+        .route("/terminal", get(show_terminal))
+        .route("/terminal/open", get(show_parent).post(terminal_open_submit))
+        .route(TERMINAL_WS_PATH, get(terminal_socket))
         .route("/orders", get(show_orders))
         .route("/orders/update", post(update_order_submit))
         .route("/orders/change_policy", post(policy_order_submit))
+        .route("/orders/av_scan", post(scan_submit))
+        .route("/orders/av_scan/{agent}/{sequence}/{issued_at}", get(show_scan))
         .route("/login", get(login_form).post(login_submit))
         .route("/logout", post(logout_submit))
         .route("/login/passkey/start", post(passkey_start_submit))
@@ -2263,6 +2296,7 @@ pub fn build_router(state: SharedWeb) -> Router {
         .route("/assets/{id}", get(show_asset))
         .route("/hosts", get(show_hosts))
         .route("/workstations", get(show_workstations))
+        .route("/machines/{agent}/software", get(show_software))
         .route("/network", get(show_network))
         .route("/risk", get(show_risk))
         .route("/risk/{kind}/{id}", get(show_risk_entity))
@@ -2311,7 +2345,7 @@ pub fn build_router(state: SharedWeb) -> Router {
         .route("/language/{code}", post(switch_language))
         .fallback(not_found)
         .layer(from_fn_with_state(state.clone(), draw_refusals))
-        .layer(from_fn(harden))
+        .layer(from_fn_with_state(state.clone(), harden))
         .layer(from_fn_with_state(state.clone(), forwarding))
         .with_state(state)
 }

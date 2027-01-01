@@ -46,7 +46,7 @@ async fn each_status_is_posted_with_the_version_read_with_the_page() -> TestResu
     let rig = harness(Mode::Normal).await?;
     let session = sign_in(&rig).await?;
     let new_page = fire(&rig, get_with(&alert_path(), &session)).await?;
-    assert!(new_page.body.contains("not triaged yet") && !new_page.body.contains("name=\"version\""));
+    assert!(new_page.body.contains("Nobody has looked at this alert yet.") && !new_page.body.contains("name=\"version\""));
     assert!(new_page.body.contains(&format!("action=\"{}\"", triage_path())) && new_page.body.contains(&format!("maxlength=\"{NOTE_CAP}\"")));
     for status in ["acknowledged", "closed", "false_positive"] {
         assert!(new_page.body.contains(&format!("<option value=\"{status}\">")), "{status}");

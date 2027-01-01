@@ -25,25 +25,25 @@ const SIGNATURE: &str = concat!(
 );
 
 
-const COMMAND_ID: &str = "1212121212121212121212121212121212121212121212121212121212121212";
+pub const COMMAND_ID: &str = "1212121212121212121212121212121212121212121212121212121212121212";
 
 
-const NOTHING: &str = "This request ordered nothing. If you already sent this confirmation, that earlier one may have.";
+pub const NOTHING: &str = "This request ordered nothing. If you already sent this confirmation, that earlier one may have.";
 
 
-const UNKNOWN: &str = "The order may have been given. Look at the events of this machine before sending it again.";
+pub const UNKNOWN: &str = "The order may have been given. Look at the events of this machine before sending it again.";
 
 
-const NOT_CONFIRMED: &str = "The request was not confirmed. Nothing was ordered.";
+pub const NOT_CONFIRMED: &str = "The request was not confirmed. Nothing was ordered.";
 
 
 const BAD_REQUEST: &str = "The request is not valid.";
 
 
-const REPLY_MAX: usize = 4_096;
+pub const REPLY_MAX: usize = 4_096;
 
 
-const API_TIMEOUT: u64 = 5;
+pub const API_TIMEOUT: u64 = 5;
 
 
 const NAME_MAX: usize = 64;
@@ -64,7 +64,7 @@ const SHOWN_MAX: usize = 256;
 const CONFIRMED_ROWS: usize = 5;
 
 
-const HANG_GUARD: Duration = Duration::from_secs(120);
+pub const HANG_GUARD: Duration = Duration::from_secs(120);
 
 
 const READ_CHUNK: usize = 4_096;
@@ -74,7 +74,7 @@ const MAX_READS: usize = 1_000;
 
 
 /// One kind of order as the browser, the page and the platform see it.
-struct Kind {
+pub struct Kind {
     word: &'static str,
     confirm: &'static str,
     order: &'static str,
@@ -104,7 +104,7 @@ fn shared_bad() -> Vec<(&'static str, String)> {
 }
 
 
-fn update() -> Kind {
+pub fn update() -> Kind {
     let hex = |count: usize| "a".repeat(count);
     let mut bad = shared_bad();
     bad.extend([
@@ -220,17 +220,17 @@ fn issued() -> String {
 }
 
 
-fn created(text: String) -> Answer {
+pub fn created(text: String) -> Answer {
     Answer::Text(StatusCode::CREATED, text)
 }
 
 
-fn refusal_of(status: StatusCode, code: &str) -> Answer {
+pub fn refusal_of(status: StatusCode, code: &str) -> Answer {
     Answer::Text(status, format!("{{\"error\":{{\"code\":\"{code}\",\"message\":\"{MARKER}\"}}}}"))
 }
 
 
-fn body_of(csrf: &str, fields: &[(&str, &str)]) -> String {
+pub fn body_of(csrf: &str, fields: &[(&str, &str)]) -> String {
     url::form_urlencoded::Serializer::new(String::new())
         .append_pair("csrf", csrf)
         .extend_pairs(fields)
@@ -254,12 +254,12 @@ async fn submit(rig: &Rig, path: &str, fields: &[(&str, &str)]) -> Result<Reply,
 }
 
 
-async fn confirm(rig: &Rig, kind: &Kind) -> Result<Reply, TestError> {
+pub async fn confirm(rig: &Rig, kind: &Kind) -> Result<Reply, TestError> {
     submit(rig, kind.confirm, kind.fields).await
 }
 
 
-async fn order(rig: &Rig, kind: &Kind) -> Result<Reply, TestError> {
+pub async fn order(rig: &Rig, kind: &Kind) -> Result<Reply, TestError> {
     submit(rig, kind.order, &filled(kind, "", "", ID)).await
 }
 
@@ -562,7 +562,7 @@ fn nothing(reply: &Reply, status: StatusCode, reason: &str) {
 
 
 /// Each code that proves that the order never left, and the start of its sentence.
-const NAMED: [(&str, &str); 20] = [
+const NAMED: [(&str, &str); 22] = [
     (
         "approval_required",
         "The request was used, has expired or no longer matches; or this machine is classed critical or in no class: a second administrator must \
@@ -597,13 +597,28 @@ const NAMED: [(&str, &str); 20] = [
         "Too many orders wait for this machine. Wait until it has read them. Start again from the form.",
     ),
     ("orders_unavailable", "The platform could not send the order. Start again from the form."),
-    ("forbidden", "You do not have the permission to see this page."),
-    ("mfa_enrolment_required", "You do not have the permission to see this page."),
+    (
+        "machine_absent",
+        "This machine was not heard in the last two minutes: it is off, or busy with an installation. Nothing was ordered. Try again once it is \
+         back. If every machine is shown so, check that the services of the platform run.",
+    ),
+    (
+        "presence_unavailable",
+        "The platform cannot tell whether this machine is there now. Nothing was ordered. Wait, then try again.",
+    ),
+    (
+        "forbidden",
+        "Your account has no access to this page. Ask the Ostyr administrator for this right.",
+    ),
+    (
+        "mfa_enrolment_required",
+        "Your account has no access to this page. Ask the Ostyr administrator for this right.",
+    ),
 ];
 
 
 /// Every status the platform gives to a refusal, and one of a proxy.
-const STATUSES: [StatusCode; 11] = [
+pub const STATUSES: [StatusCode; 11] = [
     StatusCode::BAD_REQUEST,
     StatusCode::FORBIDDEN,
     StatusCode::NOT_FOUND,
@@ -739,7 +754,7 @@ async fn an_api_401_ends_the_session_and_ordered_nothing() -> TestResult {
 
 
 /// The sentence of each named refusal of a request; every other code has the general one alone.
-const REQUEST_NAMED: [(&str, &str); 11] = [
+const REQUEST_NAMED: [(&str, &str); 13] = [
     ("too_many_pending", "Too many confirmations are waiting. Wait up to 15 minutes."),
     ("invalid_ticket", "The platform refused the ticket."),
     ("invalid_agent", "The platform refused the name of the machine."),
@@ -749,8 +764,23 @@ const REQUEST_NAMED: [(&str, &str); 11] = [
     ("policy_unusable", "The file of this policy cannot be used."),
     ("identity_refused", "The platform refused your identity for this request."),
     ("not_configured", "This order is not set up on the platform."),
-    ("forbidden", "You do not have the permission to see this page."),
-    ("mfa_enrolment_required", "You do not have the permission to see this page."),
+    (
+        "machine_absent",
+        "This machine was not heard in the last two minutes: it is off, or busy with an installation. Nothing was ordered. Try again once it is \
+         back. If every machine is shown so, check that the services of the platform run.",
+    ),
+    (
+        "presence_unavailable",
+        "The platform cannot tell whether this machine is there now. Nothing was ordered. Wait, then try again.",
+    ),
+    (
+        "forbidden",
+        "Your account has no access to this page. Ask the Ostyr administrator for this right.",
+    ),
+    (
+        "mfa_enrolment_required",
+        "Your account has no access to this page. Ask the Ostyr administrator for this right.",
+    ),
 ];
 
 

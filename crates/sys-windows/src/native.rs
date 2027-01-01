@@ -4,7 +4,7 @@ use crate::judge::{judge_secret_descriptor, judge_spool_dir, principals_from_tok
 use crate::judged_file::{judge_handle_facts, judged_leaf, open_error, read_judged};
 use crate::types::{DescriptorJudge, DirAclError, FileIdentity, ParsedDescriptor, Principals};
 use crate::walk::{judge_ancestor, split_volume_path, walk_prefixes};
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -42,6 +42,15 @@ const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
 
 
 const READ_CONTROL: u32 = 0x0002_0000;
+
+
+const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+
+
+const GENERIC_READ: u32 = 0x8000_0000;
+
+
+const ANCESTOR_ACCESS: u32 = READ_CONTROL | FILE_READ_ATTRIBUTES;
 
 
 fn windows_error(operation: &'static str, error: &windows::core::Error) -> DirAclError {
@@ -123,30 +132,39 @@ pub fn file_identity(file: &File) -> Result<FileIdentity, DirAclError> {
 }
 
 
-fn open_for_walk(path: &Path) -> Result<File, DirAclError> {
+fn open_component(path: &Path, access: u32) -> Result<(File, Metadata), DirAclError> {
+    let failed = |error: std::io::Error| DirAclError::Open {
+        path: path.to_path_buf(),
+        kind: error.kind(),
+    };
     let handle = OpenOptions::new()
-        .read(true)
+        .access_mode(access)
         .share_mode(SHARE_READ_WRITE)
         .custom_flags(WALK_FLAGS)
         .open(path)
-        .map_err(|error| DirAclError::Open {
-            path: path.to_path_buf(),
-            kind: error.kind(),
-        })?;
-    let attributes = handle
-        .metadata()
-        .map_err(|error| DirAclError::Open {
-            path: path.to_path_buf(),
-            kind: error.kind(),
-        })?
-        .file_attributes();
-    (attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+        .map_err(failed)?;
+    let metadata = handle.metadata().map_err(failed)?;
+    Ok((handle, metadata))
+}
+
+
+fn open_for_walk(path: &Path, access: u32) -> Result<File, DirAclError> {
+    let (handle, metadata) = open_component(path, access)?;
+    (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
         .then_some(handle)
         .ok_or_else(|| DirAclError::ReparsePoint { path: path.to_path_buf() })
 }
 
 
-/// Walks from the volume root to the directory holding `file_path` without following a reparse point; ancestors, leaf and identity are judged.
+fn open_ancestor(path: &Path) -> Result<File, DirAclError> {
+    let (handle, metadata) = open_component(path, ANCESTOR_ACCESS)?;
+    (!metadata.is_symlink())
+        .then_some(handle)
+        .ok_or_else(|| DirAclError::ReparsePoint { path: path.to_path_buf() })
+}
+
+
+/// Walks from the volume root to the directory of `file_path`, following no link, and judges it all: an ancestor may carry a mark, the directory may not.
 pub fn judge_spool_path(directory: &File, file_path: &Path) -> Result<(), DirAclError> {
     let parent = file_path.parent().unwrap_or(file_path);
     let text = parent.to_str().ok_or_else(|| DirAclError::BadPath {
@@ -154,19 +172,23 @@ pub fn judge_spool_path(directory: &File, file_path: &Path) -> Result<(), DirAcl
         reason: "not valid Unicode",
     })?;
     let volume_path = split_volume_path(text)?;
-    let opened = walk_prefixes(&volume_path)
-        .into_iter()
-        .map(|prefix| open_for_walk(Path::new(&prefix)).map(|handle| (PathBuf::from(prefix), handle)))
+    let prefixes = walk_prefixes(&volume_path);
+    let (leaf_prefix, ancestor_prefixes) = prefixes.split_last().ok_or(DirAclError::Malformed("empty walk"))?;
+    let ancestors = ancestor_prefixes
+        .iter()
+        .map(|prefix| open_ancestor(Path::new(prefix)).map(|handle| (PathBuf::from(prefix), handle)))
         .collect::<Result<Vec<_>, _>>()?;
-    let ((leaf_path, leaf), ancestors) = opened.split_last().ok_or(DirAclError::Malformed("empty walk"))?;
-    (file_identity(leaf)? == file_identity(directory)?)
+    let leaf = open_for_walk(Path::new(leaf_prefix), GENERIC_READ)?;
+    (file_identity(&leaf)? == file_identity(directory)?)
         .then_some(())
-        .ok_or_else(|| DirAclError::IdentityMismatch { path: leaf_path.clone() })?;
+        .ok_or_else(|| DirAclError::IdentityMismatch {
+            path: PathBuf::from(leaf_prefix),
+        })?;
     let principals = principals_from_token_user(&token_user_sid()?)?;
     ancestors
         .iter()
         .try_for_each(|(path, handle)| judge_ancestor(path, &read_descriptor(handle)?, &principals))?;
-    judge_spool_dir(file_path, &read_descriptor(leaf)?, &principals)
+    judge_spool_dir(file_path, &read_descriptor(&leaf)?, &principals)
 }
 
 
@@ -190,7 +212,7 @@ fn open_judged(path: &Path, judge: DescriptorJudge) -> Result<File, DirAclError>
         path: path.display().to_string(),
         reason: "no parent directory",
     })?;
-    let directory = open_for_walk(parent)?;
+    let directory = open_for_walk(parent, GENERIC_READ)?;
     let file = OpenOptions::new()
         .read(true)
         .share_mode(SHARE_READ)

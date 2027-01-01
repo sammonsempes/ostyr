@@ -61,7 +61,7 @@ pub const FILE_LABEL: &str = "routes";
 pub const ADMIN_PORT: u16 = 2019;
 
 
-/// The address of the CrowdSec container; a route backend naming it on any port is refused.
+/// The address of the platform's CrowdSec container; a route backend naming it on any port is refused.
 pub const CROWDSEC_ADDRESS: &str = "172.29.75.11";
 
 
@@ -69,16 +69,28 @@ pub const CROWDSEC_ADDRESS: &str = "172.29.75.11";
 pub const CROWDSEC_NAME: &str = "crowdsec";
 
 
-/// CrowdSec's local API port on `CROWDSEC_ADDRESS`.
+/// The address of the second firewall's own CrowdSec container, refused as a backend like the first one.
+pub const OWN_CROWDSEC_ADDRESS: &str = "172.29.82.11";
+
+
+/// The host name Docker DNS gives the second firewall's own CrowdSec container.
+pub const OWN_CROWDSEC_NAME: &str = "crowdsecown";
+
+
+/// The local API port of either CrowdSec.
 pub const LAPI_PORT: u16 = 8081;
 
 
-/// CrowdSec's AppSec port on `CROWDSEC_ADDRESS`.
+/// The AppSec port of either CrowdSec.
 pub const APPSEC_PORT: u16 = 7422;
 
 
 /// The local API URL the bouncer talks to: a const, never a setting (it must name `CROWDSEC_ADDRESS` and `LAPI_PORT`).
 pub const LAPI_URL: &str = "http://172.29.75.11:8081";
+
+
+/// `LAPI_URL` of the second firewall's own CrowdSec (`OWN_CROWDSEC_ADDRESS`).
+pub const OWN_LAPI_URL: &str = "http://172.29.82.11:8081";
 
 
 /// The AppSec URL the bouncer talks to: Caddy's own `appsec` server (`APPSEC_LISTEN`), never CrowdSec itself; a const, never a setting.
@@ -95,6 +107,25 @@ pub const APPSEC_LISTEN: &str = "127.0.0.1:7422";
 
 /// CrowdSec's AppSec as the `appsec` server dials it: `CROWDSEC_ADDRESS` and `APPSEC_PORT`.
 pub const APPSEC_DIAL: &str = "172.29.75.11:7422";
+
+
+/// `APPSEC_DIAL` of the second firewall's own CrowdSec (`OWN_CROWDSEC_ADDRESS`).
+pub const OWN_APPSEC_DIAL: &str = "172.29.82.11:7422";
+
+
+/// The two values of the setting `crowdsec_instance`.
+pub const PLATFORM_INSTANCE: &str = "platform";
+
+
+pub const OWN_INSTANCE: &str = "own";
+
+
+/// Any other value of `crowdsec_instance`, never repeated.
+pub const BAD_CROWDSEC_INSTANCE: &str = "crowdsec_instance is neither platform nor own";
+
+
+/// A routes file that would serve the sites of the second firewall unjudged.
+pub const OWN_CROWDSEC_OFF: &str = "crowdsec_instance own needs the routes file's crowdsec section with enabled: true";
 
 
 /// The only peer of the `appsec` server, whose forwarded headers (the visitor's own) reach AppSec.
@@ -203,6 +234,38 @@ pub const WRITE_TIMEOUT: &str = "120s";
 
 /// Caddy `idle_timeout` on every server: a keep-alive connection between two requests.
 pub const IDLE_TIMEOUT: &str = "30s";
+
+
+/// Caddy `read_timeout` and `write_timeout` of a server that holds a `large_transfers` route: the total cap of one transfer each way.
+pub const LARGE_CAP: &str = "2h";
+
+
+/// Bytes per second nobody reaches: with it an idle bound counts from the start, so it is a total bound (a transfer earns no time).
+pub const UNREACHABLE_RATE: u64 = 1 << 40;
+
+
+/// Caddy's handler that replaces, for one route, the idle bounds and rates of its server; it cannot go beyond the server's total bounds.
+pub const TIMEOUTS_HANDLER: &str = "timeouts";
+
+
+/// Read bound of a `large_transfers` route, in nanoseconds (60 s): the pause its sender may take, plus the time its bytes earned.
+pub const LARGE_READ_NANOSECONDS: u64 = 60_000_000_000;
+
+
+/// Bytes per second a sender must keep on average on a `large_transfers` route.
+pub const LARGE_READ_RATE: u64 = 4_096;
+
+
+/// Write bound of a `large_transfers` route, in nanoseconds (120 s): the longest pause of its reader; no minimum rate goes with it.
+pub const LARGE_WRITE_NANOSECONDS: u64 = 120_000_000_000;
+
+
+/// Caddy's handler that bounds the size of a request body.
+pub const REQUEST_BODY_HANDLER: &str = "request_body";
+
+
+/// The largest upload of a `large_transfers` route: Caddy computes the time earned at a rate in 64 bits and cuts past 9 223 372 036 bytes.
+pub const LARGE_MAX_BODY_BYTES: u64 = 9_000_000_000;
 
 
 /// Caddy `max_header_bytes` on every server (Go's default is 1 MiB).
@@ -825,3 +888,33 @@ pub const FORWARD_AUTH_KEY: &str = "forward_auth";
 
 
 pub const HOSTS_KEY: &str = "hosts";
+
+
+/// The most names `refused_hosts` of the settings may hold.
+pub const MAX_REFUSED_HOSTS: usize = 16;
+
+
+/// A route naming a host the settings keep for something else, such as the platform's own name.
+pub const RESERVED_HOST: &str = "reserved host";
+
+
+pub const REFUSED_HOSTS_STATE_KEY: &str = "waf.refused_hosts";
+
+
+/// The most names `open_hosts` of the settings may hold, one per route.
+pub const MAX_OPEN_HOSTS: usize = MAX_ROUTES;
+
+
+/// A route without `forward_auth: true` whose hosts the settings do not all name as open.
+pub const SITE_WITHOUT_SIGN_IN: &str = "site without sign-in";
+
+
+/// A route with `large_transfers: true` in a file whose settings hold no `open_hosts`, such as the platform's own firewall.
+pub const LARGE_NOT_ALLOWED: &str = "large transfers not allowed here";
+
+
+pub const OPEN_HOSTS_STATE_KEY: &str = "waf.open_hosts";
+
+
+/// The state of an absent `open_hosts`: no host name holds a space, so it never reads as a list.
+pub const OPEN_HOSTS_NOT_SET: &str = "not set";

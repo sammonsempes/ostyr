@@ -1,14 +1,15 @@
-use crate::advance::{halt_text, issue_text};
+use crate::advance::{halt_text, issue_text, ABSENT_KEY};
 use crate::alert_facts::{alert_title, facts_of, stored_time, table_words, warnings_of};
 use crate::api::{
     encode_asset_id, host_of_asset, never_checked, oncall_action_name, oncall_action_states, parse_dhcp_address, parse_dhcp_mac, risk_kind,
-    utc_moment, valid_asset_id, valid_case_id, valid_desktop_id, valid_dhcp_hostname, valid_id, valid_oncall_text, valid_pack_id, valid_shell_hash,
-    valid_shell_reference, valid_shell_subject, valid_sla_report_id, valid_state_asset, valid_state_id, valid_vuln_asset, valid_vuln_field,
-    vuln_score, CERT_FILTERS, EVENTS_ITEMS, MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES, MAX_RISK_VALUE, MIN_SHELL_FRAMES, NETWORK_ASSET_PAGE,
-    NETWORK_KIND, NETWORK_MAX_ASSET_PAGES, NETWORK_MAX_DEVICES, OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS,
-    VERDICT_DEFAULT, VULN_CVSS_MAX, VULN_EPSS_MAX,
+    utc_moment, valid_asset_id, valid_case_id, valid_desktop_id, valid_dhcp_hostname, valid_events_host, valid_id, valid_oncall_text,
+    valid_outcome_word, valid_pack_id, valid_shell_hash, valid_shell_reference, valid_shell_subject, valid_sla_report_id, valid_state_asset,
+    valid_state_id, valid_vuln_asset, valid_vuln_field, vuln_score, CERT_FILTERS, EVENTS_ITEMS, HOST_WORD_BOUND, HOST_WORD_BUSY, HOST_WORD_FORBIDDEN,
+    HOST_WORD_NOT_SCANNED, HOST_WORD_OS_UNKNOWN, HOST_WORD_TIMEOUT, HOST_WORD_UNAVAILABLE, MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES,
+    MAX_RISK_VALUE, MIN_SHELL_FRAMES, NETWORK_ASSET_PAGE, NETWORK_KIND, NETWORK_MAX_ASSET_PAGES, NETWORK_MAX_DEVICES, NETWORK_SEEN_SECONDS,
+    OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, VERDICT_DEFAULT, VULN_CVSS_MAX, VULN_EPSS_MAX,
 };
-use crate::deployments::{digest_prefix, reason_text};
+use crate::deployments::{digest_prefix, reason_text, wave_advice};
 use crate::error::ApiFailure;
 use crate::forms::{
     action_spec, form_markup, values_of, Draft, COMMENT_FORM, DESKTOP_FORM, EVENTS_FORM, GET, LEASE_AT_FORM, LEASE_MAC_FORM, LINK_FORM,
@@ -18,21 +19,24 @@ use crate::model::{
     Alert, AlertDetailView, AlertPage, AssetDetailView, AssetPageView, AssetSummaryView, AttackListView, AttackReportItem, AttackReportView,
     BackupItem, BackupListView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, DeploymentDetail,
     DeploymentDevice, DeploymentSummary, DesktopFacts, DesktopListView, DesktopRowView, EventRowView, EventsPageView, EventsQuery, EventsSearch,
-    FindingView, FindingsView, GrcListView, GrcReportItem, GrcReportView, GroupListView, GroupView, HostCell, HostOs, HostRow, HostSeen,
-    InterfacesCell, Language, LeaseView, LinksPanel, ListLook, LookDate, LookupView, MachineLine, MachineRow, MachinesTable, Menu, MoveReport,
-    NetworkDetail, NetworkHostRow, NetworkRow, NetworkSeen, NetworkView, ObservableView, ObservablesPanel, OncallAction, OncallAlertView,
-    OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunView, PlaybookTrace, PostureFindingView, PostureRunView, PostureView, ReportState,
-    RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView, SlaLineView,
-    SlaListView, SlaReportItem, SlaReportView, StateAssetView, StateListView, StateView, StatusIncidentView, SystemCell, SystemEnd, TraceStepView,
-    TrafficCell, TriageView, VulnAssetView, VulnCell, VulnListView, VulnView, WorkstationRow,
+    FindingView, FindingsView, GrcListView, GrcReportItem, GrcReportView, GroupListView, GroupView, HostCell, HostOs, HostRow, HostSeen, HostVersion,
+    HostsView, InterfacesCell, Language, LastMetric, LastSeen, LeaseView, LinksPanel, ListLook, LookDate, LookupView, MachineLine, MachineRow,
+    MachinesTable, Menu, MoveReport, NetworkDetail, NetworkHostRow, NetworkRow, NetworkSeen, NetworkView, ObservableView, ObservablesPanel,
+    OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunView, PlaybookTrace, PostureFindingView,
+    PostureRunView, PostureView, ReportState, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd, ShellFacts, ShellListView,
+    ShellQuery, ShellSessionView, SlaLineView, SlaListView, SlaReportItem, SlaReportView, SoftwareFailure, SoftwareItemView, SoftwareKind,
+    SoftwareLines, SoftwareState, SoftwareView, StateAssetView, StateListView, StateView, StatusIncidentView, SystemCell, SystemEnd, TraceStepView,
+    TrafficCell, TriageView, VulnAssetView, VulnCell, VulnListView, VulnView, WorkstationRow, WorkstationsView,
 };
-use crate::orders::{POLICY_ORDER, UPDATE_ORDER};
-use crate::step_up::{step_up_base, StepUpSummary, STEP_UP_ROWS_MAX, STEP_UP_VALUE_CHARS};
+use crate::orders::{ORDERS_PATH, POLICY_ORDER, UPDATE_ORDER};
+use crate::scan::{scan_address, ScanAnswer, ScanKey, SCAN_FORM, SCAN_PATH};
+use crate::step_up::{digest_fits, step_up_kind, StepUpSummary, STEP_UP_ROWS_MAX, STEP_UP_VALUE_CHARS};
 use crate::strings::{
     allowed_actions, case_severity_class, case_severity_key, checked_triage_status, desktop_state_key, dhcp_action_key, language_tag,
     posture_severity_key, posture_status_key, resolution_key, severity_class, severity_key, shell_reason_key, status_key, task_status_key, text,
-    triage_key, MISSING_TEXT,
+    triage_key, MISSING_TEXT, NOT_ISSUED_KEY, STOP_UNKNOWN_KEY,
 };
+use crate::terminal::TERMINAL_PATH;
 use crate::types::Form;
 use crate::way_out::{ALERT_FIELD, HOME_PATH, LOGIN_PATH};
 use alert_meanings::lookup::entry_of;
@@ -42,6 +46,8 @@ use maud::{html, Markup, DOCTYPE};
 use patch_rollout::deploy_file::valid_device;
 use secrecy::ExposeSecret;
 use serde_json::{Map, Value};
+use siem_ingest::identity::{is_agent_id, MAX_AGENT_ID_BYTES};
+use std::collections::BTreeSet;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -76,12 +82,13 @@ pub const MAX_DETAIL_DNS_NAMES: usize = 100;
 
 pub const STYLESHEET: &str = "body{font-family:sans-serif;margin:0;color:#1b1f23}header{display:flex;gap:1rem;align-items:center;padding:.5rem 1rem;\
 background:#1b1f23;color:#fff}header button{color:#fff;background:none;border:0;font:inherit;cursor:pointer;text-decoration:underline}\
-main{padding:1rem}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #ccc;padding:.4rem;text-align:left}\
+main{padding:1rem}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #ccc;padding:.4rem;text-align:left}td,h1{overflow-wrap:anywhere}\
 .sev-low{color:#0a6}.sev-medium{color:#b80}.sev-high{color:#c30}.sev-critical{color:#c00;font-weight:bold}\
 form.go{display:inline;margin:0}td button,main>form.go button{color:#06c}label{display:block;margin:.5rem 0}.notice{color:#c00}\
 .absent{color:#666;font-style:italic}dt{font-weight:bold}\
 main>form{margin:.5rem 0}textarea{display:block;width:100%;min-height:6rem}.comment{white-space:pre-wrap;border:1px solid #ccc;padding:.5rem}\
-.log,.log>div{overflow-wrap:anywhere;white-space:pre-wrap;overflow:hidden}";
+.log,.log>div{overflow-wrap:anywhere;white-space:pre-wrap;overflow:hidden}\
+#terminal{height:70vh;overflow:hidden;contain:strict}.xterm .xterm-helper-textarea{min-height:0}";
 
 
 /// Text from the API or any peer: control and bidirectional-override characters replaced by U+FFFD, long values cut with a visible count.
@@ -194,7 +201,7 @@ pub fn switch_form(code: &str, label: &str, token: &str) -> Markup {
 
 
 /// The lists of the interface, in the order of the bar: also what a page can go back to.
-pub const NAV: [(&str, &str); 26] = [
+pub const NAV: [(&str, &str); 27] = [
     ("/alerts", "nav_alerts"),
     ("/cases", "nav_cases"),
     ("/assets", "nav_assets"),
@@ -217,6 +224,7 @@ pub const NAV: [(&str, &str); 26] = [
     ("/backups", "nav_backups"),
     ("/attack-paths", "nav_attack_paths"),
     ("/remote-shell", "nav_shell"),
+    (TERMINAL_PATH, "nav_terminal"),
     ("/remote-desktop", "nav_desktop"),
     ("/deployments", "nav_deployments"),
     ("/orders", "nav_orders"),
@@ -342,6 +350,16 @@ pub fn passkey_login_page(language: Language, csrf: &str, note: Option<&'static 
 pub const STEP_UP_SCRIPT: &str = include_str!("../static/step-up.js");
 
 
+/// The library that draws the terminal, never edited: `static/xterm-NOTICE.txt` names its package and digests.
+pub const XTERM_SCRIPT: &str = include_str!("../static/xterm.js");
+
+
+pub const XTERM_STYLE: &str = include_str!("../static/xterm.css");
+
+
+pub const TERMINAL_SCRIPT: &str = include_str!("../static/terminal.js");
+
+
 /// One hidden line per outcome the script may show: the element's suffix (a status, or `failed` for everything else) and its text.
 pub const STEP_UP_OUTCOMES: [(&str, &str); 5] = [
     ("401", "step_up_signed_out"),
@@ -375,10 +393,10 @@ pub fn step_up_action_valid(action: &str) -> bool {
 
 
 pub fn check_step_up(language: Language, summary: &StepUpSummary) -> Result<(), ApiFailure> {
-    if !valid_desktop_id(&summary.request_id) || !valid_id(&summary.digest) {
+    if !valid_desktop_id(&summary.request_id) {
         Err(ApiFailure::Malformed("step-up identity"))
-    } else if step_up_base(summary.kind).is_none() {
-        Err(ApiFailure::Malformed("step-up kind"))
+    } else if !step_up_kind(summary.kind).is_some_and(|kind| digest_fits(&kind, summary.digest.as_deref())) {
+        Err(ApiFailure::Malformed("step-up kind or digest"))
     } else if summary.rows.is_empty() || summary.rows.len() > STEP_UP_ROWS_MAX {
         Err(ApiFailure::Malformed("step-up row count"))
     } else if summary.rows.iter().any(|(key, _)| text(language, key) == MISSING_TEXT) {
@@ -409,7 +427,7 @@ pub fn step_up_page(language: Language, menu: Menu<'_>, summary: &StepUpSummary)
                 @for (key, value) in &summary.rows {
                     tr { th { (text(language, key)) } td { (value) } }
                 }
-                tr { th { (text(language, "step_up_digest")) } td { (summary.digest) } }
+                @if let Some(digest) = &summary.digest { tr { th { (text(language, "step_up_digest")) } td { (digest) } } }
             }
             button type="button" id="step-up-confirm" data-kind=(summary.kind) data-id=(summary.request_id) data-csrf=(menu.csrf) {
                 (text(language, "step_up_confirm"))
@@ -420,7 +438,7 @@ pub fn step_up_page(language: Language, menu: Menu<'_>, summary: &StepUpSummary)
             form method="post" action=(summary.action) id="step-up-form" hidden {
                 input type="hidden" name="csrf" value=(menu.csrf);
                 input type="hidden" name="request_id" value=(summary.request_id);
-                input type="hidden" name="digest" value=(summary.digest);
+                @if let Some(digest) = &summary.digest { input type="hidden" name="digest" value=(digest); }
                 @for (name, value) in &summary.fields {
                     input type="hidden" name=(name) value=(value);
                 }
@@ -843,8 +861,28 @@ pub fn seen_time(seconds: u64) -> Option<String> {
 }
 
 
+/// Each word of a read that gave nothing and the key of its text; every word of `api.rs` has its line.
+pub const HOST_WORDS: [(&str, &str); 8] = [
+    (HOST_WORD_OS_UNKNOWN, "word_os_unknown"),
+    (HOST_WORD_NOT_SCANNED, "word_not_scanned"),
+    (HOST_WORD_BUSY, "word_busy"),
+    (HOST_WORD_UNAVAILABLE, "word_unavailable"),
+    (HOST_WORD_BOUND, "word_bound"),
+    (HOST_WORD_FORBIDDEN, "word_forbidden"),
+    (HOST_WORD_TIMEOUT, "word_timeout"),
+    (NETWORK_WORD_RESET, "word_reset"),
+];
+
+
+/// The word in the language of the page; one that has no line is "unknown", never drawn as it is.
+pub fn word_text(language: Language, word: &str) -> &'static str {
+    let key = HOST_WORDS.iter().find(|(known, _)| *known == word).map_or("unknown", |(_, found)| *found);
+    text(language, key)
+}
+
+
 pub fn failed_text(language: Language, word: &str) -> String {
-    format!("{} ({word})", text(language, "hosts_na"))
+    format!("{} ({})", text(language, "hosts_na"), word_text(language, word))
 }
 
 
@@ -857,10 +895,43 @@ pub fn host_cell_text(language: Language, cell: &HostCell) -> String {
 }
 
 
+/// Whole minutes under an hour, whole hours above.
+pub fn age_text(language: Language, seconds: u64) -> String {
+    if seconds < SECONDS_PER_HOUR {
+        counted_notice(language, "hosts_minute", "hosts_minutes", seconds / SECONDS_PER_MINUTE)
+    } else {
+        counted_notice(language, "hosts_hour", "hosts_hours", seconds / SECONDS_PER_HOUR)
+    }
+}
+
+
+/// Never heard in 24 hours; the date of the last metric is named as such, because it proves no heartbeat.
+pub fn not_heard_text(language: Language, metric: &LastMetric) -> String {
+    let date = match metric {
+        LastMetric::At(seconds) => seen_time(*seconds),
+        LastMetric::Failed(word) => Some(failed_text(language, word)),
+        LastMetric::Absent => None,
+    };
+    date.map_or_else(
+        || text(language, "hosts_not_heard").to_owned(),
+        |shown| text(language, "hosts_last_metric").replace("{date}", &shown),
+    )
+}
+
+
+pub fn host_version_text(language: Language, version: &HostVersion) -> String {
+    match version {
+        HostVersion::Known(shown) => clip_identity(language, shown, MAX_FIELD_CHARS),
+        HostVersion::Missing => text(language, "hosts_na").to_owned(),
+        HostVersion::Failed(word) => failed_text(language, word),
+    }
+}
+
+
 pub fn host_seen_text(language: Language, seen: &HostSeen) -> String {
     match seen {
-        HostSeen::At(seconds) => seen_time(*seconds).unwrap_or_else(|| text(language, "hosts_na").to_owned()),
-        HostSeen::Silent => text(language, "hosts_not_seen").to_owned(),
+        HostSeen::Ago(seconds) => age_text(language, *seconds),
+        HostSeen::NotHeard(metric) => not_heard_text(language, metric),
         HostSeen::Missing => text(language, "hosts_na").to_owned(),
         HostSeen::Failed(word) => failed_text(language, word),
     }
@@ -870,9 +941,37 @@ pub fn host_seen_text(language: Language, seen: &HostSeen) -> String {
 pub fn host_cells(language: Language, row: &HostRow) -> Markup {
     html! {
         td { (host_seen_text(language, &row.seen)) }
+        td { (host_version_text(language, &row.version)) }
         td { (host_cell_text(language, &row.cpu)) }
         td { (host_cell_text(language, &row.memory)) }
         td { (host_cell_text(language, &row.disk)) }
+    }
+}
+
+
+/// The way to `/orders` with the machine filled in; an asset without a valid agent id has none.
+pub fn update_cell(language: Language, asset: &str) -> Markup {
+    let agent = host_of_asset(asset).filter(|host| is_agent_id(host, MAX_AGENT_ID_BYTES));
+    html! {
+        td {
+            @if let Some(named) = agent {
+                form method="get" action=(ORDERS_PATH) class="go" {
+                    input type="hidden" name="agent" value=(named);
+                    button type="submit" { (text(language, "hosts_update")) }
+                }
+            }
+        }
+    }
+}
+
+
+/// The way to the software of the same machine, under the same condition as `update_cell`.
+pub fn software_cell(language: Language, asset: &str) -> Markup {
+    let agent = host_of_asset(asset).filter(|host| is_agent_id(host, MAX_AGENT_ID_BYTES));
+    html! {
+        td {
+            @if let Some(named) = agent { (go(&format!("/machines/{named}/software"), text(language, "software_link"))) }
+        }
     }
 }
 
@@ -883,11 +982,13 @@ pub fn host_row(language: Language, row: &HostRow) -> Markup {
             tr {
                 td { (go(&format!("/assets/{}", encode_asset_id(&row.id)), &row.id)) }
                 (host_cells(language, row))
+                (update_cell(language, &row.id))
+                (software_cell(language, &row.id))
             }
         }
     } else {
         html! {
-            tr { td colspan="5" { (text(language, "asset_unreadable")) } }
+            tr { td colspan="8"{ (text(language, "asset_unreadable")) } }
         }
     }
 }
@@ -902,15 +1003,25 @@ pub fn more_assets_notice(language: Language, more: bool) -> Markup {
 }
 
 
-pub fn hosts_page(language: Language, menu: Menu<'_>, rows: &[HostRow], more: bool) -> Markup {
+pub fn silent_notice(language: Language, silent: bool) -> Markup {
+    html! {
+        @if silent {
+            div class="notice" { (text(language, "hosts_silent")) }
+        }
+    }
+}
+
+
+pub fn hosts_page(language: Language, menu: Menu<'_>, view: &HostsView) -> Markup {
     layout(
         language,
         "title_hosts",
         Some(menu),
         html! {
             h1 { (text(language, "title_hosts")) }
-            (more_assets_notice(language, more))
-            @if rows.is_empty() {
+            (more_assets_notice(language, view.more))
+            (silent_notice(language, view.silent))
+            @if view.rows.is_empty() {
                 div { (text(language, "hosts_empty")) }
             } @else {
                 table {
@@ -918,19 +1029,28 @@ pub fn hosts_page(language: Language, menu: Menu<'_>, rows: &[HostRow], more: bo
                         tr {
                             th { (text(language, "col_asset_id")) }
                             th { (text(language, "col_last_seen")) }
+                            th { (text(language, "col_agent_version")) }
                             th { (text(language, "col_cpu")) }
                             th { (text(language, "col_memory")) }
                             th { (text(language, "col_disk")) }
+                            th { (text(language, "hosts_update")) }
+                            th { (text(language, "software_link")) }
                         }
                     }
                     tbody {
-                        @for row in rows { (host_row(language, row)) }
+                        @for row in &view.rows { (host_row(language, row)) }
                     }
                 }
             }
         },
     )
 }
+
+
+const SECONDS_PER_MINUTE: u64 = 60;
+
+
+const SECONDS_PER_HOUR: u64 = 3_600;
 
 
 const KIB: u64 = 1_024;
@@ -944,7 +1064,27 @@ pub const NETWORK_WORD_RESET: &str = "reset";
 
 
 pub fn network_failed_text(language: Language, word: &str) -> String {
-    format!("{} {word}", text(language, "hosts_na"))
+    format!("{} {}", text(language, "hosts_na"), word_text(language, word))
+}
+
+
+/// The state of a device without a message for longer than the limit, which is given in seconds and said in minutes.
+pub fn silent_text(language: Language, limit_seconds: u64) -> String {
+    text(language, "network_silent").replace("{minutes}", &(limit_seconds / SECONDS_PER_MINUTE).to_string())
+}
+
+
+/// The line of a stop, then the next step; a refusal has none here, because the same page would be refused again.
+pub fn stopped_text(language: Language, key: &str, word: &'static str, unread: usize, total: usize) -> String {
+    let line = text(language, key)
+        .replace("{word}", word_text(language, word))
+        .replace("{unread}", &unread.to_string())
+        .replace("{total}", &total.to_string());
+    if word == HOST_WORD_FORBIDDEN {
+        line
+    } else {
+        format!("{line} {}", text(language, "network_retry"))
+    }
 }
 
 
@@ -972,7 +1112,7 @@ pub fn network_seen_texts(language: Language, seen: &NetworkSeen) -> (String, St
     let time = |seconds: u64| seen_time(seconds).unwrap_or_else(missing);
     match seen {
         NetworkSeen::Seen(seconds) => (time(*seconds), text(language, "network_seen").to_owned()),
-        NetworkSeen::Silent(seconds) => (time(*seconds), text(language, "network_silent").to_owned()),
+        NetworkSeen::Silent(seconds) => (time(*seconds), silent_text(language, NETWORK_SEEN_SECONDS)),
         NetworkSeen::NoEvents => (missing(), text(language, "network_no_events").to_owned()),
         NetworkSeen::Missing => (missing(), missing()),
         NetworkSeen::Failed(word) => (network_failed_text(language, word), network_failed_text(language, word)),
@@ -1011,10 +1151,7 @@ pub fn network_row(language: Language, row: &NetworkRow) -> Markup {
 /// The line of a stopped page; a device counts as not read when the word that stopped the page is its answer.
 pub fn network_stopped_text(language: Language, word: &'static str, rows: &[NetworkRow]) -> String {
     let unread = rows.iter().filter(|row| row.seen == NetworkSeen::Failed(word)).count();
-    text(language, "network_stopped")
-        .replace("{word}", word)
-        .replace("{unread}", &unread.to_string())
-        .replace("{total}", &rows.len().to_string())
+    stopped_text(language, "network_stopped", word, unread, rows.len())
 }
 
 
@@ -1026,7 +1163,7 @@ pub fn network_notices(language: Language, view: &NetworkView) -> Markup {
             div class="notice" { (network_stopped_text(language, word, &view.rows)) }
         }
         @if let Some(word) = view.list_failed {
-            div class="notice" { (text(language, "network_list_incomplete").replace("{word}", word)) }
+            div class="notice" { (text(language, "network_list_incomplete").replace("{word}", word_text(language, word))) }
         }
         @if view.unsearched {
             div class="notice" { (text(language, "network_unsearched").replace("{count}", &searched.to_string())) }
@@ -1104,10 +1241,7 @@ pub fn network_hosts_stopped_text(language: Language, word: &'static str, hosts:
             row.interfaces == InterfacesCell::Failed(word) || row.receive == TrafficCell::Failed(word) || row.transmit == TrafficCell::Failed(word)
         })
         .count();
-    text(language, "network_hosts_stopped")
-        .replace("{word}", word)
-        .replace("{unread}", &unread.to_string())
-        .replace("{total}", &hosts.len().to_string())
+    stopped_text(language, "network_hosts_stopped", word, unread, hosts.len())
 }
 
 
@@ -1287,7 +1421,7 @@ pub fn vuln_cell_text(language: Language, cell: &VulnCell) -> String {
         VulnCell::Empty(LookDate::Recent(at)) => dated(language, "vulns_none", *at),
         VulnCell::Empty(look) => look_text(language, *look),
         VulnCell::NeverChecked => text(language, "vulns_never").to_owned(),
-        VulnCell::NotScanned => failed_text(language, "not scanned"),
+        VulnCell::NotScanned => failed_text(language, HOST_WORD_NOT_SCANNED),
         VulnCell::Failed(word) => failed_text(language, word),
     }
 }
@@ -1301,25 +1435,31 @@ pub fn workstation_row(language: Language, row: &WorkstationRow) -> Markup {
                 td { (host_os_text(language, &row.os)) (system_line(language, &row.system)) }
                 (host_cells(language, &row.row))
                 td { (vuln_cell_text(language, &row.vulns)) }
+                (update_cell(language, &row.row.id))
+                (software_cell(language, &row.row.id))
             }
         }
     } else {
         html! {
-            tr { td colspan="7" { (text(language, "asset_unreadable")) } }
+            tr { td colspan="10"{ (text(language, "asset_unreadable")) } }
         }
     }
 }
 
 
-pub fn workstations_page(language: Language, menu: Menu<'_>, rows: &[WorkstationRow], more: bool) -> Markup {
+pub fn workstations_page(language: Language, menu: Menu<'_>, view: &WorkstationsView) -> Markup {
     layout(
         language,
         "title_workstations",
         Some(menu),
         html! {
             h1 { (text(language, "title_workstations")) }
-            (more_assets_notice(language, more))
-            @if rows.is_empty() {
+            (more_assets_notice(language, view.more))
+            (silent_notice(language, view.silent))
+            @if view.left_out > 0 {
+                div class="notice" { (counted_notice(language, "workstations_left_one", "workstations_left", view.left_out as u64)) }
+            }
+            @if view.rows.is_empty() {
                 div { (text(language, "workstations_empty")) }
             } @else {
                 table {
@@ -1328,14 +1468,17 @@ pub fn workstations_page(language: Language, menu: Menu<'_>, rows: &[Workstation
                             th { (text(language, "col_asset_id")) }
                             th { (text(language, "col_os")) }
                             th { (text(language, "col_last_seen")) }
+                            th { (text(language, "col_agent_version")) }
                             th { (text(language, "col_cpu")) }
                             th { (text(language, "col_memory")) }
                             th { (text(language, "col_system_disk")) }
                             th { (text(language, "col_vulns")) }
+                            th { (text(language, "hosts_update")) }
+                            th { (text(language, "software_link")) }
                         }
                     }
                     tbody {
-                        @for row in rows { (workstation_row(language, row)) }
+                        @for row in &view.rows { (workstation_row(language, row)) }
                     }
                 }
             }
@@ -2925,8 +3068,12 @@ pub fn status_incident_page(language: Language, menu: Menu<'_>) -> Markup {
 }
 
 
+/// The window of the events a scan page opens: the longest, because an answer is often read hours after the scan.
+pub const SCAN_EVENTS_WINDOW: &str = "24h";
+
+
 /// The forms of the orders, blank: nothing is asked of the platform before one is sent.
-pub fn orders_page(language: Language, menu: Menu<'_>) -> Markup {
+pub fn orders_page(language: Language, menu: Menu<'_>, values: &Form) -> Markup {
     layout(
         language,
         "nav_orders",
@@ -2936,7 +3083,42 @@ pub fn orders_page(language: Language, menu: Menu<'_>) -> Markup {
             div { (text(language, "orders_critical_hint")) }
             @for order in [&UPDATE_ORDER, &POLICY_ORDER] {
                 h2 { (text(language, order.spec.title)) }
-                (form_markup(language, menu.csrf, order.spec, order.confirm_path, &Form::new()))
+                (form_markup(language, menu.csrf, order.spec, order.confirm_path, values))
+            }
+            h2 { (text(language, SCAN_FORM.title)) }
+            div { (text(language, "scan_before")) }
+            div { (text(language, "scan_at_once")) }
+            (form_markup(language, menu.csrf, &SCAN_FORM, SCAN_PATH, values))
+        },
+    )
+}
+
+
+/// What one machine answered to one scan. No colour is chosen from the answer: on Windows every scan ends as a failure.
+pub fn scan_page(language: Language, menu: Menu<'_>, key: &ScanKey, answer: &ScanAnswer) -> Markup {
+    let host = Some(key.agent.as_str()).filter(|agent| valid_events_host(agent));
+    layout(
+        language,
+        "title_scan",
+        Some(menu),
+        html! {
+            h1 { (text(language, "title_scan")) }
+            table {
+                tr { th { (text(language, "order_agent")) } td { (key.agent) } }
+                tr { th { (text(language, "order_sequence")) } td { (key.sequence) } }
+            }
+            div id="scan-outcome" {
+                @for line in answer.lines { div { (text(language, line)) } }
+                @if let Some(word) = &answer.word { div { (text(language, "scan_word")) " " (word) } }
+            }
+            (go(&scan_address(SCAN_PATH, key), text(language, "scan_again")))
+            div { (text(language, "scan_keep")) }
+            h2 { (text(language, "scan_events")) }
+            div { (text(language, "scan_events_match")) }
+            form method="get" action="/events" class="go" {
+                input type="hidden" name="window" value=(SCAN_EVENTS_WINDOW);
+                @if let Some(name) = host { input type="hidden" name="host" value=(name); }
+                button type="submit" { (text(language, "scan_events_open")) }
             }
         },
     )
@@ -4168,6 +4350,208 @@ pub fn head_of(language: Language, keys: &[&str]) -> Markup {
 }
 
 
+/// The updates; the version to copy is the offered one, and the title of its column says so.
+pub const SOFTWARE_UPDATE_COLUMNS: [&str; 4] = ["col_name", "software_installed", "software_offered", "software_security"];
+
+
+pub const SOFTWARE_PROGRAM_COLUMNS: [&str; 2] = ["col_name", "software_version"];
+
+
+/// The refusal words of `platform` `software_list.rs` and the text of each; any other word has one fixed text.
+pub const SOFTWARE_REFUSALS: [(&str, &str); 4] = [
+    ("too_many", "software_too_many"),
+    ("too_large", "software_too_large"),
+    ("not_read", "software_not_read"),
+    ("no_complete_run", "software_no_run"),
+];
+
+
+/// The words of a run that is not shown which the platform makes itself; the others are the outcome words of an agent.
+pub const SOFTWARE_FAILURES: [(&str, &str); 3] = [
+    ("moved", "software_failed_moved"),
+    ("empty", "software_failed_empty"),
+    ("other", STOP_UNKNOWN_KEY),
+];
+
+
+/// From two days on, an age is told in days.
+const AGE_IN_DAYS_FROM: u64 = 172_800;
+
+
+const SECONDS_PER_DAY: u64 = 86_400;
+
+
+/// A text the owner copies into a file that installs as root: anything but the exact plain text is marked as such.
+pub fn software_text(language: Language, value: &str) -> Markup {
+    let shown = clip_identity(language, value, MAX_FIELD_CHARS);
+    let exact = shown == value && value.is_ascii();
+    html! {
+        (shown)
+        @if !exact { " " span class="notice" { "(" (text(language, "software_altered")) ")" } }
+    }
+}
+
+
+pub fn software_name(language: Language, row: &SoftwareItemView) -> Markup {
+    html! {
+        td {
+            (software_text(language, &row.name))
+            @if row.refused_by_deploy { div class="notice" { (text(language, "software_undeployed")) } }
+        }
+    }
+}
+
+
+/// Null is "not known by winget": the page never says "no" for a machine that did not.
+pub fn software_security(security: Option<bool>) -> &'static str {
+    match security {
+        Some(true) => "cert_yes",
+        Some(false) => "cert_no",
+        None => "software_security_unknown",
+    }
+}
+
+
+pub fn software_item(language: Language, row: Option<&SoftwareItemView>, columns: usize) -> Markup {
+    let version = |value: Option<&String>| {
+        value.map_or_else(
+            || html! { (text(language, "software_no_version")) },
+            |known| software_text(language, known),
+        )
+    };
+    match row {
+        Some(found) => html! {
+            tr {
+                (software_name(language, found))
+                td { (version(found.version.as_ref())) }
+                @if let Some(offered) = &found.candidate {
+                    td { (software_text(language, offered)) }
+                    td { (text(language, software_security(found.security))) }
+                }
+            }
+        },
+        None => deployment_unreadable(language, columns),
+    }
+}
+
+
+/// The word of a run that is not shown; a text that is no outcome word is never repeated.
+pub fn software_failure_text(language: Language, word: &str) -> &str {
+    match SOFTWARE_FAILURES.iter().find(|(known, _)| *known == word) {
+        Some((_, key)) => text(language, key),
+        None if valid_outcome_word(word) => word,
+        None => text(language, STOP_UNKNOWN_KEY),
+    }
+}
+
+
+pub fn software_failure_line(language: Language, failure: &SoftwareFailure) -> String {
+    let date = failure
+        .at
+        .as_deref()
+        .map_or_else(|| text(language, "unknown").to_owned(), |at| stored_time(language, at));
+    text(language, "software_failed")
+        .replace("{date}", &date)
+        .replace("{word}", software_failure_text(language, &failure.word))
+}
+
+
+pub fn software_age(language: Language, seconds: u64) -> String {
+    if seconds < AGE_IN_DAYS_FROM {
+        counted_notice(language, "software_age_hour", "software_age_hours", seconds / SECONDS_PER_HOUR)
+    } else {
+        text(language, "software_age_days").replace("{count}", &(seconds / SECONDS_PER_DAY).to_string())
+    }
+}
+
+
+/// What is not in the table, one line for each cause.
+pub fn software_gaps(language: Language, lines: &SoftwareLines) -> Vec<String> {
+    [
+        (lines.skipped, "software_skipped_one", "software_skipped"),
+        (lines.truncated, "software_truncated_one", "software_truncated"),
+        (lines.missing, "software_missing_one", "software_missing"),
+        (lines.refused, "software_left_out_one", "software_left_out"),
+    ]
+    .into_iter()
+    .filter(|(count, _, _)| *count > 0)
+    .map(|(count, one, many)| counted_notice(language, one, many, count))
+    .collect()
+}
+
+
+/// "Nothing to update" is a promise: only for an empty list of updates with nothing left out.
+pub fn software_empty_key(updates: bool, gaps: &[String]) -> &'static str {
+    if updates && gaps.is_empty() {
+        "software_nothing"
+    } else {
+        "software_no_line"
+    }
+}
+
+
+pub fn software_table(language: Language, lines: &SoftwareLines, updates: bool) -> Markup {
+    let columns: &[&str] = if updates { &SOFTWARE_UPDATE_COLUMNS } else { &SOFTWARE_PROGRAM_COLUMNS };
+    let gaps = software_gaps(language, lines);
+    html! {
+        div { (text(language, "software_run").replace("{date}", &stored_time(language, &lines.run_at))) }
+        @if let Some(age) = lines.lists_age_seconds { div { (software_age(language, age)) } }
+        @for gap in &gaps { div class="notice" { (gap) } }
+        @if lines.rows.is_empty() {
+            div { (text(language, software_empty_key(updates, &gaps))) }
+        } @else {
+            @if !updates { div { (text(language, "software_check_winget")) } }
+            table {
+                (head_of(language, columns))
+                tbody { @for row in &lines.rows { (software_item(language, row.as_ref(), columns.len())) } }
+            }
+        }
+    }
+}
+
+
+pub fn software_refusal(language: Language, word: &str, count: Option<u64>) -> String {
+    let key = SOFTWARE_REFUSALS
+        .iter()
+        .find(|(known, _)| *known == word)
+        .map_or("software_refused", |(_, found)| *found);
+    let reason = text(language, key);
+    count.map_or_else(
+        || format!("{reason}."),
+        |number| format!("{reason} ({}).", counted_notice(language, "software_line", "software_lines", number)),
+    )
+}
+
+
+pub fn software_section(language: Language, kind: &SoftwareKind, updates: bool) -> Markup {
+    html! {
+        h2 { (text(language, if updates { "software_updates" } else { "software_programs" })) }
+        @if let Some(failure) = &kind.failure { div class="notice" { (software_failure_line(language, failure)) } }
+        @match &kind.state {
+            SoftwareState::NotSent => div { (text(language, "software_not_sent")) },
+            SoftwareState::Refused { word, count } => div class="notice" { (software_refusal(language, word, *count)) },
+            SoftwareState::Listed(lines) => (software_table(language, lines, updates)),
+        }
+    }
+}
+
+
+/// The software of one machine, the updates first: no script, and nothing here orders anything.
+pub fn software_page(language: Language, menu: Menu<'_>, view: &SoftwareView) -> Markup {
+    layout(
+        language,
+        "title_software",
+        Some(menu),
+        html! {
+            h1 { (text(language, "title_software")) ": " (view.agent) }
+            div { (text(language, "software_copy")) " " (go("/deployments", text(language, "title_deployments"))) }
+            (software_section(language, &view.updates, true))
+            (software_section(language, &view.programs, false))
+        },
+    )
+}
+
+
 pub fn deployment_unreadable(language: Language, columns: usize) -> Markup {
     html! {
         tr { td colspan=(columns) { (text(language, "deployment_unreadable")) } }
@@ -4214,13 +4598,55 @@ pub fn deployments_page(language: Language, menu: Menu<'_>, list: &[Option<Deplo
 }
 
 
-pub fn deployment_device_row(language: Language, row: Option<&DeploymentDevice>) -> Markup {
+/// A machine the next wave waits for: neither a failure nor a success, and what happens next.
+pub fn absent_text(language: Language, seen: &LastSeen) -> String {
+    let word = |key: &str| text(language, key);
+    let last = match seen {
+        LastSeen::At(stored) => format!("{} {}", word("deploy_last_seen"), stored_time(language, stored)),
+        LastSeen::Never => word("deploy_seen_never").to_owned(),
+        LastSeen::Unread => format!("{} {}", word("deploy_last_seen"), word("unknown")),
+    };
+    format!("{} ({last}): {}", word("deploy_not_heard"), word("deploy_absent_rest"))
+}
+
+
+/// Whom the next wave waits for; an empty list says nothing, because a stopped, soaking or complete deployment has one too.
+pub fn held_line(language: Language, held_by: Option<&[Option<String>]>) -> Markup {
+    let unreadable = text(language, "deployment_unreadable");
+    let names = held_by.map(|held| {
+        held.iter()
+            .map(|name| name.as_deref().unwrap_or(unreadable))
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    html! {
+        @match names {
+            None => div class="notice" { (text(language, "deploy_presence_unread")) },
+            Some(waited) if !waited.is_empty() => div class="notice" { (text(language, "deploy_held_by")) ": " (waited) },
+            Some(_) => {}
+        }
+    }
+}
+
+
+/// Why a machine is where it is: its failure, or that the next wave waits for it while it has no order.
+pub fn device_reason(language: Language, found: &DeploymentDevice, held: &BTreeSet<&str>) -> String {
+    let absent = found.state_key == NOT_ISSUED_KEY && held.contains(found.device.as_str());
+    match &found.reason {
+        Some(word) => reason_text(language, word).to_owned(),
+        None if absent => absent_text(language, &found.last_seen),
+        None => NO_TIME.to_owned(),
+    }
+}
+
+
+pub fn deployment_device_row(language: Language, row: Option<&DeploymentDevice>, held: &BTreeSet<&str>) -> Markup {
     match row {
         Some(found) => html! {
             tr {
                 td { (clip_identity(language, &found.device, MAX_FIELD_CHARS)) }
                 td { (text(language, found.state_key)) }
-                td { (found.reason.as_ref().map_or(NO_TIME, |word| reason_text(language, word))) }
+                td { (device_reason(language, found, held)) }
             }
         },
         None => deployment_unreadable(language, DEPLOYMENT_DEVICE_COLUMNS.len()),
@@ -4286,6 +4712,7 @@ pub fn move_page(language: Language, menu: Menu<'_>, title: &'static str, name: 
             table { tbody { @for (key, count) in sizes.chain(counts) { tr { th { (text(language, key)) } td { (count) } } } } }
             @for (key, lines) in report.groups.iter().filter(|(_, lines)| !lines.is_empty()) {
                 h2 { (text(language, key)) }
+                @if *key == ABSENT_KEY { div { (text(language, "deploy_absent_note")) } }
                 table {
                     (head_of(language, &MOVED_COLUMNS))
                     tbody { @for line in lines { (moved_row(language, line.as_ref())) } }
@@ -4301,6 +4728,7 @@ pub fn move_page(language: Language, menu: Menu<'_>, title: &'static str, name: 
 /// One deployment and its waves in file order, then its forms: no script; every text of the reply is clipped and escaped.
 pub fn deployment_page(language: Language, menu: Menu<'_>, detail: &DeploymentDetail) -> Markup {
     let identity = |value: &str| clip_identity(language, value, MAX_FIELD_CHARS);
+    let held: BTreeSet<&str> = detail.held_by.iter().flatten().flatten().map(String::as_str).collect();
     layout(
         language,
         "title_deployment",
@@ -4310,6 +4738,7 @@ pub fn deployment_page(language: Language, menu: Menu<'_>, detail: &DeploymentDe
             @if let Some(key) = detail.stop_key {
                 div class="notice" { (text(language, "deployment_stopped")) ": " (text(language, key)) }
             }
+            (held_line(language, detail.held_by.as_deref()))
             table {
                 tbody {
                     tr { th { (text(language, "deployment_digest")) } td { (detail.digest.as_deref().map_or(text(language, "deployment_no_digest").to_owned(), digest_prefix)) } }
@@ -4326,7 +4755,10 @@ pub fn deployment_page(language: Language, menu: Menu<'_>, detail: &DeploymentDe
                 div { (text(language, "deployment_soak")) ": " (wave.soak_seconds) }
                 table {
                     (head_of(language, &DEPLOYMENT_DEVICE_COLUMNS))
-                    tbody { @for row in &wave.devices { (deployment_device_row(language, row.as_ref())) } }
+                    tbody { @for row in &wave.devices { (deployment_device_row(language, row.as_ref(), &held)) } }
+                }
+                @for key in wave_advice(&detail.manager, wave) {
+                    div class="notice" { (text(language, key)) " " (text(language, "deployment_advice_again")) }
                 }
             }
             (deployment_forms(language, menu.csrf, detail))

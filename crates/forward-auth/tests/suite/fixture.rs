@@ -156,6 +156,7 @@ pub fn cookie_for(world: &World, subject: &str, groups: &[&str], host: &str, min
         subject,
         groups: &member_of,
         host,
+        sign_in_end: None,
     };
     Ok(mint_cookie(
         &session_keys_of(world)?,
@@ -163,5 +164,6 @@ pub fn cookie_for(world: &World, subject: &str, groups: &[&str], host: &str, min
         &request,
         &move || minted_at,
         os_random,
-    )?)
+    )?
+    .value)
 }

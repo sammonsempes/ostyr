@@ -14,6 +14,8 @@ pub enum WafError {
     BadTls(&'static str),
     #[error("invalid forward_auth section: {0}")]
     BadForwardAuth(&'static str),
+    #[error("{}", crate::limits::OWN_CROWDSEC_OFF)]
+    CrowdsecOff,
     #[error("the ACME CA root file is untrusted or unreadable")]
     CaRoot(#[source] ConfigError),
     #[error("the front certificate file is untrusted or unreadable")]

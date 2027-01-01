@@ -51,7 +51,7 @@ fn every_reader_and_a_caller_with_its_own_handle_refuse_a_cut_log_and_leave_it_u
 
 #[cfg(windows)]
 #[test]
-fn windows_repairs_nothing_and_leaves_the_cut_log_untouched() -> TestResult {
+fn windows_never_repairs_a_handle_the_caller_holds() -> TestResult {
     let (lines, _) = build_log(COMPLETE_RECORDS)?;
     let full: String = lines.concat();
     let complete: usize = lines.iter().take(COMPLETE_RECORDS - 1).map(String::len).sum();
@@ -60,7 +60,8 @@ fn windows_repairs_nothing_and_leaves_the_cut_log_untouched() -> TestResult {
     [complete + 1, full.len() - 1].iter().try_for_each(|length| -> TestResult {
         let content = full.as_bytes().get(..*length).ok_or("cut out of range")?;
         write_private(&path, content)?;
-        assert!(is_cut_at(&core_audit::log::open_file_log(&path), COMPLETE_RECORDS));
+        let held = core_audit::log::open_checked(&path)?;
+        assert!(is_cut_at(&core_audit::log::continue_locked_log(&path, held), COMPLETE_RECORDS));
         assert_eq!(fs::read(&path)?, content);
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         fs::remove_file(&path)?;

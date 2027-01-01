@@ -13,6 +13,7 @@ use dhcp_kea::heartbeat::{
     prepare_heartbeat, protected_files, recording, reset_round, source_class, touch_heartbeat, touching, SourceHealth, HEARTBEAT_PERIOD,
     MAX_SOURCE_FAILURES, MAX_WAIT_STEPS, NO_ABSOLUTE, SOURCE_ABSENT, SOURCE_NOT_READ, SOURCE_NOT_REGULAR, SOURCE_OK, SOURCE_UNREADABLE,
 };
+use dhcp_kea::history::DEFAULT_RETENTION_DAYS;
 use dhcp_kea::serve::{
     collect, load_settings, one_round, open_known, open_service_settings_from, reload_audit, run_round, serve, settings_state, start_only_changed,
     start_with, Follower, KnownDevices, ServiceSettings, Stop,
@@ -499,6 +500,7 @@ fn settings_in(root: &Path) -> ServiceSettings {
         heartbeat_file: None,
         interval_seconds: TEN,
         statement_deadline_seconds: TEN,
+        retention_days: DEFAULT_RETENTION_DAYS,
     }
 }
 

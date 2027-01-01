@@ -54,6 +54,9 @@ const SMALL_PARTS: [u16; 4] = [1, 2, 3, 0];
 const ABOVE_PE: u64 = 70_000;
 
 
+const TWO_FETCHES: usize = 2;
+
+
 const NOT_UTF8: [u8; 3] = [0xff, 0xfe, b'\n'];
 
 
@@ -240,17 +243,61 @@ async fn a_rolled_back_version_is_refused_first_and_a_corrupt_list_is_unreadable
 
 
 #[tokio::test]
-async fn a_staged_file_or_a_pending_marker_makes_the_order_busy_before_any_fetch() -> TestResult {
+async fn a_pending_marker_makes_the_order_busy_before_any_fetch_and_keeps_the_staged_file() -> TestResult {
+    let content = good_content()?;
+    let order = order_for(&content, NEWER, SEED)?;
+    let marked = rig_good(&content)?;
+    assert_eq!(staged(&marked, &order), Ok(()));
+    plant(&marked, PENDING_FILE, "x")?;
+    assert_eq!(staged(&marked, &order), Err(WORD_BUSY));
+    assert_eq!(fetches(&marked), 1);
+    assert_eq!(stage_names(&marked), [format!("{}.exe", order.sha256)]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_leftover_of_the_stage_is_removed_and_the_order_is_taken() -> TestResult {
     let content = good_content()?;
     let order = order_for(&content, NEWER, SEED)?;
     let occupied = rig_good(&content)?;
     assert_eq!(staged(&occupied, &order), Ok(()));
-    assert_eq!(staged(&occupied, &order), Err(WORD_BUSY));
-    assert_eq!(fetches(&occupied), 1);
-    let marked = rig_good(&content)?;
-    plant(&marked, PENDING_FILE, "x")?;
-    assert_eq!(staged(&marked, &order), Err(WORD_BUSY));
-    assert_eq!(fetches(&marked), 0);
+    fs::write(stage_path(occupied.root.path()).join("another"), "x")?;
+    assert_eq!(staged(&occupied, &order), Ok(()));
+    assert_eq!(fetches(&occupied), TWO_FETCHES);
+    assert_eq!(stage_names(&occupied), [format!("{}.exe", order.sha256)]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_leftover_that_cannot_be_removed_is_busy_until_it_can() -> TestResult {
+    let content = good_content()?;
+    let order = order_for(&content, NEWER, SEED)?;
+    let blocked = rig_good(&content)?;
+    let leftover = stage_path(blocked.root.path()).join("leftover");
+    fs::create_dir_all(&leftover)?;
+    assert_eq!(staged(&blocked, &order), Err(WORD_BUSY));
+    assert_eq!(fetches(&blocked), 0);
+    assert!(leftover.is_dir());
+    fs::remove_dir(&leftover)?;
+    assert_eq!(staged(&blocked, &order), Ok(()));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_link_left_in_the_stage_is_removed_and_its_target_is_kept() -> TestResult {
+    let content = good_content()?;
+    let order = order_for(&content, NEWER, SEED)?;
+    let linked = rig_good(&content)?;
+    let target = linked.root.path().join("kept");
+    fs::write(&target, "kept")?;
+    fs::create_dir_all(stage_path(linked.root.path()))?;
+    std::os::unix::fs::symlink(&target, stage_path(linked.root.path()).join("link"))?;
+    assert_eq!(staged(&linked, &order), Ok(()));
+    assert_eq!(fs::read(&target)?, b"kept");
+    assert_eq!(stage_names(&linked), [format!("{}.exe", order.sha256)]);
     Ok(())
 }
 

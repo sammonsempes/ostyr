@@ -751,6 +751,7 @@ async fn each_session_end_closes_the_row_once_with_its_reason() -> TestResult {
         (PumpEnd::OverBudget, CloseReason::ChannelDead, "channel_dead"),
         (PumpEnd::BadFrame, CloseReason::ChannelDead, "channel_dead"),
         (PumpEnd::Broken, CloseReason::ChannelDead, "channel_dead"),
+        (PumpEnd::Revoked, CloseReason::ChannelDead, "channel_dead"),
     ] {
         let mut bench = bench()?;
         let handle = started(&mut bench)?;
@@ -1388,7 +1389,7 @@ async fn the_place_is_given_back_after_the_late_file_is_gone() -> TestResult {
         std::thread::sleep(TURN);
         frozen.returned.load(Ordering::SeqCst) && fs::read_dir(&directory).is_ok_and(|found| found.count() == 0)
     });
-    assert!(gone && table.len() == 1);
+    assert!(gone && table.entries.len() == 1);
     Ok(())
 }
 
@@ -1657,6 +1658,7 @@ fn every_item_has_its_event() -> TestResult {
         PumpEnd::OverBudget,
         PumpEnd::BadFrame,
         PumpEnd::Broken,
+        PumpEnd::Revoked,
     ] {
         assert!(matches!(pump_event(Ok(end)), BridgeEvent::BrowserDead));
     }

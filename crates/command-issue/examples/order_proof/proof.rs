@@ -1,3 +1,4 @@
+use crate::scan::scan_action;
 use crate::types::{Kind, Sent, Slots};
 use agent_command::model::{KeyClass, PackageManager, TrustedKey, TrustedKeys};
 use agent_command::sign::os_random;
@@ -19,8 +20,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 
-const USAGE: &str = "usage: order_proof <pg-settings.yaml> init | concurrent <connections> <total> <agent> [shell|deploy] | \
-    crash <agent> [shell|deploy] | next <agent> | sensitive <agent> <out-dir> | confirm raise <tenant> <deadline-seconds> (answers on stdin) | confirm parallel <agent> <connections> <rounds>";
+const USAGE: &str = "usage: order_proof <pg-settings.yaml> init | concurrent <connections> <total> <agent> [shell|deploy|scan] | \
+    crash <agent> [shell|deploy|scan] | next <agent> | sensitive <agent> <out-dir> | confirm raise <tenant> <deadline-seconds> (answers on stdin) | confirm parallel <agent> <connections> <rounds>";
 
 
 const TENANT: &str = "lab";
@@ -33,6 +34,9 @@ const SHELL_KEY_ID: &str = "shell-lab";
 
 
 const DEPLOY_KEY_ID: &str = "deploy-lab";
+
+
+const SCAN_KEY_ID: &str = "scan-lab";
 
 
 const SHELL_SECONDS: u32 = 600;
@@ -75,11 +79,13 @@ fn new_slots() -> Result<Slots, Box<dyn Error>> {
     let routine = fresh_pair(KEY_ID)?;
     let shell = fresh_pair(SHELL_KEY_ID)?;
     let deploy = fresh_pair(DEPLOY_KEY_ID)?;
+    let scan = fresh_pair(SCAN_KEY_ID)?;
     let keys = TrustedKeys {
         keys: BTreeMap::from([
             (KEY_ID.to_owned(), key_of(&routine, KeyClass::Routine, &["ping", "collect_status"])),
             (SHELL_KEY_ID.to_owned(), key_of(&shell, KeyClass::Sensitive, &["open_shell"])),
             (DEPLOY_KEY_ID.to_owned(), key_of(&deploy, KeyClass::Sensitive, &["deploy_package"])),
+            (SCAN_KEY_ID.to_owned(), key_of(&scan, KeyClass::Sensitive, &["av_scan"])),
         ]),
     };
     Ok(Slots {
@@ -87,6 +93,7 @@ fn new_slots() -> Result<Slots, Box<dyn Error>> {
         routine: ArcSwap::from_pointee(routine),
         shell: ArcSwap::from_pointee(shell),
         deploy: ArcSwap::from_pointee(deploy),
+        av_scan: ArcSwap::from_pointee(scan),
     })
 }
 
@@ -106,6 +113,7 @@ fn action_for(kind: Kind) -> IssueAction {
     match kind {
         Kind::Ping => IssueAction::Ping,
         Kind::Deploy => deploy_action("nginx"),
+        Kind::Scan => scan_action("C:\\"),
         Kind::Shell => IssueAction::OpenShell {
             session_id: "shell-session-1".to_owned(),
             asset: "srv-1".to_owned(),
@@ -122,7 +130,7 @@ fn action_for(kind: Kind) -> IssueAction {
 fn class_word(kind: Kind) -> &'static str {
     match kind {
         Kind::Ping => "routine",
-        Kind::Shell | Kind::Deploy => "sensitive",
+        Kind::Shell | Kind::Deploy | Kind::Scan => "sensitive",
     }
 }
 
@@ -131,6 +139,7 @@ fn kind_of(word: &str) -> Result<Kind, Box<dyn Error>> {
     match word {
         "shell" => Ok(Kind::Shell),
         "deploy" => Ok(Kind::Deploy),
+        "scan" => Ok(Kind::Scan),
         _ => Err(USAGE.into()),
     }
 }
@@ -184,6 +193,7 @@ async fn issue_many(
         desktop: None,
         shell: Some(&slots.shell),
         deploy: Some(&slots.deploy),
+        av_scan: Some(&slots.av_scan),
         limits: Limits::default(),
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: DEADLINE,
@@ -267,6 +277,7 @@ async fn crash(settings: &Path, agent: &str, kind: Kind) -> Result<(), Box<dyn E
         desktop: None,
         shell: Some(&slots.shell),
         deploy: Some(&slots.deploy),
+        av_scan: Some(&slots.av_scan),
         limits: Limits::default(),
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: DEADLINE,

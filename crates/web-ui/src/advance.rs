@@ -47,6 +47,10 @@ pub const PARTIAL_KEY: &str = "deploy_rows_full";
 pub const CHANGED_KEY: &str = "deploy_changed";
 
 
+/// The machines that got no order because they were not heard: neither a failure nor a success.
+pub const ABSENT_KEY: &str = "deploy_absent";
+
+
 /// One call of a deployment: its last path segment, and what became of the orders when it is refused and when nobody knows.
 pub struct DeployCall {
     pub leaf: &'static str,
@@ -158,6 +162,8 @@ pub struct AdvanceWire<'a> {
     #[serde(borrow)]
     pub deferred: Vec<&'a RawValue>,
     #[serde(borrow)]
+    pub absent: Vec<&'a RawValue>,
+    #[serde(borrow)]
     pub failed: Vec<&'a RawValue>,
     #[serde(borrow)]
     pub already_taken: Vec<&'a RawValue>,
@@ -238,6 +244,7 @@ pub fn read_advance(bytes: &[u8], digest: &str) -> Option<MoveReport> {
         ("deployment_state_issued", lines_of(&wire.issued, read_machine)?),
         ("deploy_failed", lines_of(&wire.failed, read_failed)?),
         ("deploy_deferred", lines_of(&wire.deferred, read_machine)?),
+        (ABSENT_KEY, lines_of(&wire.absent, read_machine)?),
         ("deploy_taken", lines_of(&wire.already_taken, read_machine)?),
     ];
     groups.extend(settled.groups);
@@ -362,7 +369,7 @@ pub async fn submit_confirm(state: &WebState, source: IpAddr, headers: &HeaderMa
     let summary = StepUpSummary {
         kind: DEPLOYMENT_KIND,
         request_id: created.request_id,
-        digest,
+        digest: Some(digest),
         rows,
         action: format!("/{DEPLOYMENT_PATH_PREFIX}{}/{}", detail.name, ADVANCE_CALL.leaf),
         fields: Vec::new(),

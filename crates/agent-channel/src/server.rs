@@ -1,3 +1,4 @@
+use crate::authority::note_agent;
 use crate::error::{error_class, serve_kind, ChannelError, IdentityError};
 use crate::identity::{identity_from_chain, serials_from_chain};
 use crate::limits::{bounded_text, bump, open_slot};
@@ -65,6 +66,7 @@ pub async fn serve_with_relay(
     let serving = Serving {
         acceptor: TlsAcceptor::from(tls.config),
         agent_only: tls.agent_only,
+        agents: tls.agents,
         router,
         state,
         revocations,
@@ -154,6 +156,7 @@ pub fn admission_of(serving: &Serving, capacity: usize, evicted: oneshot::Receiv
         capacity,
         evicted,
         agent_only: serving.agent_only.clone(),
+        agents: Arc::clone(&serving.agents),
     }
 }
 
@@ -359,6 +362,7 @@ pub async fn run_connection(
             .try_acquire_owned()
             .map_err(|_refused| connection_capped(&state, settings.max_total_connections, admission.capacity))?;
         let _connection = open_slot(&state, &identity, SlotKind::Connection).map_err(|_refused| too_many_connections(&identity))?;
+        note_agent(&admission.agents, tls.get_ref().1.peer_certificates(), &identity);
         let first_request = Arc::new(Notify::new());
         let noted = Arc::clone(&first_request);
         let service = router.layer(Extension(identity)).map_request(move |request| {

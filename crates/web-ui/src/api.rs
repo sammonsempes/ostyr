@@ -1,15 +1,16 @@
 use crate::deployments::{is_read_path, read_refusal_failure};
-use crate::error::{unavailable, ApiFailure};
+use crate::error::{unavailable, ApiFailure, MAX_WORKSTATIONS};
 use crate::model::{
-    Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AssetSummaryView, AttackBodyScan,
-    AttackListView, AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, DesktopListView, DesktopListWire,
-    DesktopRowView, DhcpQuery, EventsPageView, EventsQuery, EventsSearch, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView,
-    HostCell, HostOs, HostRow, HostSeen, InterfacesCell, ListLook, LookDate, LookupView, MachineRow, MachineView, MachinesTable, MachinesView,
-    NetworkDetail, NetworkHostRow, NetworkListing, NetworkRow, NetworkSeen, NetworkView, NewObservable, NewStatusIncident, ObservableListView,
-    OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunScan, PlaybookRunView, PlaybookTrace, PostureView,
-    RiskDetailView, RiskListView, SeriesPointView, SeriesReplyView, ShellListView, ShellQuery, ShellSessionView, SlaBodyScan, SlaListView,
-    SlaReportView, StateAssetView, StateListView, StatusIncidentView, SystemCell, SystemEnd, SystemView, TraceStepView, TrafficCell, VulnAssetView,
-    VulnCell, VulnListView, WorkstationRow,
+    AgentsReplyView, Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AssetSummaryView,
+    AttackBodyScan, AttackListView, AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, DesktopListView,
+    DesktopListWire, DesktopRowView, DhcpQuery, EventsPageView, EventsQuery, EventsSearch, FindingsView, GrcBodyScan, GrcListView, GrcReportView,
+    GroupListView, HeardAgent, Heartbeats, HostCell, HostOs, HostRow, HostSeen, HostVersion, HostsView, InterfacesCell, LastMetric, ListLook,
+    LookDate, LookupView, MachineRow, MachineView, MachinesTable, MachinesView, NetworkDetail, NetworkHostRow, NetworkListing, NetworkRow,
+    NetworkSeen, NetworkView, NewObservable, NewStatusIncident, ObservableListView, OncallAction, OncallAlertView, OncallListView, PlaybookListView,
+    PlaybookRunItem, PlaybookRunScan, PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView, RiskListView, SeriesPointView, SeriesReplyView,
+    ShellListView, ShellQuery, ShellSessionView, SlaBodyScan, SlaListView, SlaReportView, SoftwareFailure, SoftwareItemView, SoftwareKind,
+    SoftwareLines, SoftwareReplyScan, SoftwareScan, SoftwareState, SoftwareView, StateAssetView, StateListView, StatusIncidentView, SystemCell,
+    SystemEnd, SystemView, TraceStepView, TrafficCell, VulnAssetView, VulnCell, VulnListView, WorkstationRow, WorkstationsView,
 };
 use crate::strings::checked_triage_status;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -17,9 +18,10 @@ use ecs_normalise::suricata::{clean_identity, is_unsafe, MAX_FIELD_CHARS};
 use reqwest::header::{HeaderName, HeaderValue, CONTENT_TYPE};
 use reqwest::{Method, Response, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use serde_json::value::RawValue;
+use siem_ingest::identity::{is_agent_id, MAX_AGENT_ID_BYTES};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
@@ -400,6 +402,58 @@ pub fn unreadable_failure(body: &[u8]) -> ApiFailure {
 }
 
 
+/// The platform's `CEILING_MAX_DURATION_SECONDS`, twelve hours: no limit of a terminal is above it.
+pub const TERMINAL_SECONDS_MAX: u32 = 43_200;
+
+
+/// 32 bytes in unpadded base64url: the platform's `TICKET_CHARS`.
+pub const ATTACH_TICKET_CHARS: usize = 43;
+
+
+/// The last character carries four bits: any other one leaves bits that the platform refuses.
+pub const ATTACH_TICKET_LAST: &str = "AEIMQUYcgkosw048";
+
+
+/// The 201 of `POST /remote-shell/sessions`; its ticket opens a shell and is a secret from the parse on.
+#[derive(Debug, Deserialize)]
+pub struct OpenedTerminal {
+    pub session_id: String,
+    #[serde(deserialize_with = "secret_text")]
+    pub attach_ticket: SecretString,
+    pub max_seconds: u32,
+    pub idle_seconds: u32,
+}
+
+
+pub fn secret_text<'de, Input: Deserializer<'de>>(input: Input) -> Result<SecretString, Input::Error> {
+    String::deserialize(input).map(SecretString::from)
+}
+
+
+/// The platform's `ticket_digest`, without a decoded copy of the secret.
+pub fn valid_attach_ticket(ticket: &str) -> bool {
+    ticket.len() == ATTACH_TICKET_CHARS
+        && ticket.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        && ticket.chars().next_back().is_some_and(|last| ATTACH_TICKET_LAST.contains(last))
+}
+
+
+/// The answer must be about the request that was sent, with a ticket and limits that the platform can give.
+pub fn opened_terminal(bytes: &[u8], request_id: &str) -> Result<OpenedTerminal, ApiFailure> {
+    let opened: OpenedTerminal = serde_json::from_slice(bytes)?;
+    let limits = 1..=TERMINAL_SECONDS_MAX;
+    if opened.session_id != request_id {
+        Err(ApiFailure::Malformed("terminal session"))
+    } else if !valid_attach_ticket(opened.attach_ticket.expose_secret()) {
+        Err(ApiFailure::Malformed("terminal ticket"))
+    } else if limits.contains(&opened.max_seconds) && limits.contains(&opened.idle_seconds) {
+        Ok(opened)
+    } else {
+        Err(ApiFailure::Malformed("terminal limits"))
+    }
+}
+
+
 /// `POST /auth/login`: the token goes straight into a secret and nothing of the answer is kept otherwise; logins hold at most half of the pool.
 pub async fn login(client: &ApiClient, source: IpAddr, username: &str, password: &str, totp_code: Option<&str>) -> Result<SecretString, ApiFailure> {
     let until = Instant::now() + client.deadline;
@@ -645,11 +699,34 @@ pub const HOST_WINDOWS_MOUNT: &str = "mountpoint=C:\\";
 pub const OS_ATTRIBUTE: &str = "host.os.type";
 
 
+/// The CMDB attribute that holds the time of a metric, written once an hour at most (`metrics-ingest` `LAST_SEEN`).
+pub const METRIC_ATTRIBUTE: &str = "agent.last_seen";
+
+
+/// The CMDB kind word of a workstation.
+pub const WORKSTATION_KIND: &str = "workstation";
+
+
+pub const AGENTS_PATH: &str = "agents";
+
+
+/// The own limit of the read of the heartbeats, inside the page's deadline.
+pub const AGENTS_WAIT: Duration = Duration::from_secs(2);
+
+
+/// The most machines the platform lists (`platform` `MAX_LISTED_AGENTS`); a longer reply is refused.
+pub const MAX_AGENTS: usize = 1_000;
+
+
 /// One asset read, five series reads and one vulnerability read per workstation row.
 pub const WORKSTATION_CALLS_PER_ROW: usize = 7;
 
 
+/// The words of the reads that gave nothing: English in a log, turned into the language of the page by `word_text`.
 pub const HOST_WORD_OS_UNKNOWN: &str = "os unknown";
+
+
+pub const HOST_WORD_NOT_SCANNED: &str = "not scanned";
 
 
 /// One deadline for every read of one hosts, workstations or network page.
@@ -905,14 +982,10 @@ pub fn cpu_cell(points: &[SeriesPointView]) -> HostCell {
 }
 
 
-/// The last-seen cell and the CPU cell of the one CPU read.
-pub fn cpu_cells(outcome: &SeriesOutcome) -> (HostSeen, HostCell) {
+pub fn cpu_outcome(outcome: &SeriesOutcome) -> HostCell {
     match outcome {
-        SeriesOutcome::Failed(word) => (HostSeen::Failed(word), HostCell::Failed(word)),
-        SeriesOutcome::Points(points) => (
-            newest_point(points).map_or(HostSeen::Silent, |point| HostSeen::At(point.ts)),
-            cpu_cell(points),
-        ),
+        SeriesOutcome::Failed(word) => HostCell::Failed(word),
+        SeriesOutcome::Points(points) => cpu_cell(points),
     }
 }
 
@@ -938,12 +1011,234 @@ pub fn pair_cell(limit: &SeriesOutcome, free: &SeriesOutcome) -> HostCell {
 }
 
 
-/// An asset that is not an agent host makes no read and shows nothing; the five reads of a host run one after the other.
-pub async fn read_host(run: &HostsRun<'_>, stopped: &mut Option<&'static str>, asset: &AssetSummaryView) -> Result<HostRow, ApiFailure> {
+/// The word of a failed read of the heartbeats; only here a reply over the platform's limits has its own word.
+pub fn heartbeats_word(failure: &ApiFailure) -> &'static str {
+    match failure {
+        ApiFailure::ReadLimit => HOST_WORD_BOUND,
+        other => failure_word(other),
+    }
+}
+
+
+/// The machines of one reply. An age is the reply's clock less its own date, never our clock, and 0 for a date ahead of it.
+pub fn heard_agents(bytes: &[u8]) -> Result<BTreeMap<String, HeardAgent>, ApiFailure> {
+    let reply: AgentsReplyView = serde_json::from_slice(bytes)?;
+    let now = utc_moment(&reply.now).ok_or(ApiFailure::Malformed("now"))?.unix_timestamp();
+    let age = |at: OffsetDateTime| HostSeen::Ago(now.saturating_sub(at.unix_timestamp()).max(0).unsigned_abs());
+    if reply.agents.len() > MAX_AGENTS {
+        Err(ApiFailure::Malformed("agents"))
+    } else {
+        Ok(reply
+            .agents
+            .into_iter()
+            .map(|found| {
+                let seen = utc_moment(&found.last_seen).map_or(HostSeen::Missing, age);
+                (
+                    found.agent,
+                    HeardAgent {
+                        seen,
+                        version: found.version,
+                    },
+                )
+            })
+            .collect())
+    }
+}
+
+
+/// The one call to `GET /agents` of a page, before any other: its failure is a word for its two columns and stops no other read.
+pub async fn read_heartbeats(run: &HostsRun<'_>) -> Result<Heartbeats, ApiFailure> {
+    let window = CallWindow {
+        until: run.until.min(Instant::now() + AGENTS_WAIT),
+        limit: MAX_BODY_BYTES,
+    };
+    let read = call_window(run.client, &window, run.source, Method::GET, AGENTS_PATH, Some(run.token), None)
+        .await
+        .and_then(|bytes| heard_agents(&bytes));
+    match read {
+        Ok(agents) => Ok(Heartbeats::Read(agents)),
+        Err(ApiFailure::Unauthorized) => Err(ApiFailure::Unauthorized),
+        Err(failure) => Ok(Heartbeats::Failed(heartbeats_word(&failure))),
+    }
+}
+
+
+/// The most lines of each list of the platform (`platform` `MAX_PROGRAMS`, `MAX_UPDATES`): change both together.
+pub const MAX_SOFTWARE_PROGRAMS: usize = 5_000;
+
+
+pub const MAX_SOFTWARE_UPDATES: usize = 1_000;
+
+
+/// One line, or `None`: a text that is there is not empty, and an offered version is there exactly for an update.
+pub fn software_row(raw: &RawValue, updates: bool) -> Option<SoftwareItemView> {
+    let row: SoftwareItemView = serde_json::from_str(raw.get()).ok()?;
+    let filled = [Some(&row.name), row.version.as_ref(), row.candidate.as_ref()]
+        .into_iter()
+        .flatten()
+        .all(|value| !value.is_empty());
+    (filled && row.candidate.is_some() == updates).then_some(row)
+}
+
+
+/// The rows by name, without regard to capitals; the unreadable ones come first.
+pub fn software_rows(items: &[&RawValue], updates: bool) -> Vec<Option<SoftwareItemView>> {
+    let mut rows: Vec<Option<SoftwareItemView>> = items.iter().map(|item| software_row(item, updates)).collect();
+    rows.sort_by_cached_key(|row| row.as_ref().map(|found| found.name.to_ascii_lowercase()));
+    rows
+}
+
+
+/// The lines of a run, counted on raw slices before any is built; a list without its date or a counter is refused whole.
+pub fn software_lines(scan: &SoftwareScan<'_>, items: &[&RawValue], updates: bool) -> Result<SoftwareLines, ApiFailure> {
+    let most = if updates { MAX_SOFTWARE_UPDATES } else { MAX_SOFTWARE_PROGRAMS };
+    let counter = |value: Option<u64>| value.ok_or(ApiFailure::Malformed("software counters"));
+    if items.len() > most {
+        Err(ApiFailure::Malformed("too many software lines"))
+    } else {
+        Ok(SoftwareLines {
+            run_at: scan.run_at.clone().ok_or(ApiFailure::Malformed("software run"))?,
+            lists_age_seconds: scan.lists_age_seconds,
+            skipped: counter(scan.skipped)?,
+            truncated: counter(scan.truncated)?,
+            missing: counter(scan.missing)?,
+            refused: serde_json::from_str(scan.refused.get())?,
+            rows: software_rows(items, updates),
+        })
+    }
+}
+
+
+/// One of the two lists: null is a machine that sent none, never an empty list.
+pub fn software_kind(raw: &RawValue, updates: bool) -> Result<SoftwareKind, ApiFailure> {
+    let sent: Option<SoftwareScan> = serde_json::from_str(raw.get())?;
+    match sent {
+        None => Ok(SoftwareKind {
+            state: SoftwareState::NotSent,
+            failure: None,
+        }),
+        Some(scan) => {
+            let state = match &scan.items {
+                None => SoftwareState::Refused {
+                    word: serde_json::from_str(scan.refused.get())?,
+                    count: scan.count,
+                },
+                Some(items) => SoftwareState::Listed(software_lines(&scan, items, updates)?),
+            };
+            let at = scan.newest_failed_at;
+            Ok(SoftwareKind {
+                state,
+                failure: scan.newest_failed.map(|word| SoftwareFailure { word, at }),
+            })
+        }
+    }
+}
+
+
+pub fn read_software(bytes: &[u8], agent: &str) -> Result<SoftwareView, ApiFailure> {
+    let reply: SoftwareReplyScan = serde_json::from_slice(bytes)?;
+    if reply.agent == agent {
+        Ok(SoftwareView {
+            programs: software_kind(reply.programs, false)?,
+            updates: software_kind(reply.updates, true)?,
+            agent: reply.agent,
+        })
+    } else {
+        Err(ApiFailure::Malformed("agent differs"))
+    }
+}
+
+
+/// The one check of the machine's id, before any call: one outside the grammar of the agents is a missing page.
+pub async fn get_software(client: &ApiClient, source: IpAddr, token: &SecretString, agent: &str) -> Result<SoftwareView, ApiFailure> {
+    if is_agent_id(agent, MAX_AGENT_ID_BYTES) {
+        let path = format!("{AGENTS_PATH}/{agent}/software");
+        read_software(&call(client, source, Method::GET, &path, Some(token), None).await?, agent)
+    } else {
+        Err(ApiFailure::BadId)
+    }
+}
+
+
+/// The last-seen and version cells of a machine, `None` when the list was read and does not hold it.
+pub fn heartbeat_cells(heartbeats: &Heartbeats, host: &str) -> Option<(HostSeen, HostVersion)> {
+    match heartbeats {
+        Heartbeats::Failed(word) => Some((HostSeen::Failed(word), HostVersion::Failed(word))),
+        Heartbeats::Read(agents) => agents.get(host).map(|found| (found.seen, HostVersion::Known(found.version.clone()))),
+    }
+}
+
+
+pub fn not_heard(asset: &Result<AssetDetailView, &'static str>) -> (HostSeen, HostVersion) {
+    (HostSeen::NotHeard(last_metric(asset)), HostVersion::Missing)
+}
+
+
+/// The date the inventory holds for the last metric; one that does not parse is left out.
+pub fn last_metric(asset: &Result<AssetDetailView, &'static str>) -> LastMetric {
+    match asset {
+        Err(word) => LastMetric::Failed(word),
+        Ok(found) => found
+            .attributes
+            .iter()
+            .find(|attribute| attribute.name == METRIC_ATTRIBUTE)
+            .and_then(|attribute| utc_moment(&attribute.value))
+            .and_then(|moment| u64::try_from(moment.unix_timestamp()).ok())
+            .map_or(LastMetric::Absent, LastMetric::At),
+    }
+}
+
+
+/// Everybody missing at once is more often a stopped pipeline than an empty house.
+pub fn nobody_heard(heartbeats: &Heartbeats) -> bool {
+    matches!(heartbeats, Heartbeats::Read(agents) if agents.is_empty())
+}
+
+
+/// One page of assets under the page's deadline.
+pub async fn read_asset_page(run: &HostsRun<'_>, cursor: Option<&str>, limit: Option<u32>) -> Result<AssetPageView, ApiFailure> {
+    let path = assets_path(cursor, limit);
+    call_until(run.client, run.until, run.source, Method::GET, &path, Some(run.token), None)
+        .await
+        .and_then(|bytes| network_assets(&bytes))
+}
+
+
+/// The assets of the first `NETWORK_MAX_ASSET_PAGES` pages; a cursor is left when assets were not read, because of the cap or of a later page that failed.
+pub async fn walk_assets(run: &HostsRun<'_>, stopped: &mut Option<&'static str>) -> Result<AssetPageView, ApiFailure> {
+    let mut found = read_asset_page(run, None, Some(NETWORK_ASSET_PAGE)).await?;
+    let mut failed = false;
+    let mut pages = 1;
+    while found.next_cursor.is_some() && !failed && pages < NETWORK_MAX_ASSET_PAGES {
+        match read_asset_page(run, found.next_cursor.as_deref(), Some(NETWORK_ASSET_PAGE)).await {
+            Ok(page) => {
+                found.items.extend(page.items);
+                found.next_cursor = page.next_cursor;
+            }
+            Err(ApiFailure::Unauthorized) => Err(ApiFailure::Unauthorized)?,
+            Err(failure) => {
+                failure_noted(run, stopped, &failure);
+                failed = true;
+            }
+        }
+        pages += 1;
+    }
+    Ok(found)
+}
+
+
+/// An asset that is not an agent host makes no read and shows nothing; the five reads of a host run one after the other, then the asset of a machine not heard.
+pub async fn read_host(
+    run: &HostsRun<'_>,
+    stopped: &mut Option<&'static str>,
+    heartbeats: &Heartbeats,
+    asset: &AssetSummaryView,
+) -> Result<HostRow, ApiFailure> {
     match host_of_asset(&asset.id) {
         None => Ok(HostRow {
             id: asset.id.clone(),
             seen: HostSeen::Missing,
+            version: HostVersion::Missing,
             cpu: HostCell::Missing,
             memory: HostCell::Missing,
             disk: HostCell::Missing,
@@ -954,11 +1249,15 @@ pub async fn read_host(run: &HostsRun<'_>, stopped: &mut Option<&'static str>, a
             let memory_free = read_series(run, stopped, &MEMORY_FREE_READ, host).await?;
             let disk_limit = read_series(run, stopped, &DISK_LIMIT_READ, host).await?;
             let disk_free = read_series(run, stopped, &DISK_FREE_READ, host).await?;
-            let (seen, cpu_percent) = cpu_cells(&cpu);
+            let (seen, version) = match heartbeat_cells(heartbeats, host) {
+                Some(cells) => cells,
+                None => not_heard(&read_asset(run, stopped, &asset.id).await?),
+            };
             Ok(HostRow {
                 id: asset.id.clone(),
                 seen,
-                cpu: cpu_percent,
+                version,
+                cpu: cpu_outcome(&cpu),
                 memory: pair_cell(&memory_limit, &memory_free),
                 disk: pair_cell(&disk_limit, &disk_free),
             })
@@ -967,13 +1266,20 @@ pub async fn read_host(run: &HostsRun<'_>, stopped: &mut Option<&'static str>, a
 }
 
 
-pub async fn read_hosts(run: &HostsRun<'_>, assets: &[AssetSummaryView]) -> Result<Vec<HostRow>, ApiFailure> {
+/// The heartbeats, then the first asset page, then each host of it.
+pub async fn read_hosts(run: &HostsRun<'_>) -> Result<HostsView, ApiFailure> {
+    let heartbeats = read_heartbeats(run).await?;
+    let page = read_asset_page(run, None, None).await?;
     let mut stopped: Option<&'static str> = None;
-    let mut rows = Vec::with_capacity(assets.len());
-    for asset in assets {
-        rows.push(read_host(run, &mut stopped, asset).await?);
+    let mut rows = Vec::with_capacity(page.items.len());
+    for asset in &page.items {
+        rows.push(read_host(run, &mut stopped, &heartbeats, asset).await?);
     }
-    Ok(rows)
+    Ok(HostsView {
+        silent: nobody_heard(&heartbeats) && page.items.iter().any(|asset| host_of_asset(&asset.id).is_some()),
+        more: page.next_cursor.is_some(),
+        rows,
+    })
 }
 
 
@@ -1003,10 +1309,14 @@ pub fn os_of(asset: &AssetDetailView) -> HostOs {
 }
 
 
-/// One asset read for the operating system, under the page's shared stop state.
-pub async fn read_os(run: &HostsRun<'_>, stopped: &mut Option<&'static str>, id: &str) -> Result<HostOs, ApiFailure> {
+/// One asset read under the page's shared stop state, or the word that stands for it.
+pub async fn read_asset(
+    run: &HostsRun<'_>,
+    stopped: &mut Option<&'static str>,
+    id: &str,
+) -> Result<Result<AssetDetailView, &'static str>, ApiFailure> {
     match held_word(run, stopped) {
-        Some(word) => Ok(HostOs::Failed(word)),
+        Some(word) => Ok(Err(word)),
         None => {
             let path = format!("assets/{}", encode_asset_id(id));
             let read = call_until(run.client, run.until, run.source, Method::GET, &path, Some(run.token), None)
@@ -1014,9 +1324,9 @@ pub async fn read_os(run: &HostsRun<'_>, stopped: &mut Option<&'static str>, id:
                 .and_then(|bytes| serde_json::from_slice::<AssetDetailView>(&bytes).map_err(ApiFailure::from))
                 .and_then(|asset| check_asset_detail(&asset, id).map(|()| asset));
             match read {
-                Ok(asset) => Ok(os_of(&asset)),
+                Ok(asset) => Ok(Ok(asset)),
                 Err(ApiFailure::Unauthorized) => Err(ApiFailure::Unauthorized),
-                Err(failure) => Ok(HostOs::Failed(failure_noted(run, stopped, &failure))),
+                Err(failure) => Ok(Err(failure_noted(run, stopped, &failure))),
             }
         }
     }
@@ -1162,10 +1472,12 @@ pub async fn read_workstation(
     run: &HostsRun<'_>,
     stopped: &mut Option<&'static str>,
     vuln_stopped: &mut Option<&'static str>,
+    heartbeats: &Heartbeats,
     asset: &AssetSummaryView,
     host: &str,
 ) -> Result<WorkstationRow, ApiFailure> {
-    let os = read_os(run, stopped, &asset.id).await?;
+    let detail = read_asset(run, stopped, &asset.id).await?;
+    let os = detail.as_ref().map_or_else(|word| HostOs::Failed(word), os_of);
     let cpu = read_series(run, stopped, &CPU_READ, host).await?;
     let memory_limit = read_series(run, stopped, &MEMORY_LIMIT_READ, host).await?;
     let memory_free = read_series(run, stopped, &MEMORY_FREE_READ, host).await?;
@@ -1182,12 +1494,13 @@ pub async fn read_workstation(
         HostOs::Failed(word) => (VulnCell::Failed(word), SystemCell::Absent),
         HostOs::Windows | HostOs::Other(_) | HostOs::Unknown => (VulnCell::NotScanned, SystemCell::Absent),
     };
-    let (seen, cpu_percent) = cpu_cells(&cpu);
+    let (seen, version) = heartbeat_cells(heartbeats, host).unwrap_or_else(|| not_heard(&detail));
     Ok(WorkstationRow {
         row: HostRow {
             id: asset.id.clone(),
             seen,
-            cpu: cpu_percent,
+            version,
+            cpu: cpu_outcome(&cpu),
             memory: pair_cell(&memory_limit, &memory_free),
             disk,
         },
@@ -1198,23 +1511,37 @@ pub async fn read_workstation(
 }
 
 
-/// Only the listed agents among the assets are read, at most `WORKSTATION_CALLS_PER_ROW` calls each, under one deadline.
-pub async fn read_workstations(run: &HostsRun<'_>, listed: &[String], assets: &[AssetSummaryView]) -> Result<Vec<WorkstationRow>, ApiFailure> {
+/// An agent that the inventory calls a workstation, or that the setting names.
+pub fn is_workstation(asset: &AssetSummaryView, host: &str, listed: &[String]) -> bool {
+    asset.kind == WORKSTATION_KIND || listed.iter().any(|id| id == host)
+}
+
+
+/// The heartbeats, then the assets, then at most `MAX_WORKSTATIONS` rows of `WORKSTATION_CALLS_PER_ROW` calls at most, under one deadline.
+pub async fn read_workstations(run: &HostsRun<'_>, listed: &[String]) -> Result<WorkstationsView, ApiFailure> {
+    let heartbeats = read_heartbeats(run).await?;
     let mut stopped: Option<&'static str> = None;
     let mut vuln_stopped: Option<&'static str> = None;
-    let chosen: Vec<(&AssetSummaryView, &str)> = assets
+    let found = walk_assets(run, &mut stopped).await?;
+    let chosen: Vec<(&AssetSummaryView, &str)> = found
+        .items
         .iter()
         .filter_map(|asset| {
             host_of_asset(&asset.id)
-                .filter(|host| listed.iter().any(|id| id == host))
+                .filter(|host| is_workstation(asset, host, listed))
                 .map(|host| (asset, host))
         })
         .collect();
-    let mut rows = Vec::with_capacity(chosen.len());
-    for (asset, host) in chosen {
-        rows.push(read_workstation(run, &mut stopped, &mut vuln_stopped, asset, host).await?);
+    let mut rows = Vec::with_capacity(chosen.len().min(MAX_WORKSTATIONS));
+    for (asset, host) in chosen.iter().take(MAX_WORKSTATIONS) {
+        rows.push(read_workstation(run, &mut stopped, &mut vuln_stopped, &heartbeats, asset, host).await?);
     }
-    Ok(rows)
+    Ok(WorkstationsView {
+        silent: nobody_heard(&heartbeats) && !rows.is_empty(),
+        more: found.next_cursor.is_some(),
+        left_out: chosen.len() - rows.len(),
+        rows,
+    })
 }
 
 
@@ -3647,6 +3974,19 @@ pub const EVENTS_WINDOWS: [(&str, &str); 4] = [
 /// One of the four window names, returned as the fixed one.
 pub fn events_window(text: &str) -> Option<&'static str> {
     EVENTS_WINDOWS.iter().find(|(name, _)| *name == text).map(|(name, _)| *name)
+}
+
+
+/// `platform` `MAX_OUTCOME_BYTES`.
+pub const MAX_OUTCOME_BYTES: usize = 64;
+
+
+/// A word an agent gives for the end of an order: `[a-z0-9_]`, never an empty or a long one.
+pub fn valid_outcome_word(word: &str) -> bool {
+    (1..=MAX_OUTCOME_BYTES).contains(&word.len())
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
 

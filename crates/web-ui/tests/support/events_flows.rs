@@ -47,7 +47,7 @@ async fn the_events_page_shows_rows_the_filter_and_the_next_page_in_both_languag
         assert!(list.body.contains(expected), "{expected}: {}", list.body);
     }
     assert!(!list.body.contains("type=\"hidden\" name=\"host\""));
-    assert!(!list.body.contains("More than 1000"));
+    assert!(!list.body.contains("Too many events at the same instant"));
     let french_request = Req {
         language: Some("fr".to_owned()),
         ..get_with("/events", &session)
@@ -106,9 +106,7 @@ async fn a_tie_overflow_is_a_visible_notice() -> TestResult {
     let rig = harness(Mode::BadId).await?;
     let session = sign_in(&rig).await?;
     let list = fire(&rig, get_with("/events", &session)).await?;
-    assert!(list
-        .body
-        .contains("More than 1000 events in one millisecond: the rest of that millisecond is not listed."));
+    assert!(list.body.contains("Too many events at the same instant: this list is not complete."));
     assert!(list.body.contains("Older events"));
     let french = Req {
         language: Some("fr".to_owned()),
@@ -117,7 +115,7 @@ async fn a_tie_overflow_is_a_visible_notice() -> TestResult {
     assert!(fire(&rig, french)
         .await?
         .body
-        .contains("Plus de 1000 événements dans une même milliseconde"));
+        .contains("Trop d'événements au même instant : cette liste n'est pas complète."));
     Ok(())
 }
 
@@ -228,12 +226,15 @@ async fn event_api_failures_render_our_own_text() -> TestResult {
         assert_hardened(&reply);
     }
     let limit = fire(&rig, get_with("/events", &session)).await?;
-    assert!(limit.body.contains("narrow the window or the host"));
+    assert!(limit.body.contains("Choose a shorter period or a single machine."));
     let french = Req {
         language: Some("fr".to_owned()),
         ..get_with("/events", &session)
     };
-    assert!(fire(&rig, french).await?.body.contains("réduisez la fenêtre ou l'hôte"));
+    assert!(fire(&rig, french)
+        .await?
+        .body
+        .contains("Choisissez une période plus courte ou une seule machine."));
     set_mode(&rig, Mode::Status(StatusCode::UNAUTHORIZED))?;
     let ended = fire(&rig, get_with("/events", &session)).await?;
     assert_eq!(location_of(&ended).as_deref(), Some("/login"));

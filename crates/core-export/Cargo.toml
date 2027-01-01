@@ -17,6 +17,7 @@ thiserror = "2"
 time = { version = "0.3", features = ["formatting", "serde-well-known"] }
 tracing = "0.1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+visible-text = { version = "0.0.0", path = "../visible-text" }
 webpki-roots = "1"
 
 [dev-dependencies]

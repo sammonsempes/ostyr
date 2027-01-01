@@ -92,6 +92,18 @@ const NINE: usize = 9;
 const TEN: usize = 10;
 
 
+const RETENTION: u32 = 30;
+
+
+const OUTSIDE_DAYS: i64 = 31;
+
+
+const INSIDE_DAYS: i64 = 29;
+
+
+const DAY: i64 = 86_400;
+
+
 const THREE: usize = 3;
 
 
@@ -318,6 +330,7 @@ fn service(dir: &Path, nats: NatsSettings) -> ServiceSettings {
         heartbeat_file: None,
         interval_seconds: TEN as u64,
         statement_deadline_seconds: DEADLINE,
+        retention_days: RETENTION,
     }
 }
 
@@ -350,6 +363,7 @@ fn rig(max_messages: usize) -> Result<Rig, Box<dyn std::error::Error>> {
         ready: false,
         started_micros: 1,
         last: Tally::default(),
+        history: Default::default(),
     };
     Ok(Rig {
         dir,
@@ -1166,4 +1180,53 @@ fn refused_link(
     _target: siem_ingest::model::SessionTarget,
 ) -> Result<Wiring, siem_ingest::error::NatsError> {
     Err(siem_ingest::error::NatsError::NotConnected)
+}
+
+
+/// The history model for the store, no alerts; `whole_group_refused` refuses every statement of more than one lease as a data error.
+fn model_only<'a>(
+    model: &'a crate::history::Store,
+    whole_group_refused: bool,
+) -> impl Fn(TenantScope, &'static str, Vec<String>) -> RowFuture<'a> + Sync + 'a {
+    let inner = crate::history::executor(model);
+    move |scope, sql, params| -> RowFuture<'a> {
+        let grouped = params
+            .get(1)
+            .and_then(|docs| serde_json::from_str::<Vec<serde_json::Value>>(docs).ok())
+            .is_some_and(|docs| docs.len() > 1);
+        if sql == STORE_SQL && grouped && whole_group_refused {
+            Box::pin(ready(Err(failure("22001"))))
+        } else if sql == STORE_SQL {
+            inner(scope, sql, params)
+        } else {
+            Box::pin(ready(Ok(vec![vec!["0".to_owned()]])))
+        }
+    }
+}
+
+
+async fn bus_round_expires_the_row_past_the_setting(whole_group_refused: bool) -> TestResult {
+    let mut rig = rig(DEFAULT_MAX_MESSAGES)?;
+    queue(&rig.bus, vec![lease(1, AGENT), lease(SECOND, AGENT)])?;
+    let model = crate::history::Store::default();
+    let exec = model_only(&model, whole_group_refused);
+    let ages = [OUTSIDE_DAYS * DAY, INSIDE_DAYS * DAY];
+    crate::retention::seed(&model_only(&model, false), &rig.scope, AGENT, NOW, &ages).await?;
+    let known = KnownDevices::default();
+    let mut follower = Follower::default();
+    nats_round(&exec, (&rig.scope, &known), &mut rig.run, &mut follower, (&rig.settings, &rig.nats, NOW)).await?;
+    assert_eq!(crate::retention::seeded(&model, &ages, NOW)?, vec![false, true]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_bus_group_is_stored_with_the_retention_of_the_settings() -> TestResult {
+    bus_round_expires_the_row_past_the_setting(false).await
+}
+
+
+#[tokio::test]
+async fn a_bus_lease_stored_alone_takes_the_retention_of_the_settings() -> TestResult {
+    bus_round_expires_the_row_past_the_setting(true).await
 }

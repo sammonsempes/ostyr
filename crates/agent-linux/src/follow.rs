@@ -9,7 +9,7 @@ use crate::fim::{
 use crate::lanes::{append_bounded, lane_share, lane_waiting, note_refused, TETRAGON_LANE};
 use crate::model::{Cursor, FimRecord, Follower, LossState, Losses, Notes, Paths, Report, SourceSettings, StateDir, Stop};
 use crate::spool::append_within;
-use crate::types::StepFn;
+use crate::types::{HostLookFn, StepFn};
 use core_export::ecs::{to_json, EcsEvent};
 use ecs_normalise::convert::Outcome;
 use ecs_normalise::error::NormaliseError;
@@ -52,6 +52,7 @@ pub struct PassContext<'a> {
     pub settings: &'a SourceSettings,
     pub line_limit: usize,
     pub host: Option<&'a str>,
+    pub look: HostLookFn,
 }
 
 
@@ -197,8 +198,14 @@ pub fn process_line(pass: Pass, bytes: Vec<u8>, offset: u64, context: &PassConte
     let line_number = pass.line_number + 1;
     let counted = Pass { line_number, ..pass };
     let plan = context.settings.fim.as_ref();
-    match plan.and_then(|known| fim_line(&bytes, context.settings.max_line_bytes, known, context.host)) {
-        Some(record) => Ok(keep_record(counted, record, offset, context)),
+    match plan.and_then(|known| fim_line(&bytes, context.settings.max_line_bytes, known, context.host, context.look)) {
+        Some(record) => {
+            let report = Report {
+                unreadable: counted.report.unreadable + u64::from(record.unreadable),
+                ..counted.report
+            };
+            Ok(keep_record(Pass { report, ..counted }, record, offset, context))
+        }
         None => {
             let unexpected = plan.is_some_and(|known| names_policy(&bytes, known));
             let report = Report {
@@ -213,7 +220,7 @@ pub fn process_line(pass: Pass, bytes: Vec<u8>, offset: u64, context: &PassConte
 
 /// Keeps one file record; one that any local user can cause is cut beyond its share of the poll and of the lane.
 pub fn keep_record(counted: Pass, record: FimRecord, offset: u64, context: &PassContext) -> Pass {
-    let FimRecord { action, line } = record;
+    let FimRecord { action, line, .. } = record;
     let room = counted.pending < context.settings.max_spool_bytes / FIM_WEAK_SPOOL_DIVISOR;
     let cut = share_used(action, &counted.report).is_some_and(|used| !room || used >= MAX_WEAK_FIM_PER_PASS);
     if cut {
@@ -438,6 +445,7 @@ pub fn drain(file: &File, cursor: &mut Cursor, paths: &Paths, settings: &SourceS
         settings,
         line_limit,
         host: paths.host.as_deref(),
+        look: paths.look,
     };
     let pass = read_pass(file, cursor, pending, &context).map_err(|error| SourceError::Undrained(Box::new(error)))?;
     settle_pass(cursor, paths, settings, pass)

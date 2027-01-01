@@ -1,4 +1,4 @@
-use crate::support::{scoped_logging, RELOADED_MILLIS};
+use crate::support::{captured_logs, scoped_logging, RELOADED_MILLIS};
 use crate::types::TestResult;
 use agent_channel::app::{reload_context, shared_log_audit};
 use agent_linux::model::{PackagesSettings, SensorSettings, SourceSettings, DEFAULT_POLL_MILLIS, DEFAULT_SENSOR_INTERVAL_SECONDS};
@@ -6,13 +6,13 @@ use agent_linux::policy::{
     check_charset, housekeep, load_with_policy, parse_policy, policy_path, policy_refused_event, read_policy, spool_policy_refused,
     start_housekeeping, MAX_POLICY_BYTES, POLICY_FILE, POLICY_NEW_FILE, POLICY_PREV_FILE, POLICY_REFUSED_FILE,
 };
-use agent_linux::settings::{open_settings_engine, settings_loader, settings_state};
+use agent_linux::settings::{open_settings_engine, settings_loader, settings_state, PROBE_KEPT_OFF};
 use agent_linux::trusted::read_trusted_capped;
 use agent_linux::types::SpoolLock;
 use core_audit::error::AuditError;
 use core_audit::log::open_file_log;
 use core_config::error::ConfigError;
-use core_config::reload::{reload, ReloadOutcome};
+use core_config::reload::{current_config, reload, ReloadOutcome};
 use core_config::types::SharedAuditFn;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -123,7 +123,8 @@ fn scratch(extra: &str) -> Result<(TempDir, PathBuf), Box<dyn std::error::Error>
 #[test]
 fn each_allowed_section_replaces_the_same_section_whole() -> TestResult {
     let (dir, path) = scratch(&format!(
-        "settings:\n  poll_millis: {BASE_MILLIS}\nsensor:\n  window_seconds: 100\n  interval_seconds: 7\nmetrics:\n  mounts: [/tmp]\n  all_disks: false\n"
+        "settings:\n  poll_millis: {BASE_MILLIS}\nsensor:\n  window_seconds: 100\n  interval_seconds: 7\nmetrics:\n  mounts: [/tmp]\n  all_disks: false\n\
+         exec_probe:\n  enabled: true\n"
     ))?;
     write_policy(
         dir.path(),
@@ -460,10 +461,185 @@ fn the_refusal_event_is_a_valid_agent_line_with_the_word_only() -> TestResult {
 
 #[test]
 fn an_exec_probe_overlay_replaces_the_switch_and_never_the_decoys_of_the_settings_file() -> TestResult {
-    let (dir, path) = scratch("exec_probe:\n  decoys: [/root/.aws/credentials]\n")?;
+    let (dir, path) = scratch("exec_probe:\n  enabled: true\n  decoys: [/root/.aws/credentials]\n")?;
     write_policy(dir.path(), "exec_probe: {enabled: true}\n")?;
     let file = settings_loader(path)()?;
     assert!(file.exec_probe.enabled);
     assert_eq!(file.exec_probe.decoys, vec!["/root/.aws/credentials".to_owned()]);
+    Ok(())
+}
+
+
+/// The switch and the word of one file and one overlay (an empty text is no overlay), through the loader of the engine.
+fn probe_of(file: &str, overlay: &str) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let (dir, path) = scratch(file)?;
+    if !overlay.is_empty() {
+        write_policy(dir.path(), overlay)?;
+    }
+    let loaded = settings_loader(path)()?;
+    let word = settings_state(&loaded)
+        .remove("agent_linux.probe_kept_off_by_file")
+        .ok_or("the state has no word")?;
+    assert_eq!(loaded.policy_sha256.is_some(), !overlay.is_empty(), "{overlay}");
+    assert_eq!(loaded.policy_refused, None, "{overlay}");
+    Ok((loaded.exec_probe.enabled, word))
+}
+
+
+#[test]
+fn the_probe_is_on_only_when_the_file_and_the_policy_both_say_so() -> TestResult {
+    let (on, off) = ("exec_probe:\n  enabled: true\n", "exec_probe:\n  enabled: false\n");
+    let cases = [
+        (on, on, true, "false"),
+        (on, off, false, "false"),
+        (off, on, false, "true"),
+        ("", on, false, "true"),
+        (off, off, false, "false"),
+        (on, "", true, "false"),
+        (off, "", false, "false"),
+        (on, "packages:\n  enabled: true\n", true, "false"),
+        (off, "packages:\n  enabled: true\n", false, "false"),
+        (on, "exec_probe: {}\n", false, "false"),
+        (off, "exec_probe: {}\n", false, "false"),
+        (on, "exec_probe: null\n", true, "false"),
+        (off, "exec_probe: null\n", false, "false"),
+    ];
+    for (file, overlay, enabled, word) in cases {
+        assert_eq!(probe_of(file, overlay)?, (enabled, word.to_owned()), "file {file} overlay {overlay}");
+    }
+    Ok(())
+}
+
+
+/// Every other way to write the switch in a policy: refused, or read as on and kept off by the file.
+#[test]
+fn no_way_to_write_the_switch_turns_the_probe_on_where_the_file_says_off() -> TestResult {
+    let _log = scoped_logging();
+    let forms = [
+        "exec_probe: {enabled: yes}\n",
+        "exec_probe: {enabled: \"true\"}\n",
+        "exec_probe: {enabled: TRUE}\n",
+        "exec_probe: {enabled: on}\n",
+        "exec_probe: {enabled: 1}\n",
+        "exec_probe: {enabled: [true]}\n",
+        "exec_probe: {enabled: false}\nexec_probe: {enabled: true}\n",
+        "exec_probe: {enabled: false, enabled: true}\n",
+        "exec_probe: {<<: {enabled: true}}\n",
+        "\"exec_probe\": {\"enabled\": true}\n",
+        "exec_probe: true\n",
+        "Exec_probe: {enabled: true}\n",
+    ];
+    for form in forms {
+        let (dir, path) = scratch("exec_probe:\n  enabled: false\n")?;
+        write_policy(dir.path(), form)?;
+        assert!(!settings_loader(path.clone())()?.exec_probe.enabled, "{form}");
+        write_policy(dir.path(), form)?;
+        let reloaded = load_with_policy(&path, read_trusted_capped, false);
+        assert!(!reloaded.is_ok_and(|file| file.exec_probe.enabled), "{form}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn nobody_can_write_the_word_in_the_file_or_in_a_policy() -> TestResult {
+    let _log = scoped_logging();
+    let (_written, wrong) = scratch("probe_kept_off_by_file: true\n")?;
+    assert!(settings_loader(wrong)().is_err());
+    let (_inside, nested) = scratch("exec_probe:\n  probe_kept_off_by_file: true\n")?;
+    assert!(settings_loader(nested)().is_err());
+    let (dir, path) = scratch("")?;
+    for (text, word) in [
+        ("probe_kept_off_by_file: true\n", "section_not_allowed"),
+        ("exec_probe: {probe_kept_off_by_file: true}\n", "invalid"),
+    ] {
+        write_policy(dir.path(), text)?;
+        let refused = load_with_policy(&path, read_trusted_capped, false);
+        assert!(
+            matches!(refused, Err(ConfigError::WatchedFile { reason, .. }) if reason == word),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
+
+/// The engine of a file and its overlay: each step writes one of the two, reloads, and looks at the shared switch, the state and the audit.
+#[test]
+fn a_reload_tells_the_probe_kept_off_and_forgets_it_when_the_policy_or_the_file_changes() -> TestResult {
+    let _log = scoped_logging();
+    let (on, off) = ("exec_probe:\n  enabled: true\n", "exec_probe:\n  enabled: false\n");
+    let (dir, path) = scratch(off)?;
+    let audit_path = dir.path().join("audit.log");
+    let log = Arc::new(open_file_log(&audit_path)?);
+    let context = reload_context(&path, "agent_linux", "tenant", "reload");
+    let (engine, _source, _sensor, _updates, _osquery, metrics, exec_probe, _packages) = open_settings_engine(path, shared_log_audit(&log), context)?;
+    let word = || current_config(&engine).probe_kept_off_by_file;
+    let told = || -> Result<Vec<bool>, Box<dyn std::error::Error>> {
+        Ok(fs::read_to_string(&audit_path)?
+            .lines()
+            .map(|line| line.contains(PROBE_KEPT_OFF))
+            .collect())
+    };
+    write_policy(dir.path(), &format!("{on}metrics:\n  interval_seconds: {POLICY_INTERVAL}\n"))?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { keys } if keys.contains(&"agent_linux.probe_kept_off_by_file".to_owned())));
+    assert_eq!(
+        (exec_probe.load().enabled, word(), metrics.load().interval_seconds),
+        (false, true, POLICY_INTERVAL)
+    );
+    assert_eq!(told()?, [true]);
+    assert!(matches!(reload(&engine), ReloadOutcome::Unchanged));
+    assert_eq!((word(), told()?), (true, vec![true]));
+    fs::remove_file(dir.path().join(POLICY_FILE))?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    assert_eq!((exec_probe.load().enabled, word(), told()?), (false, false, vec![true, true]));
+    write_policy(dir.path(), on)?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    write_settings(dir.path(), on)?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    assert_eq!((exec_probe.load().enabled, word()), (true, false));
+    write_settings(dir.path(), off)?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    assert_eq!((exec_probe.load().enabled, word()), (false, true));
+    Ok(())
+}
+
+
+/// The base of each load is the file, never the settings the previous policy left.
+#[test]
+fn a_policy_that_says_off_never_holds_back_the_next_one_that_says_on() -> TestResult {
+    let _log = scoped_logging();
+    let (dir, path) = scratch("exec_probe:\n  enabled: true\n")?;
+    let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
+    let context = reload_context(&path, "agent_linux", "tenant", "reload");
+    let (engine, _source, _sensor, _updates, _osquery, _metrics, exec_probe, _packages) =
+        open_settings_engine(path, shared_log_audit(&log), context)?;
+    for enabled in [false, true] {
+        write_policy(dir.path(), &format!("exec_probe: {{enabled: {enabled}}}\n"))?;
+        assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+        assert_eq!(
+            (exec_probe.load().enabled, current_config(&engine).probe_kept_off_by_file),
+            (enabled, false)
+        );
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_start_says_once_that_the_probe_stayed_off_and_only_then() -> TestResult {
+    for (file, overlay, times) in [("false", "true", 1), ("true", "true", 0), ("false", "false", 0)] {
+        let (dir, path) = scratch(&format!("exec_probe:\n  enabled: {file}\n"))?;
+        write_policy(dir.path(), &format!("exec_probe: {{enabled: {overlay}}}\n"))?;
+        let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
+        let context = reload_context(&path, "agent_linux", "tenant", "reload");
+        let mut opened = None;
+        let logs = captured_logs(|| opened = Some(open_settings_engine(path, shared_log_audit(&log), context).is_ok()))?;
+        assert_eq!(opened, Some(true));
+        assert_eq!(
+            logs.lines().filter(|line| line.contains("INFO") && line.contains(PROBE_KEPT_OFF)).count(),
+            times
+        );
+    }
     Ok(())
 }

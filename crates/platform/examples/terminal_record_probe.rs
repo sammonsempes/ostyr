@@ -1,4 +1,4 @@
-//! Usage: `terminal_record_probe <module.yaml>`: the open route, the claim responder and `GET /terminal/ws?<session>`, which joins and records, in one process. Stdin lines: `proof <tenant> <user> <request_id>`, `load <first> <sessions>`, `stop`. Lab proofs only.
+//! Usage: `terminal_record_probe <module.yaml>`: the production routes, the claim responder and `GET /terminal/probe?<session>`, which joins and records with no ticket, in one process. Stdin lines: `proof <tenant> <user> <request_id>`, `load <first> <sessions>`, `stop`. Lab proofs only.
 #[cfg(unix)]
 mod body {
     use alerts::backend::lease;
@@ -24,7 +24,8 @@ mod body {
     use platform::shell_open::{open_shell_open, shell_open_files_of, ShellPath};
     use platform::terminal_caps::{join, new_table, reserve, session_sides, AgentSide, CapLimits, CapTable, LiveKey, QueuedItem, SessionTerms};
     use platform::terminal_record::{record_session, recorder_parts, RecorderParts};
-    use platform::terminal_socket::{pump, terminal_channels, terminal_upgrade, PumpEnd, PumpEnds, SessionSide};
+    use platform::terminal_socket::{pump, terminal_channels, terminal_upgrade, PumpEnd, PumpEnds, Revocation, SessionSide};
+    use platform::types::EndCause;
     use remote_shell::frames_model::AgentItem;
     use remote_shell::session::CloseReason;
     use std::error::Error;
@@ -34,13 +35,13 @@ mod body {
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tokio::runtime::Handle;
-    use tokio::sync::watch;
+    use tokio::sync::{oneshot, watch};
     use tokio::time::interval;
     use tracing_subscriber::fmt::writer::BoxMakeWriter;
     use zeroize::Zeroizing;
 
 
-    const ROUTE: &str = "/terminal/ws";
+    const ROUTE: &str = "/terminal/probe";
 
 
     const LOAD_PER_TENANT: usize = 8;
@@ -90,16 +91,27 @@ mod body {
     }
 
 
+    /// Nobody checks the caller of a probe: the sender is kept to the end of the socket.
+    fn never_revoked(word: oneshot::Receiver<&'static str>) -> Revocation {
+        Revocation {
+            word,
+            cause: EndCause::default(),
+            session: "probe".to_owned(),
+        }
+    }
+
+
     async fn attach(path: Arc<ShellPath>, tenant: String, uri: Uri, upgrade: WebSocketUpgrade) -> Response {
         let session = uri.query().unwrap_or("").to_owned();
         match join(&path.runtime.terminal, &tenant, &session) {
             Ok(joined) => terminal_upgrade(upgrade)
                 .on_failed_upgrade(|_error| say("upgrade failed"))
                 .on_upgrade(move |socket| async move {
+                    let (_kept, word) = oneshot::channel();
                     let (ends, side) = terminal_channels();
                     tokio::spawn(recorded(recorder_parts(&path), joined, side));
                     let began = Instant::now();
-                    let end = pump(socket, ends).await;
+                    let end = pump(socket, ends, never_revoked(word)).await;
                     say(&format!("pump {session} {end} after {} ms", began.elapsed().as_millis()));
                 }),
             Err(refusal) => (StatusCode::CONFLICT, refusal.to_string()).into_response(),

@@ -94,3 +94,4 @@ else
 fi
 
 echo "docker-logs: the message of every container under $containers_dir is collected as an event; to switch it off set docker_logs.enabled: false in $AGENT_CONF (applied by live reload)"
+echo "docker-logs: to leave one service out, set docker_logs.exclude_names: [<Compose service>] in $AGENT_CONF (applied by live reload)"

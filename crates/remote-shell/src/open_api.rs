@@ -561,7 +561,7 @@ pub fn open_router(backend: crate::open_api_model::OpenBackend) -> Router<Shared
 }
 
 
-/// One entry: the open permission of the shell kind, held by a custom role only, with a privileged idp freshness.
+/// One entry: the open permission of the shell kind, held by the administrator among the built-in roles, with a privileged idp freshness.
 pub fn open_access() -> AccessTable {
     [(route_key("POST", OPEN_PATH), rule_of(permissions_of(AccessKind::Shell).open))]
         .into_iter()

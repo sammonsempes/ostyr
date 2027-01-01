@@ -36,18 +36,21 @@ use crate::remote_desktop_unsupported::{remote_desktop_files_of, DesktopRuntime}
 #[cfg(unix)]
 use crate::shell_claim::start_shell_claims_when_open;
 #[cfg(unix)]
-use crate::shell_open::{open_shell_open, shell_open_files_of};
+use crate::shell_open::{drain_terminals, open_shell_open, shell_open_files_of, stop_terminals, ShellOpenRuntime};
 #[cfg(windows)]
-use crate::shell_open_unsupported::{shell_open_files_of, ShellOpenRuntime};
+use crate::shell_open_unsupported::{drain_terminals, shell_open_files_of, stop_terminals, ShellOpenRuntime};
 use crate::software::{open_software, software_files_of};
+#[cfg(unix)]
+use crate::terminal_sweeps::start_sweeps_when_open;
 use crate::traces::{open_traces, require_tls, senders_startup, traces_files_of};
-use crate::types::{InterruptWait, RuntimeFn};
+use crate::types::{InterruptWait, RuntimeFn, ServingFuture};
 use alerts::backend::{lease, LOG_IGNORED_CRATE};
 use alerts::settings::{api_startup_reloads, module_audit, open_pg_engine_from, DEFAULT_TENANT};
 use cmdb::pg::report_legacy_macs;
 #[cfg(unix)]
 use command_issue::types::MonotonicFn;
 use core_api::config::DEFAULT_LOG_LEVEL;
+use core_api::error::StartupError;
 use core_api::logging::reloadable_dispatch;
 use core_api::server::{listening_address, new_listener, run_loaded, stop_listener};
 use core_api::types::{SharedListener, StartupReloadFn};
@@ -62,7 +65,7 @@ use core_pg::scope::tenant_scope;
 use oncall::silence_file::open_live_silences;
 use risk_score::weights::{weights_loader, weights_state};
 use std::error::Error;
-use std::io::stdout;
+use std::io::{self, stdout};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,6 +76,14 @@ use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 
 const SHUTDOWN_GRACE_SECONDS: u64 = 5;
+
+
+/// The word of a refusal, of a session's end and of the log once the platform was asked to stop.
+pub const PLATFORM_STOPPING: &str = "platform_stopping";
+
+
+/// The terminals were stopped because the server ended by itself.
+pub const SERVER_ENDED: &str = "server_ended";
 
 
 const RELOAD_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -95,11 +106,46 @@ pub fn start_log_bridge() -> Result<(), log::SetLoggerError> {
 }
 
 
-pub async fn stop_on(listener: SharedListener, wait: InterruptWait) {
+/// Registers SIGINT and SIGTERM at once, so a signal sent after the call is never lost; the wait resolves on the first, and a later one changes nothing.
+#[cfg(unix)]
+pub fn stop_signals() -> io::Result<InterruptWait> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(Box::pin(async move {
+        tokio::select! {
+            _ = interrupt.recv() => Ok(()),
+            _ = terminate.recv() => Ok(()),
+        }
+    }))
+}
+
+
+/// SIGTERM has no counterpart outside unix: the interrupt alone ends the wait.
+#[cfg(not(unix))]
+pub fn stop_signals() -> io::Result<InterruptWait> {
+    Ok(Box::pin(tokio::signal::ctrl_c()))
+}
+
+
+/// The terminals are told before the listener: no session starts between the two.
+pub async fn stop_on(listener: SharedListener, wait: InterruptWait, terminals: Option<ShellOpenRuntime>) {
     match wait.await {
-        Ok(()) => stop_listener(&listener, Some(Duration::from_secs(SHUTDOWN_GRACE_SECONDS))),
+        Ok(()) => {
+            stop_terminals(terminals.as_ref(), PLATFORM_STOPPING);
+            stop_listener(&listener, Some(Duration::from_secs(SHUTDOWN_GRACE_SECONDS)));
+        }
         Err(error) => tracing::error!(%error, "cannot listen for the interrupt signal"),
     }
+}
+
+
+/// Serves, then ends the terminals whatever the result is, and gives that result once they are drained.
+pub async fn serve_to_the_end(serving: ServingFuture<'_>, terminals: Option<&ShellOpenRuntime>) -> Result<(), StartupError> {
+    let served = serving.await;
+    stop_terminals(terminals, SERVER_ENDED);
+    drain_terminals(terminals).await;
+    served
 }
 
 
@@ -169,6 +215,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 
 /// The service on a listener the caller holds, so a driver that links the platform in process can reach its state.
 pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<(), Box<dyn Error>> {
+    let stopped = stop_signals()?;
     let module_file = arguments.first().ok_or(USAGE)?;
     let loaded = load_module(Path::new(module_file))?;
     let modules = modules_of(&loaded.settings)?;
@@ -306,6 +353,7 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
             keep_role_live(runtime.policy.as_ref(), module_file, &files.keys)?,
             keep_role_live(runtime.shell.as_ref(), module_file, &files.keys)?,
             keep_role_live(runtime.deploy.as_ref(), module_file, &files.keys)?,
+            keep_role_live(runtime.av_scan.as_ref(), module_file, &files.keys)?,
             keep_approval_live(runtime.approval.as_ref())?,
         )),
         _ => None,
@@ -400,6 +448,14 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
         )
         .map(|(runtime, permits)| start_shell_claims_when_open(runtime, &engine, permits, listener.clone()));
     #[cfg(unix)]
+    let sweeps_scope = tenant_scope(&tenant)?;
+    #[cfg(unix)]
+    let started_sweeps = shell_open
+        .as_ref()
+        .map(|runtime| start_sweeps_when_open(runtime, &engine, &semaphores, sweeps_scope, listener.clone()));
+    #[cfg(unix)]
+    let _sweeps = started_sweeps.transpose()?;
+    #[cfg(unix)]
     let _confirm = start_confirm_when_open(
         commands.as_ref(),
         events.as_ref(),
@@ -433,7 +489,7 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
             clock: None,
         },
     )?;
-    tokio::spawn(stop_on(listener.clone(), Box::pin(tokio::signal::ctrl_c())));
+    tokio::spawn(stop_on(listener.clone(), stopped, shell_open.clone()));
     tokio::spawn(announce(listener.clone()));
     let mut startup_reloads = api_startup_reloads(Arc::clone(&engine));
     if let Some(weights_engine) = weights {
@@ -457,27 +513,27 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
     if let Some(runtime) = &deployments {
         startup_reloads.push(deployments_startup(runtime));
     }
-    run_loaded(
+    let pinned = start_only_keys(Selected {
+        page_selected: page.is_some(),
+        traces_selected: traces.is_some() || metrics_otlp.is_some() || phishing.is_some(),
+        commands_selected: commands.is_some(),
+        silences_selected: silence_engine.is_some(),
+        events_selected: events.is_some(),
+        metrics_selected: metrics.is_some(),
+        software_selected: software.is_some(),
+        intel_selected: intel.is_some(),
+        cost_selected: cost.is_some(),
+        remote_desktop_selected: remote_desktop.is_some(),
+        deployments_selected: deployments.is_some(),
+    });
+    let serving = run_loaded(
         Path::new(module_file),
         loaded,
         (router, access, documents),
-        &start_only_keys(Selected {
-            page_selected: page.is_some(),
-            traces_selected: traces.is_some() || metrics_otlp.is_some() || phishing.is_some(),
-            commands_selected: commands.is_some(),
-            silences_selected: silence_engine.is_some(),
-            events_selected: events.is_some(),
-            metrics_selected: metrics.is_some(),
-            software_selected: software.is_some(),
-            intel_selected: intel.is_some(),
-            cost_selected: cost.is_some(),
-            remote_desktop_selected: remote_desktop.is_some(),
-            deployments_selected: deployments.is_some(),
-        }),
+        &pinned,
         listener,
         Some(log),
         startup_reloads,
-    )
-    .await?;
-    Ok(())
+    );
+    Ok(serve_to_the_end(Box::pin(serving), shell_open.as_ref()).await?)
 }

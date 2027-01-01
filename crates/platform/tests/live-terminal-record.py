@@ -1,4 +1,4 @@
-"""WebSocket client of live-terminal-record.sh: <port> <bearer token> <session id> <scenario>."""
+"""WebSocket client of live-terminal-record.sh and live-terminal.sh: <port> <bearer token> <session id> <scenario>; with TICKET set, through the real route."""
 
 import base64
 import hashlib
@@ -21,12 +21,18 @@ def say(text):
     print(f"[{time.time() - STARTED:6.2f}] {text}", flush=True)
 
 
+def door():
+    ticket = os.environ.get("TICKET", "")
+    return ("/terminal/ws", f"X-Ostyr-Terminal-Ticket: {ticket}\r\n") if ticket else (f"/terminal/probe?{SESSION}", "")
+
+
 def connect():
+    path, header = door()
     link = socket.create_connection(("127.0.0.1", PORT))
     key = base64.b64encode(os.urandom(16)).decode()
     link.sendall(
-        f"GET /terminal/ws?{SESSION} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
-        f"Sec-WebSocket-Key: {key}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n".encode()
+        f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+        f"Sec-WebSocket-Key: {key}\r\nAuthorization: Bearer {TOKEN}\r\n{header}\r\n".encode()
     )
     head = b""
     for _ in range(4096):
@@ -294,6 +300,20 @@ def flood_output():
     client.finish(120)
 
 
+def closing():
+    client = ready()
+    client.send(2, b"\2")
+    client.finish()
+
+
+def yes():
+    client = ready()
+    client.type(b"yes | head -c 1000000; echo; echo do''ne\n")
+    say(f"a million bytes read back: {client.wait(rb'done', 60)}")
+    client.type(b"exit\n")
+    client.finish()
+
+
 def markers():
     client = ready()
     client.type(b"true typed-marker-7731; printf 'printed-%s\\n' marker-7731\n")
@@ -324,7 +344,7 @@ def leave(step):
 
 
 PASTES = {"paste-large": (65536, 16), "paste-huge": (65536, 320), "paste-small": (8, 500), "paste-paced": (65536, 320, 0.02)}
-PLAIN = [typeblind, keys, sleeping, echoing, digesting, resizing, shell, idle, typing, slow_typing, flood_output, markers]
+PLAIN = [closing, yes, typeblind, keys, sleeping, echoing, digesting, resizing, shell, idle, typing, slow_typing, flood_output, markers]
 
 
 if SCENARIO.startswith("leave-"):

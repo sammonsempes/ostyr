@@ -41,6 +41,8 @@ mod serve;
 mod service_settings;
 mod session;
 #[cfg(unix)]
+mod session_end;
+#[cfg(unix)]
 mod start;
 mod types;
 mod verify;

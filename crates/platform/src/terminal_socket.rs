@@ -3,7 +3,9 @@
 
 
 use crate::terminal_bridge::MAX_SESSION_STEPS;
+use crate::terminal_recheck::RECHECK_LOST;
 use crate::terminal_wire::{decode_client, encode_end, encode_output, ClientFrame, ClientItem, MAX_WIRE_BYTES};
+use crate::types::EndCause;
 use agent_channel::model::ShellMeter;
 use agent_channel::shell::{fresh_meter, meter_frame};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -71,6 +73,7 @@ pub enum PumpEnd {
     OverBudget,
     BadFrame,
     Broken,
+    Revoked,
 }
 
 
@@ -85,6 +88,7 @@ impl fmt::Display for PumpEnd {
             PumpEnd::OverBudget => "over_budget",
             PumpEnd::BadFrame => "bad_frame",
             PumpEnd::Broken => "broken",
+            PumpEnd::Revoked => "revoked",
         })
     }
 }
@@ -106,6 +110,14 @@ pub struct SessionSide {
     pub output: Sender<Zeroizing<Vec<u8>>>,
     pub end: oneshot::Sender<CloseReason>,
     pub pump_end: oneshot::Receiver<PumpEnd>,
+}
+
+
+/// The word that ends the right to one socket, and where the pump writes it when it ended the session; `session` is for the log.
+pub struct Revocation {
+    pub word: oneshot::Receiver<&'static str>,
+    pub cause: EndCause,
+    pub session: String,
 }
 
 
@@ -303,9 +315,9 @@ pub async fn close_socket(socket: WebSocket) {
 }
 
 
-/// What the client still gets: the reason of an ended session, then the close; a socket that is dead, slow or broken is cut.
+/// What the client still gets: the reason of an ended or revoked session, then the close; a socket that is dead, slow or broken is cut.
 pub async fn finish(mut socket: WebSocket, end: PumpEnd, reason: CloseReason) -> PumpEnd {
-    let told = if end == PumpEnd::Ended {
+    let told = if matches!(end, PumpEnd::Ended | PumpEnd::Revoked) {
         send_message(&mut socket, Message::Binary(encode_end(reason))).await
     } else {
         Ok(())
@@ -313,16 +325,36 @@ pub async fn finish(mut socket: WebSocket, end: PumpEnd, reason: CloseReason) ->
     let last = told.err().unwrap_or(end);
     match last {
         PumpEnd::Dead | PumpEnd::SlowClient | PumpEnd::Broken => drop(socket),
-        PumpEnd::ClientClosed | PumpEnd::Ended | PumpEnd::Stalled | PumpEnd::OverBudget | PumpEnd::BadFrame => close_socket(socket).await,
+        PumpEnd::ClientClosed | PumpEnd::Ended | PumpEnd::Stalled | PumpEnd::OverBudget | PumpEnd::BadFrame | PumpEnd::Revoked => {
+            close_socket(socket).await;
+        }
     }
     last
 }
 
 
-/// Runs one terminal socket to its end; the session's halves are dropped before the last words to the client, so the session never waits for it.
-pub async fn pump(socket: WebSocket, ends: PumpEnds) -> PumpEnd {
+/// Runs the socket to its own end or to the word that revokes it, which comes first and cuts a blocked send too; checks that are gone without a word revoke it as well.
+pub async fn run_watched(state: &mut PumpState, word: oneshot::Receiver<&'static str>) -> (PumpEnd, Option<&'static str>) {
+    tokio::select! {
+        biased;
+        told = word => (PumpEnd::Revoked, Some(told.unwrap_or(RECHECK_LOST))),
+        end = run_steps(state) => (end, None),
+    }
+}
+
+
+/// Writes why the terminal was taken from its user, once, for the close record and the log.
+pub fn note_cause(cause: &EndCause, session: &str, word: &'static str) {
+    let first = cause.set(word).is_ok();
+    tracing::warn!(session, first, terminal_revoked = word);
+}
+
+
+/// Runs one terminal socket to its end; the session's halves are dropped before the last words to the client, so the session never waits for it. A session that had already told its own end keeps it: no cause is written then.
+pub async fn pump(socket: WebSocket, ends: PumpEnds, revocation: Revocation) -> PumpEnd {
+    let Revocation { word, cause, session } = revocation;
     let mut state = start_state(socket, ends);
-    let end = run_steps(&mut state).await;
+    let (end, revoked) = run_watched(&mut state, word).await;
     let PumpState {
         socket: closing,
         ends: held,
@@ -336,13 +368,16 @@ pub async fn pump(socket: WebSocket, ends: PumpEnds) -> PumpEnd {
         pump_end,
         ..
     } = held;
-    let reason = told.try_recv().unwrap_or(CloseReason::ChannelDead);
+    let own_end = told.try_recv().ok();
+    if let Some(taken) = revoked.filter(|_word| own_end.is_none()) {
+        note_cause(&cause, &session, taken);
+    }
     let session_heard = pump_end.send(end).is_ok();
     drop(input);
     drop(output);
     drop(pending);
-    let last = finish(closing, end, reason).await;
-    let word = last.to_string();
-    tracing::info!(session_heard, terminal_socket_end = word);
+    let last = finish(closing, end, own_end.unwrap_or(CloseReason::ChannelDead)).await;
+    let log_word = last.to_string();
+    tracing::info!(session_heard, terminal_socket_end = log_word);
     last
 }

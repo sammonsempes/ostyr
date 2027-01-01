@@ -276,14 +276,17 @@ async fn a_recent_device_is_seen_and_an_old_one_silent_by_receipt_time_only() ->
     assert_hardened(&reply);
     let body = without_tokens(&reply.body);
     assert!(body.contains(&cells("recent", "192.0.2.1", RECENT_TEXT, "seen")), "{body}");
-    assert!(body.contains(&cells("old", "192.0.2.2", OLD_TEXT, "silent")), "{body}");
+    assert!(
+        body.contains(&cells("old", "192.0.2.2", OLD_TEXT, "no message for over 15 min")),
+        "{body}"
+    );
     assert!(body.contains("action=\"/assets/name%3Anetdev%3Arecent\""), "{body}");
     assert!(body.contains(NO_HOSTS) && body.contains("<th>Last syslog</th>"), "{body}");
     assert!(
         body.contains("only flows or traps shows no events") && body.contains("forged on the LAN"),
         "{body}"
     );
-    assert!(!body.contains("reads stopped") && !body.contains("class=\"notice\""), "{body}");
+    assert!(!body.contains("Incomplete list") && !body.contains("class=\"notice\""), "{body}");
     assert!(!body.contains("srv-1") && !body.contains("auth.log"), "{body}");
     assert_eq!(
         calls_of(&rig),
@@ -315,7 +318,10 @@ async fn the_seen_threshold_includes_its_exact_boundary() -> TestResult {
     let rig = plain_rig(|_| devices(&["edge", "past"])).await?;
     let body = network_body(&rig).await?;
     assert!(body.contains(&cells("edge", "192.0.2.7", EDGE_TEXT, "seen")), "{body}");
-    assert!(body.contains(&cells("past", "192.0.2.8", EDGE_TEXT, "silent")), "{body}");
+    assert!(
+        body.contains(&cells("past", "192.0.2.8", EDGE_TEXT, "no message for over 15 min")),
+        "{body}"
+    );
     Ok(())
 }
 
@@ -363,7 +369,7 @@ async fn a_429_on_the_second_device_stops_every_later_read_and_says_so() -> Test
     let body = network_body(&rig).await?;
     assert!(body.contains(&cells("recent", "192.0.2.1", RECENT_TEXT, "seen")), "{body}");
     assert_eq!(body.matches(&held("busy")).count(), TWO, "{body}");
-    assert!(body.contains("reads stopped: busy; 2 of 3 devices not read"), "{body}");
+    assert!(body.contains("Incomplete list: 2 of 3 devices could not be checked (busy)."), "{body}");
     assert_eq!(calls_of(&rig).len(), FOUR, "{:?}", calls_of(&rig));
     Ok(())
 }
@@ -380,7 +386,7 @@ async fn a_429_on_an_events_read_keeps_the_addresses_and_stops_the_rest() -> Tes
     let body = network_body(&rig).await?;
     assert!(body.contains(&cells("old-new", "192.0.2.2, 192.0.2.1", "n/a busy", "n/a busy")), "{body}");
     assert!(body.contains(&held("busy")), "{body}");
-    assert!(body.contains("reads stopped: busy; 2 of 2 devices not read"), "{body}");
+    assert!(body.contains("Incomplete list: 2 of 2 devices could not be checked (busy)."), "{body}");
     assert_eq!(calls_of(&rig).len(), THREE, "{:?}", calls_of(&rig));
     Ok(())
 }
@@ -415,16 +421,19 @@ async fn one_failed_read_is_a_word_in_its_row_only() -> TestResult {
     })
     .await?;
     let body = network_body(&rig).await?;
-    assert!(body.contains(&held("bound")), "{body}");
+    assert!(body.contains(&held("too much data")), "{body}");
     assert!(
         body.contains(&cells("quiet", "192.0.2.3", "n/a unavailable", "n/a unavailable")),
         "{body}"
     );
     for (name, address) in [("edge", "192.0.2.7"), ("past", "192.0.2.8"), ("zero", "192.0.2.4")] {
-        assert!(body.contains(&cells(name, address, "n/a bound", "n/a bound")), "{name}: {body}");
+        assert!(
+            body.contains(&cells(name, address, "n/a too much data", "n/a too much data")),
+            "{name}: {body}"
+        );
     }
     assert!(body.contains(&cells("recent", "192.0.2.1", RECENT_TEXT, "seen")), "{body}");
-    assert!(!body.contains("reads stopped"), "{body}");
+    assert!(!body.contains("Incomplete list"), "{body}");
     Ok(())
 }
 
@@ -544,15 +553,15 @@ async fn a_listing_stopped_on_its_second_page_shows_the_first_and_says_so() -> T
     let rig = plain_rig(busy_second_page).await?;
     let body = network_body(&rig).await?;
     assert!(body.contains("device list incomplete: busy"), "{body}");
-    assert!(body.contains("reads stopped: busy; 1 of 1 devices not read"), "{body}");
+    assert!(body.contains("Incomplete list: 1 of 1 devices could not be checked (busy)."), "{body}");
     assert!(body.contains("name:netdev:recent") && body.contains(&held("busy")), "{body}");
     assert_eq!(calls_of(&rig).len(), TWO);
     let broken = plain_rig(broken_second_page).await?;
     let broken_body = network_body(&broken).await?;
-    assert!(broken_body.contains("device list incomplete: bound"), "{broken_body}");
+    assert!(broken_body.contains("device list incomplete: too much data"), "{broken_body}");
     assert!(broken_body.contains(&cells("recent", "192.0.2.1", RECENT_TEXT, "seen")), "{broken_body}");
     assert!(
-        !broken_body.contains("reads stopped") && !broken_body.contains("were searched"),
+        !broken_body.contains("Incomplete list") && !broken_body.contains("were searched"),
         "{broken_body}"
     );
     Ok(())
@@ -563,9 +572,15 @@ async fn a_listing_stopped_on_its_second_page_shows_the_first_and_says_so() -> T
 async fn a_403_on_the_first_asset_page_is_a_named_stop_and_not_the_permission_page() -> TestResult {
     let rig = plain_rig(|_| Behaviour::Status(StatusCode::FORBIDDEN)).await?;
     let body = network_body(&rig).await?;
-    assert!(body.contains("device list incomplete: forbidden"), "{body}");
-    assert!(body.contains("reads stopped: forbidden; 0 of 0 devices not read"), "{body}");
-    assert!(body.contains("reads stopped: forbidden; 0 of 0 hosts not read"), "{body}");
+    assert!(body.contains("device list incomplete: access denied"), "{body}");
+    assert!(
+        body.contains("Incomplete list: 0 of 0 devices could not be checked (access denied)."),
+        "{body}"
+    );
+    assert!(
+        body.contains("Incomplete list: 0 of 0 machines could not be checked (access denied)."),
+        "{body}"
+    );
     assert_eq!(calls_of(&rig), ["assets?limit=100"]);
     Ok(())
 }
@@ -660,8 +675,11 @@ async fn the_deadline_answers_with_the_devices_read_so_far() -> TestResult {
     assert_eq!(reply.status, StatusCode::OK);
     let body = reply.body;
     assert!(body.contains(&cells("recent", "192.0.2.1", RECENT_TEXT, "seen")), "{body}");
-    assert_eq!(body.matches(&held("timeout")).count(), TWO, "{body}");
-    assert!(body.contains("reads stopped: timeout; 2 of 3 devices not read"), "{body}");
+    assert_eq!(body.matches(&held("too slow")).count(), TWO, "{body}");
+    assert!(
+        body.contains("Incomplete list: 2 of 3 devices could not be checked (too slow)."),
+        "{body}"
+    );
     assert_eq!(calls_of(&rig).len(), FOUR, "{:?}", calls_of(&rig));
     Ok(())
 }
@@ -712,7 +730,7 @@ async fn the_nav_links_the_page_and_the_french_page_has_its_words() -> TestResul
     for expected in [
         "Équipements réseau",
         "<td>vu</td>",
-        "<td>silencieux</td>",
+        "<td>aucun message depuis plus de 15 min</td>",
         "<td>aucun événement</td>",
         "n/d",
     ] {

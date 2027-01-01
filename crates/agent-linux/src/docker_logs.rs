@@ -1,5 +1,7 @@
 use crate::blocking::{on_thread, DOCKER_SITE, DOCKER_THREAD};
-use crate::docker_names::{next_names, read_names};
+use crate::docker_left_out::{
+    count_out, count_unnamed, joined_unnamed, judge_followed, park, park_waiting, sort_waiting, warn_unnamed, DockerPlace, LeftOut,
+};
 use crate::error::SourceError;
 use crate::lanes::{append_lane, DOCKER_LANE};
 use crate::model::{DockerCounts, DockerEnv, DockerFollowed, DockerFound, DockerHeld, DockerLogsSettings, DockerNames, DockerRound, SourceSettings};
@@ -12,7 +14,7 @@ use ecs_normalise::docker::{docker_event, DockerIdentity};
 use ecs_normalise::error::DockerFault;
 use ndr::error::NdrError;
 use ndr::follow::{cursor_of, follow_tick_with, load_state, open_eve, resume, store_state};
-use ndr::model::{FollowCounts, Follower, Limits, Ticked};
+use ndr::model::{Cursor, FollowCounts, Follower, Limits, Ticked};
 use ndr::scan::validate_limits;
 use rustix::fs::{fstat, open, openat, unlinkat, AtFlags, Dir, Mode, OFlags, Stat};
 use rustix::io::Errno;
@@ -88,7 +90,6 @@ pub const DIR_FLAGS: OFlags = OFlags::RDONLY.union(OFlags::NOFOLLOW).union(OFlag
 pub enum ScanEntry {
     Found(DockerFound),
     Refused,
-    Excluded,
 }
 
 
@@ -104,10 +105,23 @@ pub struct DockerProgress {
 }
 
 
-/// The followers drained so far in a round, the counts and whether the spool share is full.
+/// What every container of a round is judged and drained by: the settings, the containers directory, the spool share and the line budgets.
+#[derive(Debug)]
+pub struct RoundPlan<'round> {
+    pub base: &'round str,
+    pub settings: &'round DockerLogsSettings,
+    pub place: &'round DockerPlace,
+    pub cap: u64,
+    pub budgets: &'round [usize],
+}
+
+
+/// The followers drained so far in a round, the cursors of the ones that turned out to be left out, the ones without a name, the counts and whether the spool share is full.
 #[derive(Debug)]
 pub struct DrainState {
     pub followers: BTreeMap<String, DockerFollowed>,
+    pub parked: BTreeMap<String, Cursor>,
+    pub unnamed: BTreeSet<String>,
     pub counts: DockerCounts,
     pub full: bool,
 }
@@ -236,10 +250,9 @@ pub fn judge_dir(parent: &OwnedFd, parent_device: u64, effective: u32, id: &str)
 }
 
 
-/// One listed name: an id that is excluded, an id that is judged, or a refusal (not an id, unreadable entry, not UTF-8).
-pub fn scan_entry(parent: &OwnedFd, parent_device: u64, effective: u32, excluded: &[String], name: Option<&str>) -> ScanEntry {
+/// One listed name: an id that is judged, or a refusal (not an id, unreadable entry, not UTF-8).
+pub fn scan_entry(parent: &OwnedFd, parent_device: u64, effective: u32, name: Option<&str>) -> ScanEntry {
     match name {
-        Some(id) if is_container_id(id) && excluded.iter().any(|skipped| skipped == id) => ScanEntry::Excluded,
         Some(id) if is_container_id(id) => judge_dir(parent, parent_device, effective, id).map_or(ScanEntry::Refused, |(_, found)| {
             ScanEntry::Found(DockerFound {
                 id: id.to_owned(),
@@ -267,7 +280,7 @@ pub fn list_names(directory: &OwnedFd, max_entries: usize) -> io::Result<(Vec<Op
 
 
 /// Folds the entries of the containers directory into the accepted containers and the counts.
-pub fn scan_open(parent: &OwnedFd, settings: &DockerLogsSettings, effective: u32) -> (Vec<DockerFound>, DockerCounts) {
+pub fn scan_open(parent: &OwnedFd, effective: u32) -> (Vec<DockerFound>, DockerCounts) {
     match fstat(parent)
         .map(|found| found.st_dev)
         .map_err(io::Error::from)
@@ -282,10 +295,9 @@ pub fn scan_open(parent: &OwnedFd, settings: &DockerLogsSettings, effective: u32
                 },
             ),
             |(mut kept, mut counts), name| {
-                match scan_entry(parent, device, effective, &settings.exclude_ids, name.as_deref()) {
+                match scan_entry(parent, device, effective, name.as_deref()) {
                     ScanEntry::Found(found) => kept.push(found),
                     ScanEntry::Refused => counts.dir_refused += 1,
-                    ScanEntry::Excluded => counts.excluded += 1,
                 }
                 (kept, counts)
             },
@@ -308,7 +320,7 @@ pub fn scan_open(parent: &OwnedFd, settings: &DockerLogsSettings, effective: u32
 pub fn scan_dir(settings: &DockerLogsSettings, effective: u32) -> (Vec<DockerFound>, DockerCounts, Option<OwnedFd>) {
     match open(&settings.containers_dir, DIR_FLAGS, Mode::empty()) {
         Ok(parent) => {
-            let (found, counts) = scan_open(&parent, settings, effective);
+            let (found, counts) = scan_open(&parent, effective);
             (found, counts, Some(parent))
         }
         Err(Errno::NOENT) => (
@@ -349,6 +361,7 @@ pub fn add_counts(first: DockerCounts, second: DockerCounts) -> DockerCounts {
         scan_truncated: first.scan_truncated + second.scan_truncated,
         files_over_cap: first.files_over_cap + second.files_over_cap,
         excluded: first.excluded + second.excluded,
+        excluded_unnamed: first.excluded_unnamed + second.excluded_unnamed,
         no_log: first.no_log + second.no_log,
         open_refused: first.open_refused + second.open_refused,
         cursor_invalid: first.cursor_invalid + second.cursor_invalid,
@@ -451,11 +464,11 @@ pub fn open_follower(
     };
     let absent = saved.is_none() && unreadable == 0;
     let path = log_path(&dir, id);
-    let (followed_names, name_counts) = read_names(&dir, id);
     let (resumed, replaced) = match resume(&path, saved.as_ref(), limits) {
         Err(NdrError::CursorInvalid) => (resume(&path, None, limits), 1),
         other => (other, 0),
     };
+    let (followed_names, name_counts) = (env.read_names)(&dir, id);
     let start = DockerCounts {
         cursor_invalid: unreadable + replaced,
         ..name_counts
@@ -669,10 +682,8 @@ pub fn drain_one(
     id: &str,
     cap: u64,
     budgets: &[usize],
-    held: DockerFollowed,
+    followed: DockerFollowed,
 ) -> Result<(DockerFollowed, DockerCounts, bool), SourceError> {
-    let (names, refreshed) = next_names(&held.dir, id, held.names.clone());
-    let followed = DockerFollowed { names, ..held };
     let drained = budgets.iter().try_fold(progress_at(&followed), |state, budget| {
         if state.done {
             Ok(state)
@@ -689,35 +700,39 @@ pub fn drain_one(
             stored: end.stored,
             ..followed
         },
-        add_counts(refreshed, end.counts),
+        end.counts,
         end.full,
     ))
 }
 
 
-/// Drains the next container unless the spool share is already full.
-pub fn drain_next(
-    env: &DockerEnv,
-    base: &str,
-    cap: u64,
-    budgets: &[usize],
-    state: DrainState,
-    entry: (String, DockerFollowed),
-) -> Result<DrainState, SourceError> {
-    let (id, followed) = entry;
-    let mut followers = state.followers;
-    if state.full {
-        followers.insert(id, followed);
-        Ok(DrainState { followers, ..state })
-    } else {
-        let (drained, counts, full) = drain_one(env, base, &id, cap, budgets, followed)?;
-        followers.insert(id, drained);
-        Ok(DrainState {
-            followers,
-            counts: add_counts(state.counts, counts),
-            full,
-        })
+/// Judges the next container by the names read just before its lines: one left out is parked at the end of its log, any other is drained unless the spool share is already full.
+pub fn drain_next(env: &DockerEnv, plan: &RoundPlan, before: DrainState, entry: (String, DockerFollowed)) -> Result<DrainState, SourceError> {
+    let (id, held) = entry;
+    let (names, read, out) = judge_followed(env, plan.settings, plan.place, &id, &held);
+    let followed = DockerFollowed { names, ..held };
+    let mut state = DrainState {
+        counts: add_counts(before.counts, read),
+        ..before
+    };
+    match out {
+        Some(reason) => {
+            let (cursor, seen) = park(env, plan.base, &id, &followed.dir, None)?;
+            state.counts = add_counts(state.counts, add_counts(count_out(reason), seen));
+            state.unnamed.extend((reason == LeftOut::Unnamed).then(|| id.clone()));
+            state.parked.extend(cursor.map(|stored| (id, stored)));
+        }
+        None if state.full => {
+            state.followers.insert(id, followed);
+        }
+        None => {
+            let (drained, counts, full) = drain_one(env, plan.base, &id, plan.cap, plan.budgets, followed)?;
+            state.counts = add_counts(state.counts, counts);
+            state.full = full;
+            state.followers.insert(id, drained);
+        }
     }
+    Ok(state)
 }
 
 
@@ -738,6 +753,14 @@ pub fn release_idle(followers: BTreeMap<String, DockerFollowed>, deficit: usize)
         .take(deficit)
         .collect();
     followers.into_iter().filter(|(id, _)| !idle.contains(id)).collect()
+}
+
+
+/// Opens the directory of a container the scan accepted once more; `None` when it is gone or no longer trusted.
+pub fn open_found(parent: Option<&OwnedFd>, container: &DockerFound) -> Option<Arc<OwnedFd>> {
+    parent
+        .and_then(|handle| judge_dir(handle, container.device, geteuid().as_raw(), &container.id))
+        .map(|(handle, _)| Arc::new(handle))
 }
 
 
@@ -766,10 +789,7 @@ pub fn admit(
             },
         ),
         |(mut followers_now, counts), container| {
-            let directory = parent
-                .and_then(|handle| judge_dir(handle, container.device, geteuid().as_raw(), &container.id))
-                .map(|(handle, _)| Arc::new(handle));
-            let (opened, seen) = match directory {
+            let (opened, seen) = match open_found(parent, container) {
                 Some(dir) => open_follower(env, base, limits, &container.id, dir)?,
                 None => (
                     None,
@@ -826,14 +846,14 @@ pub fn drop_cursor(env: &DockerEnv, base: &str, id: &str) -> Result<u64, SourceE
 pub fn age_cursors(
     env: &DockerEnv,
     base: &str,
-    present: &BTreeSet<&str>,
+    present: &BTreeSet<String>,
     followers: &BTreeMap<String, DockerFollowed>,
     before: &BTreeMap<String, u32>,
 ) -> Result<(BTreeMap<String, u32>, DockerCounts), SourceError> {
     let (listed, truncated) = cursor_ids(env, base)?;
     let aged: BTreeMap<String, u32> = listed
         .into_iter()
-        .filter(|id| !present.contains(id.as_str()) && !followers.contains_key(id))
+        .filter(|id| !present.contains(id) && !followers.contains_key(id))
         .map(|id| {
             let rounds = before.get(&id).map_or(1, |seen| seen + 1);
             (id, rounds)
@@ -855,47 +875,88 @@ pub fn age_cursors(
 }
 
 
-/// One round on the thread that runs it: the scan, the followers (held, or opened from their saved cursors), a cursor for each new one, a fair share of ticks for each starting from a rotating follower, then the cursors of vanished containers aged.
+/// What a first round starts from.
+pub fn nothing_held(containers_dir: &Path) -> DockerHeld {
+    DockerHeld {
+        containers_dir: containers_dir.to_path_buf(),
+        rounds: 0,
+        followers: BTreeMap::new(),
+        gone: BTreeMap::new(),
+        parked: BTreeMap::new(),
+        unnamed_rounds: 0,
+        unnamed: BTreeMap::new(),
+    }
+}
+
+
+/// One round on the thread that runs it: the scan, the containers left out (their cursors moved to the end), the followers (held, or opened from their saved cursors), a cursor for each new one, a fair share of ticks for each starting from a rotating follower, then the cursors of vanished containers aged.
 pub fn docker_round(env: &DockerEnv, settings: &DockerLogsSettings, cap: u64, held: Option<DockerHeld>) -> Result<DockerRound, SourceError> {
     let open_limits = docker_limits(1);
     validate_limits(&open_limits)?;
     let base = cursor_base(env)?;
     let (found, scanned, parent) = scan_dir(settings, geteuid().as_raw());
-    let (prior_followers, prior_gone, rounds) = held
+    let place = DockerPlace {
+        parent,
+        missing: scanned.dir_missing > 0,
+    };
+    let prior = held
         .filter(|kept| kept.containers_dir == settings.containers_dir)
-        .map_or_else(|| (BTreeMap::new(), BTreeMap::new(), 0), |kept| (kept.followers, kept.gone, kept.rounds));
-    let (admitted, opened) = admit(env, &base, &open_limits, settings, &found, parent.as_ref(), prior_followers)?;
+        .unwrap_or_else(|| nothing_held(&settings.containers_dir));
+    let present: BTreeSet<String> = found.iter().map(|container| container.id.clone()).collect();
+    let sorted = sort_waiting(env.read_names, settings, found, place.parent.as_ref(), &prior.followers);
+    let (parked, parking) = park_waiting(env, &base, settings, place.parent.as_ref(), &sorted.out, prior.rounds, prior.parked)?;
+    let (admitted, opened) = admit(env, &base, &open_limits, settings, &sorted.shown, place.parent.as_ref(), prior.followers)?;
     let (followers, recorded) = record_new(env, &base, admitted)?;
     let share = share_lines(settings, followers.len());
     let budgets = tick_budgets(share, tick_lines(cap, env.line_limit, share));
     let mut entries: Vec<(String, DockerFollowed)> = followers.into_iter().collect();
-    let next_rounds = rounds.saturating_add(u64::from(!entries.is_empty()));
-    let start = first_follower(rounds, entries.len());
+    let busy = !entries.is_empty() || !sorted.out.is_empty();
+    let start = first_follower(prior.rounds, entries.len());
     entries.rotate_left(start);
+    let begun = [scanned, sorted.counts, parking, opened, recorded]
+        .into_iter()
+        .fold(DockerCounts::default(), add_counts);
+    let plan = RoundPlan {
+        base: &base,
+        settings,
+        place: &place,
+        cap,
+        budgets: &budgets,
+    };
     let drained = entries.into_iter().try_fold(
         DrainState {
             followers: BTreeMap::new(),
-            counts: add_counts(add_counts(scanned, opened), recorded),
+            parked,
+            unnamed: sorted.unnamed,
+            counts: begun,
             full: false,
         },
-        |state, entry| drain_next(env, &base, cap, &budgets, state, entry),
+        |state, entry| drain_next(env, &plan, state, entry),
     )?;
-    let present: BTreeSet<&str> = found.iter().map(|container| container.id.as_str()).collect();
-    let staying: BTreeMap<String, DockerFollowed> = drained.followers.into_iter().filter(|(id, _)| present.contains(id.as_str())).collect();
-    let (gone, aged) = age_cursors(env, &base, &present, &staying, &prior_gone)?;
+    let staying: BTreeMap<String, DockerFollowed> = drained.followers.into_iter().filter(|(id, _)| present.contains(id)).collect();
+    let (gone, aged) = age_cursors(env, &base, &present, &staying, &prior.gone)?;
+    let counts = add_counts(drained.counts, aged);
+    let unnamed_rounds = if counts.excluded_unnamed > 0 {
+        prior.unnamed_rounds.saturating_add(1)
+    } else {
+        0
+    };
     Ok(DockerRound {
-        counts: add_counts(drained.counts, aged),
+        counts,
         held: DockerHeld {
             containers_dir: settings.containers_dir.clone(),
-            rounds: next_rounds,
+            rounds: prior.rounds.saturating_add(u64::from(busy)),
             followers: staying,
             gone,
+            parked: drained.parked,
+            unnamed_rounds,
+            unnamed: count_unnamed(drained.unnamed, &prior.unnamed),
         },
     })
 }
 
 
-/// The counts of a round that lost something as warnings with numbers only, and the totals as one info line.
+/// The counts of a round that lost something as warnings with numbers only (names unread are told by `warn_unnamed` when they leave a container out), and the totals as one info line.
 pub fn log_counts(counts: &DockerCounts) {
     let lost = counts.unparsed
         + counts.too_long
@@ -942,15 +1003,16 @@ pub fn log_counts(counts: &DockerCounts) {
         tracing::warn!(cursor_failed, successors_refused, successors_missed, read_failed, "docker round faults");
     }
     let named = counts.names_unreadable + counts.names_too_big + counts.names_bad_json + counts.names_mismatch;
-    if named + counts.names_too_many_labels + counts.names_refused > 0 {
+    if counts.excluded_unnamed == 0 && named + counts.names_too_many_labels + counts.names_refused > 0 {
         let (unreadable, too_big, bad_json) = (counts.names_unreadable, counts.names_too_big, counts.names_bad_json);
         let (mismatch, too_many_labels, refused) = (counts.names_mismatch, counts.names_too_many_labels, counts.names_refused);
         tracing::warn!(unreadable, too_big, bad_json, "docker names unread");
         tracing::warn!(mismatch, too_many_labels, refused, "docker names refused");
     }
-    let (spooled, no_log, excluded, dropped) = (counts.spooled, counts.no_log, counts.excluded, counts.cursors_dropped);
-    if spooled + no_log + excluded + dropped > 0 {
-        tracing::info!(spooled, no_log, excluded, dropped, "docker round totals");
+    let (spooled, no_log, dropped) = (counts.spooled, counts.no_log, counts.cursors_dropped);
+    let (excluded, excluded_unnamed) = (counts.excluded, counts.excluded_unnamed);
+    if spooled + no_log + excluded + excluded_unnamed + dropped > 0 {
+        tracing::info!(spooled, no_log, excluded, excluded_unnamed, dropped, "docker round totals");
     }
 }
 
@@ -980,7 +1042,10 @@ pub async fn run_docker(
             .ok()
             .transpose()
             .inspect_err(|error| tracing::error!(%error, "docker events not spooled, the agent stops"))?;
-            round.iter().for_each(|done| log_counts(&done.counts));
+            round.iter().for_each(|done| {
+                log_counts(&done.counts);
+                warn_unnamed(done.held.unnamed_rounds, joined_unnamed(&done.held.unnamed), &done.counts);
+            });
             spooled += round.iter().map(|done| done.counts.spooled).sum::<u64>();
             held = round.map(|done| done.held);
         }

@@ -404,9 +404,7 @@ fn only_a_hard_disk_volume_device_is_a_local_disk() -> TestResult {
 fn the_descriptor_texts_are_protected_and_name_only_the_trusted_principals() -> TestResult {
     assert_eq!(DIRECTORY_SDDL, "O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
     assert!(DIRECTORY_SDDL.contains("D:P("));
-    assert!(EXECUTABLE_SDDL.contains("D:P("));
-    assert!(EXECUTABLE_SDDL.starts_with("O:BAG:SY"));
-    assert!(EXECUTABLE_SDDL.ends_with("(A;;0x1200a9;;;BU)"));
+    assert_eq!(EXECUTABLE_SDDL, "O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)");
     assert!(!SERVICE_SDDL.contains(";;;BU)") && !SERVICE_SDDL.contains(";;;WD)") && !SERVICE_SDDL.contains(";;;AU)"));
     Ok(())
 }

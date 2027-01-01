@@ -1,9 +1,10 @@
+use crate::dates::ROLES;
 use crate::key::{chain, seed_file, seed_hex};
 use crate::order::{logging_hook, new_log, recording};
 use crate::support::{
     capture, count_of, drain, locked, logged, order_issuer_with, pair_of, request, rig, routine_key, sensitive_key, Rig, AGENT, DEPLOY_KEY_ID,
-    DEPLOY_SEED_BYTE, DESKTOP_KEY_ID, DESKTOP_SEED_BYTE, KEY_ID, POLICY_KEY_ID, POLICY_SEED_BYTE, RELEASE_KEY_ID, RELEASE_SEED_BYTE, SEED_BYTE,
-    SHELL_KEY_ID, SHELL_SEED_BYTE, START, TENANT,
+    DEPLOY_SEED_BYTE, DESKTOP_KEY_ID, DESKTOP_SEED_BYTE, KEY_ID, POLICY_KEY_ID, POLICY_SEED_BYTE, RELEASE_KEY_ID, RELEASE_SEED_BYTE, SCAN_KEY_ID,
+    SCAN_SEED_BYTE, SEED_BYTE, SHELL_KEY_ID, SHELL_SEED_BYTE, START, TENANT,
 };
 use crate::types::{Events, KeyChange, Orders};
 use agent_command::codec::decode_exact;
@@ -313,6 +314,18 @@ pub fn deploy_pair() -> Pair {
 }
 
 
+pub fn scan_action() -> IssueAction {
+    IssueAction::AvScan {
+        path: "/srv/a.bin".to_owned(),
+    }
+}
+
+
+pub fn scan_pair() -> Pair {
+    pair_of(SCAN_SEED_BYTE, SCAN_KEY_ID)
+}
+
+
 pub fn base_of(role: Role) -> (Pair, TrustedKey) {
     match role {
         Role::Routine => {
@@ -345,6 +358,11 @@ pub fn base_of(role: Role) -> (Pair, TrustedKey) {
             let key = sensitive_key(pair.public_key, "deploy_package");
             (pair, key)
         }
+        Role::AvScan => {
+            let pair = scan_pair();
+            let key = sensitive_key(pair.public_key, "av_scan");
+            (pair, key)
+        }
     }
 }
 
@@ -365,46 +383,48 @@ pub fn scope_with(role: Role, extra: &str) -> Option<BTreeSet<String>> {
 
 #[test]
 fn every_key_refusal_is_named_for_each_role() -> Result<(), Box<dyn Error>> {
-    let roles = [Role::Routine, Role::Release, Role::Policy, Role::Desktop, Role::Shell, Role::Deploy];
-    roles.into_iter().try_for_each(|role| -> Result<(), Box<dyn Error>> {
-        let foreign = if role == Role::Release { "change_policy" } else { "update" };
-        let other_class = if role == Role::Routine { KeyClass::Sensitive } else { KeyClass::Routine };
-        let other = pair_of(SEED_BYTE + RELEASE_SEED_BYTE + POLICY_SEED_BYTE, KEY_ID);
-        let cases: Vec<(KeyRefusal, KeyChange)> = vec![
-            (KeyRefusal::WrongClass, Box::new(move |key| key.class = other_class)),
-            (KeyRefusal::WrongScope, Box::new(|key| key.actions = None)),
-            (KeyRefusal::WrongScope, Box::new(move |key| key.actions = scope_with(role, "isolate"))),
-            (
-                KeyRefusal::WrongScope,
-                Box::new(move |key| key.actions = Some(BTreeSet::from([foreign.to_owned()]))),
-            ),
-            (KeyRefusal::Revoked, Box::new(|key| key.revoked = true)),
-            (KeyRefusal::NotYetValid, Box::new(|key| key.not_before = START + SLACK)),
-            (
-                KeyRefusal::ExpiresTooSoon,
-                Box::new(move |key| key.not_after = START + lifetime_of(role) - SLACK),
-            ),
-            (KeyRefusal::PublicKeyMismatch, Box::new(move |key| key.public_key = other.public_key)),
-        ];
-        cases.iter().try_for_each(|(expected, change)| -> Result<(), Box<dyn Error>> {
+    ROLES
+        .into_iter()
+        .map(|(role, _byte)| role)
+        .try_for_each(|role| -> Result<(), Box<dyn Error>> {
+            let foreign = if role == Role::Release { "change_policy" } else { "update" };
+            let other_class = if role == Role::Routine { KeyClass::Sensitive } else { KeyClass::Routine };
+            let other = pair_of(SEED_BYTE + RELEASE_SEED_BYTE + POLICY_SEED_BYTE, KEY_ID);
+            let cases: Vec<(KeyRefusal, KeyChange)> = vec![
+                (KeyRefusal::WrongClass, Box::new(move |key| key.class = other_class)),
+                (KeyRefusal::WrongScope, Box::new(|key| key.actions = None)),
+                (KeyRefusal::WrongScope, Box::new(move |key| key.actions = scope_with(role, "isolate"))),
+                (
+                    KeyRefusal::WrongScope,
+                    Box::new(move |key| key.actions = Some(BTreeSet::from([foreign.to_owned()]))),
+                ),
+                (KeyRefusal::Revoked, Box::new(|key| key.revoked = true)),
+                (KeyRefusal::NotYetValid, Box::new(|key| key.not_before = START + SLACK)),
+                (
+                    KeyRefusal::ExpiresTooSoon,
+                    Box::new(move |key| key.not_after = START + lifetime_of(role) - SLACK),
+                ),
+                (KeyRefusal::PublicKeyMismatch, Box::new(move |key| key.public_key = other.public_key)),
+            ];
+            cases.iter().try_for_each(|(expected, change)| -> Result<(), Box<dyn Error>> {
+                let (pair, mut key) = base_of(role);
+                change(&mut key);
+                let keys = single(&pair, key);
+                assert_eq!(check_key(&keys, &pair, START, role), Err(*expected), "{role:?}");
+                Ok(())
+            })?;
             let (pair, mut key) = base_of(role);
-            change(&mut key);
+            key.not_after = START + lifetime_of(role);
             let keys = single(&pair, key);
-            assert_eq!(check_key(&keys, &pair, START, role), Err(*expected), "{role:?}");
+            check_key(&keys, &pair, START, role)?;
+            assert_eq!(check_key(&keys, &pair, u64::MAX, role), Err(KeyRefusal::ExpiresTooSoon));
+            let unknown = Pair {
+                key_id: "unknown".to_owned(),
+                ..pair
+            };
+            assert_eq!(check_key(&keys, &unknown, START, role), Err(KeyRefusal::UnknownKey));
             Ok(())
-        })?;
-        let (pair, mut key) = base_of(role);
-        key.not_after = START + lifetime_of(role);
-        let keys = single(&pair, key);
-        check_key(&keys, &pair, START, role)?;
-        assert_eq!(check_key(&keys, &pair, u64::MAX, role), Err(KeyRefusal::ExpiresTooSoon));
-        let unknown = Pair {
-            key_id: "unknown".to_owned(),
-            ..pair
-        };
-        assert_eq!(check_key(&keys, &unknown, START, role), Err(KeyRefusal::UnknownKey));
-        Ok(())
-    })
+        })
 }
 
 
@@ -486,6 +506,7 @@ async fn a_pair_in_the_wrong_slot_refuses_its_actions_and_burns_nothing() -> Res
             Role::Desktop => rig.desktop = Some(ArcSwap::from_pointee(pair)),
             Role::Shell => rig.shell = Some(ArcSwap::from_pointee(pair)),
             Role::Deploy => rig.deploy = Some(ArcSwap::from_pointee(pair)),
+            Role::AvScan => rig.av_scan = Some(ArcSwap::from_pointee(pair)),
         }
         let (events, orders) = new_log();
         let refused = issue_logged(&rig, action, &events, &orders).await.err().ok_or("issued")?;

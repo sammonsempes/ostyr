@@ -1,4 +1,5 @@
 use crate::exec_events::{add_report, status_due, status_line, status_timestamp, timestamp_text, with_host, ExecHealth, ExecSink, Losses};
+use crate::file_document::{deliver_documents, DocumentWindows};
 use crate::file_group::{closings, count_line, decide, settle_closings, sweep, writer_of, Closing, FileGroups, Writer, MAX_CLOSINGS};
 use crate::file_program::{program_of, with_program, ProgramReads, StartTable};
 use crate::kill::INIT_PID_NAMESPACE_INODE;
@@ -28,6 +29,12 @@ pub const WATCHED_SPOOL_DIVISOR: u64 = 32;
 
 /// Every writer but the root of the host stops at this part of the watched lane.
 pub const OTHERS_WATCHED_DIVISOR: u64 = 2;
+
+
+pub const ACTION_CREATED: &str = "file_created";
+
+
+pub const ACTION_REWRITTEN: &str = "file_rewritten";
 
 
 pub const DATASET_FILE: &str = "ostyr.file";
@@ -158,9 +165,9 @@ pub fn action_of(record: &FileRecord, created_unseen: bool) -> (&'static str, &'
     if created_unseen || record.decoy || record.mode & FMODE_NOACCOUNT != 0 {
         ("open", "access")
     } else if record.mode & FMODE_CREATED != 0 {
-        ("file_created", "creation")
+        (ACTION_CREATED, "creation")
     } else {
-        ("file_rewritten", "change")
+        (ACTION_REWRITTEN, "change")
     }
 }
 
@@ -584,13 +591,20 @@ pub fn final_counts(sink: &ExecSink, mut state: FileDelivery, groups: &mut FileG
 }
 
 
-/// One file drain: the lines of the watched places in their own lane, the root of the host first, then the other lines and the counts within the file cap, then the status event when due (held to the whole bound); a failing write is the error.
-pub fn deliver_file(sink: &ExecSink, state: FileDelivery, groups: &mut FileGroups, drained: &Drained<FileRecord>) -> io::Result<FileDelivery> {
+/// One file drain: the lines about documents first, against the whole bound, then the lines of the watched places in their own lane, the root of the host first, then the other lines and the counts within the file cap, then the status event when due (held to the whole bound); a failing write is the error.
+pub fn deliver_file(
+    sink: &ExecSink,
+    state: FileDelivery,
+    groups: &mut FileGroups,
+    documents: &mut DocumentWindows,
+    drained: &Drained<FileRecord>,
+) -> io::Result<FileDelivery> {
     let facts = facts_of(sink);
     let bound = sink.settings.load().max_spool_bytes;
     let started = (sink.monotonic)();
     sweep(groups, started);
     let batch = stamp_file_records(&drained.records, (sink.offset)(), &sink.own);
+    deliver_documents(sink, documents, &facts, &batch.records, started)?;
     let sorted = sort_records(batch.records, &facts.namespaces, groups, started);
     let write = |lane: &Lane, share: u64, records: &[(&FileRecord, String)]| {
         let mut lines = records
@@ -676,11 +690,12 @@ pub fn deliver_file_or_stop(
     sink: &ExecSink,
     state: FileDelivery,
     groups: &mut FileGroups,
+    documents: &mut DocumentWindows,
     drained: &Drained<FileRecord>,
     stop: &AtomicBool,
     failures: &Sender<io::Error>,
 ) -> FileDelivery {
-    deliver_file(sink, state.clone(), groups, drained).unwrap_or_else(|error| {
+    deliver_file(sink, state.clone(), groups, documents, drained).unwrap_or_else(|error| {
         tracing::error!(%error, "file spool write failed, the probe stops");
         stop_with_error(stop, failures, error);
         FileDelivery {

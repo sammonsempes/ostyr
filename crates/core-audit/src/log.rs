@@ -3,6 +3,8 @@ use crate::error::AuditError;
 use crate::model::{NewEntry, Record, GENESIS_HASH};
 #[cfg(unix)]
 use crate::torn::{continue_held, continue_repaired, Place, RepairSteps, SYSTEM_STEPS};
+#[cfg(not(unix))]
+use crate::torn_exclusive::{continue_or_repair, SYSTEM_EXCLUSIVE};
 #[cfg(unix)]
 use crate::trusted::open_trusted_parent;
 use crate::types::Slot;
@@ -450,6 +452,16 @@ pub fn open_checked(path: &Path) -> Result<File, AuditError> {
 }
 
 
+/// The open of `open_checked`, a missing log refused.
+#[cfg(not(unix))]
+pub fn open_existing(path: &Path) -> Result<File, AuditError> {
+    let mut options = OpenOptions::new();
+    options.read(true).append(true);
+    restrict_sharing(&mut options);
+    Ok(options.open(path)?)
+}
+
+
 /// Opens (creating if needed) an append-only file without following a link or blocking, judges the handle, verifies its chain, repairs a cut last line and continues it.
 #[cfg(unix)]
 pub fn open_file_log(path: &Path) -> Result<AuditLog<File>, AuditError> {
@@ -470,9 +482,17 @@ pub fn open_file_log_with(path: &Path, opener: &Opener) -> Result<AuditLog<File>
 }
 
 
+/// Opens (creating if needed), verifies and continues the log; a cut last line is repaired when nobody else can write the file.
 #[cfg(not(unix))]
 pub fn open_file_log(path: &Path) -> Result<AuditLog<File>, AuditError> {
-    open_checked(path).and_then(continue_log)
+    continue_or_repair(path, open_checked, &SYSTEM_EXCLUSIVE)
+}
+
+
+/// The same without ever creating the file.
+#[cfg(not(unix))]
+pub fn open_existing_log(path: &Path) -> Result<AuditLog<File>, AuditError> {
+    continue_or_repair(path, open_existing, &SYSTEM_EXCLUSIVE)
 }
 
 
@@ -496,7 +516,7 @@ pub fn continue_locked_log_with(path: &Path, file: File, opener: &Opener) -> Res
 }
 
 
-/// Outside Unix nothing is repaired: a cut last line is refused.
+/// Outside Unix a handle the caller holds is never repaired: a cut last line is refused.
 #[cfg(not(unix))]
 pub fn continue_locked_log(_path: &Path, file: File) -> Result<AuditLog<File>, AuditError> {
     continue_log(file)

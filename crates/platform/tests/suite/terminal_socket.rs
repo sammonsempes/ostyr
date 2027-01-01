@@ -1,4 +1,4 @@
-use crate::commands_site::capture;
+use crate::commands_site::{anchor, capture};
 use crate::types::{Driven, Driver, TestError, TestResult};
 use agent_channel::model::MAX_SHELL_BYTES_PER_SESSION;
 use axum::extract::ws::{WebSocket, WebSocketUpgrade};
@@ -12,9 +12,10 @@ use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use platform::terminal_socket::{
-    apply_event, pump, run_steps, start_state, terminal_channels, terminal_upgrade, PumpEnd, PumpEnds, PumpEvent, SessionSide,
+    apply_event, pump, run_steps, start_state, terminal_channels, terminal_upgrade, PumpEnd, PumpEnds, PumpEvent, Revocation, SessionSide,
 };
 use platform::terminal_wire::ClientItem;
+use platform::types::EndCause;
 use remote_shell::policy::{validate_policy, ShellPolicy, ValidatedPolicy};
 use remote_shell::session::{session_step, CloseReason, SessionEvent, SessionState};
 use std::sync::{Arc, Mutex};
@@ -40,6 +41,12 @@ const HEAD_BYTES: usize = 4_096;
 
 
 const MARKER: &str = "peer-bytes-marker";
+
+
+const SESSION: &str = "0123456789abcdef0123456789abcdef";
+
+
+const WORD: &str = "permission_lost";
 
 
 const TEXT: u8 = 1;
@@ -79,6 +86,9 @@ const MS: Duration = Duration::from_millis(1);
 
 
 const PING_AT: Duration = Duration::from_secs(15);
+
+
+const BEFORE_PING: Duration = Duration::from_secs(7);
 
 
 const DEAD_AT: Duration = Duration::from_secs(20);
@@ -135,6 +145,7 @@ struct Seat {
     ends: PumpEnds,
     done: oneshot::Sender<(PumpEnd, Instant)>,
     driver: Driver,
+    revocation: Revocation,
 }
 
 
@@ -142,21 +153,28 @@ pub struct Rig {
     pub link: DuplexStream,
     pub side: SessionSide,
     pub done: oneshot::Receiver<(PumpEnd, Instant)>,
+    revoke: Option<oneshot::Sender<&'static str>>,
+    cause: EndCause,
     head: String,
     began: Instant,
 }
 
 
-fn production(socket: WebSocket, ends: PumpEnds) -> Driven {
-    Box::pin(pump(socket, ends))
+fn production(socket: WebSocket, ends: PumpEnds, revocation: Revocation) -> Driven {
+    Box::pin(pump(socket, ends, revocation))
 }
 
 
 async fn attach(State(seat): State<Arc<Mutex<Option<Seat>>>>, upgrade: WebSocketUpgrade) -> Response {
     let taken = seat.lock().map(|mut held| held.take());
     match taken {
-        Ok(Some(Seat { ends, done, driver })) => terminal_upgrade(upgrade).on_upgrade(move |socket| async move {
-            let end = driver(socket, ends).await;
+        Ok(Some(Seat {
+            ends,
+            done,
+            driver,
+            revocation,
+        })) => terminal_upgrade(upgrade).on_upgrade(move |socket| async move {
+            let end = driver(socket, ends, revocation).await;
             if done.send((end, Instant::now())).is_err() {
                 tracing::debug!("the test does not wait for this end");
             }
@@ -186,7 +204,19 @@ async fn rig_over(link_bytes: usize, driver: Driver, headers: &str, max_steps: O
     let (mut ends, side) = terminal_channels();
     ends.max_steps = max_steps.unwrap_or(ends.max_steps);
     let (sender, done) = oneshot::channel();
-    let seat = Arc::new(Mutex::new(Some(Seat { ends, done: sender, driver })));
+    let (revoke, word) = oneshot::channel();
+    let cause = EndCause::default();
+    let revocation = Revocation {
+        word,
+        cause: Arc::clone(&cause),
+        session: SESSION.to_owned(),
+    };
+    let seat = Arc::new(Mutex::new(Some(Seat {
+        ends,
+        done: sender,
+        driver,
+        revocation,
+    })));
     let router = Router::new().route("/terminal", get(attach)).with_state(seat);
     let (mut link, server) = duplex(link_bytes);
     let connection = http1::Builder::new()
@@ -204,6 +234,8 @@ async fn rig_over(link_bytes: usize, driver: Driver, headers: &str, max_steps: O
         link,
         side,
         done,
+        revoke: Some(revoke),
+        cause,
         head,
         began: Instant::now(),
     })
@@ -482,7 +514,7 @@ async fn a_blocked_send_does_not_count_as_silence() -> TestResult {
 
 
 /// Applies the silence timer once the test says a message is ready, then once more with nothing to read.
-fn silent_twice(socket: WebSocket, ends: PumpEnds) -> Driven {
+fn silent_twice(socket: WebSocket, ends: PumpEnds, _revocation: Revocation) -> Driven {
     Box::pin(async move {
         let mut state = start_state(socket, ends);
         let signal = state.ends.output.recv().await;
@@ -719,7 +751,7 @@ async fn a_link_lost_during_a_blocked_send_is_broken() -> TestResult {
 
 
 /// The production loop with a meter four bytes short of the byte budget of a session.
-fn nearly_spent(socket: WebSocket, ends: PumpEnds) -> Driven {
+fn nearly_spent(socket: WebSocket, ends: PumpEnds, _revocation: Revocation) -> Driven {
     const LEFT: u64 = 4;
     Box::pin(async move {
         let mut state = start_state(socket, ends);
@@ -871,6 +903,7 @@ fn every_end_has_its_word() -> TestResult {
         (PumpEnd::OverBudget, "over_budget"),
         (PumpEnd::BadFrame, "bad_frame"),
         (PumpEnd::Broken, "broken"),
+        (PumpEnd::Revoked, "revoked"),
     ];
     for (end, word) in words {
         assert_eq!(end.to_string(), word);
@@ -931,6 +964,7 @@ async fn the_idle_and_the_maximum_duration_end_a_client_that_never_stops() -> Te
             side,
             mut done,
             began,
+            revoke: _kept,
             ..
         } = rig().await?;
         let double = bridge_double(side, validate_policy(&limits, "limits")?);
@@ -950,5 +984,205 @@ async fn the_idle_and_the_maximum_duration_end_a_client_that_never_stops() -> Te
         assert_at(at, Duration::from_secs(seconds) + CLOSE_LIMIT);
         assert!(read?.ends_with(last_words));
     }
+    Ok(())
+}
+
+
+/// Says the word to the pump and waits for what the session hears of it.
+async fn revoked(rig: &mut Rig) -> Result<(PumpEnd, Duration), TestError> {
+    rig.revoke.take().ok_or("said twice")?.send(WORD).map_err(|_unheard| "the pump is gone")?;
+    let told = timeout(HANG_GUARD, &mut rig.side.pump_end).await??;
+    Ok((told, rig.began.elapsed()))
+}
+
+
+/// At the moment the cause is said, it is written and the recorder has not heard of the end: its record can never miss it.
+#[tokio::test(start_paused = true)]
+async fn the_cause_is_written_before_the_session_hears_the_end() -> TestResult {
+    anchor();
+    let mut rig = rig().await?;
+    let (_unused, silent) = oneshot::channel();
+    let heard = Mutex::new(std::mem::replace(&mut rig.side.pump_end, silent));
+    let (cause, seen) = (Arc::clone(&rig.cause), Arc::new(Mutex::new(Vec::new())));
+    let notes = Arc::clone(&seen);
+    let look = move || {
+        if let (Some(word), Ok(mut end), Ok(mut kept)) = (cause.get(), heard.lock(), notes.lock()) {
+            kept.push((*word, end.try_recv().ok()));
+        }
+        std::io::sink()
+    };
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(look).finish());
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    rig.revoke.take().ok_or("said twice")?.send(WORD).map_err(|_unheard| "the pump is gone")?;
+    let mut last = [0; END_LENGTH];
+    timeout(HANG_GUARD, rig.link.read_exact(&mut last)).await??;
+    let first = seen.lock().map_err(|_poisoned| "poisoned")?.first().copied();
+    assert_eq!(first, Some((WORD, None)));
+    Ok(())
+}
+
+
+/// The session hears it at once; the client reads `0x03 0x04`, then the close.
+#[tokio::test(start_paused = true)]
+async fn a_revoked_client_is_told_before_the_close() -> TestResult {
+    let (_guard, captured) = capture();
+    let mut rig = rig().await?;
+    sleep(BEFORE_PING).await;
+    let (told, at) = revoked(&mut rig).await?;
+    assert_eq!(told, PumpEnd::Revoked);
+    assert_at(at, BEFORE_PING);
+    assert_eq!(rig.cause.get(), Some(&WORD));
+    assert!(received(&mut rig.side).await?.is_none() && rig.side.output.is_closed());
+    let mut last = [0; END_LENGTH];
+    timeout(MS, rig.link.read_exact(&mut last)).await??;
+    assert_eq!(&last, END_CHANNEL_DEAD);
+    rig.link.write_all(&frame(CLOSE, &[])?).await?;
+    assert_eq!(all_the_client_reads(&mut rig.link).await?, CLOSE_FRAME);
+    assert_eq!(ended(&mut rig.done, rig.began).await?.0, PumpEnd::Revoked);
+    let text = String::from_utf8(captured.lock().map_err(|_poisoned| "poisoned")?.clone())?;
+    let warned: Vec<_> = text.lines().filter(|line| line.contains("terminal_revoked")).collect();
+    assert_eq!(warned.len(), 1, "{text}");
+    assert!(
+        warned
+            .iter()
+            .all(|line| line.contains("WARN") && line.contains(SESSION) && line.contains(WORD) && line.contains("first=true")),
+        "{warned:?}"
+    );
+    Ok(())
+}
+
+
+/// The checks are gone without a word: nobody knows any more whether the client may stay.
+#[tokio::test(start_paused = true)]
+async fn checks_that_are_lost_end_the_socket() -> TestResult {
+    let mut rig = rig().await?;
+    drop(rig.revoke.take());
+    assert_eq!(timeout(HANG_GUARD, &mut rig.side.pump_end).await??, PumpEnd::Revoked);
+    assert_eq!(rig.cause.get(), Some(&"recheck_lost"));
+    Ok(())
+}
+
+
+/// The client reads nothing: the send in progress is cut at once for the session, and the client has the send limit for its last frame.
+#[tokio::test(start_paused = true)]
+async fn a_revocation_cuts_a_blocked_send() -> TestResult {
+    const BLOCKED: Duration = Duration::from_secs(3);
+    let mut rig = rig().await?;
+    send_output(&rig.side, vec![0; DATA_CAP]).await?;
+    sleep(BLOCKED).await;
+    let (told, at) = revoked(&mut rig).await?;
+    assert_eq!(told, PumpEnd::Revoked);
+    assert_at(at, BLOCKED);
+    let (end, over) = ended(&mut rig.done, rig.began).await?;
+    assert_eq!(end, PumpEnd::SlowClient);
+    assert_at(over, BLOCKED + SEND_LIMIT);
+    Ok(())
+}
+
+
+/// 32 MiB of empty frames that end with the client's own close are ready with the word: the word is read first, not after the flood.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_floods_never_hides_the_revocation() -> TestResult {
+    const FLOOD_BYTES: usize = 33_554_432;
+    let mut rig = rig_over(FLOOD_BYTES + LINK_BYTES, production, "", None).await?;
+    let empty = frame_declaring(CONTINUATION, &[], 0)?;
+    let mut flood = frame_declaring(BINARY, &[], 0)?;
+    flood.extend(empty.repeat(FLOOD_BYTES / empty.len()));
+    flood.extend(frame(CONTINUATION, USER_CLOSE)?);
+    rig.link.write_all(&flood).await?;
+    assert_eq!(revoked(&mut rig).await?.0, PumpEnd::Revoked);
+    assert_eq!(rig.cause.get(), Some(&WORD));
+    Ok(())
+}
+
+
+/// The agent's output is always ready and the client reads all of it: the flood is cut long before its end.
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_floods_never_hides_the_revocation() -> TestResult {
+    const FLOOD: usize = 2_000;
+    let Rig {
+        link,
+        side,
+        mut done,
+        revoke,
+        began,
+        cause,
+        ..
+    } = rig().await?;
+    let output = side.output.clone();
+    let producer = tokio::spawn(async move {
+        let mut taken = 0;
+        for _frame in 0..FLOOD {
+            taken += usize::from(output.send(Zeroizing::new(vec![0; DATA_CAP])).await.is_ok());
+        }
+        taken
+    });
+    let (mut reading, _writing) = tokio::io::split(link);
+    let mut some = vec![0; DATA_CAP];
+    timeout(HANG_GUARD, reading.read_exact(&mut some)).await??;
+    revoke.ok_or("no sender")?.send(WORD).map_err(|_unheard| "the pump is gone")?;
+    let reader = tokio::spawn(async move {
+        let mut read = Vec::new();
+        reading.read_to_end(&mut read).await
+    });
+    assert_eq!(ended(&mut done, began).await?.0, PumpEnd::Revoked);
+    assert!(timeout(HANG_GUARD, producer).await?? < FLOOD);
+    timeout(HANG_GUARD, reader).await???;
+    assert_eq!(cause.get(), Some(&WORD));
+    Ok(())
+}
+
+
+/// The word and the client's own close are both there before the first look: the word is read first, every time.
+#[tokio::test(start_paused = true)]
+async fn a_word_that_is_ready_wins_over_the_clients_close() -> TestResult {
+    const TIMES: usize = 32;
+    for _time in 0..TIMES {
+        let mut rig = rig().await?;
+        rig.link.write_all(&frame(BINARY, USER_CLOSE)?).await?;
+        assert_eq!(revoked(&mut rig).await?.0, PumpEnd::Revoked);
+    }
+    Ok(())
+}
+
+
+/// The client has closed and the pump waits for its last frame: a word that comes then changes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_word_after_the_clients_close_is_no_cause() -> TestResult {
+    let mut rig = rig().await?;
+    rig.link.write_all(&frame(BINARY, USER_CLOSE)?).await?;
+    assert_eq!(timeout(HANG_GUARD, &mut rig.side.pump_end).await??, PumpEnd::ClientClosed);
+    let said = rig.revoke.take().ok_or("said twice")?.send(WORD);
+    assert_eq!(said, Err(WORD));
+    assert_eq!(ended(&mut rig.done, rig.began).await?.0, PumpEnd::ClientClosed);
+    assert_eq!(rig.cause.get(), None);
+    Ok(())
+}
+
+
+/// The session ended by itself and the client is still reading its last output: the word cuts it, and the record keeps the session's own reason.
+#[tokio::test(start_paused = true)]
+async fn a_session_already_over_keeps_its_own_end() -> TestResult {
+    let mut rig = rig().await?;
+    for _frame in 0..=1 {
+        send_output(&rig.side, vec![b'o'; DATA_CAP]).await?;
+    }
+    sleep(MS).await;
+    let SessionSide {
+        input: _input,
+        output,
+        end,
+        mut pump_end,
+    } = rig.side;
+    assert!(end.send(CloseReason::AgentExit).is_ok());
+    drop(output);
+    rig.revoke.take().ok_or("said twice")?.send(WORD).map_err(|_unheard| "the pump is gone")?;
+    assert_eq!(timeout(HANG_GUARD, &mut pump_end).await??, PumpEnd::Revoked);
+    assert_eq!(rig.cause.get(), None);
+    let mut client = WebSocketStream::from_raw_socket(rig.link, Role::Client, None).await;
+    let first = timeout(HANG_GUARD, client.next()).await?.ok_or("the server left")??;
+    assert_eq!(first.into_data().len(), DATA_CAP + 1);
+    let last = timeout(HANG_GUARD, client.next()).await?.ok_or("no end")??;
+    assert_eq!(last.into_data().as_ref(), b"\x03\x0b");
     Ok(())
 }

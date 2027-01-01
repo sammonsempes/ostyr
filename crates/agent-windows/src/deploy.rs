@@ -1,5 +1,8 @@
 //! The winget executor of a verified `DeployPackage`: resolve, previous version, install, health check. `deploy_rollback` follows a failed one.
 
+use crate::deploy_marker::{create_marker, is_marked, Marker};
+use crate::deploy_pending::{judge_pending, known_before, PENDING_TYPES};
+use crate::deploy_restart::{make_key, refuse_waiting};
 use crate::deploy_rollback::after_failure;
 use crate::deploy_run::{
     run_deploy_step, CaptureMode, DeployStep, StepResult, DEPLOY_INSTALL_SECONDS, MUTATING_CAP_BYTES, PROBE_CAP_BYTES, WINGET_PROBE_SECONDS,
@@ -8,13 +11,13 @@ use crate::deploy_show::{parse_show, Shown};
 use crate::deploy_slot::{install_end, lock_winget, note, DeployEnd, DeployEnv, DeployOrder, DeployTrail};
 use crate::deploy_state::{create_deploy_state, DeployState};
 use crate::deploy_words::{
-    WORD_ALREADY_INSTALLED, WORD_APPLY_FAILED, WORD_DOWNLOAD_FAILED, WORD_HEALTH_SERVICE, WORD_HEALTH_VERSION, WORD_INSTALL_DEADLINE,
-    WORD_INSTALL_FAILED, WORD_NEWER_INSTALLED, WORD_NO_APPLICABLE_INSTALLER, WORD_PREVIOUS_UNREADABLE, WORD_PROTECTED_PACKAGE,
-    WORD_SERVICE_NAME_REFUSED, WORD_SHOW_UNREADABLE, WORD_UNKNOWN_PACKAGE, WORD_UNKNOWN_VERSION, WORD_WRONG_MANAGER,
+    WORD_ALREADY_INSTALLED, WORD_APPLY_FAILED, WORD_DOWNLOAD_FAILED, WORD_FORCED, WORD_HEALTH_SERVICE, WORD_HEALTH_VERSION, WORD_INSTALLER_ABORTED,
+    WORD_INSTALL_DEADLINE, WORD_INSTALL_FAILED, WORD_NEWER_INSTALLED, WORD_NO_APPLICABLE_INSTALLER, WORD_PREVIOUS_UNREADABLE, WORD_PROTECTED_PACKAGE,
+    WORD_REPAIR_AFTER_RESTART, WORD_SERVICE_NAME_REFUSED, WORD_SHOW_UNREADABLE, WORD_UNKNOWN_PACKAGE, WORD_UNKNOWN_VERSION, WORD_WRONG_MANAGER,
 };
 use crate::desktop_unit::READ_DEADLINE_SECONDS;
 use crate::error::DeployRunError;
-use crate::types::DeployStepFn;
+use crate::types::{DeployStepFn, PendingTexts};
 use crate::winget_find::{finding_name, Located};
 use agent_command::action::valid_winget_version;
 use agent_command::model::PackageManager;
@@ -47,6 +50,18 @@ pub const EXIT_NOT_AN_UPGRADE: u32 = 0x8A15_002B;
 pub const EXIT_INSTALLER_DOWNLOAD: u32 = 0x8A15_0110;
 
 
+/// The installer was cancelled: in session 0 nobody can, it stopped by itself.
+pub const EXIT_INSTALLER_ABORTED: u32 = 0x8A15_010C;
+
+
+/// The installer found files in use and ends its work at the next restart.
+pub const EXIT_RESTART_TO_FINISH: u32 = 0x8A15_0109;
+
+
+/// The installer started the restart that ends its work.
+pub const EXIT_RESTART_STARTED: u32 = 0x8A15_010B;
+
+
 pub const EXIT_NAME_NOT_RESOLVED: u32 = 0x8007_2EE7;
 
 
@@ -60,6 +75,18 @@ pub const PROTECTED_PACKAGES: [&str; 3] = ["microsoft.appinstaller", "microsoft.
 
 /// The same by how the Id begins: this product, and the runtimes App Installer is built on.
 pub const PROTECTED_PREFIXES: [&str; 3] = ["ostyr.", "microsoft.ui.xaml.", "microsoft.windowsappruntime."];
+
+
+/// The installer type that waits for an answer nobody can give when it finds the program open.
+const ASKING_TYPE: &str = "inno";
+
+
+/// Hands the next word to the installer itself.
+const CUSTOM_SWITCH: &str = "--custom";
+
+
+/// Inno Setup answers its own boxes: it aborts instead of waiting. A newer winget gives it too, twice changes nothing.
+const INNO_NO_BOXES: &str = "/SUPPRESSMSGBOXES";
 
 
 pub const STEP_SHOW: &str = "show";
@@ -111,6 +138,7 @@ pub fn deploy_body(env: &DeployEnv, deploy: &DeployOrder, trail: &DeployTrail<'_
 
 fn deploy_steps(env: &DeployEnv, deploy: &DeployOrder, trail: &DeployTrail<'_>) -> Result<(), DeployEnd> {
     judge_order(deploy).map_err(failed)?;
+    refuse_waiting(env, &deploy.package, trail)?;
     let _winget = lock_winget(env)?;
     let located = (env.locate)().map_err(|error| {
         note(trail, finding_name(&error).to_owned());
@@ -123,9 +151,14 @@ fn deploy_steps(env: &DeployEnv, deploy: &DeployOrder, trail: &DeployTrail<'_>) 
         located: &located,
     };
     let installer_type = resolve(&run)?;
-    match package_state(&run)? {
+    let found = package_state(&run)?;
+    let marked = is_marked(&env.state_dir, env.protect, &deploy.package);
+    if marked {
+        trail.marker.set(Marker::Found);
+    }
+    match found {
         PackageState::Unreadable => Err(failed(WORD_PREVIOUS_UNREADABLE)),
-        PackageState::Installed(present) if present == deploy.version => {
+        PackageState::Installed(present) if present == deploy.version && !marked => {
             note(trail, WORD_ALREADY_INSTALLED.to_owned());
             check_service(&run)
         }
@@ -192,7 +225,12 @@ pub fn list_arguments(package: &str) -> Vec<String> {
 
 
 pub fn install_arguments(package: &str, version: &str, installer_type: &'static str) -> Vec<String> {
-    owned(&[
+    let extra: &[&str] = if installer_type == ASKING_TYPE {
+        &[CUSTOM_SWITCH, INNO_NO_BOXES]
+    } else {
+        &[]
+    };
+    let line = owned(&[
         "install",
         "--id",
         package,
@@ -209,19 +247,39 @@ pub fn install_arguments(package: &str, version: &str, installer_type: &'static 
         "--accept-package-agreements",
         "--accept-source-agreements",
         "--disable-interactivity",
-    ])
+    ]);
+    line.into_iter().chain(owned(extra)).collect()
 }
 
 
-/// What a step leaves in the settled audit record: its name and its exit code or why it has none, never a byte it printed.
+/// The same install over what is there, whatever its version: only for the way back and for the repair of a marked package at the version it shows.
+pub fn forced_arguments(package: &str, version: &str, installer_type: &'static str) -> Vec<String> {
+    install_arguments(package, version, installer_type)
+        .into_iter()
+        .chain(["--force".to_owned()])
+        .collect()
+}
+
+
+/// The sleeps taken out of the time of a step, when there was one.
+pub fn slept_note(sleeps: u32) -> String {
+    if sleeps == 0 {
+        String::new()
+    } else {
+        format!("+slept={sleeps}")
+    }
+}
+
+
+/// What a step leaves in the settled audit record: its name, its exit code or why it has none and its sleeps, never a byte it printed.
 pub fn step_note(name: &str, ended: &Result<StepResult, DeployRunError>) -> String {
     match ended {
         Ok(done) => {
             let tree = if done.tree_running { "+tree_running" } else { "" };
             let pipe = if done.pipe_held { "+pipe_held" } else { "" };
-            format!("{name}=0x{:08X}{tree}{pipe}", done.exit)
+            format!("{name}=0x{:08X}{tree}{pipe}{}", done.exit, slept_note(done.sleeps))
         }
-        Err(DeployRunError::Deadline) => format!("{name}=deadline"),
+        Err(DeployRunError::Deadline(sleeps)) => format!("{name}=deadline{}", slept_note(*sleeps)),
         Err(DeployRunError::Stopped) => format!("{name}=stopped"),
         Err(DeployRunError::TooLarge(_)) => format!("{name}=output_capped"),
         Err(DeployRunError::Job(_)) => format!("{name}=no_exit_code"),
@@ -316,7 +374,19 @@ fn only_version(items: &[Software], package: &str) -> Option<String> {
 }
 
 
-/// Writes the state file, then the intent record, then installs; without either nothing is run.
+/// `--force` only when the package is marked and shows exactly the ordered version: over any other one it could go back to an older version.
+fn install_line(run: &Run<'_>, installer_type: &'static str, previous: Option<&str>) -> Vec<String> {
+    let DeployOrder { package, version, .. } = run.deploy;
+    if run.trail.marker.get() == Marker::Found && previous == Some(version.as_str()) {
+        note(run.trail, WORD_FORCED.to_owned());
+        forced_arguments(package, version, installer_type)
+    } else {
+        install_arguments(package, version, installer_type)
+    }
+}
+
+
+/// Writes the state file, the marker, the restart key, then the intent record, then installs; without one of them nothing is run.
 fn install_recorded(run: &Run<'_>, installer_type: &'static str, previous: Option<String>) -> Result<(), DeployEnd> {
     let Run { env, deploy, trail, .. } = run;
     let state = DeployState {
@@ -328,21 +398,46 @@ fn install_recorded(run: &Run<'_>, installer_type: &'static str, previous: Optio
     };
     create_deploy_state(&env.state_dir, env.protect, &state).map_err(failed)?;
     trail.state_created.set(true);
+    if trail.marker.get() == Marker::Absent {
+        create_marker(&env.state_dir, env.protect, &deploy.package).map_err(failed)?;
+        trail.marker.set(Marker::Created);
+    }
+    make_key(run)?;
     (trail.announce)(&state).then_some(()).ok_or(failed(WORD_APPLY_FAILED))?;
-    let ended = run_installer(run, STEP_INSTALL, &install_arguments(&deploy.package, &deploy.version, installer_type));
+    let known = known_before(run, installer_type);
+    let ended = run_installer(run, STEP_INSTALL, &install_line(run, installer_type, state.previous.as_deref()));
     let exit = ended.as_ref().ok().map(|done| done.exit);
+    let at_work = ended.as_ref().map_or(true, |done| done.tree_running);
     match judge_install(ended) {
-        Err(end) if end == failed(WORD_INSTALL_DEADLINE) => check_health(run).map_err(after_deadline),
+        Err(end) if end == failed(WORD_INSTALL_DEADLINE) => check_health(run, known.as_ref()).map_err(after_deadline),
         installed => installed
-            .and_then(|()| check_health(run))
+            .map_err(|end| judge_failure(run, known.as_ref(), (end, at_work), installer_type))
+            .and_then(|()| check_health(run, known.as_ref()))
             .map_err(|end| after_failure(run, &state, end, exit)),
     }
 }
 
 
-/// The settle wait, then what the machine shows: exactly the commanded version, and the service running.
-fn check_health(run: &Run<'_>) -> Result<(), DeployEnd> {
+/// The end of an install that failed: an MSI that left files for the restart, or that Windows Installer may still be working on, waits for that restart whatever its exit code; a stop stays a stop.
+fn judge_failure(run: &Run<'_>, known: Option<&PendingTexts>, failure: (DeployEnd, bool), installer_type: &str) -> DeployEnd {
+    let (end, at_work) = failure;
+    if end == DeployEnd::Stopped || !PENDING_TYPES.contains(&installer_type) {
+        end
+    } else {
+        let judged = judge_pending(run, known).err().unwrap_or(end);
+        if at_work {
+            failed(WORD_REPAIR_AFTER_RESTART)
+        } else {
+            judged
+        }
+    }
+}
+
+
+/// The settle wait, then what the machine shows: nothing left for a restart (first, or a wrong version hides it), exactly the commanded version, and the service running.
+fn check_health(run: &Run<'_>, known: Option<&PendingTexts>) -> Result<(), DeployEnd> {
     settle(run.env, u64::from(run.deploy.settle_seconds))?;
+    judge_pending(run, known)?;
     (package_state(run)? == PackageState::Installed(run.deploy.version.clone()))
         .then_some(())
         .ok_or(failed(WORD_HEALTH_VERSION))?;
@@ -350,10 +445,11 @@ fn check_health(run: &Run<'_>) -> Result<(), DeployEnd> {
 }
 
 
-/// Windows Installer may finish after the job is ended, or never have started: only a healthy machine makes the order a success.
+/// Windows Installer may finish after the job is ended, or never have started: only a healthy machine makes the order a success, and only files that wait for a restart keep their own word.
 fn after_deadline(end: DeployEnd) -> DeployEnd {
     match end {
         DeployEnd::Stopped => DeployEnd::Stopped,
+        waiting if waiting == failed(WORD_REPAIR_AFTER_RESTART) => waiting,
         DeployEnd::Settled(_) => failed(WORD_INSTALL_DEADLINE),
     }
 }
@@ -383,6 +479,8 @@ pub fn install_word(exit: u32) -> &'static str {
         EXIT_NOT_AN_UPGRADE => WORD_NEWER_INSTALLED,
         EXIT_NO_APPLICABLE_INSTALLER => WORD_NO_APPLICABLE_INSTALLER,
         EXIT_INSTALLER_DOWNLOAD | EXIT_NAME_NOT_RESOLVED | EXIT_SOURCE_CERTIFICATE => WORD_DOWNLOAD_FAILED,
+        EXIT_INSTALLER_ABORTED => WORD_INSTALLER_ABORTED,
+        EXIT_RESTART_TO_FINISH | EXIT_RESTART_STARTED => WORD_REPAIR_AFTER_RESTART,
         _ => WORD_INSTALL_FAILED,
     }
 }

@@ -404,3 +404,43 @@ fn the_production_entry_publishes_the_split_zone_when_the_service_file_names_it(
     assert!(String::from_utf8(report)?.contains("\"sha256\""));
     Ok(())
 }
+
+
+static SPENT_CALLS: OnceLock<PathBuf> = OnceLock::new();
+
+
+const ONE_SECOND: Duration = Duration::from_secs(1);
+
+
+/// Spends the whole deadline of the policy, then says it succeeded.
+fn spending_runner(_program: &str, arguments: &[String], _deadline: Duration) -> io::Result<CommandStatus> {
+    let log = SPENT_CALLS.get().ok_or_else(|| io::Error::other("no call log"))?;
+    let mut handle = fs::OpenOptions::new().create(true).append(true).open(log)?;
+    writeln!(handle, "{}", arguments.join(" "))?;
+    std::thread::sleep(ONE_SECOND);
+    Ok(CommandStatus::Success)
+}
+
+
+#[test]
+fn the_production_entry_counts_the_time_the_first_command_took() -> TestResult {
+    logging::init_logging();
+    let dir = tempdir()?;
+    let beat_dir = tempdir()?;
+    write_heartbeat_files(dir.path(), &beat_dir.path().join("heartbeat"))?;
+    let policy = fs::read_to_string(dir.path().join("policy.yaml"))?;
+    replace_file(&dir.path().join("policy.yaml"), &format!("{policy}  timeout_seconds: 1\n"))?;
+    assert!(SPENT_CALLS.set(dir.path().join("calls.log")).is_ok());
+    let end = run_service_with(
+        &service_arguments(dir.path()),
+        &|_interval| true,
+        MAX_ROUNDS,
+        &mut Vec::new(),
+        spending_runner,
+        stale_readback,
+        input_runner,
+    )?;
+    assert_eq!(end, LoopEnd::Stopped);
+    assert_eq!(fs::read_to_string(dir.path().join("calls.log"))?, "fast_reload\n");
+    Ok(())
+}

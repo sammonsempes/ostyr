@@ -329,10 +329,7 @@ fn the_available_bytes_of_an_existing_directory_are_read_and_a_missing_one_is_re
 }
 
 
-const BUILTIN_USERS: &str = "S-1-5-32-545";
-
-
-const READ_EXECUTE_MASK: u32 = 0x0012_00a9;
+const FULL_CONTROL: u32 = 0x001f_01ff;
 
 
 #[test]
@@ -343,10 +340,8 @@ fn a_new_executable_is_created_once_with_the_explicit_descriptor_and_no_sharing(
     file.write_all(b"bytes")?;
     let descriptor = read_descriptor(&file)?;
     let aces = descriptor.dacl.ok_or("no DACL")?;
-    assert!(
-        aces.iter().any(|ace| ace.sid == BUILTIN_USERS && ace.mask == READ_EXECUTE_MASK),
-        "{aces:?}"
-    );
+    let entries: Vec<(&str, u32)> = aces.iter().map(|ace| (ace.sid.as_str(), ace.mask)).collect();
+    assert_eq!(entries, [("S-1-5-18", FULL_CONTROL), ("S-1-5-32-544", FULL_CONTROL)]);
     assert!(std::fs::File::open(root.join("new.exe")).is_err());
     let again = create_new_executable(&staged.directory, "new.exe");
     assert!(

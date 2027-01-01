@@ -412,15 +412,16 @@ pub fn mint_session(
         subject: &identity.subject,
         groups: &groups,
         host: &gated.login.auth_host,
+        sign_in_end: None,
     };
     let minted = mint_cookie(&gated.keys, &settings, &request, &runtime.clock, app.random).map_err(|error| mint_refusal(app, call, &error))?;
     let who = (call.request_id.as_str(), call.source.as_str());
     let next = rd
-        .map(|target| issue_code(app, runtime, &gated.rights, who, (target, &identity.subject, &groups)))
+        .map(|target| issue_code(app, runtime, &gated.rights, who, (target, &identity.subject, &groups, minted.ends_at)))
         .transpose()?;
     audit_login(app, &call.request_id, &call.source, (&identity.subject, groups.len()))?;
     Ok(Finished {
-        cookie: set_cookie_text(&minted, &settings),
+        cookie: set_cookie_text(&minted),
         next,
     })
 }

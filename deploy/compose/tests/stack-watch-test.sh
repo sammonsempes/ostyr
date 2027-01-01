@@ -249,6 +249,8 @@ changed_files_are_replaced() {
     printf 'a newer program\n' >"$built"
     run_watch >/dev/null || ok=1
     files_are_installed || ok=1
+    head -c 1000000 /dev/zero >"$built"
+    log="$(trap '' PIPE; run_watch 2>&1)" && files_are_installed && [[ "$log" != *"write error"* ]] || { printf 'words of the comparison: %s\n' "$log" >&2; ok=1; }
     [[ "$ok" -eq 0 ]]
 }
 
@@ -672,8 +674,9 @@ run_mutants() {
     run_mutant order_start_before_reload "$FIRST" 'reload_units && read_back_command && run_once && read_back_state' 'run_once && reload_units && read_back_command && read_back_state'
     run_mutant order_enable_first "$FIRST" $'refresh_and_run || outcome=1\n' $'enable_timer || true\nrefresh_and_run || outcome=1\n'
     run_mutant binary_mode_wide "$FIRST" 'install_file "$INSTALLED_BIN" 755' 'install_file "$INSTALLED_BIN" 777'
-    run_mutant identical_rewritten "$SECOND" 'if [ -f "$destination" ] && "$@" | cmp' 'if false && "$@" | cmp'
-    run_mutant identical_always "$REPLACED" '"$@" | cmp -s - "$destination" &&' 'true &&'
+    run_mutant identical_rewritten "$SECOND" 'if [ -f "$destination" ] && "$@" 2>/dev/null | cmp' 'if false && "$@" | cmp'
+    run_mutant comparison_not_quiet "$REPLACED" '"$@" 2>/dev/null | cmp' '"$@" | cmp'
+    run_mutant identical_always "$REPLACED" '"$@" 2>/dev/null | cmp -s - "$destination" &&' 'true &&'
     run_mutant mode_not_compared "$REPLACED" ' && [ "$(stat -c %u:%g:%a "$destination")" = "0:0:$mode" ]; then' '; then'
     run_mutant root_directory_only "$PLACES" 'require_present "$path" && refuse_unsafe_directory "$path" || return 1' 'require_present "$path" || return 1'
     run_mutant config_left_out "$PLACES" '"${COMPOSE_DIR#/}/config"' '"${COMPOSE_DIR#/}"'

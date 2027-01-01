@@ -1,4 +1,4 @@
-use super::host_flows::{cells, forbidden, full, not_found, plain_rules, recorded, rig, rig_with, Ask, Behaviour, Rig, Rules};
+use super::host_flows::{cells, forbidden, full, not_found, plain_rules, recorded, rig, rig_with, Ask, Behaviour, Rig, Rules, SEEN_TEXT};
 use crate::harness::{fire, get_with, location_of, menu, sign_in, WALL_NOW};
 use crate::stub::{asset_detail, attribute, vuln_asset, vuln_good, vuln_item};
 use crate::types::{TestError, TestResult};
@@ -11,7 +11,10 @@ use web_ui::api::{
     WORKSTATION_CALLS_PER_ROW,
 };
 use web_ui::error::MAX_WORKSTATIONS;
-use web_ui::model::{AssetDetailView, HostCell, HostOs, HostRow, HostSeen, Language, LookDate, SystemCell, VulnAssetView, VulnCell, WorkstationRow};
+use web_ui::model::{
+    AssetDetailView, HostCell, HostOs, HostRow, HostSeen, HostVersion, Language, LookDate, SystemCell, VulnAssetView, VulnCell, WorkstationRow,
+    WorkstationsView,
+};
 use web_ui::pages::{host_os_text, vuln_cell_text, workstations_page};
 
 
@@ -43,13 +46,13 @@ const NEW_TS: u64 = 1_699_999_920;
 const WINDOWS_PERCENT: &str = "50%";
 
 
-const LATE: &str = "n/a (timeout)";
+const LATE: &str = "n/a (too slow)";
 
 
 const THREE_ROWS: usize = 3;
 
 
-const LEFT_BEHIND: &str = "n/a (forbidden)";
+const LEFT_BEHIND: &str = "n/a (access denied)";
 
 
 fn detail_with(id: &str, os: Option<&str>) -> Behaviour {
@@ -167,9 +170,6 @@ fn row(os: &str, seen: &str, cpu: &str, memory: &str, disk: &str, vulns: &str) -
 }
 
 
-const NEW_TEXT: &str = "2023-11-14 22:12";
-
-
 #[tokio::test]
 async fn only_the_listed_hosts_show_with_their_cells_and_hosts_still_lists_all() -> TestResult {
     let assets = ["name:agent:aaa", "name:agent:bbb", "name:agent:srv", "serial:abc"];
@@ -180,9 +180,9 @@ async fn only_the_listed_hosts_show_with_their_cells_and_hosts_still_lists_all()
         body.contains("<th>System drive in use</th>") && body.contains("<th>Open vulnerabilities</th>"),
         "{body}"
     );
-    assert!(body.contains(&row(LINUX, NEW_TEXT, "30%", "75%", "0%", "2")), "{body}");
+    assert!(body.contains(&row(LINUX, SEEN_TEXT, "30%", "75%", "0%", "2")), "{body}");
     assert!(
-        body.contains(&row("windows", NEW_TEXT, "5%", "50%", WINDOWS_PERCENT, "n/a (not scanned)")),
+        body.contains(&row("windows", SEEN_TEXT, "5%", "50%", WINDOWS_PERCENT, "n/a (not scanned)")),
         "{body}"
     );
     assert!(!body.contains("name%3Aagent%3Asrv") && !body.contains("serial"), "{body}");
@@ -241,8 +241,8 @@ async fn the_deadline_stops_every_read_including_the_vulnerability_read() -> Tes
     let reply = fire(&rig.harness, get_with("/workstations", &session)).await?;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(started.elapsed(), HOSTS_DEADLINE);
-    assert!(reply.body.contains(&row(LINUX, NEW_TEXT, "30%", "75%", "0%", "2")), "{}", reply.body);
-    let late = |os: &str| row(os, LATE, LATE, LATE, LATE, LATE);
+    assert!(reply.body.contains(&row(LINUX, SEEN_TEXT, "30%", "75%", "0%", "2")), "{}", reply.body);
+    let late = |os: &str| row(os, SEEN_TEXT, LATE, LATE, LATE, LATE);
     assert!(reply.body.contains(&late("linux")) && reply.body.contains(&late(LATE)), "{}", reply.body);
     assert_eq!(recorded(&rig).len(), WORKSTATION_CALLS_PER_ROW + TWO, "{:?}", recorded(&rig));
     Ok(())
@@ -258,8 +258,8 @@ pub fn linux_all(id: &str) -> Behaviour {
 async fn a_403_on_the_vulnerability_read_leaves_the_metric_cells_filled() -> TestResult {
     let rig = rig_with(&["name:agent:aaa", "name:agent:ccc"], full, &rules(linux_all, vuln_forbidden)).await?;
     let body = workstations_body(&rig, &["aaa", "ccc"]).await?;
-    assert!(body.contains(&row("linux", NEW_TEXT, "30%", "75%", "0%", LEFT_BEHIND)), "{body}");
-    assert!(body.contains(&row("linux", NEW_TEXT, "5%", "50%", "75%", LEFT_BEHIND)), "{body}");
+    assert!(body.contains(&row("linux", SEEN_TEXT, "30%", "75%", "0%", LEFT_BEHIND)), "{body}");
+    assert!(body.contains(&row("linux", SEEN_TEXT, "5%", "50%", "75%", LEFT_BEHIND)), "{body}");
     let calls = recorded(&rig);
     assert_eq!(calls.iter().filter(|call| call.starts_with("vuln:")).count(), 1, "{calls:?}");
     assert_eq!(calls.len(), WORKSTATION_CALLS_PER_ROW + WORKSTATION_CALLS_PER_ROW - 1, "{calls:?}");
@@ -276,7 +276,7 @@ async fn a_403_on_the_vulnerability_read_holds_it_for_every_later_row() -> TestR
     )
     .await?;
     let body = workstations_body(&rig, &["aaa", "bbb", "ccc"]).await?;
-    assert_eq!(body.matches(&format!("<td>{LEFT_BEHIND}</td></tr>")).count(), THREE_ROWS, "{body}");
+    assert_eq!(body.matches(&format!("<td>{LEFT_BEHIND}</td><td><form")).count(), THREE_ROWS, "{body}");
     let calls = recorded(&rig);
     assert_eq!(calls.iter().filter(|call| call.starts_with("vuln:")).count(), 1, "{calls:?}");
     Ok(())
@@ -293,7 +293,11 @@ async fn a_403_on_the_metrics_also_stops_the_os_read_so_later_vulnerability_cell
     .await?;
     let body = workstations_body(&rig, &["aaa", "bbb", "ccc"]).await?;
     assert_eq!(body.matches("<td>2</td>").count(), 1, "{body}");
-    assert_eq!(body.matches(&format!("<td>{LEFT_BEHIND}</td></tr>")).count(), THREE_ROWS - 1, "{body}");
+    assert_eq!(
+        body.matches(&format!("<td>{LEFT_BEHIND}</td><td><form")).count(),
+        THREE_ROWS - 1,
+        "{body}"
+    );
     let calls = recorded(&rig);
     assert_eq!(calls.iter().filter(|call| call.starts_with("vuln:")).count(), 1, "{calls:?}");
     Ok(())
@@ -305,7 +309,7 @@ async fn a_403_on_the_metrics_leaves_the_vulnerability_read_alone() -> TestResul
     let rig = rig_with(&["name:agent:aaa"], forbidden, &rules(linux_all, two_open)).await?;
     let body = workstations_body(&rig, &["aaa"]).await?;
     assert!(
-        body.contains(&row(LINUX, LEFT_BEHIND, LEFT_BEHIND, LEFT_BEHIND, LEFT_BEHIND, "2")),
+        body.contains(&row(LINUX, SEEN_TEXT, LEFT_BEHIND, LEFT_BEHIND, LEFT_BEHIND, "2")),
         "{body}"
     );
     Ok(())
@@ -336,7 +340,7 @@ async fn a_cut_or_skipped_vulnerability_answer_is_named() -> TestResult {
     let skipped = rig_with(&["name:agent:aaa"], full, &rules(linux_all, only_skipped)).await?;
     assert!(workstations_body(&skipped, &["aaa"]).await?.contains("<td>0 (3 skipped)</td>"));
     let garbage = rig_with(&["name:agent:aaa"], full, &rules(linux_all, vuln_garbage)).await?;
-    assert!(workstations_body(&garbage, &["aaa"]).await?.contains("<td>n/a (bound)</td>"));
+    assert!(workstations_body(&garbage, &["aaa"]).await?.contains("<td>n/a (too much data)</td>"));
     Ok(())
 }
 
@@ -347,7 +351,7 @@ async fn a_hostile_os_attribute_is_escaped_and_reads_as_unscanned() -> TestResul
     let body = workstations_body(&rig, &["aaa"]).await?;
     assert!(!body.contains("<script>alert"), "{body}");
     assert!(body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "{body}");
-    assert!(body.contains("<td>n/a (os unknown)</td><td>n/a (not scanned)</td>"), "{body}");
+    assert!(body.contains("<td>n/a (unknown system)</td><td>n/a (not scanned)</td>"), "{body}");
     assert_eq!(recorded(&rig).len(), WORKSTATION_CALLS_PER_ROW - TWO - 1);
     Ok(())
 }
@@ -358,7 +362,7 @@ async fn an_absent_os_is_n_a_and_never_a_percentage() -> TestResult {
     let rig = rig_with(&["name:agent:aaa"], full, &rules(os_missing, two_open)).await?;
     let body = workstations_body(&rig, &["aaa"]).await?;
     assert!(
-        body.contains(&row("n/a", NEW_TEXT, "30%", "75%", "n/a (os unknown)", "n/a (not scanned)")),
+        body.contains(&row("n/a", SEEN_TEXT, "30%", "75%", "n/a (unknown system)", "n/a (not scanned)")),
         "{body}"
     );
     Ok(())
@@ -371,7 +375,14 @@ async fn an_unreadable_os_reply_is_a_fixed_word_and_the_metrics_still_read() -> 
         let rig = rig_with(&["name:agent:aaa"], full, &rules(rule, two_open)).await?;
         let body = workstations_body(&rig, &["aaa"]).await?;
         assert!(
-            body.contains(&row("n/a (bound)", NEW_TEXT, "30%", "75%", "n/a (bound)", "n/a (bound)")),
+            body.contains(&row(
+                "n/a (too much data)",
+                SEEN_TEXT,
+                "30%",
+                "75%",
+                "n/a (too much data)",
+                "n/a (too much data)"
+            )),
             "{body}"
         );
     }
@@ -384,7 +395,7 @@ async fn a_403_on_the_os_read_stops_every_further_read() -> TestResult {
     let rig = rig_with(&["name:agent:aaa", "name:agent:ccc"], full, &rules(os_forbidden, two_open)).await?;
     let body = workstations_body(&rig, &["aaa", "ccc"]).await?;
     assert_eq!(
-        body.matches(&row(LEFT_BEHIND, LEFT_BEHIND, LEFT_BEHIND, LEFT_BEHIND, LEFT_BEHIND, LEFT_BEHIND))
+        body.matches(&row(LEFT_BEHIND, SEEN_TEXT, LEFT_BEHIND, LEFT_BEHIND, LEFT_BEHIND, LEFT_BEHIND))
             .count(),
         TWO,
         "{body}"
@@ -411,7 +422,7 @@ async fn a_401_on_the_os_or_the_vulnerability_read_ends_the_session() -> TestRes
 async fn a_listed_id_that_the_vulnerability_route_refuses_makes_no_call() -> TestResult {
     let rig = rig_with(&["name:agent:-pc"], full, &rules(linux_all, two_open)).await?;
     let body = workstations_body(&rig, &["-pc"]).await?;
-    assert!(body.contains("<td>n/a (bound)</td>"), "{body}");
+    assert!(body.contains("<td>n/a (too much data)</td>"), "{body}");
     assert!(recorded(&rig).iter().all(|call| !call.starts_with("vuln:")));
     Ok(())
 }
@@ -421,7 +432,7 @@ async fn a_listed_id_that_the_vulnerability_route_refuses_makes_no_call() -> Tes
 async fn an_empty_list_reads_nothing_and_a_refused_list_is_the_forbidden_page() -> TestResult {
     let rig = rig(&["name:agent:aaa"], full).await?;
     let body = workstations_body(&rig, &[]).await?;
-    assert!(body.contains("No listed workstation"), "{body}");
+    assert!(body.contains("No workstation among the assets read"), "{body}");
     assert!(recorded(&rig).is_empty());
     let refused = rig_with(&["refused"], full, &plain_rules()).await?;
     let (status, _) = page_of(&refused, "/workstations", &["aaa"]).await?;
@@ -437,12 +448,12 @@ async fn a_second_asset_page_is_named_on_both_pages() -> TestResult {
     for path in ["/hosts", "/workstations"] {
         let (status, body) = page_of(&rig, path, &["aaa"]).await?;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("More assets exist than this page read."), "{path} {body}");
+        assert!(body.contains("This page does not show all your machines."), "{path} {body}");
     }
     let whole = rig_with(&["name:agent:aaa"], full, &plain_rules()).await?;
     for path in ["/hosts", "/workstations"] {
         let (_, body) = page_of(&whole, path, &["aaa"]).await?;
-        assert!(!body.contains("More assets exist"), "{path} {body}");
+        assert!(!body.contains("This page does not show all your machines."), "{path} {body}");
     }
     Ok(())
 }
@@ -557,6 +568,7 @@ fn the_page_text_covers_every_cell_kind() -> TestResult {
         row: HostRow {
             id: "a\u{202e}b".to_owned(),
             seen: HostSeen::Missing,
+            version: HostVersion::Missing,
             cpu: HostCell::Missing,
             memory: HostCell::Missing,
             disk: HostCell::Missing,
@@ -565,7 +577,13 @@ fn the_page_text_covers_every_cell_kind() -> TestResult {
         system: SystemCell::Unknown,
         vulns: VulnCell::NeverChecked,
     };
-    let page = workstations_page(english, menu("tok"), &[unreadable], false).into_string();
+    let view = WorkstationsView {
+        rows: vec![unreadable],
+        more: false,
+        silent: false,
+        left_out: 0,
+    };
+    let page = workstations_page(english, menu("tok"), &view).into_string();
     assert!(page.contains("Unreadable asset.") && !page.contains("a\u{202e}b"), "{page}");
     Ok(())
 }

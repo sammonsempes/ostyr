@@ -1,7 +1,9 @@
 use crate::error::FimError;
 use crate::exec_events::{now_text, with_host};
-use crate::model::{FimFile, FimOrigin, FimOriginLine, FimPlan, FimRecord, LinuxFile, Losses, Report, SourceSettings, LOSS_COUNT, MAX_PLANTED_BYTES};
-use crate::types::ReadBytesFn;
+use crate::model::{
+    FimFile, FimOrigin, FimOriginLine, FimPlan, FimRecord, HostLook, LinuxFile, Losses, Report, SourceSettings, LOSS_COUNT, MAX_PLANTED_BYTES,
+};
+use crate::types::{FimVerdict, HostLookFn, ReadBytesFn};
 use core_audit::ecs::ECS_VERSION;
 use core_config::error::ConfigError;
 use core_config::load::load_file;
@@ -11,11 +13,16 @@ use linux_fim::limits::default_limits;
 use linux_fim::model::{FimEvent, WatchSets};
 use linux_fim::policy::{policy_names, watch_sets, with_planted};
 use linux_fim::roles::load_roles;
+use serde_json::value::RawValue;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 
 /// The most characters of a refusal reason that reach the reload audit.
@@ -85,6 +92,13 @@ pub const UNKNOWN_CONTAINER: &str = "unknown";
 
 
 const ROOT_UID: u32 = 0;
+
+
+const NANOS_PER_SECOND: i128 = 1_000_000_000;
+
+
+/// How much older than the event, or newer than the clock, the change of the host's file may be dated.
+pub const HOST_CHANGE_TOLERANCE_NANOS: i128 = NANOS_PER_SECOND;
 
 
 /// The plan from the bytes of the table and of `planted.tsv`, each read once: the role must exist and every planted path be a honeytoken of it or a directory above one.
@@ -160,12 +174,6 @@ pub fn load_with_plan(path: &Path, read: ReadBytesFn) -> Result<LinuxFile, Confi
 }
 
 
-/// The spool line (kind `agent.fim`) of one classified event, with the fields a detection rule reads; the text fields are the ones linux-fim escaped.
-pub fn event_line(event: &FimEvent, origin: &FimOrigin, sets: &WatchSets, timestamp: &str, host: Option<&str>) -> String {
-    record_line(verdict_of(event, origin, sets), event, origin, timestamp, host)
-}
-
-
 /// The record that says a change may have been missed: a fixed action and a fixed word, nothing of the lines read.
 pub fn loss_line(action: &str, word: &str, timestamp: &str, host: Option<&str>) -> String {
     let event = FimEvent::Oversized {
@@ -206,7 +214,7 @@ pub fn share_used(action: &str, report: &Report) -> Option<u64> {
 }
 
 
-/// The line of one file record: the action, the path it is about, who acted and the event.
+/// The spool line (kind `agent.fim`) of one file event: the action, the path it is about, who acted and the event; the text fields are the ones linux-fim escaped.
 pub fn record_line((action, path): (&str, Option<&str>), event: &FimEvent, origin: &FimOrigin, timestamp: &str, host: Option<&str>) -> String {
     let user = origin.uid.map(|uid| uid.to_string());
     let container = container_id(origin);
@@ -234,10 +242,10 @@ pub fn record_line((action, path): (&str, Option<&str>), event: &FimEvent, origi
 
 
 /// The `event.action` of an event and the path it is about; the first match wins, a known user who is not root is never a container on the host's files, and what is not known ends loud.
-pub fn verdict_of<'a>(event: &'a FimEvent, origin: &FimOrigin, sets: &WatchSets) -> (&'static str, Option<&'a str>) {
+pub fn verdict_of<'a>(event: &'a FimEvent, origin: &FimOrigin, sets: &WatchSets) -> FimVerdict<'a> {
     let path = path_of(event, sets);
     let contained = in_container(origin);
-    let other_user = origin.uid.is_some_and(|uid| uid != ROOT_UID);
+    let other_user = is_other_user(origin);
     let host_path = dentry_of(event).filter(|_| contained && !other_user);
     if is_blind(event) {
         (ACTION_BLIND, path)
@@ -254,6 +262,64 @@ pub fn verdict_of<'a>(event: &'a FimEvent, origin: &FimOrigin, sets: &WatchSets)
     } else {
         (ACTION_CHANGE, path)
     }
+}
+
+
+/// The verdict once the host's own file was looked at, one look for a line, and whether that look was due but the line gives no time to compare.
+pub fn settled_verdict<'a>(
+    event: &'a FimEvent,
+    origin: &FimOrigin,
+    sets: &WatchSets,
+    at: Option<i128>,
+    host_look: HostLookFn,
+) -> (FimVerdict<'a>, bool) {
+    let (action, path) = verdict_of(event, origin, sets);
+    let asked = path.filter(|named| action == ACTION_CONTAINER && !is_other_user(origin) && declared(named, sets));
+    let on_host = asked.zip(at).is_some_and(|(named, event_at)| changed_on_host(named, event_at, host_look));
+    let settled = if on_host { ACTION_CONTAINER_HOST } else { action };
+    ((settled, path), asked.is_some() && at.is_none())
+}
+
+
+/// Whether the path of the host, or the nearest folder above it that is there (never `/`), changed no earlier than the event.
+pub fn changed_on_host(path: &str, event_at: i128, host_look: HostLookFn) -> bool {
+    Path::new(path)
+        .ancestors()
+        .take_while(|level| level.parent().is_some())
+        .find_map(|level| {
+            host_look(level)
+                .inspect_err(|error| tracing::debug!(%error, "no look at the path of a container on this host"))
+                .ok()
+        })
+        .is_some_and(|found| found.changed >= event_at - HOST_CHANGE_TOLERANCE_NANOS && found.changed <= found.now + HOST_CHANGE_TOLERANCE_NANOS)
+}
+
+
+/// The production `HostLookFn`: `lstat`, nothing opened or followed; the change time, because `touch` sets the modification time.
+pub fn look_at_host(path: &Path) -> io::Result<HostLook> {
+    path.symlink_metadata().map(|found| HostLook {
+        changed: i128::from(found.ctime()) * NANOS_PER_SECOND + i128::from(found.ctime_nsec()),
+        now: OffsetDateTime::now_utc().unix_timestamp_nanos(),
+    })
+}
+
+
+/// The time of the hook in nanoseconds since the epoch, `None` when the line gives none that can be read (logged without its text).
+pub fn time_of(raw: Option<&RawValue>) -> Option<i128> {
+    let at = raw
+        .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
+        .and_then(|text| OffsetDateTime::parse(&text, &Rfc3339).ok())
+        .map(OffsetDateTime::unix_timestamp_nanos);
+    if at.is_none() {
+        tracing::debug!("export line without a readable time");
+    }
+    at
+}
+
+
+/// Whether the user is known and not root.
+pub fn is_other_user(origin: &FimOrigin) -> bool {
+    origin.uid.is_some_and(|uid| uid != ROOT_UID)
 }
 
 
@@ -361,29 +427,29 @@ pub fn in_container(origin: &FimOrigin) -> bool {
 }
 
 
-/// Who acted, from the same bytes; everything is absent when the line does not have the expected shape (logged without its text).
-pub fn origin_of(text: &str) -> FimOrigin {
-    match serde_json::from_str::<FimOriginLine>(text) {
-        Ok(line) => line.process_kprobe.process,
-        Err(_) => {
-            tracing::debug!("export line without a readable origin");
-            FimOrigin::default()
-        }
-    }
+/// Who acted and when, from the same bytes; everything is absent when the line does not have the expected shape (logged without its text).
+pub fn origin_of(text: &str) -> FimOriginLine<'_> {
+    serde_json::from_str(text).unwrap_or_else(|_| {
+        tracing::debug!("export line without a readable origin");
+        FimOriginLine::default()
+    })
 }
 
 
 /// The record of an export line under the plan, `None` for any other line (also one that is not UTF-8, which the ECS path then counts).
-pub fn fim_line(bytes: &[u8], max_line_bytes: u64, plan: &FimPlan, host: Option<&str>) -> Option<FimRecord> {
+pub fn fim_line(bytes: &[u8], max_line_bytes: u64, plan: &FimPlan, host: Option<&str>, host_look: HostLookFn) -> Option<FimRecord> {
     let text = std::str::from_utf8(bytes)
         .map_err(|error| tracing::debug!(%error, "export line is not UTF-8"))
         .ok()?;
     let limit = usize::try_from(max_line_bytes).unwrap_or(usize::MAX);
     classify(text, limit, &plan.policies, &plan.sets).map(|event| {
-        let origin = origin_of(text);
+        let read = origin_of(text);
+        let origin = &read.process_kprobe.process;
+        let (verdict, unreadable) = settled_verdict(&event, origin, &plan.sets, time_of(read.time), host_look);
         FimRecord {
-            action: verdict_of(&event, &origin, &plan.sets).0,
-            line: event_line(&event, &origin, &plan.sets, &now_text(), host),
+            action: verdict.0,
+            line: record_line(verdict, &event, origin, &now_text(), host),
+            unreadable,
         }
     })
 }

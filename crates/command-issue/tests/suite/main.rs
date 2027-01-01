@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+mod av_scan;
 mod confirm;
 mod dates;
 mod deploy;

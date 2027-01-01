@@ -662,6 +662,7 @@ fn permission_names_are_distinct_and_valid_for_each_kind() -> TestResult {
     let deployment = permissions_of(AccessKind::Deployment);
     assert_eq!((deployment.open, deployment.approve), ("deployment.run", "deployment.approve"));
     assert_eq!(PERMISSION_DEPLOYMENT_READ, "deployment.read");
+    assert_eq!((shell.open, shell.approve), ("remote_shell.open", "remote_shell.approve"));
     let names = [
         shell.open,
         shell.approve,

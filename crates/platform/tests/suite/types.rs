@@ -55,6 +55,21 @@ pub type Statements = std::sync::Arc<std::sync::Mutex<Vec<(String, &'static str,
 pub type ClosedRows = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
 
+/// The reads of the heartbeats a double was asked for: tenant, machines with the clock, and longest wait.
+#[cfg(unix)]
+pub type AskedReads = std::sync::Mutex<Vec<(String, platform::agents::SeenRequest, std::time::Duration)>>;
+
+
+/// The two ends of a held read: it says that it began, then waits to be let go.
+#[cfg(unix)]
+pub type HeldRead = std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>;
+
+
+/// The status and body of a post sent by a task of its own.
+#[cfg(unix)]
+pub type PostedLater = tokio::task::JoinHandle<Result<(u16, serde_json::Value), String>>;
+
+
 /// The closing time of each try of a row close.
 #[cfg(unix)]
 pub type RowTries = std::sync::Arc<std::sync::Mutex<Vec<i64>>>;
@@ -67,7 +82,7 @@ pub type Driven = std::pin::Pin<Box<dyn std::future::Future<Output = platform::t
 
 /// What the test route runs on the socket: production's `pump`, or one step of it.
 #[cfg(unix)]
-pub type Driver = fn(axum::extract::ws::WebSocket, platform::terminal_socket::PumpEnds) -> Driven;
+pub type Driver = fn(axum::extract::ws::WebSocket, platform::terminal_socket::PumpEnds, platform::terminal_socket::Revocation) -> Driven;
 
 
 /// The register rows a recorder's store double answers with, and the closes it received.
@@ -132,3 +147,97 @@ pub type RoundOf = fn(usize, &[&str]) -> command_issue::confirm::Raised;
 /// The tenant, the request and the wait of each read a double of the heartbeats was asked for.
 #[cfg(unix)]
 pub type ReadsSeen = std::sync::Arc<std::sync::Mutex<Vec<(String, platform::agents::SeenRequest, std::time::Duration)>>>;
+
+
+/// What each statement of a double of the event store answers, in order.
+#[cfg(unix)]
+pub type StoreAnswers = std::cell::RefCell<std::collections::VecDeque<Result<String, hunt_packs::events::EventsError>>>;
+
+
+/// The statements a double of the event store received, each with its own parameters.
+#[cfg(unix)]
+pub type StatementsAsked = std::cell::RefCell<Vec<(String, std::collections::BTreeMap<String, String>)>>;
+
+
+/// The records a terminal route wrote, in their order.
+#[cfg(unix)]
+pub type Entries = std::sync::Arc<std::sync::Mutex<Vec<core_audit::model::NewEntry>>>;
+
+
+/// Runs before each record is written; an error is a record that cannot be written.
+#[cfg(unix)]
+pub type EntryHook = std::sync::Arc<dyn Fn(&core_audit::model::NewEntry) -> Result<(), &'static str> + Send + Sync>;
+
+
+/// Names and values of an audit record's parameters.
+#[cfg(unix)]
+pub type Pairs = Vec<(String, String)>;
+
+
+/// A register failure, the status it answers and its code.
+#[cfg(unix)]
+pub type StoreCase = (fn() -> remote_shell::error::StoreError, &'static str, &'static str);
+
+
+/// What a hook gives up: the client's end of a connection and a session's slot.
+#[cfg(unix)]
+pub type LeftBehind = std::sync::Arc<
+    std::sync::Mutex<(
+        Option<tokio::io::DuplexStream>,
+        Option<std::sync::Arc<platform::terminal_caps::Reservation>>,
+    )>,
+>;
+
+
+/// The answers a double of the caller's check gives in turn, and the requests it was asked about with their times.
+#[cfg(unix)]
+pub type AskedChecks = std::sync::Arc<std::sync::Mutex<Vec<(core_api::idp_check::HeldRequest, tokio::time::Instant)>>>;
+
+
+/// Each statement the sweeps asked of their register double, by its word, with its time.
+#[cfg(unix)]
+pub type Asked = Vec<(&'static str, tokio::time::Instant)>;
+
+
+/// Runs while the register double answers one kind of statement.
+#[cfg(unix)]
+pub type LedgerHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+
+/// The register the sweeps work on.
+#[cfg(unix)]
+pub type Ledger = std::sync::Arc<std::sync::Mutex<crate::terminal_sweeps::Register>>;
+
+
+/// A statement of the sweeps and the fault it meets.
+#[cfg(unix)]
+pub type StatementFault = (&'static str, fn() -> remote_shell::error::StoreError);
+
+
+/// Writes the files of some key pairs under a directory and gives their settings lines.
+#[cfg(unix)]
+pub type ScanWiring = fn(&std::path::Path) -> Result<String, TestError>;
+
+
+/// The durations a policy file holds.
+#[cfg(unix)]
+pub const POLICY_DURATIONS: usize = 4;
+
+
+/// One duration of a policy: its name in the file, its key in the audit, its ceiling and its reader.
+#[cfg(unix)]
+pub type PolicyFieldRow = (&'static str, &'static str, u64, PolicyField);
+
+
+#[cfg(unix)]
+pub type PolicyEngine = std::sync::Arc<core_config::reload::ReloadEngine<remote_shell::policy::ValidatedPolicy>>;
+
+
+/// What the next call of an engine's reader gets.
+#[cfg(unix)]
+pub type ReadPolicy = Box<dyn Fn() -> remote_shell::policy::ValidatedPolicy>;
+
+
+/// Runs after one duration was changed: its place and the values now in the file.
+#[cfg(unix)]
+pub type ReloadStep<'a> = dyn Fn(usize, &[u64; POLICY_DURATIONS]) -> TestResult + 'a;

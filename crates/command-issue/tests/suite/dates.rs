@@ -1,9 +1,9 @@
 use crate::key::{seed_file, seed_hex};
 use crate::order::{log_commits, logging_hook, names, new_log, recording};
-use crate::roles::{base_of, deploy_action, desktop_action, policy_action, shell_action, single, update_action};
+use crate::roles::{base_of, deploy_action, desktop_action, policy_action, scan_action, shell_action, single, update_action};
 use crate::support::{
     count_of, drain, locked, order_issuer_with, pair_of, request, rig, AGENT, DEPLOY_SEED_BYTE, DESKTOP_SEED_BYTE, POLICY_SEED_BYTE,
-    RELEASE_SEED_BYTE, SEED_BYTE, SHELL_SEED_BYTE, START,
+    RELEASE_SEED_BYTE, SCAN_SEED_BYTE, SEED_BYTE, SHELL_SEED_BYTE, START,
 };
 use crate::types::KeyChange;
 use agent_command::model::KeyClass;
@@ -31,13 +31,14 @@ const SECOND_LATE: u64 = 1;
 const FOREIGN_SEED_BYTE: u8 = 0x71;
 
 
-pub const ROLES: [(Role, u8); 6] = [
+pub const ROLES: [(Role, u8); 7] = [
     (Role::Routine, SEED_BYTE),
     (Role::Release, RELEASE_SEED_BYTE),
     (Role::Policy, POLICY_SEED_BYTE),
     (Role::Desktop, DESKTOP_SEED_BYTE),
     (Role::Shell, SHELL_SEED_BYTE),
     (Role::Deploy, DEPLOY_SEED_BYTE),
+    (Role::AvScan, SCAN_SEED_BYTE),
 ];
 
 
@@ -190,6 +191,7 @@ async fn each_role_signs_in_the_last_second_its_key_covers_and_nothing_leaves_in
         (Role::Desktop, desktop_action()),
         (Role::Shell, shell_action()),
         (Role::Deploy, deploy_action()),
+        (Role::AvScan, scan_action()),
     ];
     for (role, action) in actions {
         let mut rig = rig().await?;

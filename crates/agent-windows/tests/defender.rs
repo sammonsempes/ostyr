@@ -8,7 +8,7 @@ use agent_windows::defender::{
 };
 use agent_windows::defender_parse::{action_name, parse_defender, refusal_reason};
 use agent_windows::defender_run::{
-    defender_line, defender_once, defender_refused_line, finding_text, joined_parts, parsed_line, run_defender_rounds,
+    defender_line, defender_once, defender_refused_line, finding_text, joined_parts, parsed_reading, run_defender_rounds,
 };
 use agent_windows::error::{DefenderError, RunError};
 use agent_windows::metrics::accept_host_name;
@@ -579,7 +579,7 @@ fn undecodable_and_malformed_output_is_refused_with_fixed_reasons() -> TestResul
     assert_eq!(refusal_of(format!("{}{MARKER}", base()).as_bytes())?, DefenderRefusal::Malformed);
     assert_eq!(refusal_reason(DefenderRefusal::Undecodable), "undecodable");
     assert_eq!(refusal_reason(DefenderRefusal::Malformed), "malformed");
-    let line = parsed_line(format!("{{{MARKER}").as_bytes(), None, OffsetDateTime::UNIX_EPOCH);
+    let line = parsed_reading(format!("{{{MARKER}").as_bytes(), None, OffsetDateTime::UNIX_EPOCH).line;
     assert!(!line.contains(MARKER));
     assert!(line.contains("\"refused\":\"malformed\""));
     Ok(())
@@ -626,7 +626,7 @@ fn refused_state(reason: &str) -> Value {
 
 
 fn columns_of(root: &Value) -> Result<Value, Box<dyn std::error::Error>> {
-    let line: Value = serde_json::from_str(&parsed_line(root.to_string().as_bytes(), None, OffsetDateTime::UNIX_EPOCH))?;
+    let line: Value = serde_json::from_str(&parsed_reading(root.to_string().as_bytes(), None, OffsetDateTime::UNIX_EPOCH).line)?;
     Ok(line.pointer("/ostyr/defender").ok_or("no defender columns")?.clone())
 }
 
@@ -650,7 +650,7 @@ fn run_named(end: Result<RunEnd, RunError>, output: &[u8], host: Option<&str>) -
         sink(output);
         pending.take().unwrap_or(Err(RunError::Reader))
     };
-    let line = defender_once(&mut runner, host, no_time);
+    let line = defender_once(&mut runner, host, no_time).line;
     assert_eq!(seen.len(), 1);
     let (program, args, max_bytes, deadline) = seen.first().ok_or("no request")?;
     assert_eq!(program, POWERSHELL_PATH);
@@ -1000,7 +1000,7 @@ fn the_time_of_a_defender_line_is_read_once_the_run_ended() -> TestResult {
         ended = Some(OffsetDateTime::now_utc());
         Ok(RunEnd::Done)
     };
-    let line = defender_once(&mut runner, None, OffsetDateTime::now_utc);
+    let line = defender_once(&mut runner, None, OffsetDateTime::now_utc).line;
     let taken = check_message(line.as_bytes(), LINE_LIMIT)?;
     let run_end = ended.ok_or("no run")?;
     assert!(run_end <= taken, "{run_end} {taken}");

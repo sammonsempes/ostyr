@@ -52,6 +52,19 @@ fn the_service_stops_on_a_refused_worker_before_any_other_work() -> TestResult {
 }
 
 
+/// The records of `tungstenite` and `axum` go through `log` and hold terminal bytes: no bridge may carry them to our log.
+#[test]
+fn the_service_bridges_no_log_record() -> TestResult {
+    let failure = run_web_ui(&[String::from("/nonexistent/web-ui.yaml")], ready_signals, real_build)
+        .err()
+        .ok_or("the service ran without its settings")?;
+    assert!(failure.to_string().contains("web-ui.yaml"), "{failure}");
+    assert!(tracing::dispatcher::has_been_set(), "the service has installed its own log");
+    assert_eq!(log::max_level(), log::LevelFilter::Off);
+    Ok(())
+}
+
+
 #[test]
 fn a_built_runtime_runs_the_service() -> TestResult {
     let failure = run_web_ui(&[], ready_signals, real_build)

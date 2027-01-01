@@ -43,6 +43,12 @@ else
 fi
 
 readonly SKIPS=(
+    "sys-windows|an_ancestor_that_only_carries_a_mark_is_accepted|icacls is missing and C:\\ is user-owned under Wine"
+    "sys-windows|a_marked_ancestor_the_user_owns_is_still_judged|icacls is missing and C:\\ is user-owned under Wine"
+    "sys-windows|a_marked_directory_of_the_file_is_refused|icacls is missing and C:\\ is user-owned under Wine"
+    "sys-windows|an_ancestor_that_is_a_link_a_junction_or_a_mounted_volume_is_refused|icacls is missing and C:\\ is user-owned under Wine"
+    "sys-windows|the_root_of_the_volume_is_judged_too|icacls is missing and C:\\ is user-owned under Wine"
+    "sys-windows|the_directory_opened_for_deletion_by_another_is_refused|icacls is missing and C:\\ is user-owned under Wine"
     "sys-windows|a_dangling_symlink_at_the_name_is_refused_and_creates_nothing_outside|C:\\ is user-owned under Wine and the judge refuses its directories"
     "sys-windows|a_built_in_account_name_is_refused_by_name|Wine has no built-in Guest account (the lab proves it)"
     "sys-windows|a_clean_machine_reads_absent_and_releases_nothing|Wine has no filtering engine (FwpmEngineOpen0 answers 1764)"
@@ -113,6 +119,7 @@ readonly SKIPS=(
     "sys-windows|the_right_code_with_a_menu_open_at_the_deadline_is_a_timeout|Wine has no display driver here (nodrv_CreateWindow), so no dialog can be created"
     "sys-windows|a_keyboard_move_loop_open_at_the_deadline_does_not_keep_the_dialog_alive|Wine has no display driver here (nodrv_CreateWindow), so no dialog can be created"
     "agent-channel|the_real_workspace_enables_the_feature_only_through_dev_dependencies|Wine cannot run the host cargo (windows-latest runs it)"
+    "agent-channel|a_whole_fetch_ends_well_in_a_directory_judged_by_production|C:\\ is user-owned under Wine and the judge refuses its directories"
     "sys-windows|the_shell_environment_is_exactly_the_fixed_list|Wine's pseudo-console delivers no output"
     "sys-windows|a_duplicated_pipe_end_cannot_hang_the_close|Wine's pseudo-console delivers no output"
     "sys-windows|a_breakaway_from_inside_the_session_is_refused|Wine's pseudo-console delivers no output"
@@ -162,6 +169,7 @@ readonly SKIPS=(
     "agent-windows|a_junction_at_the_overlay_is_refused_and_never_replaced_through|icacls is missing and C:\\ is user-owned under Wine"
     "agent-windows|a_junction_as_the_version_directory_is_refused_by_the_judged_replace|icacls is missing and C:\\ is user-owned under Wine"
     "agent-windows|a_sparse_file_is_never_read|Wine fsutil has no sparse command (the lab proves it, Wine files are sparse anyway)"
+    "core-audit|example_binary_reports_errors_with_a_failure_code|Wine cannot spawn cargo run --example (Os code 6, Invalid handle)"
     "core-config|example_binary_reports_errors_with_a_failure_code|Wine cannot spawn cargo run --example (Os code 6, Invalid handle)"
     "core-config|example_binary_prints_display_and_exits_non_zero|Wine cannot spawn cargo run --example (Os code 6, Invalid handle)"
     "sys-windows|a_critical_system_process_is_never_killed|Wine runs no csrss.exe and aborts on the unimplemented IsProcessCritical"
@@ -265,7 +273,7 @@ for crate in "${crates[@]}"; do
         failed_total=$((failed_total + 1))
         continue
     fi
-    timeout "$CRATE_TIMEOUT" cargo test --target "$TARGET" -p "$crate" -- "${skip_args[@]}" >"$log" 2>&1
+    timeout "$CRATE_TIMEOUT" cargo test --no-fail-fast --target "$TARGET" -p "$crate" -- "${skip_args[@]}" >"$log" 2>&1
     status=$?
     failing=$(grep -E '^test .* \.\.\. FAILED$' "$log" | sed 's/^test \(.*\) \.\.\. FAILED$/\1/' | tr '\n' ' ')
     if ! grep -q '^test result:' "$log"; then

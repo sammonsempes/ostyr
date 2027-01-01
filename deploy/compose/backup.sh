@@ -26,6 +26,10 @@ exec </dev/null
 readonly SETTINGS_FILE="$COMPOSE_DIR/config/backup.conf"
 readonly SECRETS_DIR="$COMPOSE_DIR/secrets"
 readonly DONE_FILE="$SECRETS_DIR/install-done"
+readonly COMMAND_KEYS_FILE="$SECRETS_DIR/command-keys.yaml"
+readonly COMMAND_SEED_NAMES=(command_routine_seed command_update_seed command_policy_seed command_av_scan_seed command_deploy_seed command_shell_seed)
+readonly COMMAND_KEY_LINES=37
+readonly MAX_COMMAND_KEYS_BYTES=2048
 readonly REPO_DIR="${COMPOSE_DIR%/*/*}"
 readonly RECIPIENT_FILE=/etc/ostyr-backup/recipient
 readonly STATE_DIR=/var/lib/ostyr-backup
@@ -150,7 +154,7 @@ readonly LEFT_OUT_VOLUMES=(
 )
 # Where the images of PostgreSQL and ClickHouse declare a volume: a one-shot service that starts from them gets an empty one without a name.
 readonly IMAGE_VOLUMES=" /var/lib/postgresql/data /var/lib/clickhouse "
-readonly LEFT_OUT_OTHERS="feeds/ and intel-feeds/ (fetched again), container logs, agent bundles, units and packet filter of the host (the scripts make them again)"
+readonly LEFT_OUT_OTHERS="feeds/ and intel-feeds/ (fetched again), packages/ (you build and sign them again), container logs, agent bundles, units and packet filter of the host (the scripts make them again)"
 
 step=start
 step_seconds=0
@@ -475,6 +479,18 @@ check_install() {
     IFS= read -r first <"$DONE_FILE" || true
     [[ $first =~ $HOST_LINE_RE ]] || fail "the installation is not finished ($DONE_FILE names no host)"
     public_host="${BASH_REMATCH[1]}"
+}
+
+# The test of init.sh, which has no key to make once the file holds the six and each seed is there: restore.sh runs init.sh, and a copy made before that could not be restored.
+check_command_keys() {
+    local name line_count=0
+    if [ ! -L "$COMMAND_KEYS_FILE" ] && [ -f "$COMMAND_KEYS_FILE" ] && [ "$(stat -c %s "$COMMAND_KEYS_FILE")" -le "$MAX_COMMAND_KEYS_BYTES" ]; then line_count="$(wc -l <"$COMMAND_KEYS_FILE")"; fi
+    [ "$line_count" -eq "$COMMAND_KEY_LINES" ] \
+        || fail "no backup is made: secrets/command-keys.yaml does not hold the six command keys, and a backup made now could not be restored. Run the block of \"Upgrade\" in deploy/compose/README.md from ./init.sh $public_host on"
+    for name in "${COMMAND_SEED_NAMES[@]}"; do
+        [ ! -L "$SECRETS_DIR/$name" ] && [ -f "$SECRETS_DIR/$name" ] \
+            || fail "no backup is made: secrets/$name is missing, and a backup made now could not be restored: see \"A lost or damaged command key\" in deploy/compose/README.md"
+    done
 }
 
 check_recipient() {
@@ -1086,7 +1102,7 @@ UNIT
 install_file() {
     local destination="$1" mode="$2" staged
     shift 2
-    if [ -f "$destination" ] && "$@" | cmp -s - "$destination" && [ "$(stat -c %u:%g:%a "$destination")" = "0:0:$mode" ]; then
+    if [ -f "$destination" ] && "$@" 2>/dev/null | cmp -s - "$destination" && [ "$(stat -c %u:%g:%a "$destination")" = "0:0:$mode" ]; then
         return 0
     fi
     staged="$(mktemp "${destination%/*}/$STAGE_TEMPLATE")" || return 1
@@ -1226,6 +1242,7 @@ if [ -n "$task" ] && [ "$task" != "$KEY_FLAG" ]; then
     trap 'exit 1' HUP INT QUIT TERM
     command -v age >/dev/null || fail "age is not installed (apt install age)"
     check_install
+    check_command_keys
     check_clone && check_host || fail "refused: nothing was changed"
     read_settings
     refuse_running
@@ -1266,6 +1283,7 @@ declare -A volume_paths=() announced=() in_directory=()
 run_time="$(date -u +%Y%m%dT%H%M%SZ)"
 readonly run_time
 check_install
+check_command_keys
 check_clone || fail "refused: nothing was changed"
 check_settings_files
 read_settings

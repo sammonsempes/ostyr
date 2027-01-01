@@ -6,6 +6,7 @@ use agent_linux::app::{run_linux_with, Injected, UpdateInjection};
 use agent_linux::cursor::open_state_dir;
 use agent_linux::error::SourceError;
 use agent_linux::exec_events::{deliver, Delivery, ExecSink};
+use agent_linux::file_document::DocumentWindows;
 use agent_linux::file_events::{deliver_file, FileDelivery, OwnProcess};
 use agent_linux::file_group::FileGroups;
 use agent_linux::journal::{journal_round, journal_spool_cap};
@@ -333,7 +334,13 @@ fn a_flood_of_starts_refuses_neither_the_journal_nor_the_file_events() -> TestRe
     let start = (Delivery::default(), FileDelivery::default(), (0, 0));
     let (exec, file, journal_counts) = (0..ROUNDS).try_fold(start, |(exec_state, file_state, (spooled, refused)), _| {
         let flooded = (0..DRAINS_PER_ROUND).try_fold(exec_state, |state, _| deliver(&sink, state, &flood))?;
-        let opened = deliver_file(&sink, file_state, &mut FileGroups::default(), &file_records())?;
+        let opened = deliver_file(
+            &sink,
+            file_state,
+            &mut FileGroups::default(),
+            &mut DocumentWindows::default(),
+            &file_records(),
+        )?;
         lane_round(&rig.env)?;
         let counts = journal_round(&journal, &settings, cap, 1, false)?;
         uplink(&rig.env.spool)?;

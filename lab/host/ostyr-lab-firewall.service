@@ -1,11 +1,14 @@
 [Unit]
 Description=Ostyr lab bridges cannot reach host services
-Before=network-pre.target
+DefaultDependencies=no
+Before=network-pre.target shutdown.target
 Wants=network-pre.target
+Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+TimeoutStartSec=30
 ExecStart=/usr/sbin/nft -f /etc/nftables.d/ostyr-lab.nft
 
 [Install]

@@ -562,6 +562,55 @@ async fn the_fim_line_of_the_running_agent_names_its_host() -> TestResult {
 }
 
 
+const CONTAINER_WRITE_LINE: usize = 6;
+
+
+/// The agent as it is started looks at the file of the machine itself.
+#[tokio::test]
+async fn the_running_agent_tells_a_container_that_changed_a_file_of_the_host() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let root = dir.path().display();
+    let watched = dir.path().join("watched");
+    fs::write(&watched, "x")?;
+    fs::write(dir.path().join("planted.tsv"), "")?;
+    fs::write(
+        dir.path().join("roles.yaml"),
+        format!("version: 1\nroles:\n  - name: lab\n    watched:\n      - {{ path: {root}/watched, kind: file }}\n    honeytokens: []\n"),
+    )?;
+    let settings = fs::read_to_string(&config)?;
+    fs::write(
+        &config,
+        format!("{settings}fim:\n  table: {root}/roles.yaml\n  role: lab\n  planted: {root}/planted.tsv\n"),
+    )?;
+    let line = include_str!("../fixtures/fim/homelab.jsonl")
+        .lines()
+        .nth(CONTAINER_WRITE_LINE)
+        .ok_or("no line")?
+        .replace("\"path\":\"/etc/passwd\"", &format!("\"path\":\"{root}/watched\""))
+        .replace("ostyr-fim-homelab", "ostyr-fim-lab");
+    let changed = time::OffsetDateTime::from(fs::metadata(&watched)?.modified()?).format(&time::format_description::well_known::Rfc3339)?;
+    let dated = line.replace("\"time\":\"2026-12-24T16:49:22.816991607Z\"", &format!("\"time\":\"{changed}\""));
+    assert!(dated.contains(&changed) && dated.contains("ostyr-fim-lab"));
+    append(&dir.path().join("export.json"), &format!("{dated}\n"))?;
+    run_linux_with(
+        &config,
+        TWO,
+        &|_| Box::pin(async {}),
+        no_systemctl,
+        std::future::pending(),
+        injected_with(UpdateInjection {
+            unit_run: unit_reads_active,
+            ..agent_linux::app::production_update()
+        }),
+    )
+    .await?;
+    assert_eq!(spool_lines_of(dir.path(), "fim_container_host").len(), 1);
+    Ok(())
+}
+
+
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
 
@@ -3106,6 +3155,44 @@ async fn a_scan_order_through_the_production_entry_spools_a_detection_that_names
     let rows: Vec<&str> = audit.lines().filter(|line| line.contains("\"command.av_scan\"")).collect();
     assert_eq!(rows.len(), 1);
     assert!(rows.iter().all(|row| row.contains("\"tenant\":\"t1\"") && row.contains("Lab.Test-1")));
+    Ok(())
+}
+
+
+fn freshclam_is_failed(_spec: agent_linux::model::CommandSpec, _deadline: Duration) -> agent_linux::types::UpdateFuture {
+    Box::pin(async { Ok(b"failed\n".to_vec()) })
+}
+
+
+#[tokio::test]
+async fn the_running_agent_tells_the_state_of_the_antivirus_with_the_name_of_the_host() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempfile::Builder::new().prefix("scan-").tempdir()?;
+    let scanned = tempfile::Builder::new().prefix("scanned-").tempdir()?;
+    let (config, built, listener) = scan_setup(dir.path(), scanned.path())?;
+    crate::av_scan::serve(listener, |mut stream| {
+        let ping = crate::clamav_state::command_of(&mut stream)? == "zPING";
+        std::io::Write::write_all(&mut stream, if ping { b"PONG\0" } else { b"COMMAND UNAVAILABLE\0" })
+    });
+    let injected = Injected {
+        update: UpdateInjection {
+            unit_run: freshclam_is_failed,
+            answer: Box::new(|_executors| ()),
+            ..built.update
+        },
+        ..built
+    };
+    run_linux_with(&config, 1, &|_| Box::pin(async {}), no_systemctl, std::future::pending(), injected).await?;
+    let lines = spool_lines_of(dir.path(), "\"ostyr.linux.clamav\"");
+    assert_eq!(lines.len(), 1);
+    let line = lines.first().ok_or("no state line")?;
+    siem_ingest::parse::check_message(line.as_bytes(), LINE_LIMIT)?;
+    let event: serde_json::Value = serde_json::from_str(line)?;
+    let host = agent_linux::hostmetrics::read_identity(std::path::Path::new("/"), agent_linux::capabilities::read_bounded).name;
+    assert!(host.is_some());
+    assert_eq!(event.pointer("/host/name").and_then(serde_json::Value::as_str), host.as_deref());
+    assert_eq!(event.pointer("/ostyr/clamav/findings/0"), Some(&serde_json::json!("version_unreadable")));
+    assert_eq!(event.pointer("/ostyr/clamav/freshclam_state"), Some(&serde_json::json!("failed")));
     Ok(())
 }
 

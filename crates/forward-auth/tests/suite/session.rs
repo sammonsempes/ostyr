@@ -12,7 +12,7 @@ use forward_auth::session::{
     split_cookie, valid_subject, verify_cookie, COOKIE_NAME,
 };
 use forward_auth::session_error::{session_word, SessionError};
-use forward_auth::types::{Claims, MintRequest, Payload, SessionKey, SessionKeys, SessionSettings};
+use forward_auth::types::{Claims, MintRequest, Minted, Payload, SessionKey, SessionKeys, SessionSettings};
 use secrecy::SecretSlice;
 use std::error::Error;
 use std::io;
@@ -119,8 +119,9 @@ fn mint_at(keys: &SessionKeys, now: u64, subject: &str, member_of: &[String], ho
         subject,
         groups: member_of,
         host,
+        sign_in_end: None,
     };
-    mint_cookie(keys, &settings(LIFETIME), &request, &move || now, os_random)
+    mint_cookie(keys, &settings(LIFETIME), &request, &move || now, os_random).map(|minted| minted.value)
 }
 
 
@@ -324,6 +325,7 @@ fn crypto_and_random_failures_are_fixed_words() -> TestResult {
         subject: "u",
         groups: &[],
         host: HOST,
+        sign_in_end: None,
     };
     assert_eq!(
         mint_cookie(&keys, &settings(LIFETIME), &request, &|| NOW, failing_random),
@@ -442,7 +444,11 @@ fn the_cookie_header_yields_exactly_one_value() -> TestResult {
 
 #[test]
 fn the_set_cookie_is_host_only_and_secure() -> TestResult {
-    let text = set_cookie_text("v1.k.x", &settings(LIFETIME));
+    let text = set_cookie_text(&Minted {
+        value: "v1.k.x".to_owned(),
+        ends_at: NOW,
+        max_age: LIFETIME,
+    });
     assert_eq!(text, "__Host-ostyr-sso=v1.k.x; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=100");
     assert!(!text.contains("Domain"));
     assert!(clear_cookie_text().ends_with("Max-Age=0"));

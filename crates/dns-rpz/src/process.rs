@@ -23,7 +23,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use tracing::debug;
 
@@ -100,6 +100,7 @@ pub fn run_service_with(
     let reloader = Reloader {
         runner: &runner,
         readback: &readback,
+        now: &Instant::now,
         audit: &*audit,
         context: &reload_context,
     };

@@ -52,7 +52,7 @@ pub type PendingRegistry = Arc<Mutex<Vec<PendingHandshake>>>;
 pub type SharedServerConfig = Arc<rustls::ServerConfig>;
 
 
-/// A client certificate verifier trusting the agent CA alone.
+/// A client certificate verifier trusting the agent authorities alone, or one of them.
 pub type AgentOnlyVerifier = Arc<dyn rustls::server::danger::ClientCertVerifier>;
 
 

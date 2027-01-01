@@ -4,7 +4,7 @@ use crate::alerting::RoundKey;
 use crate::error::{HistoryError, RoundError};
 use crate::events::{check_delivery, check_prefix, Refusal, Rejected};
 use crate::heartbeat::{next_source, SOURCE_OK};
-use crate::history::{store_history, HistoryCounts, HistorySettings, MAX_HISTORY_BATCH};
+use crate::history::{retained, store_history, HistoryCounts, HistorySettings, MAX_HISTORY_BATCH};
 use crate::row::Converted;
 use crate::serve::{alert_step, micros_since_epoch, setting_error, AlertsDone, Follower, KnownDevices, RoundReport, ServiceSettings};
 use crate::sources::{open_allowlist, Allowlist};
@@ -159,6 +159,7 @@ pub struct NatsRun {
     pub ready: bool,
     pub started_micros: u64,
     pub last: Tally,
+    pub history: HistorySettings,
 }
 
 
@@ -420,10 +421,10 @@ pub async fn store_alone(
     exec: Executor<'_, '_>,
     scope: &TenantScope,
     source: &str,
-    now: i64,
+    (history, now): (&HistorySettings, i64),
     lease: &Converted,
 ) -> Result<Option<HistoryCounts>, RoundError> {
-    match store_history(exec, scope, source, &HistorySettings::default(), now, std::slice::from_ref(lease)).await {
+    match store_history(exec, scope, source, history, now, std::slice::from_ref(lease)).await {
         Ok(counts) => Ok(Some(counts)),
         Err(HistoryError::Pg(failure)) if data_class(&failure) => Ok(None),
         Err(other) => Err(RoundError::from(other)),
@@ -453,7 +454,7 @@ pub async fn isolate_store(
     let mut stored = Stored::default();
     for event in events {
         progress(run);
-        match store_alone(exec, scope, source, now, &event.lease).await? {
+        match store_alone(exec, scope, source, (&run.history, now), &event.lease).await? {
             Some(counts) => {
                 add_stored(report, &counts);
                 stored.kept.push(event);
@@ -479,7 +480,7 @@ pub async fn store_leases(
     let (scope, _known, list, now) = commit;
     progress(run);
     let leases: Vec<Converted> = events.iter().map(|event| event.lease.clone()).collect();
-    match store_history(exec, scope, source, &HistorySettings::default(), now, &leases).await {
+    match store_history(exec, scope, source, &run.history, now, &leases).await {
         Ok(counts) => {
             add_stored(report, &counts);
             Ok(Stored {
@@ -664,6 +665,7 @@ pub async fn nats_round(
     (settings, nats, now): (&ServiceSettings, &NatsSettings, i64),
 ) -> Result<RoundReport, RoundError> {
     refresh(run, settings, nats);
+    run.history = retained(settings.retention_days);
     run.last = Tally::default();
     let mut report = RoundReport::default();
     let (mut fetches, mut fetched, mut failure) = (0, nats.max_messages, None);
@@ -705,6 +707,7 @@ pub fn open_run(
         ready: false,
         started_micros: micros_since_epoch(started),
         last: Tally::default(),
+        history: HistorySettings::default(),
     })
 }
 

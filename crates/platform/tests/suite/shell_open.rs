@@ -2,7 +2,7 @@ use crate::binary::{accepting, act_then_interrupt, edit_then_reload, fake_with, 
 use crate::commands::{audit_text, published, site_with_shell, Site, HANG_GUARD, SHELL_MODULES};
 use crate::commands_site::{
     commands_lines, commands_lines_for, private_text, public_hex, seed_hex, ROUTINE_ACTIONS, ROUTINE_KEY_ID, ROUTINE_SEED_BYTE, STATUS_BAD_REQUEST,
-    STATUS_FORBIDDEN, STATUS_UNAUTHORIZED,
+    STATUS_CREATED, STATUS_FORBIDDEN, STATUS_UNAUTHORIZED,
 };
 use crate::fixture::{call, config_in, seed_accounts, APPROVER, PASSWORD};
 use crate::nats_stub::lock;
@@ -17,7 +17,10 @@ use core_api::model::Requirement;
 use core_api::routes::route_key;
 use core_api::state::lock_auth;
 use core_auth::model::Session;
+use core_auth::random::os_random;
+use core_auth::rbac::{ROLE_ADMINISTRATOR, ROLE_ANALYST, ROLE_AUDITOR, ROLE_READER, ROLE_RESPONDER};
 use core_auth::session::hash_token;
+use core_auth::store::update_store_file;
 use core_config::reload::{current_config, reload, ReloadOutcome};
 use core_config::types::SettingsMap;
 use platform::error::PlatformError;
@@ -32,9 +35,11 @@ use platform::shell_open::{
     ShellPath,
 };
 use platform::terminal_bridge::{OrderFate, ROW_UNSETTLED};
+use remote_shell::access_api::{DEPLOYMENT_PATH, SHELL_APPROVE_PATH, SHELL_PATH, SHELL_PENDING_PATH};
 use remote_shell::error::IssueFailure;
 use remote_shell::policy::policy_of;
 use remote_shell::sign_model::{OrderRequest, Ordered};
+use remote_shell::step_up_api::{SHELL_STEP_UP_BEGIN_PATH, SHELL_STEP_UP_COMPLETE_PATH};
 use serde_json::json;
 use std::fs;
 use std::io::{Read, Write};
@@ -47,6 +52,9 @@ use tokio::sync::Semaphore;
 
 
 pub const SHELL_KEY_ID: &str = "shell-1";
+
+
+const STATUS_NOT_FOUND: u16 = 404;
 
 
 const SECOND_KEY_ID: &str = "shell-2";
@@ -155,7 +163,7 @@ pub async fn shell_site() -> Result<Site, TestError> {
 }
 
 
-fn runtime_of(site: &Site) -> Result<&platform::shell_open::ShellOpenRuntime, TestError> {
+pub fn runtime_of(site: &Site) -> Result<&platform::shell_open::ShellOpenRuntime, TestError> {
     Ok(site.shell.as_ref().ok_or("no shell runtime")?)
 }
 
@@ -588,6 +596,84 @@ async fn the_route_is_denied_by_default_and_only_post_with_the_permission_reache
 }
 
 
+/// Gives the seeded account `user` this one built-in role, in the store and in the running state, and opens its session.
+fn sign_in_as(site: &Site, user: &str, role: &str) -> Result<String, TestError> {
+    let state = site.listener.state.get().ok_or("no state")?;
+    update_store_file(&site.dir.path().join("accounts.json"), os_random, |stored, _| {
+        if let Some(account) = stored.get_mut(user) {
+            account.roles = [role.to_owned()].into();
+        }
+        Ok(())
+    })?
+    .saved?;
+    lock_auth(state).accounts.get_mut(user).ok_or("no account")?.roles = [role.to_owned()].into();
+    let token = format!("planted-{role}");
+    let now = OffsetDateTime::now_utc();
+    let session = Session {
+        user: user.to_owned(),
+        created_at: now,
+        last_seen: now,
+        idp: None,
+    };
+    lock_auth(state).sessions.insert(hash_token(&token), session);
+    Ok(token)
+}
+
+
+#[tokio::test]
+async fn with_the_built_in_roles_alone_the_administrator_asks_for_a_shell_and_nobody_approves_one() -> TestResult {
+    let site = shell_site().await?;
+    let state = site.listener.state.get().ok_or("no state")?;
+    state.catalog.store(Arc::new(core_auth::rbac::builtin_catalog()));
+    let create = json!({"asset": "web01", "ticket": "CHG-1"}).to_string();
+    let admitted = [
+        (SHELL_PATH, create.as_str(), STATUS_CREATED),
+        (SHELL_STEP_UP_BEGIN_PATH, "{}", STATUS_BAD_REQUEST),
+        (SHELL_STEP_UP_COMPLETE_PATH, "{}", STATUS_NOT_FOUND),
+        (OPEN_PATH, "{}", STATUS_BAD_REQUEST),
+        (DEPLOYMENT_PATH, "{}", STATUS_BAD_REQUEST),
+    ];
+    let administrator = sign_in_as(&site, APPROVER, ROLE_ADMINISTRATOR)?;
+    for (path, body, expected) in admitted {
+        let reply = call(
+            &site.router,
+            "POST",
+            &path.replace("{id}", SESSION_ID),
+            Some(&administrator),
+            Body::from(body.to_owned()),
+        )
+        .await?;
+        assert_eq!(reply.status().as_u16(), expected, "{path}");
+    }
+    for (method, path) in [("POST", SHELL_APPROVE_PATH), ("GET", SHELL_PENDING_PATH)] {
+        let reply = call(
+            &site.router,
+            method,
+            &path.replace("{id}", SESSION_ID),
+            Some(&administrator),
+            Body::empty(),
+        )
+        .await?;
+        assert_eq!(reply.status().as_u16(), STATUS_FORBIDDEN, "{path}");
+    }
+    for role in [ROLE_READER, ROLE_ANALYST, ROLE_RESPONDER, ROLE_AUDITOR] {
+        let token = sign_in_as(&site, role, role)?;
+        for (path, body, _expected) in admitted {
+            let reply = call(
+                &site.router,
+                "POST",
+                &path.replace("{id}", SESSION_ID),
+                Some(&token),
+                Body::from(body.to_owned()),
+            )
+            .await?;
+            assert_eq!(reply.status().as_u16(), STATUS_FORBIDDEN, "{role} {path}");
+        }
+    }
+    Ok(())
+}
+
+
 #[tokio::test]
 async fn the_open_route_shares_the_module_semaphore() -> TestResult {
     let site = shell_site().await?;
@@ -834,7 +920,7 @@ async fn the_backend_issuer_and_the_audit_subject_are_wired() -> TestResult {
 }
 
 
-fn live_site(dir: &Path, port: u16, ca_pem: &str, nats_port: u16) -> Result<std::path::PathBuf, TestError> {
+pub fn live_site(dir: &Path, port: u16, ca_pem: &str, nats_port: u16) -> Result<std::path::PathBuf, TestError> {
     let lines = format!("{}{}", commands_lines_for(dir, nats_port)?, shell_lines(dir)?);
     write_site(dir, port, ca_pem, SHELL_MODULES, &lines)
 }
@@ -892,6 +978,32 @@ async fn the_served_binary_reloads_the_agent_map_on_sighup_without_a_restart() -
 async fn the_served_binary_reloads_the_approval_policy_on_sighup_without_a_restart() -> TestResult {
     let edit = |dir: &Path| -> TestResult { Ok(fs::write(dir.join("shell-policy.yaml"), "dual_approval_from: high\n")?) };
     applied_live(&edit, "approval.dual_approval_from", &["high"])
+}
+
+
+/// The place of the one log line that holds `word`.
+fn line_of(log: &str, word: &str) -> Result<usize, TestError> {
+    let places: Vec<usize> = log
+        .lines()
+        .enumerate()
+        .filter_map(|(place, line)| line.contains(word).then_some(place))
+        .collect();
+    assert_eq!(places.len(), 1, "{word}: {log}");
+    Ok(places.into_iter().next().ok_or("no line")?)
+}
+
+
+/// SIGTERM is what `docker stop` and a service manager send: the terminals are stopped by it, then drained, and the exit is clean.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_served_binary_stops_on_sigterm() -> TestResult {
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let nats = crate::nats_stub::start_stub(None, |_| {})?;
+    let dir = tempfile::tempdir()?;
+    let module_file = live_site(dir.path(), fake.port, &ca_pem, nats.port)?;
+    let log = tokio::task::block_in_place(|| crate::binary::serve_then_terminate(&module_file))?;
+    assert!(line_of(&log, "platform_stopping")? < line_of(&log, "terminal_drain")?, "{log}");
+    assert!(log.contains("\"left\":0") && !log.contains("server_ended"), "{log}");
+    Ok(())
 }
 
 

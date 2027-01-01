@@ -84,8 +84,9 @@ fn cookie_at(subject: &str, groups: &[&str], host: &str, now: u64) -> Result<Str
         subject,
         groups: &member_of,
         host,
+        sign_in_end: None,
     };
-    Ok(mint_cookie(&keys()?, &settings(), &request, &move || now, os_random)?)
+    Ok(mint_cookie(&keys()?, &settings(), &request, &move || now, os_random)?.value)
 }
 
 
@@ -285,10 +286,12 @@ fn every_cookie_failure_is_no_session_never_an_allow() -> TestResult {
             subject: "alice",
             groups: &names(&["staff"]),
             host: WIKI,
+            sign_in_end: None,
         },
         &|| NOW,
         os_random,
-    )?;
+    )?
+    .value;
     let expired = cookie_at("alice", &["staff"], WIKI, NOW - LIFETIME - 1)?;
     let other_host = cookie_at("alice", &["staff"], API, NOW)?;
     for text in [forged, expired, other_host, "garbage".to_owned(), String::new()] {

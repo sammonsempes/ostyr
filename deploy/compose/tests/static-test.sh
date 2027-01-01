@@ -9,6 +9,8 @@ COMPOSE_DIR="$(dirname "$TESTS_DIR")"
 readonly TESTS_DIR COMPOSE_DIR
 readonly COMPOSE_FILE="${STATIC_TEST_COMPOSE_FILE:-$COMPOSE_DIR/compose.yaml}"
 readonly CH_INIT_FILE="${STATIC_TEST_INIT_FILE:-$COMPOSE_DIR/init.sh}"
+readonly ISSUE_FILE="${STATIC_TEST_ISSUE_FILE:-$COMPOSE_DIR/issue-agent.sh}"
+readonly WINDOWS_INSTALL_FILE="${STATIC_TEST_WINDOWS_INSTALL_FILE:-$COMPOSE_DIR/../agent-windows/install.ps1}"
 readonly PROOF_FILE="${STATIC_TEST_PROOF_FILE:-$COMPOSE_DIR/tests/install-proof.sh}"
 readonly MARK_FILE="${STATIC_TEST_MARK_FILE:-$TESTS_DIR/mark-nats-passwords.sh}"
 readonly CH_CONFIG_FILE="${STATIC_TEST_CH_CONFIG_FILE:-$COMPOSE_DIR/config/clickhouse-config.xml}"
@@ -20,10 +22,11 @@ readonly RBAC_SOURCE="${STATIC_TEST_RBAC_SOURCE:-$COMPOSE_DIR/../../crates/core-
 readonly MAPPING_SOURCE="${STATIC_TEST_MAPPING_SOURCE:-$COMPOSE_DIR/../../crates/sigma-sql/mappings/ecs.yaml}"
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
 readonly TAKE_FILE="${STATIC_TEST_TAKE_FILE:-$COMPOSE_DIR/take-images.sh}"
+readonly UPGRADE_FILE="${STATIC_TEST_UPGRADE_FILE:-$COMPOSE_DIR/upgrade.sh}"
 readonly DIGESTS_FILE="${STATIC_TEST_DIGESTS_FILE:-$COMPOSE_DIR/images.digests}"
 readonly INSTALL_FILE="${STATIC_TEST_INSTALL_FILE:-$COMPOSE_DIR/install.sh}"
 readonly PROJECT_DIR="${STATIC_TEST_PROJECT_DIR:-$COMPOSE_DIR}"
-readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate relayspool gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password nats_platform_password command_routine_seed command_keys RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password clickhouse_metricsread_password synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password oncall_discord_webhook stop_grace_period start_period start_interval passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafownlogkeep wafadmin wafstate waflog wafownlog crowdsecownkey group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs waf_status synthetic statuspage syntheticstate statusstate synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password sla slastate sla_pg_password sla_clickhouse_password vuln vulnstate vuln_pg_password vuln_clickhouse_password mem_limit intel intelstate intel_pg_password clickhouse_intelload_password clickhouse_intelread_password network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
+readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate relayspool gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password nats_platform_password command_update_seed command_policy_seed command_routine_seed command_keys RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password clickhouse_metricsread_password synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password oncall_discord_webhook stop_grace_period start_period start_interval passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafownlogkeep wafadmin wafstate waflog wafownlog crowdsecownkey group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs waf_status synthetic statuspage syntheticstate statusstate synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password sla slastate sla_pg_password sla_clickhouse_password vuln vulnstate vuln_pg_password vuln_clickhouse_password mem_limit intel intelstate intel_pg_password clickhouse_intelload_password clickhouse_intelread_password network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
 readonly README_FILE="${STATIC_TEST_README_FILE:-$COMPOSE_DIR/README.md}"
 readonly DOCKERIGNORE_FILE="${STATIC_TEST_DOCKERIGNORE_FILE:-$COMPOSE_DIR/image/.dockerignore}"
 readonly CRATES_DIR="${STATIC_TEST_CRATES_DIR:-$COMPOSE_DIR/../../crates}"
@@ -992,8 +995,9 @@ netdev_sync_is_in_the_image() {
 readme_tells_the_loss_first() {
     local back upgrade
     back="$(sed -n '/^### Going back to the previous version$/,/^### `starting`/p' "$README_FILE")"
-    upgrade="$(sed -n '/^## Upgrade$/,/^[.]\/init[.]sh /p' "$README_FILE")"
+    upgrade="$(sed -n '/^### Upgrade by hand$/,/^[.]\/init[.]sh /p' "$README_FILE")"
     [[ "$(sed -n 3p <<<"$back")" == '**All events and all measurements are lost, not only those since the backup**'* ]] \
+        && [[ "$(grep -oE 'sudo rm -rf /srv/ostyr |^4[.] Restore the file' <<<"$back" | xargs)" == 'sudo rm -rf /srv/ostyr 4. Restore the file' ]] \
         && [[ "$(grep -m 1 '^1[.] ' <<<"$back")" == '1. **Before you remove anything**, prove the backup again, with `./restore.sh --check '* ]] \
         && [[ "$(grep -oE '^[.]/(backup|restore|init)[.]sh|^Then update the clone' <<<"$upgrade" | xargs)" == './backup.sh ./restore.sh Then update the clone ./init.sh' ]] \
         && [[ "$(grep -c 'an update, a backup or a restore' "$README_FILE")" -eq 1 ]]
@@ -1002,7 +1006,7 @@ readme_tells_the_loss_first() {
 # A command that fails in the block of an upgrade ends the starts that follow: old programs never start on new settings.
 readme_upgrade_stops_at_a_failure() {
     local block
-    block="$(sed -n '/^## Upgrade$/,/^### /p' "$README_FILE" | sed -n '/^[.]\/init[.]sh /,/^```$/p' | sed '/^```$/,$d')"
+    block="$(sed -n '/^### Upgrade by hand$/,/^### /p' "$README_FILE" | sed -n '/^[.]\/init[.]sh /,/^```$/p' | sed '/^```$/,$d')"
     [[ "$(sed -E 's/ --force-recreate platform .*&&$/ --force-recreate platform \&\&/' <<<"$block" | head -n 5)" == './init.sh <public-host> &&
 ./take-images.sh &&
 docker compose --profile passkey up -d --force-recreate platform &&
@@ -1010,11 +1014,11 @@ docker compose --profile passkey up -d
 docker compose --profile passkey ps' ]]
 }
 
-# The four lines of "Upgrade" that update the clone, run as written on a scratch clone: they end on the release, not on the commit after it, and a changed setting stays in a file that the release changes too.
+# The four lines of "Upgrade by hand" that update the clone, run as written on a scratch clone: they end on the release, not on the commit after it, and a changed setting stays in a file that the release changes too.
 readme_upgrade_finds_the_release() {
     local work block release outcome=0
     local -a git_test=(git -c user.name=test -c user.email=test@example.invalid)
-    block="$(sed -n '/^## Upgrade$/,/^### /p' "$README_FILE")"
+    block="$(sed -n '/^### Upgrade by hand$/,/^### /p' "$README_FILE")"
     block="$(sed -n '/^cd \/srv\/ostyr\/deploy\/compose$/,/^```$/p' <<<"$block" | sed '/^```$/,$d')"
     [[ "$(wc -l <<<"$block")" -eq 4 ]] || return 1
     mkdir -p "$COMPOSE_DIR/../../target"
@@ -1034,6 +1038,44 @@ readme_upgrade_finds_the_release() {
     rm -rf "$work"
     return "$outcome"
 }
+
+# The block of "The first update" in scratch clones: it brings the script of the last release, only where the version has none, and stops at a failure.
+readme_first_update_brings_one_file() (
+    block="$(sed -n '/^### The first update, from version 0[.]1[.]0$/,/^### Upgrade by hand$/p' "$README_FILE")"
+    [[ "$(grep -cxF '```sh' <<<"$block")" -eq 1 ]] || exit 1
+    block="$(sed -n '/^```sh$/,/^```$/p' <<<"$block" | sed '/^```/d')"
+    [[ "$(wc -l <<<"$block")" -eq 4 && "$(tail -n 1 <<<"$block")" == 'sudo ./upgrade.sh' ]] || exit 1
+    mkdir -p "$COMPOSE_DIR/../../target"
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/first-update.XXXXXX")" || exit 1
+    trap 'rm -rf -- "${work:?}"' EXIT
+    work="$(cd "$work" && pwd)"
+    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null PATH="$work/bin:$PATH"
+    mkdir "$work/bin" && printf '#!/bin/bash\nexec "$@"\n' >"$work/bin/sudo" && chmod 0755 "$work/bin/sudo"
+    # record <message> <words of upgrade.sh, or - for none> <a release: yes or no>
+    record() {
+        if [[ "$2" != - ]]; then printf '#!/bin/bash\necho "ran %s"\n' "$2" >upgrade.sh && chmod 0755 upgrade.sh; fi
+        if [[ "$3" == yes ]]; then echo "$1" >images.digests; fi
+        echo "$1" >setting && git add -A && git -c user.name=test -c user.email=test@example.invalid commit -qm "$1"
+    }
+    # paste_block <clone> <where the block goes>: the words that the update command printed
+    paste_block() { printf '%s\n' "${block//\/srv\/ostyr\//$work/$2/}" >"$work/lines.sh" && (cd "$work/$1/deploy/compose" && bash "$work/lines.sh" 2>>"$work/log" | grep '^ran '); }
+    says() { [[ "$2" == "$3" ]] || { printf '%s: "%s", not "%s"\n' "$1" "$2" "$3" >&2; tail -n 5 "$work/log" >&2; exit 1; }; }
+    state() { git -C "$work/$1" diff HEAD; git -C "$work/$1" status --porcelain; }
+    git init -q -b main "$work/origin" && mkdir -p "$work/origin/deploy/compose" && cd "$work/origin/deploy/compose" && record oldest - yes && git clone -q "$work/origin" "$work/none" || exit 1
+    cp -r "$work/none" "$work/old"
+    printf '#!/bin/bash\necho "ran stray"\n' >"$work/none/deploy/compose/upgrade.sh" && chmod 0755 "$work/none/deploy/compose/upgrade.sh"
+    says "no newer version" "$(paste_block none none)" ""
+    record release release yes && git clone -q "$work/origin" "$work/new" && record later later no || exit 1
+    says "the first update" "$(paste_block old old)" "ran release"
+    says "the clone after it" "$(state old)" '?? deploy/compose/upgrade.sh'
+    says "pasted again" "$(paste_block old old)" "ran release"
+    record newer newer yes || exit 1
+    says "a version that has the command" "$(paste_block new new)" "ran release"
+    says "its clone" "$(state new)" ""
+    says "no directory of that name" "$(paste_block old nowhere)" ""
+    mv "$work/origin" "$work/away"
+    says "no answer of the origin" "$(paste_block old old)" ""
+)
 
 # Every name given to step has its own words, and only those names do.
 installer_steps_have_words() {
@@ -1659,12 +1701,13 @@ readonly WAF_BOOTSTRAP='{"admin":{"listen":"unix//var/lib/ostyr-waf-admin/admin/
 readonly CADDY_DIR="${STATIC_TEST_CADDY_DIR:-$COMPOSE_DIR/image/caddy}"
 readonly CADDY_SCRIPT_FILE="${STATIC_TEST_CADDY_SCRIPT_FILE:-$CADDY_DIR/build-caddy.sh}"
 readonly CADDY_MODULES_FILE="${STATIC_TEST_CADDY_MODULES_FILE:-$CADDY_DIR/modules.env}"
+readonly GO_MOD_FILE="${STATIC_TEST_GO_MOD_FILE:-$CADDY_DIR/go.mod}"
 readonly GO_SUM_FILE="${STATIC_TEST_GO_SUM_FILE:-$CADDY_DIR/go.sum}"
 readonly PINS_FILE="${STATIC_TEST_PINS_FILE:-$COMPOSE_DIR/../../lab/images/pins.tsv}"
 readonly CADDY_MODULES_LIST="${STATIC_TEST_CADDY_MODULES_LIST:-$TESTS_DIR/expected-caddy-modules.txt}"
 readonly CADDY_MODULES_LIST_DIGEST=06d4487947e707649c358b1e43e7065335cf0b06730adf99980c7e36d6b62e7c
-readonly CADDY_BINARY_DIGEST=29c2ac25630999dd7c802356eb0f2c071afe6e3c74ba5388ddd5bdd2b94bc4c9
-readonly GO_SUM_DIGEST=4fa6eab5716d69bd8245c3b1550ffd7c55f20fd230957c195d6f6ed4c5a7f68f
+readonly CADDY_BINARY_DIGEST=589d2136f03cfbbe6d6df897a7855b0ebc80f1e472da545cd2abbfd118d362c5
+readonly GO_SUM_DIGEST=8e2177909ad60c10049f118b0b362182e9943a100604eeb1837905ba376462f6
 readonly UBUNTU_INDEX_DIGEST=168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 readonly CADDY_SCRIPT_ENVIRONMENT='export CGO_ENABLED=0
 export PATH="$go_root/bin:$work_dir/gopath/bin:$PATH"
@@ -1714,8 +1757,16 @@ caddy_build_is_pinned() {
         && [[ "$(grep -vE '^#' "$CADDY_SCRIPT_FILE" | grep -cE 'go (build|install)|GO[A-Z]*=|CGO')" -eq 5 ]] \
         && [[ "$(cat "$CADDY_MODULES_FILE")" == "$CADDY_MODULES" ]] \
         && [[ "$(sha256sum <"$GO_SUM_FILE" | cut -d' ' -f1)" == "$GO_SUM_DIGEST" ]] \
-        && [[ "$(awk -F'\t' '$1 == "waf-go" {print $2}' "$PINS_FILE")" == 9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec ]] \
+        && [[ "$(awk -F'\t' '$1 == "waf-go" {print $2}' "$PINS_FILE")" == 625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f ]] \
         && [[ -z "$(find "$CADDY_DIR" -mindepth 1 ! -name build-caddy.sh ! -name modules.env ! -name go.mod ! -name go.sum -print)" ]]
+}
+
+caddy_go_line_is_pinned() {
+    [[ "$(grep -E '^[[:space:]]*go([[:space:]]|$)' "$GO_MOD_FILE")" == 'go 1.26.12' ]]
+}
+
+caddy_go_mod_replaces_nothing() {
+    [[ -s "$GO_MOD_FILE" ]] && ! grep -qE '^[[:space:]]*replace([[:space:](]|$)' "$GO_MOD_FILE"
 }
 
 fetch_go_enforces_the_pinned_digest() {
@@ -2103,6 +2154,7 @@ readonly FEEDS_TIMER_SCRIPT="${STATIC_TEST_FEEDS_TIMER_SCRIPT:-$COMPOSE_DIR/feed
 readonly SERVER_AGENT_SCRIPT="${STATIC_TEST_SERVER_AGENT_SCRIPT:-$COMPOSE_DIR/server-agent.sh}"
 readonly AGENT_INSTALL_FILE="${STATIC_TEST_AGENT_INSTALL_FILE:-$REPO_ROOT/deploy/agent-linux/install.sh}"
 readonly QUICKSTART_FILE="${STATIC_TEST_QUICKSTART_FILE:-$REPO_ROOT/docs/quickstart.md}"
+readonly WINDOWS_README_FILE="${STATIC_TEST_WINDOWS_README_FILE:-$REPO_ROOT/deploy/agent-windows/README.md}"
 readonly REPAIR_FILE="${STATIC_TEST_REPAIR_FILE:-$CONFIG_DIR/restore-repair.sql}"
 readonly WATCH_SERVICE_FILE="${STATIC_TEST_WATCH_SERVICE_FILE:-$TESTS_DIR/expected/ostyr-stack-watch.service}"
 readonly CLICKHOUSE_CONFIG_FILE="$CONFIG_DIR/clickhouse-config.xml"
@@ -2246,14 +2298,182 @@ take_images_is_pinned() {
     [[ -x "$COMPOSE_DIR/take-images.sh" && "$(head -n 1 "$TAKE_FILE")" == '#!/bin/bash -p' ]] || return 1
     for line in 'readonly REGISTRY=ghcr.io/sammonsempes' 'readonly IMAGES=(ostyr-platform ostyr-waf ostyr-zitadel-init ostyr-crowdsec)' 'readonly DIGESTS_BYTES=1024' 'readonly PULL_SECONDS=1800' 'readonly CALL_SECONDS=300' 'readonly KILL_SECONDS=10' 'readonly NO_IMAGE_LABEL=ostyr.no-image-has-it' \
         "readonly HOST_FILES_RE='^(README\\.md|docs/quickstart\\.md|deploy/compose/(README\\.md|images\\.digests|take-images\\.sh|install\\.sh|restore\\.sh|upgrade\\.sh|tests/.*))\$'" \
-        'readonly WATCH_IN_IMAGE=/usr/share/ostyr/ostyr-stack-watch' 'readonly BUILD_DIR="$REPO_DIR/target/deploy-compose"' 'readonly WATCH_BIN="$BUILD_DIR/host/ostyr-stack-watch"'; do
+        'readonly WATCH_IN_IMAGE=/usr/share/ostyr/ostyr-stack-watch' 'readonly BUILD_DIR="$REPO_DIR/target/deploy-compose"' 'readonly WATCH_BIN="$BUILD_DIR/host/ostyr-stack-watch"' \
+        'readonly RUN_DIR=/run/ostyr-take-images' 'readonly STAGES_DIR=/srv' 'readonly STAGE_WORK="$STAGES_DIR/.ostyr-stage.work"' 'readonly STAGE_SECONDS=60' \
+        'put_stage Linux /usr/share/ostyr/agent-linux "$STAGES_DIR/ostyr-stage" .ostyr-agent-linux-stage usr/local/bin/ostyr-agent-linux . || true' \
+        'put_stage Windows /usr/share/ostyr/agent-windows "$STAGES_DIR/ostyr-windows" .ostyr-agent-windows-stage stage/ostyr-agent-windows.exe stage 5 || true'; do
         grep -qxF -- "$line" "$TAKE_FILE" || { printf 'missing: %s\n' "$line" >&2; return 1; }
     done
     ! grep -vE '^ *#' "$TAKE_FILE" | grep -E ':latest|--force|image rm -f|docker_call (run|start|stop|restart)' || return 1
     names="$(sed -E '1s/ [0-9.]+$//; 2s/ [0-9a-f]{40}$//; 3,6s/ sha256:[0-9a-f]{64}$//' "$DIGESTS_FILE")"
     [[ "$names" == $'version\ncommit\nostyr-platform\nostyr-waf\nostyr-zitadel-init\nostyr-crowdsec' && "$(tail -c 1 "$DIGESTS_FILE" | od -An -tx1)" == ' 0a' ]] || return 1
     names="$(sed -n -e 's/^.*\(Follow\|Read\) \\"\([A-Z][^"\\]*\)\\".*/\2/p' -e 's/^.*\(Suivez\|Lisez\) « \([^»]*\) ».*/\2/p' "$TAKE_FILE" | sort -u)"
-    [[ "$names" == $'Upgrade\nYou made a commit in the clone' ]] && grep -qxF '## Upgrade' "$README_FILE" && grep -qxF '### You made a commit in the clone' "$README_FILE"
+    [[ "$names" == $'Upgrade by hand\nYou made a commit in the clone' ]] && grep -qxF '### Upgrade by hand' "$README_FILE" && grep -qxF '### You made a commit in the clone' "$README_FILE"
+}
+
+# Who can open a file or a directory can hold its lock: each script that takes one names a place of root alone, none locks a directory it opened.
+readonly LOCK_PLACES='backup.sh|readonly RUN_DIR=/run/ostyr-backup
+fetch-feeds.sh|readonly LOCK_FILE=/run/ostyr-fetch-feeds/lock
+init.sh|readonly LOCK_FILE="$SECRETS_DIR/.lock"
+issue-agent.sh|readonly LEDGER="$SECRETS_DIR/issued-agents"
+restore.sh|readonly RUN_DIR=/run/ostyr-backup
+server-agent.sh|readonly RUN_DIR=/run/ostyr-server-agent
+take-images.sh|readonly RUN_DIR=/run/ostyr-take-images
+upgrade.sh|readonly RUN_DIR=/run/ostyr-upgrade'
+locks_are_out_of_reach() {
+    local entry name file line
+    local -a places
+    mapfile -t places <<<"$LOCK_PLACES"
+    for entry in "${places[@]}"; do
+        name="${entry%%|*}"
+        case "$name" in take-images.sh) file="$TAKE_FILE" ;; upgrade.sh) file="$UPGRADE_FILE" ;; *) file="$COMPOSE_DIR/$name" ;; esac
+        grep -qxF -- "${entry#*|}" "$file" || { printf '%s: missing: %s\n' "$name" "${entry#*|}" >&2; return 1; }
+        ! grep -nE 'exec [0-9]+<[^&>]' "$file" >&2 || return 1
+    done
+    [[ "$(cd "$COMPOSE_DIR" && grep -l flock -- *.sh)" == "$(cut -d'|' -f1 <<<"$LOCK_PLACES")" ]] || { printf 'a script with a lock is not in the list\n' >&2; return 1; }
+    for file in "$TAKE_FILE" "$UPGRADE_FILE"; do
+        grep -qE '^    install -d -m 0700 -- "\$(RUN_DIR|2)" && \[ ! -L "\$(RUN_DIR|2)" \] && eval ' "$file" || return 1
+    done
+    line='[[ "$(stat -c %a target/release)" == 700 ]] || { chmod 0700 target/release && rm -f target/release/.cargo*lock; }'
+    [[ "$(grep -xF -A 1 -- "$line" "$BUILD_FILE")" == "$line"$'\ncargo build '* ]]
+}
+
+# guide_block <file> <heading> <text in the block>: the first sh block of the section that holds the text.
+guide_block() {
+    awk -v heading="$2" -v text="$3" '/^#+ / && !inside { section = ($0 == heading); next } !section { next } /^```sh$/ { inside = 1; block = ""; next } /^```$/ && inside { inside = 0; if (!found && index(block, text)) { printf "%s", block; found = 1 } next } inside { block = block $0 "\n" }' "$1"
+}
+
+# block_run <block> <RELEASE>: the block of the guide in a scratch /srv, with this RELEASE in the stage; ssh and sudo write their arguments. Prints the calls.
+block_run() (
+    scratch="$(mktemp -d "$REPO_ROOT/target/guide-block.XXXXXX")" || exit 1
+    trap 'rm -rf -- "${scratch:?}"' EXIT
+    mkdir -p "$scratch/bin" "$scratch/ostyr-stage" "$scratch/ostyr/deploy/compose" "$scratch/ostyr/deploy/agent-linux"
+    printf '#!/bin/bash\n[[ -t 0 ]] || timeout 5 cat >/dev/null\necho "%s" >>"%s/calls"\n' '${0##*/} $*' "$scratch" | tee "$scratch/bin/ssh" >"$scratch/bin/sudo"
+    chmod 0755 "$scratch/bin/ssh" "$scratch/bin/sudo"
+    printf 'version 0.2.0\ncommit %040d\nostyr-platform x\n' 2 >"$scratch/ostyr/deploy/compose/images.digests"
+    : >"$scratch/ostyr/deploy/agent-linux/install.sh"
+    : >"$scratch/calls"
+    [[ "$2" == none ]] || printf "$2" >"$scratch/ostyr-stage/RELEASE"
+    sed -e "s#cd /srv/#cd $scratch/#" -e "s#\([-C] \)/srv/#\1$scratch/#" -e 's/<endpoint>/endpoint/' <<<"$1" >"$scratch/block"
+    PATH="$scratch/bin:/usr/bin:/bin" timeout 60 bash "$scratch/block" </dev/null >/dev/null 2>&1 || true
+    cat "$scratch/calls"
+)
+
+# The guides copy or install only a stage of the version of the clone, and say who chooses the program.
+published_stage_is_compared_first() {
+    local block same='version 0.2.0\ncommit 0000000000000000000000000000000000000002\n' release
+    local limit='What you copy from the server runs as root on your machines: whoever holds the server chooses it. The signature protects only the updates ordered from `/orders`. To keep them apart, build the stage on a machine of your own.'
+    mkdir -p "$REPO_ROOT/target"
+    grep -qF -- "$limit" <(sed -n '/^## 3\. Install the agent$/,/^### /p' "$QUICKSTART_FILE") && grep -qF -- "$limit" <(sed -n '/^### Update the agent of each Linux machine$/,/^### What a/p' "$README_FILE") || { echo "the limit is not said" >&2; return 1; }
+    for heading in '## 3. Install the agent' '### Watch the server itself'; do
+        block="$(guide_block "$QUICKSTART_FILE" "$heading" ostyr-stage)"
+        [[ "$(sed -n 2p <<<"$block")" == 'head -n 2 '*'images.digests | cmp - /srv/ostyr-stage/RELEASE &&' && -z "$(sed '$d' <<<"$block" | grep -v ' &&$')" ]] || { printf 'the block of %s\n' "$heading" >&2; return 1; }
+        [[ -n "$(block_run "$block" "$same")" ]] || { printf 'nothing is done with the right stage: %s\n' "$heading" >&2; return 1; }
+        for release in none 'version 0.1.0\ncommit 0000000000000000000000000000000000000002\n' 'version 0.2.0\ncommit 0000000000000000000000000000000000000001\n'; do
+            [[ -z "$(block_run "$block" "$release")" ]] || { printf 'a stage of another release is used: %s\n' "$heading" >&2; return 1; }
+        done
+    done
+    [[ "$(guide_block "$QUICKSTART_FILE" '## 3. Install the agent' ostyr-stage | grep -c 'sudo rm -rf /srv/ostyr-stage && sudo install -d')" -eq 1 ]] || { echo "the former stage of the endpoint stays" >&2; return 1; }
+    sed -n '/^For the server itself, do not run/,/^### /p' "$README_FILE" | grep -qxE '1\. `head -n 2 images\.digests \| cmp - /srv/ostyr-stage/RELEASE`\. It must print nothing\. If it prints a line, stop: .*'
+}
+
+# windows_block <text>: the indented block of section 3 of the Windows guide that holds the text.
+windows_block() {
+    sed -n '/^## 3\. Install/,/^## 4\. /p' "$WINDOWS_README_FILE" | awk -v text="$1" '/^    / { block = block substr($0, 5) "\n"; next } { if (!found && index(block, text)) { printf "%s", block; found = 1 } block = "" }'
+}
+
+# windows_block_run <block> <RELEASE> [again]: the block of the server in a scratch /srv and a scratch home; sudo gives an empty archive, ssh-keygen a word. Prints what the PC would copy, then the words.
+windows_block_run() (
+    scratch="$(mktemp -d "$REPO_ROOT/target/windows-block.XXXXXX")" || exit 1
+    trap 'rm -rf -- "${scratch:?}"' EXIT
+    mkdir -p "$scratch/bin" "$scratch/home" "$scratch/ostyr-windows/stage" "$scratch/ostyr/deploy/compose" "$scratch/ostyr/deploy/agent-windows"
+    printf '#!/bin/bash\n[[ "$1" != tar ]] || exec /usr/bin/tar -cf - -T /dev/null\n' >"$scratch/bin/sudo"
+    printf '#!/bin/bash\necho key-of-the-server\n' >"$scratch/bin/ssh-keygen"
+    chmod 0755 "$scratch/bin/sudo" "$scratch/bin/ssh-keygen"
+    printf 'version 0.2.0\ncommit %040d\nostyr-platform x\n' 2 >"$scratch/ostyr/deploy/compose/images.digests"
+    echo installer >"$scratch/ostyr/deploy/agent-windows/install.ps1"
+    echo sums >"$scratch/ostyr-windows/stage/SHA256SUMS"
+    [[ "$2" == none ]] || printf "$2" >"$scratch/ostyr-windows/RELEASE"
+    [[ $# -lt 3 ]] || mkdir "$scratch/home/ostyr-pc02"
+    sed "s#/srv/#$scratch/#g" <<<"$1" >"$scratch/block"
+    HOME="$scratch/home" PATH="$scratch/bin:/usr/bin:/bin" timeout 60 bash "$scratch/block" </dev/null >"$scratch/words" 2>/dev/null || true
+    [[ ! -f "$scratch/home/ostyr-pc02/install.ps1" ]] || stat -c %a "$scratch/home/ostyr-pc02" "$scratch/home/ostyr-pc02/bundle"
+    (cd "$scratch/home" && find . -type f | sort)
+    cat "$scratch/words"
+)
+
+# The Windows guide: Smart App Control first, a stage of the version of the clone only, the installer compared before anything runs, and who chooses the program.
+windows_guide_is_safe() {
+    local block same='version 0.2.0\ncommit 0000000000000000000000000000000000000002\n' release wanted line lines section last=0 number
+    mkdir -p "$REPO_ROOT/target"
+    section="$(sed -n '/^## 3\. Install/,/^What it does, in order/p' "$WINDOWS_README_FILE")"
+    mapfile -t lines <<'LINES'
+    (Get-MpComputerStatus).SmartAppControlState
+- If it says `On`, stop: Windows then blocks programs without a signature, and the agent has none. The installation fails, or the agent stops at a later start.
+- `Eval`: Windows may switch it to `On` by itself; the agent can then stop, and the platform sees a silent PC.
+If Windows or Defender refuses a file, stop. Never switch a protection off and never add an exclusion.
+    mkdir "C:\Program Files\ostyr-install" -ErrorAction Stop
+    head -n 2 deploy/compose/images.digests | cmp - /srv/ostyr-windows/RELEASE &&
+    C:\Windows\System32\OpenSSH\scp.exe -r "<account>@<server-ip>:ostyr-pc02/*" "C:\Program Files\ostyr-install"
+    (Get-FileHash -Algorithm SHA256 "C:\Program Files\ostyr-install\install.ps1").Hash -eq "<second line>"
+LINES
+    lines+=("$(grep -m 1 -F -- '-File "C:\Program Files\ostyr-install\install.ps1" -Stage ' <<<"$section")")
+    for line in "${lines[@]}"; do
+        number="$(grep -nxF -m 1 -- "$line" <<<"$section" | cut -d: -f1)"
+        [[ -n "$line" && -n "$number" && "$number" -gt "$last" ]] || { printf 'missing or out of its place: %s\n' "$line" >&2; return 1; }
+        last="$number"
+    done
+    for line in 'It must print `True`. Otherwise stop: run nothing from this directory.' 'answer `yes` only if it is the one that the server printed.' 'Whoever holds the server chooses what runs as SYSTEM on your PC' 'take `install.ps1` on a machine of your own.' 'sudo rm -rf /root/bundle-pc02'; do
+        grep -qF -- "$line" <<<"$section" || { printf 'not said: %s\n' "$line" >&2; return 1; }
+    done
+    grep -qxF '### Replace an older agent' "$WINDOWS_README_FILE" && grep -qF '("Replace an older agent" in `deploy/agent-windows/README.md`)' "$README_FILE" || { echo "the older agent" >&2; return 1; }
+    block="$(windows_block 'ostyr-windows/RELEASE')"
+    [[ -z "$(sed '$d' <<<"$block" | grep -v ' &&$')" ]] || { echo "the block goes on after a failure" >&2; return 1; }
+    wanted="$(printf '700\n700\n./ostyr-pc02/install.ps1\n./ostyr-pc02/stage/SHA256SUMS\n%s\n%s\nkey-of-the-server' "$(echo sums | sha256sum)" "$(echo installer | sha256sum)")"
+    [[ "$(windows_block_run "$block" "$same")" == "$wanted" ]] || { printf 'the block gives: %s\n' "$(windows_block_run "$block" "$same")" >&2; return 1; }
+    [[ -z "$(windows_block_run "$block" "$same" again)" ]] || { echo "a directory that is there is used" >&2; return 1; }
+    for release in none 'version 0.1.0\ncommit 0000000000000000000000000000000000000002\n' 'version 0.2.0\ncommit 0000000000000000000000000000000000000001\n'; do
+        [[ -z "$(windows_block_run "$block" "$release" | grep -v ' differ: ')" ]] || { echo "a stage of another release is copied" >&2; return 1; }
+    done
+}
+
+build_names_the_agent() {
+    [[ "$(tail -n 2 "$BUILD_FILE")" == 'printf '"'"'%s\n'"'"' "$OUT_DIR"'$'\n''printf '"'"'The Linux agent is not in this build: deploy/agent-linux/build.sh makes it, see "Build host" in docs/quickstart.md.\n'"'"' >&2' ]] \
+        && [[ "$(guide_block "$QUICKSTART_FILE" '### Build host' '/srv/ostyr-stage')" == $'cd /srv/ostyr &&\nsudo deploy/agent-linux/build.sh /srv/ostyr-stage &&\n'* ]]
+}
+
+# The limits and the places of upgrade.sh are written here again: a limit multiplied by a thousand or another path is a change that a test with short limits does not see.
+upgrade_is_pinned() {
+    local line
+    [[ -x "$COMPOSE_DIR/upgrade.sh" && "$(head -n 1 "$UPGRADE_FILE")" == '#!/bin/bash -p' ]] || return 1
+    for line in STATE_DIR=/var/lib/ostyr-upgrade 'STATE_FILE="$STATE_DIR/state"' STATE_BYTES=4096 TAKEN_BYTES=65536 REGISTRY=ghcr.io/sammonsempes PROJECT_LABEL=com.docker.compose.project=ostyr RESTORE_MARKER=/var/lib/ostyr-restore/started \
+        RECIPIENT_FILE=/etc/ostyr-backup/recipient RUN_DIR=/run/ostyr-upgrade BACKUP_RUN_DIR=/run/ostyr-backup FEEDS_RUN_DIR=/run/ostyr-fetch-feeds IMAGES_BYTES=6442450944 SPARE_BYTES=5368709120 CALL_SECONDS=300 COPY_SECONDS=3600 IMAGES_SECONDS=21600 \
+        BACKUP_SECONDS=20000 LOCK_SECONDS=1800 STOP_SECONDS=1800 UP_SECONDS=3600 UP_PAUSE_SECONDS=60 READY_SECONDS=2700 READY_ROUNDS=540 READY_PAUSE_SECONDS=5 LOG_AFTER_SECONDS=300 KILL_SECONDS=10 KEY_TRIES=3 SHOWN_LINES=10 LOG_LINES=200 SHOWN_LOG_LINES=5 PASTE_LINES=50 PASTE_SILENCE_SECONDS=0.3; do
+        grep -qxF -- "readonly $line" "$UPGRADE_FILE" || { printf 'missing: %s\n' "$line" >&2; return 1; }
+    done
+    for line in install.sh:RESTORE_MARKER backup.sh:RECIPIENT_FILE backup.sh:BACKUP_RUN_DIR fetch-feeds.sh:FEEDS_RUN_DIR; do
+        grep -qE "^(readonly )?[A-Z_]+=\"?$(sed -n "s/^readonly ${line#*:}=//p" "$UPGRADE_FILE")\"?$" "$COMPOSE_DIR/${line%%:*}" || { printf 'not the place of %s\n' "$line" >&2; return 1; }
+    done
+    ! grep -vE '^ *#' "$UPGRADE_FILE" | grep -E 'image rm -f|down -v|--volumes|--force( |$)|volume rm|system prune|reset --hard|git stash' || return 1
+    [[ "$(grep -c "profile '\\*' down " "$UPGRADE_FILE")" -eq 1 && "$(grep -vE '^ *#' "$UPGRADE_FILE" | grep -cE ' down( |$)')" -eq 1 ]]
+}
+
+# The guide of the update: one command, every heading that the script names, and each sentence of its table is one that the script says.
+readme_upgrade_is_one_command() {
+    local section names name outcome=0
+    section="$(sed -n '/^## Upgrade$/,/^### /p' "$README_FILE")"
+    [[ "$(sed -n '/^```sh$/,/^```$/p' <<<"$section")" == $'```sh\ncd /srv/ostyr/deploy/compose\nsudo ./upgrade.sh\n```' ]] || return 1
+    names="$(grep -vE '^ *#' "$UPGRADE_FILE" | grep -oE '(\\"|« )(Upgrade|Going|You made|After a|What a)[^"»\\]*' | sed -E 's/^(\\"|« )//; s/ $//' | sort -u)"
+    [[ "$(wc -l <<<"$names")" -eq 6 ]] || { printf 'headings named: %s\n' "$names" >&2; return 1; }
+    while IFS= read -r name; do
+        grep -qxE "#{2,3} $name" "$README_FILE" || { printf 'no heading: %s\n' "$name" >&2; outcome=1; }
+    done <<<"$names"
+    names="$(sed -n 's/^| `\([^`]*\)`.* |.*/\1/p' <<<"$section")"
+    [[ "$(wc -l <<<"$names")" -eq 9 ]] || return 1
+    while IFS= read -r name; do
+        grep -qF -- "$name" "$UPGRADE_FILE" || { printf 'the script does not say: %s\n' "$name" >&2; outcome=1; }
+    done <<<"$names"
+    [[ "$outcome" -eq 0 ]]
 }
 
 # The watch reads the very files that the two scripts write, with the limits of a night and a day missed.
@@ -2803,7 +3023,7 @@ readonly WAF_PROBE_PORT=8443
 
 https_expected_secrets() {
     case "$1" in
-    platform) printf '%s' '    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, clickhouse_metricsread_password, zitadel_login_token, nats_platform_password, command_routine_seed, command_keys]' ;;
+    platform) printf '%s' '    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, clickhouse_metricsread_password, zitadel_login_token, nats_platform_password, command_update_seed, command_policy_seed, command_routine_seed, command_keys]' ;;
     web) printf '%s' '    secrets: [pg_ca, api_tls_key, api_tls_cert]' ;;
     passkeyenrol) printf '%s' '    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, enrol_store_key]' ;;
     *) return 1 ;;
@@ -3068,224 +3288,437 @@ routine_derivation_failure_stops_init() {
     chmod 0700 "$work/secrets"
     sed 's/^readonly ED25519_PKCS8_PREFIX=302e/readonly ED25519_PKCS8_PREFIX=312e/' "$CH_INIT_FILE" >"$work/init.sh"
     ! bash "$work/init.sh" refuse.example >"$work/run.log" 2>&1 || outcome=1
-    grep -q 'the routine public key could not be derived from the seed' "$work/run.log" || outcome=1
+    grep -q 'a command public key could not be derived from its seed' "$work/run.log" || outcome=1
     [[ ! -e "$work/secrets/command-keys.yaml" && ! -e "$work/secrets/command_routine_seed" ]] || outcome=1
     rm -rf "$work"
     [[ "$outcome" -eq 0 ]]
 }
 
+readonly COMMAND_SEED_FILES="command_routine_seed command_update_seed command_policy_seed command_av_scan_seed command_deploy_seed command_shell_seed"
+readonly COMMAND_FILES="$COMMAND_SEED_FILES command-keys.yaml"
+readonly COMMAND_NEW_SEEDS="command_av_scan_seed command_deploy_seed command_shell_seed"
+readonly COMMAND_RECOVERY_STEPS=': restore secrets/ from the backup ("A lost or damaged command key" in deploy/compose/README.md). Only without a backup, or after a leak of a key: in deploy/compose run rm -f secrets/command_routine_seed secrets/command_update_seed secrets/command_policy_seed secrets/command_av_scan_seed secrets/command_deploy_seed secrets/command_shell_seed secrets/command-keys.yaml, run init.sh again, then run docker compose --profile passkey up -d --force-recreate platform (until then the platform keeps the old keys), then issue and install every agent bundle again (until then an agent accepts the old keys and refuses every new order, and so does an agent whose installer warns that it kept its keys file)'
+
 logs_hold_no_seed() {
     local secrets="$1" log="$2" name seed
     [[ -s "$log" ]] || return 1
-    for name in command_routine_seed command_update_seed command_policy_seed; do
+    for name in $COMMAND_SEED_FILES; do
         seed="$(head -c 64 "$secrets/$name")" && [[ "$seed" =~ ^[0123456789abcdef]{64}$ ]] && ! grep -qiF -- "$seed" "$log" || return 1
     done
 }
 
-routine_case() {
-    local description="$1" expected_text="$2" mutation="$3" secrets="$4" backup="$5" log="$6" status=0
-    rm -rf "${secrets:?}/command_routine_seed" "${secrets:?}/command_update_seed" "${secrets:?}/command_policy_seed" "${secrets:?}/command-keys.yaml" "${secrets:?}/seed2"
-    cp -a "$backup/command_routine_seed" "$backup/command_update_seed" "$backup/command_policy_seed" "$backup/command-keys.yaml" "$secrets/"
-    (cd "$secrets" && eval "$mutation")
-    if bash "$secrets/../init.sh" refuse.example >"$log" 2>&1; then
-        status=1
-    fi
-    grep -qF -- "$expected_text" "$log" || status=1
-    logs_hold_no_seed "$backup" "$log" || status=1
-    [[ "$status" -eq 0 ]] || printf 'routine case failed: %s\n' "$description" >&2
-    return "$status"
-}
-
-routine_pair_is_checked_on_rerun() {
-    local work outcome=0 secrets seed_text before after case_args mutated='is not the keys file init.sh writes for the three seeds'
+command_scratch() {
+    local work
     mkdir -p "$COMPOSE_DIR/../../target"
-    work="$(mktemp -d "$COMPOSE_DIR/../../target/routine-pair.XXXXXX")"
+    work="$(cd "$(mktemp -d "$COMPOSE_DIR/../../target/$1.XXXXXX")" && pwd)"
     mkdir "$work/secrets" "$work/backup"
     chmod 0700 "$work/secrets"
-    secrets="$work/secrets"
     cp "$CH_INIT_FILE" "$work/init.sh"
-    bash "$work/init.sh" refuse.example >"$work/first.log" 2>&1 || outcome=1
-    grep -q '^command key routine-1 expires on [0-9]\{4\}-[0-9][0-9]-[0-9][0-9]' "$work/first.log" || outcome=1
-    grep -q '^command key update-1 expires on ' "$work/first.log" && grep -q '^command key policy-1 expires on ' "$work/first.log" || outcome=1
-    [[ "$(stat -c %u:%g:%a:%h:%s "$secrets/command_update_seed" "$secrets/command_policy_seed" | sort -u)" == 65532:65532:400:1:65 ]] || outcome=1
-    [[ "$(stat -c %u:%g:%a:%h:%s "$secrets/command_routine_seed")" == 65532:65532:400:1:65 ]] || outcome=1
-    [[ "$(stat -c %u:%g:%a:%h "$secrets/command-keys.yaml")" == 0:0:644:1 ]] || outcome=1
-    seed_text="$(cat "$secrets/command_routine_seed")"
-    [[ "$seed_text" =~ ^[0123456789abcdef]{64}$ ]] || outcome=1
-    logs_hold_no_seed "$secrets" "$work/first.log" || outcome=1
+    printf '%s' "$work"
+}
+
+copy_command_files() {
+    local from="$1" to="$2" name
+    for name in $COMMAND_FILES; do
+        rm -rf "${to:?}/$name"
+        cp -a "$from/$name" "$to/"
+    done
+}
+
+command_state() {
+    (cd "$1" && stat -c '%n %u:%g:%a:%h %s %Y %i' command* && find . -maxdepth 1 -name 'command*' -type f -exec cksum {} + | sort)
+}
+
+command_state_without_inodes() {
+    command_state "$1" | sed '/^command/s/ [0-9]*$//'
+}
+
+masked_keys() {
+    sed -e 's/public_key: [0-9a-f]\{64\}$/public_key: PUBLIC_KEY/' -e 's/not_before: [0-9]*$/not_before: NOT_BEFORE/' -e 's/not_after: [0-9]*$/not_after: NOT_AFTER/' "$1"
+}
+
+keys_match_their_seeds() {
+    local work="$1" name line=4
     {
         printf 'set -euo pipefail\n'
         grep -E '^readonly (OPENSSL_BINARY|ED25519_PKCS8_PREFIX|PUBLIC_KEY_BYTES|HEX_KEY_PATTERN)=' "$CH_INIT_FILE"
         sed -n '/^derive_public_key() {$/,/^}$/p' "$CH_INIT_FILE"
         printf 'derive_public_key "$1"\n'
     } >"$work/derive.sh"
-    [[ "$(sed -n 4p "$secrets/command-keys.yaml" | awk '{print $2}')" == "$(bash "$work/derive.sh" "$(head -c 64 "$secrets/command_routine_seed")")" ]] || outcome=1
-    [[ "$(sed -n 10p "$secrets/command-keys.yaml" | awk '{print $2}')" == "$(bash "$work/derive.sh" "$(head -c 64 "$secrets/command_update_seed")")" ]] || outcome=1
-    [[ "$(sed -n 16p "$secrets/command-keys.yaml" | awk '{print $2}')" == "$(bash "$work/derive.sh" "$(head -c 64 "$secrets/command_policy_seed")")" ]] || outcome=1
-    [[ "$(sed -n '2p;8p;14p' "$secrets/command-keys.yaml" | tr -d '\n')" == '  - id: routine-1  - id: update-1  - id: policy-1' ]] || outcome=1
-    cp -a "$secrets/command_routine_seed" "$secrets/command_update_seed" "$secrets/command_policy_seed" "$secrets/command-keys.yaml" "$work/backup/"
-    before="$(cksum "$secrets/command_routine_seed" "$secrets/command_update_seed" "$secrets/command_policy_seed" "$secrets/command-keys.yaml"; stat -c %i "$secrets/command-keys.yaml")"
+    for name in $COMMAND_SEED_FILES; do
+        [[ "$(sed -n "${line}s/^    public_key: //p" "$work/secrets/command-keys.yaml")" == "$(bash "$work/derive.sh" "$(head -c 64 "$work/secrets/$name")")" ]] || return 1
+        [[ "$(stat -c %u:%g:%a:%h:%s "$work/secrets/$name")" == 65532:65532:400:1:65 ]] || return 1
+        line=$((line + 6))
+    done
+    [[ "$(stat -c %u:%g:%a:%h "$work/secrets/command-keys.yaml")" == 0:0:644:1 ]] && masked_keys "$work/secrets/command-keys.yaml" | cmp -s - "$TESTS_DIR/expected-command-keys.yaml"
+}
+
+# routine_case <description> <expected text> <mutation> <secrets> <backup> <log>: refused by name, with the advice of its cause, every file untouched.
+routine_case() {
+    local description="$1" expected_text="$2" mutation="$3" secrets="$4" backup="$5" log="$6" status=0 before
+    rm -rf "${secrets:?}/seed2"
+    copy_command_files "$backup" "$secrets"
+    (cd "$secrets" && eval "$mutation")
+    before="$(command_state "$secrets")"
+    if bash "$secrets/../init.sh" refuse.example >"$log" 2>&1; then
+        status=1
+    fi
+    [[ "$(command_state "$secrets")" == "$before" ]] || status=1
+    grep -qF -- "$expected_text" "$log" || status=1
+    if [[ "$expected_text" == 'must belong to '* ]]; then
+        ! grep -qF 'rm -f' "$log" || status=1
+    else
+        [[ "$(cat "$log")" == *"$COMMAND_RECOVERY_STEPS" ]] || status=1
+    fi
+    logs_hold_no_seed "$backup" "$log" || status=1
+    [[ "$status" -eq 0 ]] || printf 'routine case failed: %s\n' "$description" >&2
+    return "$status"
+}
+
+routine_pair_is_checked_on_rerun() {
+    local work outcome=0 secrets before name line count shorten seed_owner case_args wrong_key=1111111111111111111111111111111111111111111111111111111111111111
+    local mutated='is not the file init.sh writes for the seeds of its keys' length='is not a file init.sh writes (7, 19 or 37 lines, 2048 bytes at most)'
+    work="$(command_scratch routine-pair)"
+    secrets="$work/secrets"
+    bash "$work/init.sh" refuse.example >"$work/first.log" 2>&1 || outcome=1
+    [[ "$(sed -n 's/^command key \([a-z]*-1\) expires on [0-9]\{4\}-[0-9][0-9]-[0-9][0-9]: .*/\1/p' "$work/first.log" | tr '\n' ' ')" == 'routine-1 update-1 policy-1 scan-1 deploy-1 shell-1 ' ]] || outcome=1
+    grep -qx 'new command keys: routine-1, update-1, policy-1, scan-1, deploy-1, shell-1' "$work/first.log" && ! grep -q 'command keys upgraded\|go on working' "$work/first.log" || outcome=1
+    logs_hold_no_seed "$secrets" "$work/first.log" && keys_match_their_seeds "$work" || outcome=1
+    copy_command_files "$secrets" "$work/backup"
+    before="$(command_state "$secrets")"
     bash "$work/init.sh" refuse.example >"$work/same.log" 2>&1 || outcome=1
-    after="$(cksum "$secrets/command_routine_seed" "$secrets/command_update_seed" "$secrets/command_policy_seed" "$secrets/command-keys.yaml"; stat -c %i "$secrets/command-keys.yaml")"
-    ! grep -q 'upgraded' "$work/same.log" || outcome=1
-    logs_hold_no_seed "$secrets" "$work/same.log" || outcome=1
-    [[ "$before" == "$after" ]] || outcome=1
-    sed -e "s/public_key: [0-9a-f]\{64\}/public_key: PUBLIC_KEY/" -e 's/not_before: [0-9]*/not_before: NOT_BEFORE/' -e 's/not_after: [0-9]*/not_after: NOT_AFTER/' \
-        "$secrets/command-keys.yaml" | cmp -s - "$TESTS_DIR/expected-command-keys.yaml" || outcome=1
+    ! grep -q 'upgraded\|new command keys\|go on working' "$work/same.log" && [[ "$(grep -c '^command key .* expires on ' "$work/same.log")" -eq 6 ]] || outcome=1
+    logs_hold_no_seed "$secrets" "$work/same.log" && [[ "$before" == "$(command_state "$secrets")" ]] || outcome=1
+    [[ "$outcome" -eq 0 ]] || printf 'routine pair: the first run or its rerun is wrong\n' >&2
     case_args=("$secrets" "$work/backup" "$work/case.log")
-    routine_case 'seed without newline' 'is not 65 bytes long' 'truncate -s 64 command_routine_seed' "${case_args[@]}" || outcome=1
-    routine_case 'seed of 66 bytes' 'is not 65 bytes long' 'printf a >>command_routine_seed' "${case_args[@]}" || outcome=1
-    routine_case 'uppercase seed' 'is not the 64 lowercase hex' 'tr a-f A-F <command_routine_seed >seed2 && cat seed2 >command_routine_seed && rm seed2' "${case_args[@]}" || outcome=1
+    for name in $COMMAND_SEED_FILES; do
+        routine_case "$name another seed" "$mutated" "openssl rand -hex 32 >$name" "${case_args[@]}" || outcome=1
+        routine_case "$name missing with six keys" "these are missing: secrets/$name (" "rm $name" "${case_args[@]}" || outcome=1
+    done
+    for name in command_routine_seed $COMMAND_NEW_SEEDS; do
+        seed_owner="must belong to 65532:65532 with mode 400: in deploy/compose run chown 65532:65532 secrets/$name && chmod 0400 secrets/$name and"
+        routine_case "$name without newline" "secrets/$name is not 65 bytes long" "truncate -s 64 $name" "${case_args[@]}" || outcome=1
+        routine_case "$name of 66 bytes" "secrets/$name is not 65 bytes long" "printf a >>$name" "${case_args[@]}" || outcome=1
+        routine_case "$name uppercase" "secrets/$name is not the 64 lowercase hex" "printf '%064d\n' 0 | tr 0 A >$name" "${case_args[@]}" || outcome=1
+        routine_case "$name a link" "secrets/$name is not a regular file" "mv $name seed2 && ln -s seed2 $name" "${case_args[@]}" || outcome=1
+        routine_case "$name a pipe" "secrets/$name is not a regular file" "rm $name && mkfifo $name" "${case_args[@]}" || outcome=1
+        routine_case "$name of another owner" "$seed_owner" "chown 0:0 $name" "${case_args[@]}" || outcome=1
+        routine_case "$name with a group bit" "$seed_owner" "chmod 0440 $name" "${case_args[@]}" || outcome=1
+        routine_case "$name with two links" "secrets/$name has more than one hard link" "ln $name seed2" "${case_args[@]}" || outcome=1
+    done
+    routine_case 'two seeds missing are both named' 'these are missing: secrets/command_update_seed secrets/command_shell_seed (' 'rm command_update_seed command_shell_seed' "${case_args[@]}" || outcome=1
     routine_case 'seed with a NUL' 'is not the 64 lowercase hex' "printf '\\\\0' | dd of=command_routine_seed bs=1 seek=7 conv=notrunc 2>/dev/null" "${case_args[@]}" || outcome=1
-    routine_case 'seed symlink' 'must be a regular file' 'cp command_routine_seed seed2 && rm command_routine_seed && ln -s seed2 command_routine_seed' "${case_args[@]}" || outcome=1
-    routine_case 'seed fifo' 'must be a regular file' 'rm command_routine_seed && mkfifo command_routine_seed' "${case_args[@]}" || outcome=1
-    routine_case 'seed wrong owner' 'must be a regular file owned by' 'chown 0:0 command_routine_seed' "${case_args[@]}" || outcome=1
-    routine_case 'seed two links' 'more than one hard link' 'ln command_routine_seed seed2' "${case_args[@]}" || outcome=1
-    routine_case 'lone seed' 'the command files are incomplete' 'rm command-keys.yaml' "${case_args[@]}" || outcome=1
-    routine_case 'lone keys file' 'the command files are incomplete' 'rm command_routine_seed' "${case_args[@]}" || outcome=1
-    routine_case 'keys file mode 0600' 'must have mode 644' 'chmod 0600 command-keys.yaml' "${case_args[@]}" || outcome=1
-    routine_case 'other public key' "$mutated" 'sed -i -E "s/public_key: [0-9a-f]{64}/public_key: 1111111111111111111111111111111111111111111111111111111111111111/" command-keys.yaml' "${case_args[@]}" || outcome=1
-    routine_case 'empty public key' "$mutated" 'sed -i "s/public_key: .*/public_key: /" command-keys.yaml' "${case_args[@]}" || outcome=1
     routine_case 'seed ends in a non-newline byte' 'is not the 64 lowercase hex' "printf a | dd of=command_routine_seed bs=1 seek=64 conv=notrunc 2>/dev/null" "${case_args[@]}" || outcome=1
-    routine_case 'not_after moved' "$mutated" 'sed -i "s/not_after: \(.*\)/not_after: \11/" command-keys.yaml' "${case_args[@]}" || outcome=1
-    routine_case 'actions widened' "$mutated" 'sed -i "s/actions: .*/actions: [ping, collect_status, isolate]/" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'keys file missing' 'secrets/command-keys.yaml is missing, and these are there: secrets/command_routine_seed secrets/command_update_seed' 'rm command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'keys file missing, one new seed left' 'secrets/command-keys.yaml is missing, and these are there: secrets/command_shell_seed (' \
+        'rm command-keys.yaml command_routine_seed command_update_seed command_policy_seed command_av_scan_seed command_deploy_seed' "${case_args[@]}" || outcome=1
+    routine_case 'keys file mode 0600' 'must belong to 0:0 with mode 644: in deploy/compose run chown 0:0 secrets/command-keys.yaml && chmod 0644 secrets/command-keys.yaml and' 'chmod 0600 command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'keys file of another owner' 'must belong to 0:0 with mode 644' 'chown 65532:65532 command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'keys file symlink' 'secrets/command-keys.yaml is not a regular file' 'mv command-keys.yaml seed2 && ln -s seed2 command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'keys file two links' 'secrets/command-keys.yaml has more than one hard link' 'ln command-keys.yaml seed2' "${case_args[@]}" || outcome=1
+    for count in 37 19 7; do
+        shorten="sed -i '$((count + 1)),\$d' command-keys.yaml"
+        for ((line = 4; line < count; line += 6)); do
+            routine_case "$count lines, the public key of line $line is not of its seed" "$mutated" "$shorten && sed -i -E '${line}s/public_key: .*/public_key: $wrong_key/' command-keys.yaml" "${case_args[@]}" || outcome=1
+        done
+        routine_case "$count lines, the last window moved" "$mutated" "$shorten && sed -i '$((count - 1))s/\$/1/' command-keys.yaml" "${case_args[@]}" || outcome=1
+        routine_case "$count lines, the last scope widened" "$mutated" "$shorten && sed -i '${count}s/]/, isolate]/' command-keys.yaml" "${case_args[@]}" || outcome=1
+    done
+    routine_case 'empty public key' "$mutated" 'sed -i "s/public_key: .*/public_key: /" command-keys.yaml' "${case_args[@]}" || outcome=1
     routine_case 'actions empty' "$mutated" 'sed -i "s/actions: .*/actions: []/" command-keys.yaml' "${case_args[@]}" || outcome=1
-    routine_case 'actions dropped' "$mutated" 'sed -i "/actions:/d" command-keys.yaml' "${case_args[@]}" || outcome=1
-    routine_case 'not_after dropped' 'is not the keys file init.sh writes' 'sed -i "/not_after:/d" command-keys.yaml' "${case_args[@]}" || outcome=1
-    routine_case 'trailing line' "$mutated" 'printf "  extra: 1\n" >>command-keys.yaml' "${case_args[@]}" || outcome=1
-    routine_case 'keys file symlink' 'must be a regular file' 'cp command-keys.yaml seed2 && rm command-keys.yaml && ln -s seed2 command-keys.yaml' "${case_args[@]}" || outcome=1
-    routine_case 'keys file two links' 'more than one hard link' 'ln command-keys.yaml seed2' "${case_args[@]}" || outcome=1
-    routine_case 'update seed missing with three keys' 'holds three keys but command_update_seed or command_policy_seed is missing' 'rm command_update_seed' "${case_args[@]}" || outcome=1
-    routine_case 'policy seed missing with three keys' 'holds three keys but command_update_seed or command_policy_seed is missing' 'rm command_policy_seed' "${case_args[@]}" || outcome=1
-    routine_case 'update seed uppercase' 'is not the 64 lowercase hex' 'tr a-f A-F <command_update_seed >seed2 && cat seed2 >command_update_seed && rm seed2' "${case_args[@]}" || outcome=1
-    routine_case 'policy seed symlink' 'must be a regular file' 'cp command_policy_seed seed2 && rm command_policy_seed && ln -s seed2 command_policy_seed' "${case_args[@]}" || outcome=1
-    routine_case 'update seed two links' 'more than one hard link' 'ln command_update_seed seed2' "${case_args[@]}" || outcome=1
-    routine_case 'update seed wrong owner' 'must be a regular file owned by' 'chown 0:0 command_update_seed' "${case_args[@]}" || outcome=1
-    routine_case 'policy seed another seed' "$mutated" 'openssl rand -hex 32 >command_policy_seed' "${case_args[@]}" || outcome=1
-    routine_case 'update public key not derived from the update seed' "$mutated" 'sed -i -E "10s/public_key: [0-9a-f]{64}/public_key: 1111111111111111111111111111111111111111111111111111111111111111/" command-keys.yaml' "${case_args[@]}" || outcome=1
-    routine_case 'policy public key not derived from the policy seed' "$mutated" 'sed -i -E "16s/public_key: [0-9a-f]{64}/public_key: 1111111111111111111111111111111111111111111111111111111111111111/" command-keys.yaml' "${case_args[@]}" || outcome=1
-    routine_case 'update key window moved' "$mutated" 'sed -i -E "12s/not_after: ([0-9]+)/not_after: \11/" command-keys.yaml' "${case_args[@]}" || outcome=1
-    routine_case 'update key widened' "$mutated" 'sed -i "13s/.*/    actions: [update, change_policy]/" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'actions dropped' "$length" 'sed -i "/actions:/d" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'not_after dropped' "$length" 'sed -i "/not_after:/d" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'trailing line' "$length" 'printf "  extra: 1\n" >>command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'keys file of 36 lines' "$length" 'sed -i "\$d" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'keys file of eight lines' "$length" 'sed -i "9,\$d" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'keys file above 2048 bytes' "$length" 'sed -i "1s/\$/$(printf "%02048d" 0)/" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'a text after the last newline' "$mutated" 'printf "  extra" >>command-keys.yaml' "${case_args[@]}" || outcome=1
     routine_case 'keys swapped' "$mutated" 'sed -i "8s/.*/  - id: policy-1/;14s/.*/  - id: update-1/" command-keys.yaml' "${case_args[@]}" || outcome=1
-    routine_case 'class changed' "$mutated" 'sed -i "9s/.*/    class: routine/" command-keys.yaml' "${case_args[@]}" || outcome=1
-    routine_case 'fourth key' "$mutated" 'printf "  - id: fourth-1\n    class: sensitive\n" >>command-keys.yaml' "${case_args[@]}" || outcome=1
-    routine_case 'keys file of eight lines' "$mutated" 'head -n 8 command-keys.yaml >seed2 && cat seed2 >command-keys.yaml && rm seed2' "${case_args[@]}" || outcome=1
-    routine_case 'equal seeds with equal public keys' 'hold the same seed' 'cat command_update_seed >command_policy_seed && sed -i "16s/.*/$(sed -n 10p command-keys.yaml)/" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'class changed' "$mutated" 'sed -i "33s/.*/    class: routine/" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'equal new seeds with equal public keys' 'secrets/command_av_scan_seed and secrets/command_shell_seed hold the same seed' \
+        'cat command_av_scan_seed >command_shell_seed && sed -i "34s/.*/$(sed -n 22p command-keys.yaml)/" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'a new seed equal to an old one' 'secrets/command_update_seed and secrets/command_deploy_seed hold the same seed' 'cat command_update_seed >command_deploy_seed' "${case_args[@]}" || outcome=1
     rm -rf "$work"
     [[ "$outcome" -eq 0 ]]
 }
 
-readonly COMMAND_RECOVERY_STEPS=", then in deploy/compose run docker compose up -d --force-recreate platform (until then the platform keeps the old keys), then issue and install every agent bundle again (until then an agent accepts the old keys and refuses every new order, and so does an agent whose installer warns that it kept its keys file)"
+command_mend_text_works() {
+    local work outcome=0 secrets name before mend
+    work="$(command_scratch command-mend)"
+    secrets="$work/secrets"
+    bash "$work/init.sh" refuse.example >"$work/first.log" 2>&1 || outcome=1
+    for name in $COMMAND_NEW_SEEDS command-keys.yaml; do
+        before="$(command_state "$secrets")"
+        chown 1:1 "$secrets/$name"
+        chmod 0640 "$secrets/$name"
+        ! bash "$work/init.sh" refuse.example >"$work/mend.log" 2>&1 || outcome=1
+        mend="$(sed -n 's/^error: .*: in deploy\/compose run \(.*\) and then init.sh again, nothing was changed$/\1/p' "$work/mend.log")"
+        if [[ "$mend" =~ ^chown\ [0-9:]+\ secrets/[a-z_.-]+\ \&\&\ chmod\ 0[0-7]{3}\ secrets/[a-z_.-]+$ ]]; then
+            (cd "$work" && eval "$mend") || outcome=1
+        fi
+        bash "$work/init.sh" refuse.example >"$work/mend.log" 2>&1 && [[ "$(command_state "$secrets")" == "$before" ]] || { printf 'mend case failed: %s\n' "$name" >&2; outcome=1; }
+    done
+    rm -rf "$work"
+    [[ "$outcome" -eq 0 ]]
+}
 
+# command_recovery_case <work> <removed>: the message, then its two ways followed to their end: the files of the backup, and the seven files removed.
 command_recovery_case() {
-    local secrets="$1" log="$2" removed="$3" name path
-    local -a named
-    rm -f "$secrets"/command*
-    bash "$secrets/../init.sh" refuse.example >"$log" 2>&1 || return 1
+    local work="$1" removed="$2" log="$1/run.log" secrets="$1/secrets" name removal before
+    copy_command_files "$work/backup" "$secrets"
+    before="$(command_state_without_inodes "$secrets")"
     for name in $removed; do
         rm "$secrets/$name" || return 1
     done
-    ! bash "$secrets/../init.sh" refuse.example >"$log" 2>&1 || return 1
-    mapfile -t named < <(sed -n 's/^error: .*: remove \(.*\) and rerun, then .*$/\1/p' "$log" | tr ' ' '\n')
-    [[ "$(printf '%s\n' "${named[@]}" | sort)" == "$(printf "$secrets/%s\n" command-keys.yaml command_policy_seed command_routine_seed command_update_seed | sort)" ]] || return 1
-    [[ "$(sed -n 's/^error: .* and rerun\(, then .*\)$/\1/p' "$log")" == "$COMMAND_RECOVERY_STEPS" ]] || return 1
-    for path in "${named[@]}"; do
-        rm -f -- "$path"
-    done
-    bash "$secrets/../init.sh" refuse.example >"$log" 2>&1 && [[ "$(wc -l <"$secrets/command-keys.yaml")" -eq 19 ]] && logs_hold_no_seed "$secrets" "$log"
+    ! bash "$work/init.sh" refuse.example >"$log" 2>&1 || return 1
+    [[ "$(cat "$log")" == *"$COMMAND_RECOVERY_STEPS" ]] || return 1
+    if [[ "$removed" == command_shell_seed || "$removed" == command-keys.yaml ]]; then
+        copy_command_files "$work/backup" "$secrets"
+        bash "$work/init.sh" refuse.example >"$work/back.log" 2>&1 && ! grep -q 'new command keys' "$work/back.log" || return 1
+        [[ "$(command_state_without_inodes "$secrets")" == "$before" ]] || return 1
+        rm "$secrets/$removed"
+    fi
+    removal="$(sed -n 's/^error: .* in deploy\/compose run \(rm -f [a-z_/. -]*\), run init.sh again, then .*$/\1/p' "$log")"
+    [[ -n "$removal" ]] || return 1
+    (cd "$work" && eval "$removal") || return 1
+    [[ -z "$(find "$secrets" -maxdepth 1 -name 'command*')" ]] || return 1
+    bash "$work/init.sh" refuse.example >"$log" 2>&1 && keys_match_their_seeds "$work" && logs_hold_no_seed "$secrets" "$log"
 }
 
 command_recovery_message_works() {
     local work outcome=0 removed
-    mkdir -p "$COMPOSE_DIR/../../target"
-    work="$(cd "$(mktemp -d "$COMPOSE_DIR/../../target/command-recovery.XXXXXX")" && pwd)"
-    mkdir "$work/secrets"
-    chmod 0700 "$work/secrets"
-    cp "$CH_INIT_FILE" "$work/init.sh"
-    for removed in 'command_update_seed' 'command_policy_seed' 'command_routine_seed' 'command-keys.yaml' 'command_routine_seed command-keys.yaml' \
-        'command_routine_seed command_update_seed command-keys.yaml'; do
-        command_recovery_case "$work/secrets" "$work/run.log" "$removed" || { printf 'recovery case failed: %s\n' "$removed" >&2; outcome=1; }
+    work="$(command_scratch command-recovery)"
+    bash "$work/init.sh" refuse.example >"$work/first.log" 2>&1 || outcome=1
+    copy_command_files "$work/secrets" "$work/backup"
+    for removed in $COMMAND_FILES 'command_routine_seed command_update_seed command_shell_seed command-keys.yaml'; do
+        command_recovery_case "$work" "$removed" || { printf 'recovery case failed: %s\n' "$removed" >&2; outcome=1; }
     done
+    grep -qx '### A lost or damaged command key' "$README_FILE" || outcome=1
     rm -rf "$work"
     [[ "$outcome" -eq 0 ]]
 }
 
-change_last_digit() {
-    sed -i "$2{s/0\$/1/;t;s/[0-9a-f]\$/0/}" "$1"
+# upgrade_case <work> <lines held> <seeds of an earlier run that was cut>: held rows and seeds byte for byte, 30 days old; the text names the made ids only.
+upgrade_case() {
+    local work="$1" held="$2" kept="$3" secrets="$1/secrets" log="$1/upgrade.log" index=0 name id old_inode seeds_before before started expected_made="" expected_old=""
+    local -a names ids=(routine-1 update-1 policy-1 scan-1 deploy-1 shell-1) seeds_there
+    read -r -a names <<<"$COMMAND_SEED_FILES"
+    copy_command_files "$work/backup" "$secrets"
+    head -n "$held" "$work/backup/command-keys.yaml" >"$work/held.yaml"
+    cat "$work/held.yaml" >"$secrets/command-keys.yaml"
+    for name in "${names[@]}"; do
+        id="${ids[index]}"
+        if [[ "$((index * 6 + 1))" -lt "$held" ]]; then
+            expected_old+=", $id"
+        elif [[ " $kept " != *" $name "* ]]; then
+            rm "$secrets/$name"
+            expected_made+=", $id"
+        fi
+        index=$((index + 1))
+    done
+    old_inode="$(stat -c %i "$secrets/command-keys.yaml")"
+    mapfile -t seeds_there < <(cd "$secrets" && ls command_*)
+    seeds_before="$(cd "$secrets" && cksum "${seeds_there[@]}")"
+    started="$(date +%s)"
+    bash "$work/init.sh" refuse.example >"$log" 2>&1 || return 1
+    [[ "$(cd "$secrets" && cksum "${seeds_there[@]}")" == "$seeds_before" ]] || return 1
+    head -n "$held" "$secrets/command-keys.yaml" | cmp -s - "$work/held.yaml" && keys_match_their_seeds "$work" || return 1
+    [[ "$(stat -c %i "$secrets/command-keys.yaml")" != "$old_inode" ]] || return 1
+    [[ "$(sed -n "$((held + 1)),\$s/^    not_before: //p" "$secrets/command-keys.yaml" | sort -u | awk -v started="$started" '$1 >= started {found++} END {print found + 0, NR}')" == '1 1' ]] || return 1
+    [[ "$(sed -n 's/^new command keys: /, /p' "$log")" == "$expected_made" ]] || return 1
+    if [[ -n "$expected_made" ]]; then
+        grep -qx 'a machine that already holds another key under one of these ids refuses its orders: give every machine a new bundle' "$log" || return 1
+    fi
+    grep -qx 'a machine needs an agent of this release first, then the new bundle' "$log" || return 1
+    for name in $kept; do
+        grep -q "^command key [a-z]*-1: secrets/$name was made by an earlier run that was cut, it is kept\$" "$log" || return 1
+    done
+    [[ "$(grep -c 'it is kept$' "$log")" -eq "$(wc -w <<<"$kept")" ]] || return 1
+    grep -qx "the older keys go on working meanwhile: ${expected_old#, }" "$log" || return 1
+    grep -q '^command keys upgraded: run docker compose --profile passkey up -d --force-recreate platform (' "$log" || return 1
+    [[ "$(grep -c '^command key .* expires on ' "$log")" -eq 6 ]] && ! grep -qi 'three keys\|four files' "$log" && logs_hold_no_seed "$secrets" "$log" || return 1
+    [[ -z "$kept" ]] || return 0
+    before="$(command_state "$secrets")"
+    bash "$work/init.sh" refuse.example >"$log" 2>&1 && ! grep -q 'upgraded\|new command keys' "$log" && [[ "$(command_state "$secrets")" == "$before" ]]
 }
 
-last_digit_always_changes() {
-    local work digit changed outcome=0
-    mkdir -p "$COMPOSE_DIR/../../target"
-    work="$(mktemp -d "$COMPOSE_DIR/../../target/last-digit.XXXXXX")"
-    for digit in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do
-        printf 'first: %s\n    public_key: ab%s\n' "$digit" "$digit" >"$work/key"
-        change_last_digit "$work/key" 2
-        changed="$(sed -n 's/^    public_key: ab\([0-9a-f]\)$/\1/p' "$work/key")"
-        [[ -n "$changed" && "$changed" != "$digit" && "$(head -n 1 "$work/key")" == "first: $digit" ]] || outcome=1
-    done
-    rm -rf "$work"
-    [[ "$outcome" -eq 0 ]]
+cut_upgrade_keeps_the_old_file() {
+    local work="$1" secrets="$1/secrets" line
+    copy_command_files "$work/backup" "$secrets"
+    sed -i '20,$d' "$secrets/command-keys.yaml"
+    rm "$secrets/command_av_scan_seed" "$secrets/command_deploy_seed" "$secrets/command_shell_seed"
+    cp "$secrets/command-keys.yaml" "$work/held.yaml"
+    line="$(grep -n 'then ln "${command_seed_temporaries' "$work/init.sh" | cut -d: -f1)"
+    [[ "$line" =~ ^[0-9]+$ ]] && sed "${line}a kill -9 \$\$" "$work/init.sh" >"$work/cut.sh" || return 1
+    { bash "$work/cut.sh" refuse.example >"$work/cut.log" 2>&1; } 2>/dev/null && return 1
+    [[ -f "$secrets/command_av_scan_seed" ]] && cmp -s "$work/held.yaml" "$secrets/command-keys.yaml" || return 1
+    bash "$work/init.sh" refuse.example >"$work/cut.log" 2>&1 && keys_match_their_seeds "$work"
 }
 
 routine_upgrade_is_checked() {
-    local work outcome=0 secrets legacy_sum seed_sum before after old_inode log
-    mkdir -p "$COMPOSE_DIR/../../target"
-    work="$(mktemp -d "$COMPOSE_DIR/../../target/routine-upgrade.XXXXXX")"
-    mkdir "$work/secrets" "$work/backup"
-    chmod 0700 "$work/secrets"
+    local work outcome=0 secrets kept held name cut mutated='is not the file init.sh writes for the seeds of its keys'
+    local -a case_args
+    work="$(command_scratch routine-upgrade)"
     secrets="$work/secrets"
-    log="$work/run.log"
-    cp "$CH_INIT_FILE" "$work/init.sh"
     bash "$work/init.sh" refuse.example >"$work/first.log" 2>&1 || outcome=1
-    cp -a "$secrets/command-keys.yaml" "$secrets/command_routine_seed" "$secrets/command_update_seed" "$secrets/command_policy_seed" "$work/backup/"
-    head -n 7 "$work/backup/command-keys.yaml" >"$work/legacy.yaml"
-    rm "$secrets/command_update_seed" "$secrets/command_policy_seed"
-    cp "$work/legacy.yaml" "$secrets/command-keys.yaml"
-    seed_sum="$(cksum "$secrets/command_routine_seed")"
-    old_inode="$(stat -c %i "$secrets/command-keys.yaml")"
-    bash "$work/init.sh" refuse.example >"$log" 2>&1 || outcome=1
-    grep -qF 'docker compose up -d --force-recreate platform' "$log" || outcome=1
-    [[ "$(cksum "$secrets/command_routine_seed")" == "$seed_sum" ]] || outcome=1
-    [[ "$(stat -c %u:%g:%a:%h:%s "$secrets/command_update_seed" "$secrets/command_policy_seed" | sort -u)" == 65532:65532:400:1:65 ]] || outcome=1
-    [[ "$(stat -c %u:%g:%a:%h "$secrets/command-keys.yaml")" == 0:0:644:1 && "$(stat -c %i "$secrets/command-keys.yaml")" != "$old_inode" ]] || outcome=1
-    cmp -s <(head -n 7 "$secrets/command-keys.yaml") "$work/legacy.yaml" || outcome=1
-    sed -e "s/public_key: [0-9a-f]\{64\}/public_key: PUBLIC_KEY/" -e 's/not_before: [0-9]*/not_before: NOT_BEFORE/' -e 's/not_after: [0-9]*/not_after: NOT_AFTER/' \
-        "$secrets/command-keys.yaml" | cmp -s - "$TESTS_DIR/expected-command-keys.yaml" || outcome=1
-    [[ "$(grep -c '^command key .* expires on ' "$log")" -eq 3 ]] || outcome=1
-    logs_hold_no_seed "$secrets" "$log" || outcome=1
-    before="$(cksum "$secrets"/command*)"
-    bash "$work/init.sh" refuse.example >"$work/again.log" 2>&1 || outcome=1
-    logs_hold_no_seed "$secrets" "$work/again.log" || outcome=1
-    after="$(cksum "$secrets"/command*)"
-    [[ "$before" == "$after" ]] && ! grep -q 'upgraded' "$work/again.log" || outcome=1
-    rm "$secrets/command_policy_seed"
-    cp "$work/legacy.yaml" "$secrets/command-keys.yaml"
-    before="$(cksum "$secrets/command_update_seed")"
-    bash "$work/init.sh" refuse.example >"$work/partial.log" 2>&1 || outcome=1
-    [[ "$(cksum "$secrets/command_update_seed")" == "$before" && -f "$secrets/command_policy_seed" ]] || outcome=1
-    logs_hold_no_seed "$secrets" "$work/partial.log" || outcome=1
-    rm "$secrets/command_update_seed" "$secrets/command_policy_seed"
-    cp "$work/legacy.yaml" "$secrets/command-keys.yaml"
-    sed -i '6s/$/1/' "$secrets/command-keys.yaml"
-    legacy_sum="$(cksum "$secrets/command-keys.yaml")"
-    ! bash "$work/init.sh" refuse.example >"$work/edited.log" 2>&1 || outcome=1
-    grep -qF 'is not the keys file init.sh writes for the seed' "$work/edited.log" || outcome=1
-    [[ "$(cksum "$secrets/command-keys.yaml")" == "$legacy_sum" && ! -e "$secrets/command_update_seed" && ! -e "$secrets/command_policy_seed" ]] || outcome=1
-    cp "$work/legacy.yaml" "$secrets/command-keys.yaml"
-    change_last_digit "$secrets/command-keys.yaml" 4
-    legacy_sum="$(cksum "$secrets/command-keys.yaml")"
-    ! bash "$work/init.sh" refuse.example >"$work/edited2.log" 2>&1 || outcome=1
-    [[ "$(cksum "$secrets/command-keys.yaml")" == "$legacy_sum" && ! -e "$secrets/command_update_seed" ]] || outcome=1
-    cp "$work/legacy.yaml" "$secrets/command-keys.yaml"
-    printf 'x' >"$secrets/command_update_seed"
-    ! bash "$work/init.sh" refuse.example >"$work/badseed.log" 2>&1 || outcome=1
-    grep -qF 'must be a regular file owned by' "$work/badseed.log" || outcome=1
-    cmp -s "$secrets/command-keys.yaml" "$work/legacy.yaml" || outcome=1
-    for log in "$work/first.log" "$work/edited.log" "$work/edited2.log" "$work/badseed.log"; do
-        logs_hold_no_seed "$work/backup" "$log" || outcome=1
+    awk '/^    not_(before|after): / {printf "    %s %d\n", $1, $2 - 30 * 86400; next} {print}' "$secrets/command-keys.yaml" >"$work/old.yaml"
+    cat "$work/old.yaml" >"$secrets/command-keys.yaml"
+    copy_command_files "$secrets" "$work/backup"
+    for kept in 19: 19:command_av_scan_seed '19:command_av_scan_seed command_deploy_seed' "19:$COMMAND_NEW_SEEDS" 7: 7:command_update_seed "7:command_update_seed command_policy_seed $COMMAND_NEW_SEEDS"; do
+        held="${kept%%:*}"
+        upgrade_case "$work" "$held" "${kept#*:}" || { printf 'upgrade case failed: %s\n' "$kept" >&2; outcome=1; }
+    done
+    cut_upgrade_keeps_the_old_file "$work" || { printf 'a run ended after the first new seed changed the keys file\n' >&2; outcome=1; }
+    case_args=("$secrets" "$work/backup" "$work/case.log")
+    cut="sed -i '20,\$d' command-keys.yaml"
+    for name in command_routine_seed command_update_seed command_policy_seed; do
+        routine_case "19 lines without $name" "these are missing: secrets/$name (" "$cut && rm $name $COMMAND_NEW_SEEDS" "${case_args[@]}" || outcome=1
+    done
+    routine_case '7 lines without the routine seed' 'these are missing: secrets/command_routine_seed (' "sed -i '8,\$d' command-keys.yaml && rm command_routine_seed" "${case_args[@]}" || outcome=1
+    routine_case '19 lines with the fourth row in place of the third' "$mutated" "sed -i '14,19d;26,\$d' command-keys.yaml && rm $COMMAND_NEW_SEEDS" "${case_args[@]}" || outcome=1
+    routine_case '19 lines, a new seed that is not whole' 'secrets/command_av_scan_seed is not 65 bytes long' "$cut && rm command_deploy_seed command_shell_seed && truncate -s 9 command_av_scan_seed" "${case_args[@]}" || outcome=1
+    routine_case '19 lines, a new seed that is a link to the update seed' 'secrets/command_deploy_seed is not a regular file' "$cut && rm command_deploy_seed && ln -s command_update_seed command_deploy_seed" "${case_args[@]}" || outcome=1
+    routine_case '19 lines, a new seed equal to the update seed' 'secrets/command_update_seed and secrets/command_deploy_seed hold the same seed' "$cut && cat command_update_seed >command_deploy_seed" "${case_args[@]}" || outcome=1
+    rm -rf "$work"
+    [[ "$outcome" -eq 0 ]]
+}
+
+# bash_key_table <script> <prefix of its constants>: one line per key from the lists of the script, then the length of each list and the two sizes.
+bash_key_table() {
+    local file="$1" prefix="$2" work
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/key-table.XXXXXX")"
+    {
+        grep -E "^readonly (ROUTINE_ACTIONS|${prefix}KEY_(IDS|CLASSES|ACTIONS|COUNT))=" "$file"
+        printf 'for ((j = 0; j < PREKEY_COUNT; j++)); do printf "%%s|%%s|%%s\\n" "${PREKEY_IDS[j]}" "${PREKEY_CLASSES[j]}" "${PREKEY_ACTIONS[j]}"; done\n' | sed "s/PRE/$prefix/g"
+        printf 'printf "%%s %%s %%s\\n" "${#PREKEY_IDS[@]}" "${#PREKEY_CLASSES[@]}" "${#PREKEY_ACTIONS[@]}"\n' | sed "s/PRE/$prefix/g"
+    } >"$work/table.sh"
+    bash -p "$work/table.sh"
+    rm -rf "$work"
+}
+
+windows_key_list() {
+    sed -n "s/^\$$1 = @('\(.*\)')\r\{0,1\}\$/\1/p" "$WINDOWS_INSTALL_FILE" | sed "s/', '/\n/g"
+}
+
+command_tables_agree() {
+    local golden
+    mkdir -p "$COMPOSE_DIR/../../target"
+    golden="$(awk '/^  - id: /{id=$3} /^    class: /{class=$2} /^    actions: /{sub(/^    actions: /, ""); print id "|" class "|" $0}' "$TESTS_DIR/expected-command-keys.yaml")"
+    [[ "$(wc -l <<<"$golden")" -eq 6 ]] || return 1
+    [[ "$(bash_key_table "$CH_INIT_FILE" COMMAND_)" == "$golden"$'\n6 6 6' && "$(bash_key_table "$ISSUE_FILE" '')" == "$golden"$'\n6 6 6' ]] || return 1
+    [[ "$(bash_key_table "$COMPOSE_DIR/../agent-linux/install.sh" '')" == "$golden"$'\n6 6 6' ]] || return 1
+    [[ "$(paste -d '|' <(windows_key_list KEY_IDS) <(windows_key_list KEY_CLASSES) <(windows_key_list KEY_ACTIONS))" == "$golden" ]]
+}
+
+# The seeds of the scan, the deployments and the shell are in secrets/ and nowhere else; those of the updates and of the policies are in the platform and in no other service.
+command_seeds_reach_the_platform_only() {
+    local name
+    ! grep -qE 'command_(av_scan|deploy|shell)_seed' "$COMPOSE_FILE" && ! grep -rqE 'command_(av_scan|deploy|shell)_seed' "$CONFIG_DIR" || return 1
+    for name in command_update_seed command_policy_seed; do
+        [[ "$(grep -c "$name" "$COMPOSE_FILE")" -eq 3 && "$(named_service platform | grep -c "^    secrets: .* ${name}[],]")" -eq 1 && "$(grep -rl "$name" "$CONFIG_DIR")" == "$CONFIG_DIR/module.yaml" ]] || return 1
+    done
+}
+
+module_setting() {
+    sed -n "s|^  $1: ||p" "$CONFIG_DIR/module.yaml"
+}
+
+# key_id_of_seed <directory of init.sh> <path in the container>: the id that the written keys file gives to the public key of the seed Compose mounts at that path.
+key_id_of_seed() {
+    local file seed public
+    file="$(awk -v name="  ${2#/run/secrets/}:" '/^secrets:$/ {inside = 1} inside && $0 == name {found = 1; next} found {sub(/^    file: \.\/secrets\//, ""); print; exit}' "$COMPOSE_FILE")" && [[ -n "$file" ]] || return 1
+    seed="$(head -c 64 "$1/secrets/$file")" || return 1
+    public="$(printf '302e020100300506032b657004220420%s' "$seed" | tr abcdef ABCDEF | basenc --base16 -d | openssl pkey -inform DER -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')"
+    awk -v wanted="$public" '$2 == "id:" {id = $3} $1 == "public_key:" && $2 == wanted {print id}' "$1/secrets/command-keys.yaml"
+}
+
+command_key_ids_are_those_init_writes() {
+    local work pair outcome=0
+    work="$(command_scratch command-ids)"
+    bash "$work/init.sh" ids.example >"$work/run.log" 2>&1 || outcome=1
+    for pair in 'commands.routine_seed_file commands.key_id' 'commands.release_seed_file commands.release_key_id' 'commands.policy_seed_file commands.policy_key_id'; do
+        [[ -n "$(module_setting "${pair#* }")" && "$(key_id_of_seed "$work" "$(module_setting "${pair% *}")")" == "$(module_setting "${pair#* }")" ]] || outcome=1
     done
     rm -rf "$work"
+    [[ "$outcome" -eq 0 ]]
+}
+
+package_store_is_wired() {
+    [[ "$(grep -c '/packages' "$COMPOSE_FILE")" -eq 1 && "$(grep -c 'ostyr-packages' "$COMPOSE_FILE")" -eq 1 ]] \
+        && gateway_service | grep -qxF '      - ./packages:/var/lib/ostyr-packages:ro' \
+        && [[ "$(grep -r 'packages_dir' "$CONFIG_DIR")" == "$CONFIG_DIR/gateway-settings.yaml:packages_dir: /var/lib/ostyr-packages" ]] \
+        && grep -qxF 'packages/' "$COMPOSE_DIR/.gitignore"
+}
+
+init_makes_the_package_store() {
+    local work outcome=0 facts
+    grep -qx 'readonly PACKAGES_DIR="$COMPOSE_DIR/packages"' "$CH_INIT_FILE" && [[ "$(grep -c 'PACKAGES_DIR' "$CH_INIT_FILE")" -eq 4 ]] || return 1
+    work="$(command_scratch package-store)"
+    mkdir -m 0751 "$work/elsewhere"
+    ln -s elsewhere "$work/packages"
+    ! bash "$work/init.sh" store.example >"$work/run.log" 2>&1 && grep -qF "$work/packages must be a directory, not a symlink or a file" "$work/run.log" || outcome=1
+    [[ "$(stat -c %a "$work/elsewhere")" == 751 && ! -e "$work/secrets/command-keys.yaml" ]] || outcome=1
+    rm "$work/packages"
+    : >"$work/packages"
+    ! bash "$work/init.sh" store.example >"$work/run.log" 2>&1 && grep -qF "$work/packages must be a directory, not a symlink or a file" "$work/run.log" || outcome=1
+    rm "$work/packages"
+    mkdir -m 0700 "$work/packages"
+    printf 'a build\n' >"$work/packages/kept"
+    touch -d 2020-01-01 "$work/packages/kept"
+    facts="$(stat -c '%i %Y %s %a %u' "$work/packages/kept")"
+    bash "$work/init.sh" store.example >"$work/run.log" 2>&1 || outcome=1
+    [[ "$(stat -c '%F %u:%g %a' "$work/packages")" == 'directory 0:0 755' && "$(stat -c '%i %Y %s %a %u' "$work/packages/kept")" == "$facts" && "$(cat "$work/packages/kept")" == 'a build' ]] || outcome=1
+    rm -rf "$work"
+    [[ "$outcome" -eq 0 ]]
+}
+
+# One setting without the other refuses the start of the platform; an agent without a class counts as critical, and no class is shipped.
+approval_files_are_exact() {
+    [[ "$(module_setting commands.approval_policy_file)" == /etc/ostyr/command-approval.yaml && "$(module_setting commands.agent_map_file)" == /etc/ostyr/command-agents.yaml ]] \
+        && [[ "$(module_setting commands.policies_dir)" == /etc/ostyr/policies && -f "$CONFIG_DIR/policies/.gitkeep" && "$(find "$CONFIG_DIR/policies" -mindepth 1 | wc -l)" -eq 1 ]] \
+        && [[ "$(cat "$CONFIG_DIR/command-approval.yaml")" == 'dual_approval_from: critical' ]] \
+        && [[ "$(cat "$CONFIG_DIR/command-agents.yaml")" == "tenant: $(sed -n 's/^tenant: //p' "$CONFIG_DIR/module.yaml")"$'\nagents:\n  - agent_id: example-agent\n    asset: example-asset' ]]
+}
+
+array_of() {
+    sed -n "s/^readonly COMMAND_SEED_NAMES=(\(.*\))\$/\1/p" "$1" | sed 's/"\$ROUTINE_SEED_NAME"/command_routine_seed/'
+}
+
+backup_asks_for_the_keys_of_init() {
+    [[ -n "$(array_of "$CH_INIT_FILE")" && "$(array_of "$BACKUP_SCRIPT")" == "$(array_of "$CH_INIT_FILE")" ]] \
+        && [[ "$(constant "$BACKUP_SCRIPT" COMMAND_KEY_LINES)" == "$(constant "$CH_INIT_FILE" COMMAND_KEY_LINES)" && "$(constant "$BACKUP_SCRIPT" MAX_COMMAND_KEYS_BYTES)" == "$(constant "$CH_INIT_FILE" MAX_COMMAND_KEYS_BYTES)" ]] \
+        && grep -qxF "readonly COMMAND_KEYS_FILE=\"\$SECRETS_DIR/$(sed -n 's/^readonly ROUTINE_KEYS_NAME=//p' "$CH_INIT_FILE")\"" "$BACKUP_SCRIPT"
+}
+
+backup_names_the_packages() {
+    grep -q '^readonly LEFT_OUT_OTHERS=.* packages/ (you build and sign them again), ' "$BACKUP_SCRIPT"
+}
+
+# The services that stay up and mount one file of config/: git pull gives the file a new inode, and only a new container sees it.
+services_with_single_files() {
+    local service="" kept=0 line path
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^\ \ ([a-z][a-z0-9_]*):$ ]]; then
+            service="${BASH_REMATCH[1]}"
+            kept=0
+        elif [[ "$line" =~ ^\ \ \ \ restart:\ (unless-stopped|always)$ ]]; then
+            kept=1
+        elif [[ "$line" =~ ^\ \ \ \ \ \ -\ \./config/([^:]+): ]]; then
+            path="${BASH_REMATCH[1]}"
+            if [[ "$kept" -eq 1 && -f "$CONFIG_DIR/$path" ]]; then printf '%s\n' "$service"; fi
+        fi
+    done <"$COMPOSE_FILE" | sort -u
+}
+
+upgrade_recreates_single_files() {
+    local section forced services name outcome=0
+    section="$(sed -n '/^### Upgrade by hand$/,/^### /p' "$README_FILE")"
+    forced="$(grep -m 1 '^docker compose --profile passkey up -d --force-recreate ' <<<"$section")" || return 1
+    services="$(services_with_single_files)"
+    [[ "$(wc -l <<<"$services")" -ge 7 ]] || return 1
+    for name in platform nats $services; do
+        [[ " $forced " == *" $name "* ]] || { printf 'the upgrade does not recreate %s\n' "$name" >&2; outcome=1; }
+    done
     [[ "$outcome" -eq 0 ]]
 }
 
@@ -3782,7 +4215,7 @@ database: ostyr' ]]
 
 metricsread_secret_is_private() {
     grep -qF "    clickhouse_events_password | clickhouse_metricsread_password) printf '%s:%s' \"\$SERVICE_UID\" \"\$SERVICE_UID\" ;;" "$CH_INIT_FILE" \
-        && grep -qF "    clickhouse_events_password | clickhouse_metricsread_password | enrol_store.key | command_update_seed | command_policy_seed | command_routine_seed) printf '400' ;;" "$CH_INIT_FILE" \
+        && grep -qF "    clickhouse_events_password | clickhouse_metricsread_password | enrol_store.key | command_update_seed | command_policy_seed | command_routine_seed | command_av_scan_seed | command_deploy_seed | command_shell_seed) printf '400' ;;" "$CH_INIT_FILE" \
         && grep -qF 'statuspage slametrics metricsread intelload intelread)' "$CH_INIT_FILE" \
         && [[ "$(grep -c 'clickhouse_metricsread_password' "$COMPOSE_FILE")" -eq 3 ]]
 }
@@ -3797,7 +4230,7 @@ metricsread_user_is_read_only_on_the_metric_tables() {
 }
 
 platform_holds_only_the_events_password() {
-    awk '/^  platform:$/ {inside = 1; print; next} /^  [^ ]/ || /^[^ ]/ {inside = 0} inside' "$COMPOSE_FILE" | grep -qx '    secrets: \[pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, clickhouse_metricsread_password, zitadel_login_token, nats_platform_password, command_routine_seed, command_keys\]' \
+    awk '/^  platform:$/ {inside = 1; print; next} /^  [^ ]/ || /^[^ ]/ {inside = 0} inside' "$COMPOSE_FILE" | grep -qx '    secrets: \[pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, clickhouse_metricsread_password, zitadel_login_token, nats_platform_password, command_update_seed, command_policy_seed, command_routine_seed, command_keys\]' \
         && [[ "$(grep -c 'clickhouse_events_password' "$COMPOSE_FILE")" -eq 3 ]]
 }
 
@@ -3859,7 +4292,7 @@ nats_volume_items() {
 
 agent_path_mounts_only_its_volumes() {
     [[ "$(nats_volume_items)" == '      - natsdata:/data' \
-        && "$(gateway_volume_items)" == '      - ./config:/etc/ostyr:ro'$'\n''      - gatewaystate:/var/lib/ostyr-gateway' \
+        && "$(gateway_volume_items)" == '      - ./config:/etc/ostyr:ro'$'\n''      - gatewaystate:/var/lib/ostyr-gateway'$'\n''      - ./packages:/var/lib/ostyr-packages:ro' \
         && "$(relay_volume_items)" == '      - ./config/relay:/etc/ostyr/relay:ro'$'\n''      - relaystate:/var/lib/ostyr-relay'$'\n''      - relayspool:/var/lib/ostyr-relay-spool' ]]
 }
 
@@ -4135,7 +4568,7 @@ definitions_are_pinned() {
         '  pg_ca:' '    file: ./secrets/ca.crt' '  playbooks_pg_password:' '    file: ./secrets/playbooks_pg_password' '  api_tls_key:' '    file: ./secrets/api_tls.key' '  api_tls_cert:' '    file: ./secrets/api_tls.crt' \
         '  gateway_tls_key:' '    file: ./secrets/gateway_tls.key' '  gateway_tls_cert:' '    file: ./secrets/gateway_tls.crt' \
         '  nats_server_key:' '    file: ./secrets/nats_server.key' '  nats_server_cert:' '    file: ./secrets/nats_server.crt' '  nats_conf:' '    file: ./secrets/nats.conf' \
-        '  agent_ca:' '    file: ./secrets/agent_ca.crt' '  nats_gateway_password:' '    file: ./secrets/nats_gateway_password' '  nats_platform_password:' '    file: ./secrets/nats_platform_password' '  command_routine_seed:' '    file: ./secrets/command_routine_seed' '  command_keys:' '    file: ./secrets/command-keys.yaml' \
+        '  agent_ca:' '    file: ./secrets/agent_ca.crt' '  nats_gateway_password:' '    file: ./secrets/nats_gateway_password' '  nats_platform_password:' '    file: ./secrets/nats_platform_password' '  command_update_seed:' '    file: ./secrets/command_update_seed' '  command_policy_seed:' '    file: ./secrets/command_policy_seed' '  command_routine_seed:' '    file: ./secrets/command_routine_seed' '  command_keys:' '    file: ./secrets/command-keys.yaml' \
         '  clickhouse_server_key:' '    file: ./secrets/clickhouse_server.key' '  clickhouse_server_cert:' '    file: ./secrets/clickhouse_server.crt' \
         '  clickhouse_users:' '    file: ./secrets/clickhouse_users' '  clickhouse_schema_password:' '    file: ./secrets/clickhouse_schema_password' \
         '  clickhouse_ingest_password:' '    file: ./secrets/clickhouse_ingest_password' '  clickhouse_metrics_password:' '    file: ./secrets/clickhouse_metrics_password' '  clickhouse_events_password:' '    file: ./secrets/clickhouse_events_password' '  clickhouse_metricsread_password:' '    file: ./secrets/clickhouse_metricsread_password' \
@@ -4970,7 +5403,13 @@ expect "backup.sh and feeds-timer.sh install their units with the same text as s
 expect "the units of the backup and of the feeds give the scripts more time than they may take" unit_limits_leave_the_scripts_theirs
 expect "install.sh gives the key first, makes the first backup once the installation is marked, and shows the link last" install_keeps_its_order
 expect "the stack watch reads the date of the last backup and of the last feeds where the scripts write it" watch_reads_the_stamps
+expect "upgrade.sh pins its limits, its places and one down, and removes nothing by force" upgrade_is_pinned
+expect "the README tells one command for an update, and holds every heading and sentence of upgrade.sh that it needs" readme_upgrade_is_one_command
 expect "take-images.sh pins the registry, the limits and the files that may differ, forces nothing, and images.digests names the four images" take_images_is_pinned
+expect "every lock of the platform is in a place that only root can open, and cargo finds its own in one" locks_are_out_of_reach
+expect "the guides copy and install only a stage of the version of the clone, and say who chooses the program" published_stage_is_compared_first
+expect "the Windows guide looks at Smart App Control first, copies only a stage of the version of the clone, and has the installer compared before it runs" windows_guide_is_safe
+expect "build.sh of the platform ends by naming the build of the agent, which the guide describes" build_names_the_agent
 expect "restore.sh is executable, starts with bash -p, keeps its limits, gives tar one constant command and takes the key at the terminal only" restore_script_is_pinned
 expect "server-agent.sh keeps its calls, its limits and the shared checks, and gives the agent no release key and no shell" server_agent_is_pinned
 expect "the installer of the agent writes no isolation section" agent_installer_writes_no_isolation
@@ -4990,7 +5429,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/server-agent.sh" "$TESTS_DIR/server-agent-test.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/intel-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/take-images.sh" "$TESTS_DIR/take-images-test.sh" "$COMPOSE_DIR/stack-watch.sh" "$TESTS_DIR/stack-watch-test.sh" "$COMPOSE_DIR/reload.sh" "$TESTS_DIR/reload-test.sh" "$TESTS_DIR/reload-proof.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh" "$COMPOSE_DIR/backup.sh" "$TESTS_DIR/backup-test.sh" "$TESTS_DIR/backup-key-test.sh" "$COMPOSE_DIR/feeds-timer.sh" "$TESTS_DIR/feeds-timer-test.sh" "$TESTS_DIR/backup-proof.sh" "$COMPOSE_DIR/restore.sh" "$TESTS_DIR/restore-test.sh" "$TESTS_DIR/restore-run-test.sh" "$TESTS_DIR/restore-run-mutants.sh" "$TESTS_DIR/restore-sql-test.sh" "$TESTS_DIR/at-terminal.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/upgrade.sh" "$TESTS_DIR/upgrade-test.sh" "$COMPOSE_DIR/server-agent.sh" "$TESTS_DIR/server-agent-test.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/intel-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/take-images.sh" "$TESTS_DIR/take-images-test.sh" "$COMPOSE_DIR/stack-watch.sh" "$TESTS_DIR/stack-watch-test.sh" "$COMPOSE_DIR/reload.sh" "$TESTS_DIR/reload-test.sh" "$TESTS_DIR/reload-proof.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh" "$COMPOSE_DIR/backup.sh" "$TESTS_DIR/backup-test.sh" "$TESTS_DIR/backup-key-test.sh" "$COMPOSE_DIR/feeds-timer.sh" "$TESTS_DIR/feeds-timer-test.sh" "$TESTS_DIR/backup-proof.sh" "$COMPOSE_DIR/restore.sh" "$TESTS_DIR/restore-test.sh" "$TESTS_DIR/restore-run-test.sh" "$TESTS_DIR/restore-run-mutants.sh" "$TESTS_DIR/restore-sql-test.sh" "$TESTS_DIR/at-terminal.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -5011,7 +5450,7 @@ expect "the web service runs ostyr-web-ui on its own settings file" web_has 'com
 expect "the platform trusts the web and WAF addresses only as forwarders, the web UI and passkey enrolment the WAF address only" forwarders_agree_with_addresses
 expect "the platform admits 600 requests a minute per address, 30 without a session, and passkey enrolment keeps the default" request_limits_are_the_platforms_only
 expect "the module file selects the twenty modules the compose stack serves" grep -qx '  modules: alerts, cases, cmdb, risk, hunts, certificates, oncall, dhcp, compliance, vulnerabilities, remote_shell, posture, status, grc, attack_paths, playbooks, events, commands, sla, metrics' "$CONFIG_DIR/module.yaml"
-expect "the module file names the events settings file" grep -qx '  events.settings_file: /etc/ostyr/events-fetch.yaml' "$COMPOSE_DIR/config/module.yaml"
+expect "the module file names the events settings file" grep -qx '  events.settings_file: /etc/ostyr/events-fetch.yaml' "$CONFIG_DIR/module.yaml"
 expect "the events settings are the events user over the compose CA and database ostyr" events_settings_are_exact
 expect "the events row policy tenant is the module file tenant" test "$(sed -n 's/^readonly EVENTS_TENANT=//p' "$CH_INIT_FILE")" = "$(sed -n 's/^tenant: //p' "$COMPOSE_DIR/config/module.yaml")"
 expect "the module file names the metrics settings file" grep -qx '  metrics.fetch_settings: /etc/ostyr/metrics-fetch.yaml' "$CONFIG_DIR/module.yaml"
@@ -5100,6 +5539,7 @@ expect "every README heading that install.sh and stack-watch.sh name exists" ins
 expect "the README tells what a way back costs before its first step, and starts an upgrade with a backup that was opened" readme_tells_the_loss_first
 expect "a failure of init.sh or take-images.sh in the block of Upgrade starts no container" readme_upgrade_stops_at_a_failure
 expect "the four lines of Upgrade that update the clone end on the last release from deploy/compose, and keep a changed setting" readme_upgrade_finds_the_release
+expect "the block of the first update brings the script of the last release, only where the version has none, and stops at a failure" readme_first_update_brings_one_file
 expect "the minutes of the administrator link are written from LINK_TTL_MINUTES" installer_minutes_are_the_constant
 expect "the menu of the web interface hides exactly the pages whose module is off" menu_agrees_with_modules
 expect "the thirty-nine rules that fold repeats have the keys and the windows named here" detection_dedupes_are_the_thirty_nine_named
@@ -5133,10 +5573,19 @@ expect "init.sh refuses an existing nats.conf that is not its own rendering, by 
 expect "the platform NATS password is mounted only into the platform service and init.sh makes it" nats_platform_password_is_platform_only
 expect "the routine public key derivation matches RFC 8032 vectors 1 to 3 and takes the seed from the checked text" routine_derivation_matches_rfc8032
 expect "a routine public key derivation failure stops the real init.sh before any routine file is linked" routine_derivation_failure_stops_init
-expect "the real init.sh makes the routine seed and keys file once and refuses every altered pair on a rerun" routine_pair_is_checked_on_rerun
-expect "the edited key of the upgrade check differs from the real one whatever its last digit" last_digit_always_changes
-expect "an upgrade from the routine-only file keeps the routine seed and window, makes the missing seeds, replaces the keys file and refuses any edited old file untouched" routine_upgrade_is_checked
-expect "a set of command files with one missing is refused by a message that names all four files, the platform recreate and the bundle reinstall, and removing exactly those files makes the next run succeed" command_recovery_message_works
+expect "the real init.sh makes the six seeds and the keys file once and refuses every altered, missing or foreign one, untouched, with the advice of its cause" routine_pair_is_checked_on_rerun
+expect "an upgrade from 7 or 19 lines keeps every old row and seed, adds the missing ones, names only the ids it made and changes nothing on the next run" routine_upgrade_is_checked
+expect "a set of command files with one missing is refused by a message whose two ways work: the files of the backup, or the seven files removed, the platform recreated and new bundles" command_recovery_message_works
+expect "a command file with a wrong owner or mode is refused with the two commands that mend it, and nothing is made again" command_mend_text_works
+expect "init.sh, issue-agent.sh and both installers hold the same six keys" command_tables_agree
+expect "the scan, deploy and shell seeds reach no service, and the update and policy seeds the platform only" command_seeds_reach_the_platform_only
+expect "each key id of the module file is the one the real init.sh writes for the seed mounted beside it" command_key_ids_are_those_init_writes
+expect "the package store is mounted read-only in the gateway alone, where its settings look for it" package_store_is_wired
+expect "init.sh makes the package store root 0755, refuses a link or a file there and keeps what it holds" init_makes_the_package_store
+expect "the approval files are the shipped ones: from critical on, the tenant of the module file, one example without a class, no policy" approval_files_are_exact
+expect "backup.sh asks for the command keys init.sh makes" backup_asks_for_the_keys_of_init
+expect "backup.sh says that the packages are not saved" backup_names_the_packages
+expect "the upgrade of the README recreates every service that stays up and mounts one file of config" upgrade_recreates_single_files
 expect "the routine seed and keys file reach only the platform and the module file and NATS settings name them" routine_pair_wiring_is_exact
 expect "natsinit refuses a stored stream that drifts on any field, creates orders with every flag, and changes nothing" natsinit_checks_every_stream_field
 if [[ "${STATIC_TEST_SKIP_PLANTED:-0}" == 1 ]]; then
@@ -5197,6 +5646,7 @@ else
         expect "backup.sh passes its behaviour checks (key at the terminal, first backup, timer)" "$TESTS_DIR/backup-key-test.sh"
         expect "feeds-timer.sh passes its behaviour checks (units, refusals, first run, rerun)" "$TESTS_DIR/feeds-timer-test.sh"
         expect "restore.sh --check passes its behaviour checks (key, paste, signals, damage, hostile archives, nothing written)" "$TESTS_DIR/restore-test.sh"
+        expect "upgrade.sh passes its behaviour checks (order, failures, kills, changes, state, locks, signals, words)" "$TESTS_DIR/upgrade-test.sh"
         expect "restore.sh passes its behaviour checks (refusals, order of the calls, failures, start, discard)" "$TESTS_DIR/restore-run-test.sh"
         expect "server-agent.sh passes its behaviour checks (names, refusals, order, failures, store, lock)" "$TESTS_DIR/server-agent-test.sh"
     else
@@ -5247,6 +5697,8 @@ expect "the zitadelinit script provisions the enrolment user, role, token and pi
 expect "the WAF bootstrap file is exactly the pinned Caddy admin socket configuration with persistence off" bootstrap_is_pinned
 expect "the WAF image builds the pinned Caddy from source, holds ostyr-waf, the bootstrap file and private directories for uid 61183 only, and the platform image holds none of it" waf_image_is_pinned
 expect "the shared Caddy build source pins its environment, versions, go.sum and Go toolchain row, and holds no other file" caddy_build_is_pinned
+expect "the go line of the Caddy go.mod names the pinned Go toolchain, once" caddy_go_line_is_pinned
+expect "the Caddy go.mod replaces no module" caddy_go_mod_replaces_nothing
 expect "the committed caddy list-modules output is the pinned one and holds the CrowdSec bouncer and AppSec modules (layer4 is a named residual)" caddy_modules_listed
 expect "build.sh refuses a Go toolchain whose SHA-256 differs from the pins.tsv row, names and deletes the file" fetch_go_enforces_the_pinned_digest
 expect "build.sh makes the WAF state directories 0700 and bootstrap.json 0644 under umask 022 and 077 (the real staging function run in scratch)" waf_state_dirs_are_private

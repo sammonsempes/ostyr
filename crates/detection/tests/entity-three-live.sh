@@ -114,7 +114,7 @@ ch "GRANT SELECT ON ostyr.events TO retro_reader" >/dev/null
 ch "GRANT SELECT ON ostyr.iocs_v2 TO retro_reader" >/dev/null
 ch "GRANT dictGet ON ostyr.ioc_trie TO retro_reader" >/dev/null
 ch "DROP TABLE IF EXISTS ostyr.events_intel" >/dev/null
-ch "CREATE TABLE ostyr.events_intel (tenant String, \`@timestamp\` DateTime('UTC'), \`source.ip\` String, \`destination.ip\` String, \`host.name\` String) ENGINE = MergeTree ORDER BY (tenant, \`@timestamp\`)" >/dev/null
+ch "CREATE TABLE ostyr.events_intel (tenant String, \`@timestamp\` DateTime('UTC'), \`source.ip\` String, \`destination.ip\` String, \`host.name\` String, \`event.dataset\` LowCardinality(String) MATERIALIZED '') ENGINE = MergeTree ORDER BY (tenant, \`@timestamp\`)" >/dev/null
 ch "GRANT SELECT ON ostyr.events_intel TO retro_reader" >/dev/null
 clean_alerts
 natscli stream info events >/dev/null 2>&1 && natscli stream purge events --force >/dev/null

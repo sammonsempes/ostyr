@@ -595,6 +595,7 @@ fn run_in(
     let reloader = Reloader {
         runner: &succeeding_runner,
         readback: &reader,
+        now: &std::time::Instant::now,
         audit: &*sink,
         context: &zone_context,
     };
@@ -765,6 +766,7 @@ fn report_write_failures_propagate() -> TestResult {
         let reloader = Reloader {
             runner: &succeeding_runner,
             readback: &reader,
+            now: &std::time::Instant::now,
             audit: &*sink,
             context: &zone_context,
         };
@@ -920,6 +922,7 @@ fn round_pair(
     let reloader = Reloader {
         runner: &succeeding_runner,
         readback: &rpz_readback,
+        now: &std::time::Instant::now,
         audit: &*sink,
         context: &zone_context,
     };
@@ -1030,6 +1033,7 @@ fn plain_round(
     let reloader = Reloader {
         runner: &succeeding_runner,
         readback: &readback,
+        now: &std::time::Instant::now,
         audit: &*sink,
         context: &zone_context,
     };

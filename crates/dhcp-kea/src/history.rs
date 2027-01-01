@@ -90,7 +90,7 @@ pub const MAC_SQL: &str = "SELECT host(address), coalesce(mac, ''), coalesce(hos
                            ORDER BY starts DESC LIMIT $4::text::bigint";
 
 
-/// The retention in days, the per-source row cap, the tenant total cap and the source count cap: consts today, parameters so that tests inject small ones.
+/// The retention in days (a setting of the service) and the three row and source caps (consts, parameters so that tests inject small ones).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HistorySettings {
     pub retention_days: u32,
@@ -108,6 +108,15 @@ impl Default for HistorySettings {
             max_tenant_rows: MAX_HISTORY_ROWS_PER_TENANT,
             max_sources: MAX_SOURCES_PER_TENANT,
         }
+    }
+}
+
+
+/// The production caps with the operator's retention.
+pub fn retained(retention_days: u32) -> HistorySettings {
+    HistorySettings {
+        retention_days,
+        ..HistorySettings::default()
     }
 }
 

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Run as root on the e2e-linux client VM: the confirmation and approval gate of POST /commands/update and /commands/change_policy over real PostgreSQL and JetStream (AC2E4, AC2G5).
 # The passkey proofs are seeded through the example rd_serve, which serves the platform in its own process: no browser and no Zitadel here.
+# Copy live-heartbeat.sh beside it.
 # Usage: live-approval.sh <bin-dir with rd_serve and ostyr-auth> <nats cli> <file holding the datastore NATS admin password>
 set -uo pipefail
 BIN=$1
@@ -14,6 +15,7 @@ set -a
 . "$ENV_FILE"
 set +a
 umask 077
+. "$(dirname "${BASH_SOURCE[0]}")/live-heartbeat.sh"
 failures=0
 check() { if [[ "$2" == "$3" ]]; then echo "PASS $1: $3"; else echo "FAIL $1: expected [$2] got [$3]"; failures=$((failures + 1)); fi; }
 contains() { if [[ "$3" == *"$2"* ]]; then echo "PASS $1: found $2"; else echo "FAIL $1: expected [$2] in [$3]"; failures=$((failures + 1)); fi; }
@@ -109,13 +111,16 @@ exec {auth_input}>&-
 wait "$AUTH_PID" || true
 PORT=$((20000 + $$ % 20000))
 U=http://127.0.0.1:$PORT
+heartbeat_reader
+check heartbeat-reader 0 "$?"
 cat >"$WORK/module.yaml" <<EOT
 name: platform
 version: "1"
 tenant: lab
 listen: "127.0.0.1:$PORT"
 settings:
-  modules: "commands, remote_shell"
+  modules: "commands, remote_shell, events"
+  events.settings_file: $WORK/events.yaml
   pg_settings: $WORK/pg.yaml
   accounts_store: $WORK/accounts.json
   audit_log: $WORK/audit.log
@@ -157,7 +162,10 @@ ADMIN=$(login_of admin "$admin_secret")
 CAPP=$(login_of capp "$(cat "$WORK/secret-capp")")
 DUAL=$(login_of dual "$(cat "$WORK/secret-dual")")
 check logins 3 "$(for t in "$ADMIN" "$CAPP" "$DUAL"; do [[ -n "$t" ]] && echo x; done | wc -l)"
-post() { curl -s -o "$WORK/body" -w '%{http_code}' -X POST -H "Authorization: Bearer $1" -H "Content-Type: application/json" -d "$3" "$U$2"; }
+post() {
+    [[ "$2" == /commands/update* ]] && beat agent1 agent2 agent3 agent9
+    curl -s -o "$WORK/body" -w '%{http_code}' -X POST -H "Authorization: Bearer $1" -H "Content-Type: application/json" -d "$3" "$U$2"
+}
 code_of() { jq -r '.error.code // empty' "$WORK/body"; }
 last_reason() { grep '"command.issue"' "$WORK/audit.log" | tail -1 | jq -r '.parameters.reason // empty'; }
 SHA=$(printf 'ab%.0s' $(seq 1 32))
@@ -299,6 +307,7 @@ for round in 1 2 3 4 5; do
     age
     prove admin "$R6"
     PIDS=
+    beat agent1
     for i in 1 2 3 4; do
         curl -s -o "$WORK/par-$i" -w '%{http_code}\n' -X POST -H "Authorization: Bearer $ADMIN" -H 'content-type: application/json' -d "$(upd agent1 "6.0.$round" "$SHA" "$R6")" "$U/commands/update" >"$WORK/par-code-$i" &
         PIDS="$PIDS $!"

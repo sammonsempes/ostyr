@@ -35,6 +35,12 @@ pub fn shell_open_mounted(_runtime: &ShellOpenRuntime, _engine: &Arc<ReloadEngin
 }
 
 
+pub fn stop_terminals(_runtime: Option<&ShellOpenRuntime>, _cause: &'static str) {}
+
+
+pub async fn drain_terminals(_runtime: Option<&ShellOpenRuntime>) {}
+
+
 pub fn shell_open_access() -> AccessTable {
     AccessTable::new()
 }

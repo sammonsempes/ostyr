@@ -2,7 +2,7 @@
 
 use crate::agent_file::{platform_openers, read_agent_file, Openers};
 use crate::desktop_handoff::SWEEP_FN;
-use crate::dispatch::{COMMAND_DECLARED_KEYS, COMMAND_MODULE};
+use crate::dispatch::{COMMAND_DECLARED_KEYS, COMMAND_MODULE, STARTED_RESULT};
 use crate::install::PROGRAM_PATH;
 use crate::isolation::{
     counts_text, head_text, isolation_read, read_listing, reason_of, state_word, IsolationEnv, FILTERS_ABSENT, FILTERS_UNKNOWN, LISTING_FN,
@@ -19,10 +19,16 @@ use agent_channel::relay::endpoint_addresses;
 use agent_channel::spool_dirs::platform_entries_judge;
 use agent_channel::types::EntriesJudge;
 use core_audit::error::AuditError;
-use core_audit::log::{append_declared, continue_log, restrict_sharing, AuditLog};
+#[cfg(not(unix))]
+use core_audit::log::open_existing_log;
+use core_audit::log::{append_declared, AuditLog};
+#[cfg(unix)]
+use core_audit::log::{continue_log, restrict_sharing};
 use core_audit::model::{NewEntry, Outcome};
 use core_config::reload::{reload_entry, ReloadContext};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 use sys_windows::isolation_types::{IsolationError, IsolationPlan, ListedStatus, ReleaseOutcome, Verdict};
@@ -31,6 +37,12 @@ use tracing::{error, info, warn};
 
 
 pub const AUDIT_RELEASE: &str = "isolation.release";
+
+
+pub const AUDIT_RELEASE_STARTED: &str = "isolation.release.started";
+
+
+pub const RELEASE_REQUEST_ID: &str = "isolation-release";
 
 
 pub const AUDIT_STATE_AT_START: &str = "isolation.state_at_start";
@@ -163,7 +175,7 @@ pub fn release_result(released: Result<ReleaseOutcome, IsolationError>, filters:
 pub fn release_record(outcome: &Result<&'static str, &'static str>, filters: &'static str) -> LocalRecord {
     LocalRecord {
         action: AUDIT_RELEASE,
-        request_id: "isolation-release",
+        request_id: RELEASE_REQUEST_ID,
         outcome: if outcome.is_ok() { Outcome::Success } else { Outcome::Failure },
         result: outcome.as_ref().copied().unwrap_or(RESULT_FAILED),
         reason: outcome.as_ref().err().copied(),
@@ -173,18 +185,42 @@ pub fn release_record(outcome: &Result<&'static str, &'static str>, filters: &'s
 }
 
 
-/// Releases, reads back, audits `isolation.release` once through the audit opened under the lock, then reports the outcome.
+/// The write-ahead record of a release: it says only that the filters are about to be lifted.
+pub fn release_started_record() -> LocalRecord {
+    LocalRecord {
+        action: AUDIT_RELEASE_STARTED,
+        request_id: RELEASE_REQUEST_ID,
+        outcome: Outcome::Success,
+        result: STARTED_RESULT,
+        reason: None,
+        filters: None,
+        status: None,
+    }
+}
+
+
+/// Audits `isolation.release.started`, and only then releases, reads back, audits `isolation.release` once and reports the outcome.
 pub fn release_audited(started: &Started, ops: &IsolationOps) -> Result<&'static str, ServeError> {
+    let context = local_context(&started.agent);
+    append_declared(&started.audit, local_entry(&context, release_started_record()), &COMMAND_DECLARED_KEYS).map_err(ServeError::ReleaseAudit)?;
     let released = (ops.release)();
     let filters = filters_after(&started.agent, ops.listing);
     let outcome = release_result(released, filters);
-    let entry = local_entry(&local_context(&started.agent), release_record(&outcome, filters));
+    let entry = local_entry(&context, release_record(&outcome, filters));
     append_declared(&started.audit, entry, &COMMAND_DECLARED_KEYS).map_err(ServeError::ReleaseAudit)?;
     outcome.map_err(ServeError::ReleaseFailed)
 }
 
 
+/// The release open of the audit file: never created; a cut last line is repaired when nobody else can write the file.
+#[cfg(not(unix))]
+pub fn open_existing_audit_file(path: &Path) -> Result<AuditLog<File>, AuditError> {
+    open_existing_log(path)
+}
+
+
 /// The release open of the audit file: read and append, never created, continued on that same handle.
+#[cfg(unix)]
 pub fn open_existing_audit_file(path: &Path) -> Result<AuditLog<File>, AuditError> {
     let mut options = OpenOptions::new();
     options.read(true).append(true).create(false);

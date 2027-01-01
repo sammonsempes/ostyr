@@ -1,11 +1,13 @@
+use crate::agents::seen_line;
 use crate::binary::{
     accepting, edit_then_reload, edit_then_watch, fake_with, refused_with, run_to_end, serve_then_interrupt, write_site, CLOSED_PORT,
 };
+use crate::command_outcomes::{ok_reply, stand};
 use crate::commands::{audit_text, body_of, post, published, site_with_runtime, Site};
 use crate::commands_site::{capture, commands_lines, commands_lines_for, logged, private_text, public_hex, seed_hex, ROUTINE_ACTIONS};
 use crate::commands_site::{ROUTINE_KEY_ID, ROUTINE_SEED_BYTE};
 use crate::deployments_site::{EXAMPLE, NAME};
-use crate::events::{write_settings_timed, PATIENT_TIMEOUT_MS};
+use crate::events::{bound_port, write_settings_timed, PATIENT_TIMEOUT_MS};
 use crate::types::{TestError, TestResult};
 use agent_command::model::PackageManager;
 use command_issue::error::IssueError;
@@ -92,6 +94,12 @@ const STATUS_OK: u16 = 200;
 const STATUS_TOO_MANY: u16 = 429;
 
 
+const STATUS_UNAVAILABLE: u16 = 503;
+
+
+const ABSENT_LINE: &str = "no deployments file, none loaded";
+
+
 pub fn deploy_lines(dir: &Path) -> Result<String, TestError> {
     let entry = |id: &str, class: &str, byte: u8, actions: &str| {
         format!(
@@ -152,6 +160,7 @@ pub fn state_of(site: &Site) -> Arc<CommandsState> {
         runtime: site.runtime.clone(),
         engine: Arc::clone(&site.engine),
         permits: Arc::new(Semaphore::new(1)),
+        agents: None,
     })
 }
 
@@ -411,6 +420,7 @@ async fn without_a_deploy_pair_the_order_is_no_key_and_nothing_leaves() -> TestR
         },
         engine: Arc::clone(&site.engine),
         permits: Arc::new(Semaphore::new(1)),
+        agents: None,
     });
     let refused = issue_deployment(state, caller(&site)?, "agent1".to_owned(), install()).await;
     assert!(matches!(refused, Err(IssueError::NoKey)), "{refused:?}");
@@ -592,6 +602,44 @@ async fn the_merged_module_reads_its_outcomes_in_the_pool_of_the_events_module()
 }
 
 
+/// The heartbeats too: the page of the merged module reads them from the store of the events module, in its pool.
+#[tokio::test]
+async fn the_merged_module_reads_the_heartbeats_with_the_settings_and_the_pool_of_the_events_module() -> TestResult {
+    let site = signing_site().await?;
+    let app = caller(&site)?.app;
+    let runtime = opened(&site);
+    deployments_startup(&runtime)();
+    let (listener, port) = bound_port()?;
+    let file = write_settings_timed(site.dir.path(), port, PATIENT_TIMEOUT_MS)?;
+    let events = open_events(&file, "acme", "platform", &site.listener)?;
+    let heard_at = (app.clock)().unix_timestamp() * platform::agents::MILLIS_PER_SECOND;
+    let (running, _done) = stand(listener, ok_reply(&seen_line("pilot-1", heard_at, "1.0.0")), None);
+    for (reads, presence, held) in [(0, "unavailable", vec![]), (1, "ok", vec!["pilot-2"])] {
+        let pools = vec![
+            (Module::Events, Arc::new(Semaphore::new(reads))),
+            (Module::Deployments, Arc::new(Semaphore::new(POOL))),
+        ];
+        let runtimes = Runtimes {
+            events: Some(&events),
+            deployments: Some(&runtime),
+            ..Runtimes::default()
+        };
+        let (router, _access, _documents) = module_parts(&[Module::Events, Module::Deployments], &site.engine, &pools, runtimes)?;
+        let mounted = router.layer(axum::Extension(app.identity.load_full())).with_state(Arc::clone(&app));
+        let path = format!("/deployments/{NAME}");
+        let answer = crate::fixture::call(&mounted, "GET", &path, None, axum::body::Body::empty()).await?;
+        let body = crate::fixture::body_json(answer).await?;
+        assert_eq!(
+            (body.get("presence"), body.get("held_by")),
+            (Some(&presence.into()), Some(&held.into())),
+            "{body}"
+        );
+    }
+    running.handle.join().map_err(|_panic| "stand-in panicked")??;
+    Ok(())
+}
+
+
 #[tokio::test]
 async fn the_file_is_taken_by_the_startup_reload_and_a_bad_one_keeps_it() -> TestResult {
     let site = signing_site().await?;
@@ -606,6 +654,72 @@ async fn the_file_is_taken_by_the_startup_reload_and_a_bad_one_keeps_it() -> Tes
     let again = deployments_startup(&runtime);
     assert!(!matches!(again(), ReloadOutcome::Applied { .. }));
     assert_eq!(current_config(&runtime.file).as_ref(), first.as_ref());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_start_without_a_file_says_so_once_refuses_nothing_and_answers_503() -> TestResult {
+    let site = signing_site().await?;
+    let file = site.dir.path().join("deployments.yaml");
+    fs::remove_file(&file)?;
+    let app = caller(&site)?.app;
+    let events = events_of(&site)?;
+    let (guard, buffer) = capture();
+    let runtime = opened(&site);
+    assert_eq!(deployments_startup(&runtime)(), ReloadOutcome::Unchanged);
+    drop(guard);
+    let log = logged(&buffer);
+    assert_eq!(log.lines().filter(|line| line.contains(ABSENT_LINE)).count(), 1, "{log}");
+    assert!(log.lines().any(|line| line.contains(ABSENT_LINE) && line.contains(" INFO ")), "{log}");
+    assert!(!log.contains("refused") && !log.contains("ERROR"), "{log}");
+    assert!(!audit_text(&site)?.contains("config.reload"));
+    let one = Arc::new(Semaphore::new(1));
+    let mounted = deployments_mounted(&runtime, &site.engine, &one, &events, &one)
+        .layer(axum::Extension(app.identity.load_full()))
+        .with_state(app);
+    let answer = crate::fixture::call(&mounted, "GET", LIST_PATH, None, axum::body::Body::empty()).await?;
+    assert_eq!(answer.status().as_u16(), STATUS_UNAVAILABLE);
+    let body = crate::fixture::body_json(answer).await?.to_string();
+    assert!(body.contains("deployments_not_loaded"), "{body}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_bad_file_at_the_start_is_refused_and_audited_and_never_called_absent() -> TestResult {
+    let site = signing_site().await?;
+    fs::write(site.dir.path().join("deployments.yaml"), "tenant: acme\n")?;
+    let (guard, buffer) = capture();
+    let runtime = opened(&site);
+    let outcome = deployments_startup(&runtime)();
+    drop(guard);
+    assert!(matches!(outcome, ReloadOutcome::Refused { .. }), "{outcome:?}");
+    let log = logged(&buffer);
+    assert!(log.contains("configuration reload refused, old configuration kept"), "{log}");
+    assert!(!log.contains(ABSENT_LINE), "{log}");
+    let audit = audit_text(&site)?;
+    assert!(
+        audit.lines().any(|line| line.contains("config.reload") && line.contains("denied")),
+        "{audit}"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_served_binary_starts_without_a_file_and_loads_it_once_it_is_created() -> TestResult {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let (fake, ca_pem) = runtime.block_on(fake_with(accepting()))?;
+    let dir = tempfile::tempdir()?;
+    let extra = format!("{}{}{}", commands_lines(dir.path())?, deploy_lines(dir.path())?, file_line(dir.path())?);
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, MODULES, &extra)?;
+    let file = dir.path().join("deployments.yaml");
+    let staged = dir.path().join("staged.yaml");
+    fs::rename(&file, &staged)?;
+    let digest = crate::deployments_site::parsed(EXAMPLE)?.file_digest;
+    let audit = edit_then_watch(&module_file, &|| Ok(fs::rename(&staged, &file)?), &digest)?;
+    assert!(!audit.contains("denied"), "{audit}");
     Ok(())
 }
 

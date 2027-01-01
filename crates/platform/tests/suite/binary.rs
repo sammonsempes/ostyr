@@ -1,5 +1,6 @@
 use crate::commands_sensitive::{keys_file_text, sensitive_lines, FULL};
 use crate::commands_site::commands_lines;
+use crate::events::write_settings;
 use crate::fixture::{PAGE_TEXT, WEIGHTS_TEXT};
 use crate::types::{TestError, TestResult};
 use axum::Router;
@@ -9,6 +10,7 @@ use core_config::load::load_module;
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
 use pg_fake::types::Handler;
+use platform::events::SETTING_EVENTS_SETTINGS;
 use platform::serve::{announce, stop_on};
 use rcgen::SanType;
 use serde_json::Value;
@@ -118,7 +120,7 @@ const THIRD_LINE: usize = 2;
 const DIGEST: &str = "abababababababababababababababababababababababababababababababab";
 
 
-fn traces_lines(dir: &Path, with_tls: bool) -> Result<String, TestError> {
+pub fn traces_lines(dir: &Path, with_tls: bool) -> Result<String, TestError> {
     fs::write(
         dir.join("traces.yaml"),
         format!(
@@ -260,10 +262,38 @@ pub fn status_line(address: SocketAddr) -> Result<String, TestError> {
 }
 
 
-pub fn interrupt(child: &Child) -> TestResult {
-    let status = Command::new("kill").arg("-INT").arg(child.id().to_string()).status()?;
+fn catches_interrupt(pid: u32) -> Result<bool, TestError> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+    let caught = status.lines().find_map(|line| line.strip_prefix("SigCgt:")).ok_or("no SigCgt line")?;
+    Ok(u64::from_str_radix(caught.trim(), HEXADECIMAL)? & SIGINT_BIT != 0)
+}
+
+
+/// A served request does not prove that the task that listens for the signal has run: its handler in the kernel does.
+fn wait_for_handler(child: &Child) -> TestResult {
+    (0..HANDLER_ATTEMPTS)
+        .find_map(|_attempt| match catches_interrupt(child.id()) {
+            Ok(true) => Some(Ok(())),
+            Ok(false) => {
+                std::thread::sleep(HANDLER_PAUSE);
+                None
+            }
+            Err(error) => Some(Err(error)),
+        })
+        .ok_or("the child never caught the interrupt")?
+}
+
+
+fn signal(child: &Child, name: &str) -> TestResult {
+    let status = Command::new("kill").arg(name).arg(child.id().to_string()).status()?;
     assert!(status.success());
     Ok(())
+}
+
+
+pub fn interrupt(child: &Child) -> TestResult {
+    wait_for_handler(child)?;
+    signal(child, "-INT")
 }
 
 
@@ -278,6 +308,24 @@ pub fn serve_then_interrupt(module_file: &Path) -> TestResult {
 
 /// Runs `act` against the served address, then ends the child with SIGINT so its coverage profile is written.
 pub fn act_then_interrupt(module_file: &Path, act: &dyn Fn(SocketAddr) -> TestResult) -> TestResult {
+    act_then_end(module_file, act, interrupt).map(|_log| ())
+}
+
+
+/// One served request, then SIGTERM at once: what the child logged from there to its exit.
+pub fn serve_then_terminate(module_file: &Path) -> Result<String, TestError> {
+    act_then_end(
+        module_file,
+        &|address| {
+            assert!(status_line(address)?.contains("401"));
+            Ok(())
+        },
+        |child| signal(child, "-TERM"),
+    )
+}
+
+
+fn act_then_end(module_file: &Path, act: &dyn Fn(SocketAddr) -> TestResult, end: fn(&Child) -> TestResult) -> Result<String, TestError> {
     let mut reaped = Reaped(
         Command::new(PROGRAM)
             .arg(module_file)
@@ -289,12 +337,12 @@ pub fn act_then_interrupt(module_file: &Path, act: &dyn Fn(SocketAddr) -> TestRe
     let mut reader = BufReader::new(reaped.0.stdout.take().ok_or("no stdout")?);
     let address = address_of(&mut reader)?;
     act(address)?;
-    interrupt(&reaped.0)?;
+    end(&reaped.0)?;
     let mut rest = String::new();
     reader.read_to_string(&mut rest)?;
     let exit = reaped.0.wait()?;
     assert!(exit.success(), "{rest}");
-    Ok(())
+    Ok(rest)
 }
 
 
@@ -472,9 +520,9 @@ async fn announce_waits_for_the_server_and_stop_on_stops_it_only_on_a_signal() -
     let parts = (Router::new(), AccessTable::new(), vec![]);
     let task = tokio::spawn(async move { run_loaded(&file, loaded, parts, &START_ONLY, running, None, Vec::new()).await });
     announce(listener.clone()).await;
-    stop_on(listener.clone(), Box::pin(ready(Err(io::Error::other("no signal"))))).await;
+    stop_on(listener.clone(), Box::pin(ready(Err(io::Error::other("no signal")))), None).await;
     assert!(listening_address(&listener).await.is_some());
-    stop_on(listener.clone(), Box::pin(ready(Ok(())))).await;
+    stop_on(listener.clone(), Box::pin(ready(Ok(()))), None).await;
     assert!(task.await?.is_ok());
     Ok(())
 }
@@ -634,8 +682,14 @@ async fn the_binary_serves_commands_and_exits_cleanly_on_the_interrupt() -> Test
 async fn the_binary_serves_commands_with_the_release_and_policy_pairs_and_refuses_a_key_it_does_not_hold() -> TestResult {
     let dir = tempdir()?;
     let (fake, ca_pem) = fake_with(accepting()).await?;
-    let extra = format!("{}{}", commands_lines(dir.path())?, sensitive_lines(dir.path(), FULL)?);
-    let module_file = write_site(dir.path(), fake.port, &ca_pem, "commands", &extra)?;
+    let reader = write_settings(dir.path(), CLOSED_PORT)?;
+    let extra = format!(
+        "{}{}  {SETTING_EVENTS_SETTINGS}: {}\n",
+        commands_lines(dir.path())?,
+        sensitive_lines(dir.path(), FULL)?,
+        reader.display()
+    );
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "commands, events", &extra)?;
     tokio::task::block_in_place(|| serve_then_interrupt(&module_file))?;
     let all_keys = keys_file_text();
     let routine_only = all_keys.split("  - id: release-1").next().ok_or("no routine key")?.to_owned();
@@ -700,6 +754,19 @@ const LEGACY_MARKER: &str = "cmdb.mac_legacy count=3 tenant=acme";
 
 
 const LEGACY_COUNT_SQL: &str = "count(*)::text FROM cmdb_identity_keys";
+
+
+const HEXADECIMAL: u32 = 16;
+
+
+/// Signal 2 in the mask of `/proc/<pid>/status`.
+const SIGINT_BIT: u64 = 2;
+
+
+const HANDLER_ATTEMPTS: usize = 6_000;
+
+
+const HANDLER_PAUSE: Duration = Duration::from_millis(10);
 
 
 const START_HANG_GUARD: Duration = Duration::from_secs(120);

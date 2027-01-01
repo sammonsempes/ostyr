@@ -1,7 +1,7 @@
 use crate::limits::{admit_request, bounded_text, bump, count_oversized_at, open_slot};
 use crate::model::ActiveShell;
 use crate::model::{
-    AgentCloseReason, AgentFrame, Identity, ShellEnd, ShellIn, ShellInput, ShellMeter, ShellRun, ShellSinkEvent, SlotKind, SlotPermit,
+    AgentCloseReason, AgentFrame, Identity, RequestKind, ShellEnd, ShellIn, ShellInput, ShellMeter, ShellRun, ShellSinkEvent, SlotKind, SlotPermit,
     MAX_SHELL_BYTES_PER_SESSION, MAX_SHELL_FRAMES_PER_SECOND, MAX_SHELL_FRAMES_PER_SESSION, MAX_SHELL_FRAME_BYTES, MAX_SHELL_MESSAGE_BYTES,
     MAX_TERMINAL_CELLS, SHELL_DEAD_SECONDS, SHELL_OPEN_SECONDS, SHELL_OUTBOUND_CAPACITY, SHELL_PATH, SHELL_RATE_WINDOW_SECONDS, SHELL_SEND_SECONDS,
     SHELL_SINK_SECONDS,
@@ -100,7 +100,7 @@ pub async fn open_metered_shell(
     inbound: impl Stream<Item = Result<(ShellFrame, usize), Status>> + Send + 'static,
 ) -> Result<tonic::Response<ShellStream>, Status> {
     let verified = identity?;
-    admit_request(&state, &verified)?;
+    admit_request(&state, &verified, RequestKind::Control)?;
     expect_session(&state, &shell, &verified)?;
     let permit = open_slot(&state, &verified, SlotKind::Shell)?;
     let mut frames: ShellInbound = Box::pin(inbound);

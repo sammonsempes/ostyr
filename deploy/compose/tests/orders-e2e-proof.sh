@@ -2,7 +2,7 @@
 # Usage: deploy/compose/tests/orders-e2e-proof.sh <task-id> <section>...   (host side, after the v0-pair lab is up, install.sh ran on `server`, the agent pc01 of
 # tenant default is installed on `client` and the administrator passkey is registered: the `V0_FLOW_ONLY` steps of lab/tests/v0-flow.sh do all of it)
 # Live proof of CP5: orders end to end (platform publisher, stream orders, gateway reader, agent, outcome event, status route) with no shared command directory.
-# Sections: keys3 (LA4C0: three keys on the agent, the three refusals), keysleak (R01DC4: the recovery text of init.sh followed to its end, the old keys refused), path (ping, journal, status route), replay, tamper, isolation, offline (agent cut off past the stream max_age), gatewaydown, burst, consumers.
+# Sections: keys3 (the six keys on the agent, the four refusals), keys3upgrade (a host with 19 then 7 lines, the platform, the agent by --replace-keys), keysleak (the recovery text of init.sh followed to its end, the old keys and the old bundle refused), path (ping, journal, status route), replay, tamper, isolation, offline (agent cut off past the stream max_age), gatewaydown, burst, consumers.
 # Every wait is a capped poll on a read-back state, never a time bound; the agent cycle is 5 s (AGENT_CYCLE_SECONDS) and the orders stream max_age is the shipped 330 s.
 set -euo pipefail
 umask 077
@@ -391,19 +391,23 @@ nats consumer ls orders 2>&1 | head -n 3
 SERVER
 }
 
+six_seeds() {
+    printf "$COMPOSE_DIR/secrets/command_%s_seed " routine update policy av_scan deploy shell
+}
+
 section_keys3() {
-    printf '== keys3: the agent holds three command keys (LA4C0): files, a signed ping, the three refusals from the agent journal\n'
-    local tool=/srv/ostyr/target/command_tool update_hex policy_hex change_hex since seed_dir=$COMPOSE_DIR/secrets sequence_base
-    expect "the server keys file is the 19 lines of three keys, root 0644" server "[ \"\$(sudo cat $seed_dir/command-keys.yaml | wc -l)\" -eq 19 ] && [ \"\$(sudo grep -c '^  - id: ' $seed_dir/command-keys.yaml)\" -eq 3 ] && [ \"\$(sudo stat -c %u:%a $seed_dir/command-keys.yaml)\" = 0:644 ]"
-    expect "the three seeds are 65 bytes, 65532:65532, mode 0400" server "[ \"\$(sudo stat -c %u:%g:%a:%s $seed_dir/command_routine_seed $seed_dir/command_update_seed $seed_dir/command_policy_seed | sort -u)\" = 65532:65532:400:65 ]"
-    expect "the agent holds the same three keys as the server file" test "$(client 'sudo cat /etc/ostyr/command-keys.yaml | sha256sum')" = "$(server "sudo cat $seed_dir/command-keys.yaml | sha256sum")"
-    expect "the agent keys file names routine-1, update-1 and policy-1 with their scopes" client "sudo grep -c -e 'id: routine-1' -e 'id: update-1' -e 'id: policy-1' -e 'actions: \[ping, collect_status\]' -e 'actions: \[update\]' -e 'actions: \[change_policy\]' /etc/ostyr/command-keys.yaml | grep -qx 6"
+    printf '== keys3: the agent holds six command keys: files, a signed ping, the four refusals from the agent journal\n'
+    local tool=/srv/ostyr/target/command_tool update_hex policy_hex change_hex scan_hex since seed_dir=$COMPOSE_DIR/secrets sequence_base
+    expect "the server keys file is the 37 lines of six keys, root 0644" server "[ \"\$(sudo cat $seed_dir/command-keys.yaml | wc -l)\" -eq 37 ] && [ \"\$(sudo grep -c '^  - id: ' $seed_dir/command-keys.yaml)\" -eq 6 ] && [ \"\$(sudo stat -c %u:%a $seed_dir/command-keys.yaml)\" = 0:644 ]"
+    expect "the six seeds are 65 bytes, 65532:65532, mode 0400" server "[ \"\$(sudo stat -c %u:%g:%a:%s $(six_seeds) | sort -u)\" = 65532:65532:400:65 ]"
+    expect "the agent holds the same six keys as the server file" test "$(client 'sudo cat /etc/ostyr/command-keys.yaml | sha256sum')" = "$(server "sudo cat $seed_dir/command-keys.yaml | sha256sum")"
     section_path
     scp_tool "$tool"
     sequence_base="$(date +%s)000"
     update_hex="$(server "sudo $tool sign \$(sudo cat $seed_dir/command_routine_seed) routine-1 routine $AGENT $TENANT $((sequence_base + 1)) update 1.0.0,$(printf 'a%.0s' $(seq 64)),1000,$(printf 'b%.0s' $(seq 128))")"
     policy_hex="$(server "sudo $tool sign \$(sudo cat $seed_dir/command_policy_seed) policy-1 sensitive $AGENT $TENANT $((sequence_base + 2)) update 1.0.0,$(printf 'a%.0s' $(seq 64)),1000,$(printf 'b%.0s' $(seq 128))")"
     change_hex="$(server "sudo $tool sign \$(sudo cat $seed_dir/command_update_seed) update-1 sensitive $AGENT $TENANT $((sequence_base + 3)) change_policy 1,x")"
+    scan_hex="$(server "sudo $tool sign \$(sudo cat $seed_dir/command_av_scan_seed) scan-1 sensitive $AGENT $TENANT $((sequence_base + 4)) update 1.0.0,$(printf 'a%.0s' $(seq 64)),1000,$(printf 'b%.0s' $(seq 128))")"
     since="$(now_stamp)"
     printf '%s\n' "$update_hex" | nats_publish_hex
     poll "attack 10a: an update signed by routine-1 is refused as a sensitive action signed by a routine key" journal_has "$UNIT" "$since" 'sensitive action signed by a routine key'
@@ -411,6 +415,9 @@ section_keys3() {
     poll "attack 10b: an update signed by policy-1 is refused out of scope" journal_has "$UNIT" "$since" 'action `update` is outside the scope of the signing key'
     printf '%s\n' "$change_hex" | nats_publish_hex
     poll "attack 10c: a change_policy signed by update-1 is refused out of scope" journal_has "$UNIT" "$since" 'action `change_policy` is outside the scope of the signing key'
+    since="$(now_stamp)"
+    printf '%s\n' "$scan_hex" | nats_publish_hex
+    poll "attack 10d: an update signed by scan-1 is refused out of scope" journal_has "$UNIT" "$since" 'action `update` is outside the scope of the signing key'
     journal "$UNIT" "$since" | grep -e 'sensitive action' -e 'outside the scope' | tail -n 4 || true
 }
 
@@ -427,33 +434,57 @@ nats pub orders.$TENANT.$AGENT --force-stdin </tmp/keys3-envelope
 SERVER
 }
 
+platform_keys() {
+    server "sudo cat /proc/\$(sudo docker inspect -f '{{.State.Pid}}' \$(sudo docker compose -f $COMPOSE_DIR/compose.yaml --profile passkey ps -q platform))/root/run/secrets/command_keys"
+}
+
 platform_keys_lines() {
-    server "sudo cat /proc/\$(sudo docker inspect -f '{{.State.Pid}}' \$(sudo docker compose -f $COMPOSE_DIR/compose.yaml --profile passkey ps -q platform))/root/run/secrets/command_keys | wc -l"
+    platform_keys | wc -l
+}
+
+refuses_missing_seed() {
+    local output
+    if output="$(compose_server up -d --force-recreate platform 2>&1)"; then return 1; fi
+    grep -qE 'bind source path does not exist: [^ ]*/secrets/command_(update|policy)_seed' <<<"$output"
 }
 
 section_keys3upgrade() {
-    printf '== keys3upgrade: a routine-only host is upgraded by the init.sh rerun, the platform reads three keys only after --force-recreate, the agent after a reissued bundle\n'
-    local seed_dir=$COMPOSE_DIR/secrets bundle=/root/bundle-$AGENT-keys3 digest output
-    server "sudo cp -a $seed_dir/command-keys.yaml /root/keys3-three.yaml && sudo head -n 7 /root/keys3-three.yaml | sudo tee /root/keys3-legacy.yaml >/dev/null && sudo install -o 0 -g 0 -m 0644 /root/keys3-legacy.yaml $seed_dir/command-keys.new && sudo mv -fT $seed_dir/command-keys.new $seed_dir/command-keys.yaml && sudo rm -f $seed_dir/command_update_seed $seed_dir/command_policy_seed"
-    compose_server up -d --force-recreate platform >/dev/null 2>&1
-    expect "the platform holds the routine-only file after its recreate" poll_lines 7
-    output="$(server "cd $COMPOSE_DIR && sudo ./init.sh $HOST" 2>&1)"
-    printf '%s\n' "$output" | grep -e 'command key' -e 'upgraded' | cut -c1-200
-    expect "init.sh printed three expiries and the force-recreate line" test "$(grep -c -e '^command key .* expires on' -e 'docker compose up -d --force-recreate platform' <<<"$output")" -eq 4
-    expect "the host file now holds three keys and the two new seeds exist" server "[ \"\$(sudo cat $seed_dir/command-keys.yaml | wc -l)\" -eq 19 ] && [ \"\$(sudo stat -c %a:%s $seed_dir/command_update_seed $seed_dir/command_policy_seed | sort -u)\" = 400:65 ]"
-    expect "the routine key window is the one of the old file" test "$(server "sudo sed -n 2,7p $seed_dir/command-keys.yaml")" = "$(server 'sudo sed -n 2,7p /root/keys3-legacy.yaml')"
-    expect "the running platform still holds the old inode after the rename (7 lines)" test "$(platform_keys_lines)" -eq 7
-    compose_server up -d >/dev/null 2>&1
-    expect "a plain up -d does not recreate it (still 7 lines)" test "$(platform_keys_lines)" -eq 7
-    compose_server up -d --force-recreate platform >/dev/null 2>&1
-    expect "after --force-recreate the platform reads three keys" poll_lines 19
-    expect "the platform is running" test "$(compose_server ps --services --status running | grep -cx platform)" -eq 1
-    server "cd $COMPOSE_DIR && sudo rm -rf $bundle && sudo ./issue-agent.sh $TENANT $AGENT $bundle $server_ip" | tee /tmp/keys3-issue.out
-    digest="$(sed -n 's/^manifest_digest: //p' /tmp/keys3-issue.out)"
-    server "sudo tar -C $bundle -cf - . | ssh endpoint 'sudo rm -rf /root/ostyr-bundle-keys3 && sudo install -d -m 0700 /root/ostyr-bundle-keys3 && sudo tar -C /root/ostyr-bundle-keys3 -xpf -'"
-    client "cd /srv/ostyr-agent && sudo /bin/bash -p install.sh /srv/ostyr-stage /root/ostyr-bundle-keys3 $digest" | tail -n 4
-    expect "the reinstalled agent is active and holds three keys" client "systemctl is-active ostyr-agent-linux | grep -qx active && [ \"\$(sudo grep -c '^  - id: ' /etc/ostyr/command-keys.yaml)\" -eq 3 ]"
+    printf '== keys3upgrade: a host with 19 lines, then one with 7, is upgraded by init.sh; the platform reads six keys only after --force-recreate, the agent after --replace-keys\n'
+    local seed_dir=$COMPOSE_DIR/secrets bundle=/root/bundle-$AGENT-keys6 digest output held pid command running
+    server "sudo cp -a $seed_dir/command-keys.yaml /root/keys-six.yaml"
+    for held in 19 7; do
+        server "sudo head -n $held /root/keys-six.yaml | sudo tee /root/keys-held.yaml >/dev/null && sudo install -o 0 -g 0 -m 0644 /root/keys-held.yaml $seed_dir/command-keys.new && sudo mv -fT $seed_dir/command-keys.new $seed_dir/command-keys.yaml && sudo rm -f $seed_dir/command_av_scan_seed $seed_dir/command_deploy_seed $seed_dir/command_shell_seed"
+        if [[ "$held" -eq 7 ]]; then server "sudo rm -f $seed_dir/command_update_seed $seed_dir/command_policy_seed"; fi
+        if [[ "$held" -eq 7 ]]; then
+            expect "$held lines: this version is not started without the seeds it mounts" refuses_missing_seed
+            expect "$held lines: the platform that ran goes on" platform_is_healthy
+        else
+            compose_server up -d --force-recreate platform >/dev/null 2>&1
+            expect "$held lines: the platform holds them after its recreate" poll_lines "$held"
+        fi
+        running="$(platform_keys | sha256sum)"
+        output="$(server "cd $COMPOSE_DIR && sudo ./init.sh $HOST" 2>&1)"
+        printf '%s\n' "$output" | grep -e 'command key' -e 'upgraded' -e 'a machine' -e 'older keys' | cut -c1-200
+        command="$(sed -n 's/^command keys upgraded: run \(docker compose [a-z -]*\) (.*/\1/p' <<<"$output")"
+        expect "$held lines: init.sh printed six expiries and the recreate" test "$(grep -c '^command key .* expires on' <<<"$output"):$command" = '6:docker compose --profile passkey up -d --force-recreate platform'
+        expect "$held lines: the host file holds six keys and the six seeds exist" server "[ \"\$(sudo cat $seed_dir/command-keys.yaml | wc -l)\" -eq 37 ] && [ \"\$(sudo stat -c %u:%g:%a:%s $(six_seeds) | sort -u)\" = 65532:65532:400:65 ]"
+        expect "$held lines: the old rows are byte for byte the old ones" test "$(server "sudo head -n $held $seed_dir/command-keys.yaml | sha256sum")" = "$(server 'sudo cat /root/keys-held.yaml | sha256sum')"
+        expect "$held lines: the running platform still holds the old file" test "$(platform_keys | sha256sum)" = "$running"
+        compose_server up -d >/dev/null 2>&1
+        expect "$held lines: a plain up -d does not recreate it" test "$(platform_keys | sha256sum)" = "$running"
+        server "cd $COMPOSE_DIR && sudo $command" >/dev/null 2>&1
+        expect "$held lines: after the printed command the platform reads six keys" poll_lines 37
+        expect "$held lines: and they are those of the host file" test "$(platform_keys | sha256sum)" = "$(server "sudo cat $seed_dir/command-keys.yaml | sha256sum")"
+        poll "$held lines: the platform is ready again" platform_is_healthy
+        section_path
+    done
+    server "cd $COMPOSE_DIR && sudo rm -rf $bundle && sudo ./issue-agent.sh $TENANT $AGENT $bundle $server_ip" >/tmp/keys6-issue.out
+    digest="$(sed -n 's/^manifest_digest: //p' /tmp/keys6-issue.out)"
+    pid="$(client "systemctl show -P MainPID $UNIT")"
+    leak_install "$bundle" "$digest"
+    expect "the agent holds the six keys of the host and is the same process" test "$(agent_keys_sum) $(client "systemctl show -P MainPID $UNIT")" = "$(server "sudo cat $seed_dir/command-keys.yaml | sha256sum") $pid"
     section_path
+    server "sudo rm -rf $bundle /root/keys-six.yaml /root/keys-held.yaml"
 }
 
 readonly LEAK_TOOL=/srv/ostyr/target/command_tool
@@ -499,7 +530,7 @@ leak_update() {
 leak_install() {
     local bundle="$1" digest="$2"
     server "sudo tar -C $bundle -cf - . | ssh endpoint 'sudo rm -rf /root/ostyr-bundle-leak && sudo install -d -m 0700 /root/ostyr-bundle-leak && sudo tar -C /root/ostyr-bundle-leak -xpf -'"
-    client "cd /srv/ostyr-agent && sudo /bin/bash -p install.sh /srv/ostyr-stage /root/ostyr-bundle-leak $digest 2>&1" | grep -e warning -e running -e error || true
+    client "cd /srv/ostyr-agent && sudo /bin/bash -p install.sh --replace-keys /root/ostyr-bundle-leak $digest 2>&1" | cut -c1-300 || true
 }
 
 agent_keys_sum() {
@@ -512,20 +543,22 @@ platform_keys_sum() {
 
 section_keysleak() {
     printf '== keysleak: the recovery text of init.sh followed to its end after a leaked update seed: the agent refuses the old keys and accepts the new ones\n'
-    local seeds=$COMPOSE_DIR/secrets old=/root/keys-leaked bundle=/root/bundle-$AGENT-leak message files command status=0 digest old_sum new_sum marker
+    local seeds=$COMPOSE_DIR/secrets old=/root/keys-leaked bundle=/root/bundle-$AGENT-leak old_bundle=/root/bundle-$AGENT-leak-old old_digest message files command status=0 digest old_sum new_sum held_sum marker
     scp_tool "$LEAK_TOOL"
     section_path
-    server "sudo rm -rf $old $bundle && sudo install -d -m 0700 $old && sudo cp -a $seeds/command_routine_seed $seeds/command_update_seed $seeds/command-keys.yaml $old/"
+    server "sudo rm -rf $old $bundle $old_bundle && sudo install -d -m 0700 $old && sudo cp -a $seeds/command_routine_seed $seeds/command_update_seed $seeds/command-keys.yaml $old/"
+    old_digest="$(server "cd $COMPOSE_DIR && sudo ./issue-agent.sh $TENANT $AGENT $old_bundle $server_ip" | sed -n 's/^manifest_digest: //p')"
     leak_update "before: an order of the leaked update key" $old/command_update_seed accepted
     server "sudo rm $seeds/command_update_seed"
     message="$(server "cd $COMPOSE_DIR && sudo ./init.sh $HOST 2>&1")" || status=$?
     printf '%s\n' "$message"
     expect "init.sh refuses the incomplete set" test "$status" -eq 1
-    files="$(sed -n 's/^error: .*: remove \(.*\) and rerun, then .*$/\1/p' <<<"$message")"
-    command="$(sed -n 's/^error: .*, then in deploy\/compose run \(docker compose [a-z -]*\) (.*$/\1/p' <<<"$message")"
-    expect "the text names four files" test "$(wc -w <<<"$files")" -eq 4
+    files="$(sed -n 's/^error: .* in deploy\/compose run rm -f \(.*\), run init.sh again, then .*$/\1/p' <<<"$message")"
+    command="$(sed -n 's/^error: .*, then run \(docker compose [a-z -]*\) (.*$/\1/p' <<<"$message")"
+    expect "the text speaks of the backup first" grep -q '^error: .*: restore secrets/ from the backup .* Only without a backup, or after a leak' <<<"$message"
+    expect "the text names seven files" test "$(wc -w <<<"$files")" -eq 7
     expect "the text gives one command" test -n "$command"
-    server "sudo rm -f $files && cd $COMPOSE_DIR && sudo ./init.sh $HOST" | grep '^command key'
+    server "cd $COMPOSE_DIR && sudo rm -f $files && sudo ./init.sh $HOST" | grep '^command key'
     old_sum="$(server "sudo cat $old/command-keys.yaml | sha256sum")"
     new_sum="$(server "sudo cat $seeds/command-keys.yaml | sha256sum")"
     expect "the host holds new keys" test "$old_sum" != "$new_sum"
@@ -536,9 +569,10 @@ section_keysleak() {
     leak_update "before the reinstall: the new update key" $seeds/command_update_seed refused
     digest="$(server "cd $COMPOSE_DIR && sudo ./issue-agent.sh $TENANT $AGENT $bundle $server_ip" | sed -n 's/^manifest_digest: //p')"
     marker="$(client 'sudo cat /etc/ostyr/command-keys.issued')"
+    held_sum="$(agent_keys_sum)"
     client "printf '%064d\n' 0 | sudo tee /etc/ostyr/command-keys.issued >/dev/null"
     leak_install "$bundle" "$digest"
-    expect "an agent with a foreign keys file keeps it" test "$(agent_keys_sum)" = "$old_sum"
+    expect "an agent with a foreign keys file keeps it" test "$(agent_keys_sum)" = "$held_sum"
     leak_update "kept keys file: the old update key" $old/command_update_seed accepted
     client "printf '%s\n' '$marker' | sudo tee /etc/ostyr/command-keys.issued >/dev/null"
     leak_install "$bundle" "$digest"
@@ -546,8 +580,14 @@ section_keysleak() {
     leak_update "after: the old update key" $old/command_update_seed refused
     leak_order "after: a ping of the old routine key" $old/command_routine_seed routine-1 routine ping "" refused
     leak_update "after: the new update key" $seeds/command_update_seed accepted
+    leak_install "$old_bundle" "$old_digest"
+    expect "the bundle issued before the leak is refused and the new keys stay" test "$(agent_keys_sum)" = "$new_sum"
     section_path
-    server "sudo rm -rf $old $bundle"
+    server "sudo rm -rf $old $bundle $old_bundle"
+}
+
+platform_is_healthy() {
+    server "[ \"\$(sudo docker inspect -f '{{.State.Health.Status}}' \$(sudo docker compose -f $COMPOSE_DIR/compose.yaml --profile passkey ps -q platform))\" = healthy ]"
 }
 
 platform_keys_are() {

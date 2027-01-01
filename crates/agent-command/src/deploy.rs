@@ -48,6 +48,8 @@ pub const DEPLOY_FAILURE_WORDS: &[&str] = &[
     "rollback_unsupported",
     "interrupted",
     "protected_package_lost",
+    "repair_after_restart",
+    "installer_aborted",
 ];
 
 

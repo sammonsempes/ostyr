@@ -70,6 +70,10 @@ $DATA_LEFTOVER_SECOND = 'C:\ProgramData\Ostyr.leftover2'
 $SC_PATH = 'C:\Windows\System32\sc.exe'
 $SERVICE_NAME = 'OstyrAgent'
 $WEVTUTIL_PATH = 'C:\Windows\System32\wevtutil.exe'
+$FSUTIL_PATH = 'C:\Windows\System32\fsutil.exe'
+$TAG_RE = '\A\s*[^\n]*\b0x([0-9a-fA-F]{8})\s*(\n|\z)'
+$LINK_TAG_BIT = 0x20000000
+$DATA_PARENT = 'C:\ProgramData'
 $DEFENDER_LOG = 'Microsoft-Windows-Windows Defender/Operational'
 $DEFENDER_LOG_BYTES = 67108864
 $EXE_NAME = 'ostyr-agent-windows.exe'
@@ -215,6 +219,19 @@ function Assert-NotReparsePoint([string]$Path, [string]$Name) {
 }
 
 
+function Assert-AncestorNotLink([string]$Path, [string]$Name) {
+    if (([System.IO.File]::GetAttributes($Path) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        $text = (Invoke-Native 'fsutil.exe reparsepoint query' $FSUTIL_PATH @('reparsepoint', 'query', $Path)) -join "`n"
+        if (-not ($text -cmatch $TAG_RE)) {
+            Stop-Install "$Name carries a mark that fsutil.exe does not name, nothing was changed"
+        }
+        if (([Convert]::ToUInt32($Matches[1], 16) -band $LINK_TAG_BIT) -ne 0) {
+            Stop-Install "$Name is a link, a junction or a mounted volume, nothing was changed"
+        }
+    }
+}
+
+
 function Assert-OwnLocation {
     $directory = [System.IO.Path]::GetFullPath($PSScriptRoot)
     Assert-NotReparsePoint $PSCommandPath 'the script file'
@@ -223,7 +240,7 @@ function Assert-OwnLocation {
     Assert-WritableByTrustedOnly $directory $true $OWN_WRITE_MASK 'the script directory'
     $ancestor = [System.IO.Path]::GetDirectoryName($directory)
     while ($null -ne $ancestor) {
-        Assert-NotReparsePoint $ancestor 'an ancestor of the script directory'
+        Assert-AncestorNotLink $ancestor 'an ancestor of the script directory'
         Assert-WritableByTrustedOnly $ancestor $true $ANCESTOR_WRITE_MASK 'an ancestor of the script directory'
         $ancestor = [System.IO.Path]::GetDirectoryName($ancestor)
     }
@@ -696,6 +713,13 @@ function Assert-NotInstalled {
 }
 
 
+function Assert-DataParentNotEncrypted {
+    if (([System.IO.File]::GetAttributes($DATA_PARENT) -band [System.IO.FileAttributes]::Encrypted) -ne 0) {
+        Stop-Install "$DATA_PARENT is encrypted, so the service could not read its own files: run C:\Windows\System32\cipher.exe /d $DATA_PARENT on the PC itself (not over ssh), then the same command again, nothing was changed"
+    }
+}
+
+
 function Get-RecoveryText([string]$Recovery) {
     "nothing was removed; $Recovery; then run install.ps1 -Uninstall again"
 }
@@ -716,7 +740,7 @@ function Test-TrustedDirectory([string]$Path) {
 function Assert-RootAncestors([string]$Root, [string]$Name) {
     $ancestor = [System.IO.Path]::GetDirectoryName($Root)
     while ($null -ne $ancestor) {
-        Assert-NotReparsePoint $ancestor "an ancestor of the $Name"
+        Assert-AncestorNotLink $ancestor "an ancestor of the $Name"
         Assert-WritableByTrustedOnly $ancestor $true $ANCESTOR_WRITE_MASK "an ancestor of the $Name"
         $ancestor = [System.IO.Path]::GetDirectoryName($ancestor)
     }
@@ -854,6 +878,7 @@ function Invoke-Install {
     Assert-ReleaseKeysArguments
     Assert-OwnLocation
     Assert-NotInstalled
+    Assert-DataParentNotEncrypted
     Read-Stage
     Read-Bundle
     if ($RELEASE_KEYS_GIVEN) {

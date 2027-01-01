@@ -1,6 +1,6 @@
 use crate::error::SessionError;
 use crate::model::{Menu, Opened, Principal, Session, WebState, Window};
-use crate::terminal::keep_handles;
+use crate::terminal::{keep_handles, terminal_on, TERMINAL_PATH};
 use crate::types::Random;
 use axum::http::header::COOKIE;
 use axum::http::HeaderMap;
@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 use subtle::ConstantTimeEq;
 
 
@@ -117,6 +117,17 @@ pub fn create_session(state: &WebState, username: &str, token: SecretString) -> 
 }
 
 
+/// The pages without a link in the bar: those of the setting, and the terminal while it is off.
+pub fn hidden_pages(state: &WebState) -> Arc<Vec<String>> {
+    let hidden = state.hidden_links.load_full();
+    if terminal_on(state) {
+        hidden
+    } else {
+        Arc::new(hidden.iter().cloned().chain([TERMINAL_PATH.to_owned()]).collect())
+    }
+}
+
+
 pub fn find_session(state: &WebState, headers: &HeaderMap) -> Option<Principal> {
     let now = (state.clock)();
     let key = session_key(&cookie_value(headers, SESSION_COOKIE)?);
@@ -125,8 +136,16 @@ pub fn find_session(state: &WebState, headers: &HeaderMap) -> Option<Principal> 
         key: key.clone(),
         token: session.token.clone(),
         csrf: session.csrf.clone(),
-        hidden: state.hidden_links.load_full(),
+        hidden: hidden_pages(state),
     })
+}
+
+
+/// Whether the web session of this key is still open: not logged out, not evicted, not expired.
+pub fn session_lives(state: &WebState, key: &str) -> bool {
+    let now = (state.clock)();
+    let sessions = state.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+    sessions.get(key).is_some_and(|session| session.expires > now)
 }
 
 

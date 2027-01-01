@@ -49,6 +49,7 @@ fn a_session_generates_reloads_and_stops_at_quit() -> TestResult {
     let reloader = Reloader {
         runner: &succeeding_runner,
         readback: &|_: &str, _: &[String], _: Duration| zone_listing(&zone),
+        now: &std::time::Instant::now,
         audit: &*sink,
         context: &zone_context,
     };
@@ -96,6 +97,7 @@ fn a_failed_run_is_reported_and_the_session_goes_on() -> TestResult {
     let reloader = Reloader {
         runner: &succeeding_runner,
         readback: &|_: &str, _: &[String], _: Duration| zone_listing(&zone),
+        now: &std::time::Instant::now,
         audit: &*sink,
         context: &zone_context,
     };
@@ -135,6 +137,7 @@ fn failures_of_the_report_and_the_input_propagate() -> TestResult {
     let reloader = Reloader {
         runner: &succeeding_runner,
         readback: &|_: &str, _: &[String], _: Duration| zone_listing(&zone),
+        now: &std::time::Instant::now,
         audit: &*sink,
         context: &zone_context,
     };
@@ -192,6 +195,7 @@ fn a_failed_zone_reload_is_reported_after_the_summary() -> TestResult {
     let reloader = Reloader {
         runner: &failing_runner,
         readback: &stale_readback,
+        now: &std::time::Instant::now,
         audit: &*sink,
         context: &zone_context,
     };
@@ -231,6 +235,7 @@ fn one_run_reads_the_clock_once_and_the_source_and_the_zone_share_it() -> TestRe
     let reloader = Reloader {
         runner: &succeeding_runner,
         readback: &|_: &str, _: &[String], _: Duration| zone_listing(&zone),
+        now: &std::time::Instant::now,
         audit: &*sink,
         context: &zone_context,
     };

@@ -256,6 +256,7 @@ async fn issue(
         desktop: Some(&held.desktop),
         shell: None,
         deploy: None,
+        av_scan: None,
         limits: Limits::default(),
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: DEADLINE,

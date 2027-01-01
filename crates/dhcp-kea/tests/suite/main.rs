@@ -13,6 +13,7 @@ mod history;
 mod history_types;
 mod ingest;
 mod resume;
+mod retention;
 mod row;
 mod sources;
 mod stays;

@@ -129,7 +129,7 @@ fn wanted(spec: &JournalSpec) -> usize {
 
 
 /// The next entries of the script after the cursor, as many as asked for, then the trailer: what `journalctl` prints.
-fn paged(spec: &JournalSpec, sink: &mut JournalSink<'_>) -> Result<JournalEnd, SourceError> {
+pub fn paged(spec: &JournalSpec, sink: &mut JournalSink<'_>) -> Result<JournalEnd, SourceError> {
     note_round(spec)?;
     let text = fs::read_to_string(&spec.program)?;
     let after = argument(spec, "--after-cursor=");
@@ -149,7 +149,7 @@ fn paged(spec: &JournalSpec, sink: &mut JournalSink<'_>) -> Result<JournalEnd, S
 
 
 /// A journal that always holds as many entries as are asked for.
-fn endless(spec: &JournalSpec, sink: &mut JournalSink<'_>) -> Result<JournalEnd, SourceError> {
+pub fn endless(spec: &JournalSpec, sink: &mut JournalSink<'_>) -> Result<JournalEnd, SourceError> {
     note_round(spec)?;
     let last = argument(spec, "--after-cursor=").and_then(cursor_place).map_or(0, |place| place.number);
     (last + 1..=last + wanted(spec) as u64).try_for_each(|index| sink(line_entry(entry(index).as_bytes())?).map(|_| ()))?;

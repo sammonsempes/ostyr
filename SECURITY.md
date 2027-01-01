@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Ostyr is pre-alpha and has no release. Only the `main` branch is supported: fixes land there.
+The latest release and the `main` branch are supported. A fix lands on `main` and, when it is serious, in a patch release.
 
 ## Reporting a vulnerability
 

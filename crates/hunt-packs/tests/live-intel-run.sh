@@ -41,10 +41,11 @@ run() { /tmp/hunt_intel_run pg.yaml loader.yaml "reader-$1.yaml" ostyr events "$
 echo "--- setup: events 30 days old for tenants ia and ib, one IOC table and dictionary per tenant, one reader user per tenant"
 ch "CREATE DATABASE IF NOT EXISTS ostyr" >/dev/null
 ch "DROP TABLE IF EXISTS ostyr.events" >/dev/null
-ch "CREATE TABLE ostyr.events (tenant String, \`@timestamp\` DateTime('UTC'), \`source.ip\` String, \`destination.ip\` String, \`host.name\` String) ENGINE = MergeTree ORDER BY (tenant, \`@timestamp\`)" >/dev/null
+ch "CREATE TABLE ostyr.events (tenant String, \`@timestamp\` DateTime('UTC'), \`source.ip\` String, \`destination.ip\` String, \`host.name\` String, \`event.dataset\` LowCardinality(String) MATERIALIZED if(\`host.name\` = 'syslog-host', 'syslog.auth', '')) ENGINE = MergeTree ORDER BY (tenant, \`@timestamp\`)" >/dev/null
 ch "INSERT INTO ostyr.events VALUES
  ('ia', now() - 2592000 + 3600, '192.0.2.1', '10.0.0.1', 'a-host'),
  ('ia', now() - 2592000 + 3600, '10.0.0.9', '10.0.0.1', 'a-other'),
+ ('ia', now() - 2592000 + 3600, '198.51.100.77', '10.0.0.1', 'syslog-host'),
  ('ib', now() - 2592000 + 3600, '192.0.2.1', '10.0.0.1', 'b-host'),
  ('ib', now() - 2592000 + 3600, '203.0.113.9', '10.0.0.2', 'b-host2')" >/dev/null
 for tenant in ia ib; do
@@ -79,7 +80,7 @@ printf 'ipv4\t198.51.100.77\nipv4\t192.0.2.1\n' >values-2.tsv
 printf 'ipv4\t198.51.100.77\nipv4\t192.0.2.1\nipv4\t198.51.100.200\n' >values-3.tsv
 printf 'ipv4\t203.0.113.9\n' >values-b.tsv
 
-echo "--- 1. a first value that matches nothing: recorded, no alert, the whole reservation back"
+echo "--- 1. a first value that only a syslog line claims: recorded, no alert, the whole reservation back"
 check "round 1" "new=1 reserved=200 hunted=1 inserted=0 returned=200 batches=1 refused_values=0 over_budget=0 stop=none" "$(run ia values-1.tsv)"
 check "round 1 budget" "0" "$(sql -c "SELECT used FROM hunt_intel_alert_budget WHERE tenant = 'ia'")"
 echo "--- 2. a new indicator matching one event raises one alert for ia only"

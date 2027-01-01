@@ -265,7 +265,11 @@ async fn the_form_less_posture_page_shows_the_permission_page_when_the_api_refus
     set_mode(&rig, Mode::Status(StatusCode::FORBIDDEN))?;
     let refused = fire(&rig, get_with("/posture", &session)).await?;
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
-    assert!(refused.body.contains("You do not have the permission") && !refused.body.contains("name=\"account\"") && !refused.body.contains(LEAK));
+    assert!(
+        refused.body.contains("Your account has no access to this page.")
+            && !refused.body.contains("name=\"account\"")
+            && !refused.body.contains(LEAK)
+    );
     assert_eq!(posture_requests(&rig)?, [PROBE.to_owned()]);
     set_mode(&rig, Mode::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
     assert_eq!(fire(&rig, get_with("/posture", &session)).await?.status, StatusCode::BAD_GATEWAY);
@@ -298,7 +302,7 @@ async fn a_page_over_the_body_cap_shows_its_own_text_and_a_link_to_the_first_pag
     let reply = fire(&rig, get_with("/posture/a%2Fb", &session)).await?;
     assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
     assert!(reply.body.contains("This page of findings is too large to show."));
-    assert!(reply.body.contains("action=\"/posture/a%2Fb\"") && !reply.body.contains("The service is not available"));
+    assert!(reply.body.contains("action=\"/posture/a%2Fb\"") && !reply.body.contains("This part of Ostyr is not answering"));
     assert_hardened(&reply);
     let french_request = Req {
         language: Some("fr".to_owned()),

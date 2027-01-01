@@ -110,8 +110,8 @@ ch "GRANT SELECT ON ostyr.iocs_v2 TO retro_reader" >/dev/null
 ch "GRANT dictGet ON ostyr.ioc_trie TO retro_reader" >/dev/null
 ch "DROP TABLE IF EXISTS ostyr.events_slow" >/dev/null
 ch "DROP TABLE IF EXISTS ostyr.events" >/dev/null
-ch "CREATE TABLE ostyr.events (tenant String, \`@timestamp\` DateTime('UTC'), \`source.ip\` String, \`destination.ip\` String, \`host.name\` String) ENGINE = MergeTree ORDER BY (tenant, \`@timestamp\`)" >/dev/null
-ch "CREATE VIEW ostyr.events_slow AS SELECT * FROM ostyr.events WHERE sleepEachRow(0.5) = 0" >/dev/null
+ch "CREATE TABLE ostyr.events (tenant String, \`@timestamp\` DateTime('UTC'), \`source.ip\` String, \`destination.ip\` String, \`host.name\` String, \`event.dataset\` LowCardinality(String) MATERIALIZED '') ENGINE = MergeTree ORDER BY (tenant, \`@timestamp\`)" >/dev/null
+ch "CREATE VIEW ostyr.events_slow AS SELECT *, \`event.dataset\` FROM ostyr.events WHERE sleepEachRow(0.5) = 0" >/dev/null
 ch "GRANT SELECT ON ostyr.events_slow TO retro_reader" >/dev/null
 ch "ALTER TABLE ostyr.iocs_v2 DELETE WHERE 1 SETTINGS mutations_sync = 2" >/dev/null 2>&1 || true
 now_sql="now() - 60"
@@ -252,6 +252,7 @@ if /tmp/retro_run reader.yaml ostyr events_slow "$(date -u -d '-10 minutes' +%FT
     echo "FAIL slow view not refused"; failures=$((failures + 1))
 else
     head -3 slow.err
+    grep -q 'Timeout' slow.err && echo "PASS slow view is Timeout" || { echo "FAIL slow view is not Timeout"; failures=$((failures + 1)); }
 fi
 curl -sS -D - -o /dev/null --cacert /etc/ostyr-lab/ca.pem -u "$CLICKHOUSE_USER:$CLICKHOUSE_PASSWORD" "$url/?max_execution_time=1" \
     --data-binary "SELECT count() FROM ostyr.events_slow" | grep -i 'x-clickhouse-exception-code'
@@ -331,6 +332,46 @@ if timeout 60 /tmp/retro_schedule ignore.yaml audit-wide.jsonl wide.state 1 >wid
 else
     grep -q 'IgnoreNetworks(Entry(1))' wide.err && echo "PASS a /8 is refused by its index" || { echo "FAIL the refusal does not name the entry"; failures=$((failures + 1)); }
 fi
+
+echo "--- a syslog line is no proof of its source: 1200 claimed addresses raise nothing, an agent's event does (R01LG3B1)"
+reset_alerts
+ch "ALTER TABLE ostyr.iocs_v2 DELETE WHERE 1 SETTINGS mutations_sync = 2" >/dev/null
+ch "DROP TABLE ostyr.events_slow" >/dev/null
+ch "DROP TABLE ostyr.events SYNC" >/dev/null
+ch "CREATE TABLE ostyr.events (tenant String, \`@timestamp\` DateTime('UTC'), \`source.ip\` String, \`destination.ip\` String, \`host.name\` String, \`event.dataset\` LowCardinality(String)) ENGINE = MergeTree ORDER BY (tenant, \`@timestamp\`)" >/dev/null
+{
+    for number in $(seq 0 1199); do flood_line "45.0.$((number / 200)).$((number % 200 + 1))"; done
+    for last in 66 67 68 69 70 71; do flood_line "192.0.2.$last"; done
+    flood_line 203.0.113.9
+} >claims.jsonl
+load_iocs full.yaml claims.jsonl
+sleep 3
+cp full.yaml claims.yaml
+printf '  ignore_networks:\n    - 203.0.113.9/32\n' >>claims.yaml
+round_of() {
+    timeout 60 /tmp/retro_schedule claims.yaml "audit-$1.jsonl" "$1.state" 1 >"$1.out" 2>"$1.err"
+    cat "$1.out" >&2
+    grep -oE " ($2)=[^ ]*" "$1.out" | tr -d '\n' | sed 's/^ //'
+}
+event_columns="(tenant, \`@timestamp\`, \`source.ip\`, \`destination.ip\`, \`host.name\`, \`event.dataset\`)"
+ch "INSERT INTO ostyr.events $event_columns SELECT 'tenant-a', now() - 30, concat('45.0.', toString(intDiv(number, 200)), '.', toString(number % 200 + 1)), '', concat('claimed-', toString(number % 60)), 'syslog.auth' FROM numbers(1200)" >/dev/null
+ch "INSERT INTO ostyr.events $event_columns VALUES
+ ('tenant-a', now() - 30, 'x', '', 'claimed-1', 'syslog.auth'),
+ ('tenant-a', now() - 30, '203.0.113.9', '', 'claimed-1', 'syslog.daemon'),
+ ('tenant-a', now() - 30, '192.0.2.66', '', 'agent-host', 'linux.auth')" >/dev/null
+check "the flood leaves one group, no cut, no refused address, nothing ignored" "groups=1 not_an_ip=0 truncated=false ignored=Some(0)" "$(round_of claims 'groups|not_an_ip|truncated|ignored')"
+check "the one alert is the agent's" "intel.retro_match.ip agent-host" "$(sql "SELECT rule_id || ' ' || host_name FROM alerts WHERE tenant = 'tenant-a'")"
+ch "INSERT INTO ostyr.events $event_columns VALUES
+ ('tenant-a', now() - 30, '192.0.2.67', '', 'no-dataset', ''),
+ ('tenant-a', now() - 30, '192.0.2.68', '', 'journal', 'journald.syslog'),
+ ('tenant-a', now() - 30, '192.0.2.69', '', 'longer-word', 'syslogx.a'),
+ ('tenant-a', now() - 30, '192.0.2.70', '', 'no-dot', 'syslog'),
+ ('tenant-a', now() - 30, '192.0.2.71', '', 'upper-case', 'SYSLOG.auth'),
+ ('tenant-a', now() - 30, 'x', '', 'agent-host', 'linux.auth'),
+ ('tenant-a', now() - 30, '203.0.113.9', '', 'agent-host', 'linux.auth')" >/dev/null
+check "every other dataset is told, counted and ignored as before" "groups=6 not_an_ip=1 truncated=false inserted=5 known=1 ignored=Some(1)" "$(round_of others 'groups|not_an_ip|truncated|inserted|known|ignored')"
+check "the machines named" "agent-host journal longer-word no-dataset no-dot upper-case" "$(sql "SELECT string_agg(host_name, ' ' ORDER BY host_name COLLATE \"C\") FROM alerts WHERE tenant = 'tenant-a'")"
+check "a second round adds nothing" "inserted=0 known=6" "$(round_of again 'inserted|known')"
 
 echo "--- a failed round names its cause and is retried 300 s after it ended, not after the interval of 3600 s"
 printf 'wrong-password' >retry.pw

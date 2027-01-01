@@ -4,9 +4,9 @@ use crate::error::SensorError;
 use crate::error::SourceError;
 use crate::model::{
     ArrayMemory, ClamavSettings, CommandSpec, Cursor, DiskHealth, DiskPlace, DisksSettings, DisksState, DockerLogsSettings, ExecProbeSettings,
-    Failure, Follower, JournalEnd, JournalSettings, JournalSpec, LaneBook, LinuxFile, MetricsSettings, OsquerySettings, Package, PackageList,
-    PackageSkip, PackagesSettings, Paths, PromptReply, RemoteSettings, SensorSettings, SourceSettings, StateDir, SuricataSettings, UnitMemory,
-    UpdateSettings, WatchedUnit,
+    Failure, Follower, HostLook, JournalEnd, JournalSettings, JournalSpec, LaneBook, LinuxFile, MetricsSettings, OsquerySettings, Package,
+    PackageList, PackageSkip, PackagesSettings, Paths, PromptReply, RemoteSettings, SensorSettings, SourceSettings, StateDir, SuricataSettings,
+    UnitMemory, UpdateSettings, WatchedUnit,
 };
 use arc_swap::ArcSwap;
 use core_config::reload::ReloadEngine;
@@ -174,6 +174,10 @@ pub type StoreCursorFn = fn(&crate::model::SuricataEnv, &crate::suricata::StateN
 pub type StoreDockerCursorFn = fn(&crate::model::DockerEnv, &str, &str, &ndr::model::Follower) -> Result<u64, SourceError>;
 
 
+/// Reads the names of a container from its held directory, given its id; a test double removes the directory just before the read.
+pub type ReadDockerNamesFn = fn(&OwnedFd, &str) -> (crate::model::DockerNames, crate::model::DockerCounts);
+
+
 /// Receives each line of a `journalctl` run; `Ok(false)` stops the run, an error ends it and is returned.
 pub type JournalSink<'sink> = dyn FnMut(crate::model::JournalEntry) -> Result<bool, SourceError> + 'sink;
 
@@ -224,6 +228,14 @@ pub type ProbeJob = Box<dyn FnOnce() -> ProbeResult + Send>;
 /// Realtime minus monotonic nanoseconds; a test double injects any offset.
 #[cfg(target_os = "linux")]
 pub type OffsetFn = fn() -> i128;
+
+
+/// The `event.action` of a file event and the path it is about.
+pub type FimVerdict<'a> = (&'static str, Option<&'a str>);
+
+
+/// Looks at one path of the host without following it (production: `fim::look_at_host`); a test double injects any change time and clock.
+pub type HostLookFn = fn(&Path) -> std::io::Result<HostLook>;
 
 
 /// Monotonic seconds; a test double injects any clock.

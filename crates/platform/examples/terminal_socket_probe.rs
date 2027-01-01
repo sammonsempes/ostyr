@@ -12,8 +12,9 @@ mod body {
     use core_api::server::{new_listener, run_module};
     use futures_util::{stream, StreamExt};
     use platform::serve::start_log_bridge;
-    use platform::terminal_socket::{pump, terminal_channels, terminal_upgrade, SessionSide, OUTPUT_FRAMES};
+    use platform::terminal_socket::{pump, terminal_channels, terminal_upgrade, Revocation, SessionSide, OUTPUT_FRAMES};
     use platform::terminal_wire::ClientItem;
+    use platform::types::EndCause;
     use remote_shell::session::CloseReason;
     use std::error::Error;
     use std::future::ready;
@@ -21,6 +22,7 @@ mod body {
     use std::process::ExitCode;
     use std::time::Instant;
     use tokio::sync::mpsc::Sender;
+    use tokio::sync::oneshot;
     use tracing_subscriber::fmt::writer::BoxMakeWriter;
     use zeroize::Zeroizing;
 
@@ -117,16 +119,27 @@ mod body {
     }
 
 
+    /// Nobody checks the caller of a probe: the sender is kept to the end of the socket.
+    fn never_revoked(word: oneshot::Receiver<&'static str>) -> Revocation {
+        Revocation {
+            word,
+            cause: EndCause::default(),
+            session: "probe".to_owned(),
+        }
+    }
+
+
     async fn attach(uri: Uri, upgrade: WebSocketUpgrade) -> Response {
         let mode = uri.query().unwrap_or("echo").to_owned();
         terminal_upgrade(upgrade)
             .on_failed_upgrade(|_error| say("  upgrade failed"))
             .on_upgrade(move |socket| async move {
                 let began = Instant::now();
+                let (_kept, word) = oneshot::channel();
                 let (ends, side) = terminal_channels();
                 tokio::spawn(session(mode.clone(), side));
                 say(&format!("open {mode} [{}]", memory()));
-                let end = pump(socket, ends).await;
+                let end = pump(socket, ends, never_revoked(word)).await;
                 say(&format!("end {mode} {end} after {} ms [{}]", began.elapsed().as_millis(), memory()));
             })
     }

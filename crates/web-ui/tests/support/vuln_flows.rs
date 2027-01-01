@@ -37,7 +37,7 @@ async fn the_vulnerability_list_shows_rows_badges_notices_and_the_next_page() ->
         "<td>-</td>",
         "<td>7.5</td>",
         "<td>0.250</td>",
-        "<strong class=\"badge\">KEV</strong>",
+        "<strong class=\"badge\">Already used by attackers (KEV)</strong>",
         "<td>900</td>",
         "<td>2026-03-01T09:00:00Z</td>",
         "action=\"/vulnerabilities/host-1\"",

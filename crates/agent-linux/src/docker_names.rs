@@ -209,8 +209,16 @@ pub fn label_of(text: Option<&str>) -> (Option<String>, u64) {
 }
 
 
-/// The service label of a labels object: counted first, read only when at most `MAX_LABELS` keys, and only the Compose key, as a string.
-pub fn service_of(labels: &RawValue) -> (Option<String>, DockerCounts) {
+/// A name an operator may write in the settings: the grammar of a Docker name, at most the length a kept name has.
+pub fn is_docker_name(name: &str) -> bool {
+    name.len() <= MAX_NAME_CHARS
+        && name.bytes().next().is_some_and(|first| first.is_ascii_alphanumeric())
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
+
+/// The service label of a labels object, its counts and whether it is known (a service, or no such label at all): counted first, read only when at most `MAX_LABELS` keys, and only the Compose key, as a string.
+pub fn service_of(labels: &RawValue) -> (Option<String>, DockerCounts, bool) {
     if count_keys(labels.get()) > MAX_LABELS {
         (
             None,
@@ -218,27 +226,30 @@ pub fn service_of(labels: &RawValue) -> (Option<String>, DockerCounts) {
                 names_too_many_labels: 1,
                 ..DockerCounts::default()
             },
+            false,
         )
     } else {
         match serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(labels.get()) {
             Ok(map) => {
                 let text = map.get(SERVICE_LABEL).and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
                 let (kept, refused) = label_of(text.as_deref());
+                let known = kept.is_some() || !map.contains_key(SERVICE_LABEL);
                 (
                     kept,
                     DockerCounts {
                         names_refused: refused + u64::from(map.contains_key(SERVICE_LABEL) && text.is_none()),
                         ..DockerCounts::default()
                     },
+                    known,
                 )
             }
-            Err(error) => (None, fault_counts(parse_failed(&error))),
+            Err(error) => (None, fault_counts(parse_failed(&error)), false),
         }
     }
 }
 
 
-/// The names of one configuration file's bytes of the container `id`.
+/// The names of one configuration file's bytes of the container `id`; a file without its `Config` object does not say whether there is a service.
 pub fn parse_names(bytes: &[u8], id: &str) -> Result<(DockerNames, DockerCounts), NamesFault> {
     let text = std::str::from_utf8(bytes).map_err(|_| NamesFault::BadJson)?;
     let file: ConfigFile = serde_json::from_str(text).map_err(|error| parse_failed(&error))?;
@@ -246,15 +257,21 @@ pub fn parse_names(bytes: &[u8], id: &str) -> Result<(DockerNames, DockerCounts)
         Err(NamesFault::Mismatch)
     } else {
         let (container, refused) = label_of(file.name.as_deref().map(|name| name.strip_prefix('/').unwrap_or(name)));
-        let (service, found) = file.config.map_or_else(
-            || (None, DockerCounts::default()),
+        let (service, found, known) = file.config.map_or_else(
+            || (None, DockerCounts::default(), false),
             |config| match serde_json::from_str::<ConfigBody>(config.get()) {
-                Ok(body) => body.labels.map_or_else(|| (None, DockerCounts::default()), service_of),
-                Err(error) => (None, fault_counts(parse_failed(&error))),
+                Ok(body) => body.labels.map_or_else(|| (None, DockerCounts::default(), true), service_of),
+                Err(error) => (None, fault_counts(parse_failed(&error)), false),
             },
         );
+        let whole = known && container.is_some();
         Ok((
-            DockerNames { container, service, age: 0 },
+            DockerNames {
+                container,
+                service,
+                whole,
+                age: 0,
+            },
             DockerCounts {
                 names_refused: found.names_refused + refused,
                 ..found

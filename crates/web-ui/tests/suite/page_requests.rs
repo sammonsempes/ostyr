@@ -1,4 +1,4 @@
-use super::host_flows::{answer, ask_of, full, harness_over, login_handler, series_body, Behaviour};
+use super::host_flows::{answer, ask_of, beats_body, full, harness_over, login_handler, series_body, Behaviour};
 use super::network_flows::{asset_page, detail_of, events_by_address, value_of};
 use super::workstation_flows::{linux_all, two_open};
 use crate::harness::{fire, get_with, sign_in, Harness, Reply, WALL_NOW};
@@ -27,17 +27,21 @@ const AGENTS: usize = 10;
 const DEVICES: usize = 5;
 
 
-const HOSTS_REQUESTS: usize = 51;
+/// The heartbeats, whose refusal stops nothing, then the asset list.
+const HEARTBEATS_AND_LIST: usize = 2;
 
 
-const WORKSTATIONS_REQUESTS: usize = 71;
+const HOSTS_REQUESTS: usize = 52;
+
+
+const WORKSTATIONS_REQUESTS: usize = 72;
 
 
 const NETWORK_REQUESTS: usize = 56;
 
 
-/// `/hosts` lists the devices too, reads nothing for them and leaves their four cells empty.
-const HOSTS_EMPTY_CELLS: usize = 20;
+/// `/hosts` lists the devices too, reads nothing for them and leaves their five cells empty.
+const HOSTS_EMPTY_CELLS: usize = 25;
 
 
 /// The page, its requests and its empty cells.
@@ -55,12 +59,12 @@ const LOADS: usize = 3;
 const SIGN_IN_REQUESTS: usize = 2;
 
 
-/// The first read of the fifth agent on `/hosts`: the asset list and four agents of five reads were served.
-const HOSTS_REFUSED_FROM: usize = 22;
+/// The first read of the fifth agent on `/hosts`: the heartbeats, the asset list and four agents of five reads were served.
+const HOSTS_REFUSED_FROM: usize = 23;
 
 
-/// The asset read of the fifth agent on `/workstations`: the asset list and four agents of seven reads were served.
-const WORKSTATIONS_REFUSED_FROM: usize = 30;
+/// The asset read of the fifth agent on `/workstations`: the heartbeats, the asset list and four agents of seven reads were served.
+const WORKSTATIONS_REFUSED_FROM: usize = 31;
 
 
 /// The first read of the fifth agent on `/network`: the asset list, five devices of three reads and four agents of four reads were served.
@@ -70,10 +74,11 @@ const NETWORK_REFUSED_FROM: usize = 33;
 const REFUSED_AGENTS: usize = 6;
 
 
-const HOST_CELLS: usize = 4;
+/// The heartbeats were read before the refusal, so the figures only.
+const HOST_CELLS: usize = 3;
 
 
-const WORKSTATION_CELLS: usize = 6;
+const WORKSTATION_CELLS: usize = 5;
 
 
 const NETWORK_CELLS: usize = 4;
@@ -107,6 +112,13 @@ fn listed() -> Behaviour {
 }
 
 
+fn heard() -> Behaviour {
+    let names: Vec<String> = (0..AGENTS).map(|index| format!("pc{index}")).collect();
+    let agents: Vec<(&str, &str, &str)> = names.iter().map(|name| (name.as_str(), "2023-11-14T22:12:20Z", "0.4.1")).collect();
+    Behaviour::Raw(beats_body(&agents, "2023-11-14T22:13:20Z"))
+}
+
+
 fn series(query: &str) -> Behaviour {
     let now = WALL_NOW.unsigned_abs();
     let last = now - now % NETWORK_TRAFFIC_STEP - NETWORK_TRAFFIC_STEP;
@@ -122,6 +134,7 @@ fn served(path: &str, query: &str) -> Behaviour {
     let decoded = path.replace("%3A", ":");
     let id = decoded.rsplit('/').next().unwrap_or("");
     match (path, id.strip_prefix("name:netdev:")) {
+        ("/agents", _) => heard(),
         ("/assets", _) => listed(),
         ("/events/search", _) => events_by_address(&value_of(query, "ip")),
         ("/metrics/series", _) => series(query),
@@ -217,15 +230,15 @@ async fn the_shipped_limit_admits_three_loads_of_the_dearest_page_and_a_sign_in(
 
 
 #[tokio::test]
-async fn a_page_refused_at_its_first_request_is_the_throttled_page() -> TestResult {
+async fn a_page_refused_from_its_first_request_is_the_throttled_page() -> TestResult {
     for path in ["/hosts", "/workstations"] {
         let (reply, requests) = load(path, 1).await?;
-        assert_eq!((reply.status, requests), (StatusCode::TOO_MANY_REQUESTS, 1), "{path}");
+        assert_eq!((reply.status, requests), (StatusCode::TOO_MANY_REQUESTS, HEARTBEATS_AND_LIST), "{path}");
         assert!(reply.body.contains(text(Language::English, "error_throttled")), "{path}: {}", reply.body);
     }
     let (reply, requests) = load("/network", 1).await?;
     assert_eq!((reply.status, requests), (StatusCode::OK, 1));
-    assert!(reply.body.contains("reads stopped: busy"), "{}", reply.body);
+    assert!(reply.body.contains("could not be checked (busy)"), "{}", reply.body);
     Ok(())
 }
 

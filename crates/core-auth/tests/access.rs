@@ -14,10 +14,11 @@ use core_auth::rbac::{
     MAX_CUSTOM_ROLES, MAX_ROLES_FILE_BYTES, MAX_ROLE_NAME_BYTES, MAX_ROLE_PERMISSIONS, PERMISSION_ALERTS_READ, PERMISSION_ALERTS_TRIAGE,
     PERMISSION_ATTACK_PATHS_READ, PERMISSION_AUDIT_READ, PERMISSION_BACKUP_READ, PERMISSION_CASES_READ, PERMISSION_CASES_WRITE, PERMISSION_CMDB_READ,
     PERMISSION_CMDB_WRITE, PERMISSION_COMMAND_APPROVE, PERMISSION_COMMAND_AV_SCAN, PERMISSION_COMMAND_CHANGE_POLICY,
-    PERMISSION_COMMAND_COLLECT_STATUS, PERMISSION_COMMAND_PING, PERMISSION_COMMAND_UPDATE, PERMISSION_CONFIG_MANAGE, PERMISSION_EVENTS_READ,
-    PERMISSION_GRC_READ, PERMISSION_METRICS_READ, PERMISSION_ONCALL_ACKNOWLEDGE, PERMISSION_ONCALL_READ, PERMISSION_PLAYBOOKS_READ,
-    PERMISSION_RESPONSE_EXECUTE, PERMISSION_ROLES_MANAGE, PERMISSION_SOFTWARE_READ, PERMISSION_STATUS_WRITE, PERMISSION_USERS_MANAGE,
-    POLICY_WEBAUTHN_REQUIRED, ROLE_ADMINISTRATOR, ROLE_ANALYST, ROLE_AUDITOR, ROLE_READER, ROLE_RESPONDER,
+    PERMISSION_COMMAND_COLLECT_STATUS, PERMISSION_COMMAND_PING, PERMISSION_COMMAND_UPDATE, PERMISSION_CONFIG_MANAGE, PERMISSION_DEPLOYMENT_READ,
+    PERMISSION_DEPLOYMENT_RUN, PERMISSION_EVENTS_READ, PERMISSION_GRC_READ, PERMISSION_METRICS_READ, PERMISSION_ONCALL_ACKNOWLEDGE,
+    PERMISSION_ONCALL_READ, PERMISSION_PLAYBOOKS_READ, PERMISSION_REMOTE_SHELL_OPEN, PERMISSION_RESPONSE_EXECUTE, PERMISSION_ROLES_MANAGE,
+    PERMISSION_SOFTWARE_READ, PERMISSION_STATUS_WRITE, PERMISSION_USERS_MANAGE, POLICY_WEBAUTHN_REQUIRED, ROLE_ADMINISTRATOR, ROLE_ANALYST,
+    ROLE_AUDITOR, ROLE_READER, ROLE_RESPONDER,
 };
 use core_auth::session::{
     bind_idp, create_session, hash_token, is_revoked, mark_sessions_revoked, revocation_marker, revoke_session, revoke_user_sessions,
@@ -116,6 +117,9 @@ fn expected_catalog() -> RoleCatalog {
         PERMISSION_COMMAND_CHANGE_POLICY,
         PERMISSION_COMMAND_APPROVE,
         PERMISSION_COMMAND_AV_SCAN,
+        PERMISSION_DEPLOYMENT_READ,
+        PERMISSION_DEPLOYMENT_RUN,
+        PERMISSION_REMOTE_SHELL_OPEN,
     ];
     let auditor = [
         PERMISSION_EVENTS_READ,
@@ -178,6 +182,9 @@ fn the_new_permission_strings_are_exact() -> TestResult {
     assert_eq!(PERMISSION_CMDB_WRITE, "cmdb.write");
     assert_eq!(PERMISSION_METRICS_READ, "metrics.read");
     assert_eq!(PERMISSION_SOFTWARE_READ, "software.read");
+    assert_eq!(PERMISSION_DEPLOYMENT_READ, "deployment.read");
+    assert_eq!(PERMISSION_DEPLOYMENT_RUN, "deployment.run");
+    assert_eq!(PERMISSION_REMOTE_SHELL_OPEN, "remote_shell.open");
     Ok(())
 }
 
@@ -211,6 +218,26 @@ fn update_and_change_policy_are_granted_to_the_administrator_only() -> TestResul
             .collect();
         assert_eq!(holders, [ROLE_ADMINISTRATOR], "{permission}");
     });
+    Ok(())
+}
+
+
+#[test]
+fn deployments_and_the_shell_are_the_administrators_only_and_their_approve_names_are_nobodys() -> TestResult {
+    let catalog = builtin_catalog();
+    let holders = |permission: &str| -> Vec<String> {
+        catalog
+            .iter()
+            .filter(|(_role, permissions)| permissions.contains(permission))
+            .map(|(role, _permissions)| role.clone())
+            .collect()
+    };
+    for permission in ["deployment.read", "deployment.run", "remote_shell.open"] {
+        assert_eq!(holders(permission), [ROLE_ADMINISTRATOR], "{permission}");
+    }
+    for permission in ["deployment.approve", "remote_shell.approve"] {
+        assert!(holders(permission).is_empty(), "{permission}");
+    }
     Ok(())
 }
 
@@ -265,6 +292,8 @@ fn custom_roles_cannot_redefine_built_ins() -> TestResult {
     assert!(matches!(load_catalog(text.as_bytes()), Err(AuthError::BuiltInRole(name)) if name == ROLE_ADMINISTRATOR));
     let scan = r#"[{"name":"administrator","permissions":["command.av_scan"]}]"#;
     assert!(matches!(load_catalog(scan.as_bytes()), Err(AuthError::BuiltInRole(name)) if name == ROLE_ADMINISTRATOR));
+    let fewer = r#"[{"name":"administrator","permissions":["deployment.read"]}]"#;
+    assert!(matches!(load_catalog(fewer.as_bytes()), Err(AuthError::BuiltInRole(name)) if name == ROLE_ADMINISTRATOR));
     Ok(())
 }
 

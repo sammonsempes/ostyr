@@ -6,6 +6,7 @@ use crate::exec_events::{
 };
 use crate::file_canary::{canary_drain, publish_transition, CanaryEnv, CanaryPoll, CanaryState, StateChange};
 use crate::file_decoy::{book_drain, owe, owed_texts, refresh, DecoyBook, DecoyEnv, DecoyOwed, DecoySource};
+use crate::file_document::DocumentWindows;
 use crate::file_events::{
     add_own_kernel, decoy_drain, decoy_lost_line, deliver_decoy_ring, deliver_file_or_stop, empty_file_drain, file_hits, file_own_skipped,
     kernel_own_tgid, state_name, stop_with_error, take_file_drain, write_health_status, DecoyLosses, DecoyRingOutcome, FileDelivery, FileHealth,
@@ -313,6 +314,7 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
             decoy: DecoyBook::default(),
             decoy_owed: DecoyOwed::default(),
             groups: FileGroups::default(),
+            documents: DocumentWindows::default(),
             starts: StartTable::default(),
         };
         let mut source = DecoySource::default();
@@ -456,7 +458,15 @@ pub fn file_step(step: &FileStep, thread: &mut ThreadDelivery, report: &Attached
         ..prior
     };
     thread.canary = published;
-    thread.file_state = deliver_file_or_stop(&step.env.sink, delivery, &mut thread.groups, &others, step.stop, step.failures);
+    thread.file_state = deliver_file_or_stop(
+        &step.env.sink,
+        delivery,
+        &mut thread.groups,
+        &mut thread.documents,
+        &others,
+        step.stop,
+        step.failures,
+    );
 }
 
 

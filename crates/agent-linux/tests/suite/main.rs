@@ -5,6 +5,8 @@ mod capabilities;
 mod carrier;
 #[cfg(target_os = "linux")]
 mod cgroup;
+#[cfg(target_os = "linux")]
+mod clamav_state;
 mod clamd;
 mod container;
 #[cfg(target_os = "linux")]
@@ -51,6 +53,7 @@ mod disk_places;
 mod disks;
 #[cfg(target_os = "linux")]
 mod dispatch;
+mod docker_left_out;
 mod docker_logs;
 mod docker_names;
 #[cfg(target_os = "linux")]
@@ -61,12 +64,15 @@ mod exec_path;
 mod exec_probe;
 mod file_canary;
 mod file_decoy;
+#[cfg(target_os = "linux")]
+mod file_document;
 mod file_events;
 #[cfg(target_os = "linux")]
 mod file_group;
 #[cfg(target_os = "linux")]
 mod file_program;
 mod fim;
+mod fim_host;
 mod fim_losses;
 mod follow;
 mod hostmetrics;
@@ -76,6 +82,8 @@ mod journal;
 #[cfg(target_os = "linux")]
 mod journal_catch_up;
 mod journal_scan;
+#[cfg(target_os = "linux")]
+mod journal_scope;
 #[cfg(target_os = "linux")]
 mod kill;
 #[cfg(target_os = "linux")]

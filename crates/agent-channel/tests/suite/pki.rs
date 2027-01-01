@@ -170,3 +170,32 @@ pub fn make_named_intermediate(root: &Authority, name: &str) -> Result<Authority
         issuer: Issuer::new(params, key),
     })
 }
+
+
+/// An authority whose certificate ended in `EXPIRED_TO_YEAR`; the leaves it signs are in force.
+pub fn make_ended_authority(name: &str) -> Result<Authority, Box<dyn Error>> {
+    let key = KeyPair::generate()?;
+    let mut params = named_params(name)?;
+    params.not_before = date_time_ymd(EXPIRED_FROM_YEAR, 1, 1);
+    params.not_after = date_time_ymd(EXPIRED_TO_YEAR, 1, 1);
+    let certificate = params.self_signed(&key)?;
+    Ok(Authority {
+        pem: certificate.pem(),
+        issuer: Issuer::new(params, key),
+    })
+}
+
+
+/// An agent leaf with a chosen serial.
+pub fn issue_with_serial(authority: &Authority, uri: &str, serial: u64) -> Result<Leaf, Box<dyn Error>> {
+    let key = KeyPair::generate()?;
+    let mut params = CertificateParams::new(Vec::<String>::new())?;
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    params.subject_alt_names.push(SanType::URI(Ia5String::try_from(uri)?));
+    params.serial_number = Some(serial.into());
+    let certificate = params.signed_by(&key, &authority.issuer)?;
+    Ok(Leaf {
+        certificate_pem: certificate.pem(),
+        key_pem: key.serialize_pem(),
+    })
+}

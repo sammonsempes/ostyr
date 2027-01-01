@@ -9,7 +9,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 
-pub const PERMISSION_REMOTE_SHELL_OPEN: &str = "remote_shell.open";
+pub const PERMISSION_REMOTE_SHELL_OPEN: &str = core_auth::rbac::PERMISSION_REMOTE_SHELL_OPEN;
 
 
 pub const PERMISSION_REMOTE_SHELL_APPROVE: &str = "remote_shell.approve";
@@ -27,11 +27,11 @@ pub const PERMISSION_COMMAND_REQUEST: &str = "command.request";
 pub const PERMISSION_COMMAND_APPROVE: &str = "command.approve";
 
 
-pub const PERMISSION_DEPLOYMENT_RUN: &str = "deployment.run";
+pub const PERMISSION_DEPLOYMENT_RUN: &str = core_auth::rbac::PERMISSION_DEPLOYMENT_RUN;
 
 
 /// Reading deployments: it opens nothing here, and is never the approve name of the kind.
-pub const PERMISSION_DEPLOYMENT_READ: &str = "deployment.read";
+pub const PERMISSION_DEPLOYMENT_READ: &str = core_auth::rbac::PERMISSION_DEPLOYMENT_READ;
 
 
 /// Never mounted and never in a built-in role: a deployment request is proved by its requester's step-up, not approved by another person.

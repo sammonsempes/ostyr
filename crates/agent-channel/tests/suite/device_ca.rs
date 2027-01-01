@@ -179,7 +179,10 @@ fn a_device_ca_bundle_with_two_authorities_is_refused() -> TestResult {
         &format!("{}{}", rig.device.pem, second.pem),
         WORLD_READABLE_MODE,
     )?);
-    assert!(matches!(server_config(&rig.paths), Err(ChannelError::MultipleAgentCa { count: TWO, .. })));
+    assert!(matches!(
+        server_config(&rig.paths),
+        Err(ChannelError::MultipleAgentCa { count: TWO, max: 1, .. })
+    ));
     Ok(())
 }
 

@@ -5,7 +5,8 @@ export LC_ALL=C
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 readonly REPO_DIR
 readonly INPUTS=(docs/quickstart.md deploy/site/README.md deploy/agent-windows/README.md rust-toolchain.toml deploy/agent-linux/build.sh
-    deploy/agent-windows/build.sh lab/ebpf-toolchain.sh deploy/compose/compose.yaml)
+    deploy/agent-windows/build.sh lab/ebpf-toolchain.sh deploy/compose/compose.yaml
+    deploy/agent-linux/file-integrity-stage.sh)
 readonly SERVICE_NETWORK=172.29.0.0/16
 
 refuse() {
@@ -64,8 +65,13 @@ check_no_proxy() {
     done
 }
 
+check_fim_copy() {
+    holds "$1/deploy/agent-linux/file-integrity-stage.sh" 'mkdir -m 0700 -- "$1"' || return 1
+    holds "$1/docs/quickstart.md" "sudo tar -C /srv/ostyr-fim-stage -cf - . |"
+}
+
 check_tree() {
-    check_pins "$1" && check_no_proxy "$1"
+    check_pins "$1" && check_no_proxy "$1" && check_fim_copy "$1"
 }
 
 mutant_is_caught() {
@@ -85,7 +91,7 @@ mutant_is_caught() {
 }
 
 check_tree "$REPO_DIR"
-echo "ok the guides name the pins of the tree and every service in noProxy"
+echo "ok the guides name the pins of the tree and every service in noProxy, and read the file-integrity stage as root"
 
 mkdir -p "$REPO_DIR/target"
 SCRATCH="$(mktemp -d "$REPO_DIR/target/quickstart-test.XXXXXX")"
@@ -100,3 +106,4 @@ mutant_is_caught linker lab/ebpf-toolchain.sh 's/^BPF_LINKER_VERSION=.*/BPF_LINK
 mutant_is_caught new-service deploy/compose/compose.yaml 's/^services:$/services:\n  newservice:/'
 mutant_is_caught missing-network docs/quickstart.md 's|172\.29\.0\.0/16,||'
 mutant_is_caught outside-subnet deploy/compose/compose.yaml '0,/- subnet: .*/s//- subnet: 10.0.0.0\/24/'
+mutant_is_caught fim-copy-as-user docs/quickstart.md 's|^sudo tar -C /srv/ostyr-fim-stage|tar -C /srv/ostyr-fim-stage|'

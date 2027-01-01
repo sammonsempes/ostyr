@@ -1,7 +1,7 @@
 use crate::desktop::request_identity;
 use crate::limits::{admit_request, bump, count_oversized_at};
 use crate::model::{
-    DesktopRefusal, Identity, ServerState, ShellClaimPermit, MAX_SHELL_CLAIM_MESSAGE_BYTES, SHELL_CLAIM_PATH, SHELL_CLAIM_RELAY_SECONDS,
+    DesktopRefusal, Identity, RequestKind, ServerState, ShellClaimPermit, MAX_SHELL_CLAIM_MESSAGE_BYTES, SHELL_CLAIM_PATH, SHELL_CLAIM_RELAY_SECONDS,
 };
 use crate::proto::{ShellClaimReply, ShellClaimRequest};
 use crate::services::{channel_router, guarded, identity_of};
@@ -97,7 +97,7 @@ pub fn refuse_shell_claim_slot(state: &ServerState, identity: &Identity, refusal
 /// The identity, the request rate once and the claim slot, all before tonic decodes any byte of the body.
 pub fn enter_shell_claim(state: &ServerState, shell_claim: &SharedShellClaim, request: &Request<Body>) -> Result<ShellClaimPermit, Status> {
     let identity = request_identity(request)?;
-    admit_request(state, &identity)?;
+    admit_request(state, &identity, RequestKind::Control)?;
     open_shell_claim_slot(state, shell_claim, &identity)
 }
 

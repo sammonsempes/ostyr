@@ -2,7 +2,7 @@ use crate::common::{base, names, rights};
 use crate::types::TestResult;
 use forward_auth::codes::{
     clear_start_cookie_text, digest_text, exchange_url, host_groups, is_live, lock_codes, mint_code, new_start_value, refusal_word,
-    start_cookie_text, take_code, CodeRefusal, NewCode, START_COOKIE, WORD_CODES_FULL, WORD_CODES_SOURCE_FULL, WORD_RANDOM,
+    start_cookie_text, take_code, CodeRefusal, NewCode, START_COOKIE, WORD_CODES_FULL, WORD_CODES_SOURCE_FULL, WORD_RANDOM, WORD_SESSION_ENDED,
 };
 use forward_auth::limits::{CODES_MAX, CODES_PER_SOURCE_MAX, CODE_ENCODED, CODE_SECONDS};
 use forward_auth::types::{CodeEntry, Codes};
@@ -39,6 +39,7 @@ pub fn filled(source: &str, expires: u64) -> CodeEntry {
         target: "/".to_owned(),
         source: source.to_owned(),
         expires,
+        session_end: u64::MAX,
     }
 }
 
@@ -67,6 +68,7 @@ pub fn mint_for(codes: &Codes, source: &str, now: u64) -> Result<String, CodeRef
             binding: "binding",
             target: "/a?b=c",
             source,
+            session_end: u64::MAX,
         },
     )
 }
@@ -232,6 +234,7 @@ fn a_failing_random_source_mints_nothing() -> TestResult {
         binding: "b",
         target: "/",
         source: SOURCE,
+        session_end: u64::MAX,
     };
     assert_eq!(mint_code(&codes, failing, NOW, &new), Err(CodeRefusal::Random));
     assert!(lock_codes(&codes).is_empty());
@@ -246,5 +249,7 @@ fn every_refusal_has_its_fixed_word() -> TestResult {
     assert_eq!(refusal_word(CodeRefusal::SourceFull), WORD_CODES_SOURCE_FULL);
     assert_eq!(refusal_word(CodeRefusal::Random), WORD_RANDOM);
     assert_eq!((WORD_CODES_FULL, WORD_CODES_SOURCE_FULL), ("codes_full", "codes_source_full"));
+    assert_eq!(refusal_word(CodeRefusal::SessionEnded), WORD_SESSION_ENDED);
+    assert_eq!(WORD_SESSION_ENDED, "session_ended");
     Ok(())
 }

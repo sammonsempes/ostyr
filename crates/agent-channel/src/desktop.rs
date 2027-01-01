@@ -1,5 +1,7 @@
 use crate::limits::{admit_request, bump, count_oversized_at};
-use crate::model::{DesktopPermit, DesktopRefusal, Identity, ServerState, DESKTOP_PATH, DESKTOP_RELAY_SECONDS, MAX_DESKTOP_CLAIM_MESSAGE_BYTES};
+use crate::model::{
+    DesktopPermit, DesktopRefusal, Identity, RequestKind, ServerState, DESKTOP_PATH, DESKTOP_RELAY_SECONDS, MAX_DESKTOP_CLAIM_MESSAGE_BYTES,
+};
 use crate::proto::{DesktopClaim, DesktopReply};
 use crate::services::{channel_router, guarded, identity_of};
 use crate::types::{GrpcResponse, SharedDesktop, SharedState};
@@ -103,7 +105,7 @@ pub fn refuse_slot(state: &ServerState, identity: &Identity, refusal: DesktopRef
 /// The identity, the request rate once and the relay slot, all before tonic decodes any byte of the body.
 pub fn enter_claim(state: &ServerState, desktop: &SharedDesktop, request: &Request<Body>) -> Result<DesktopPermit, Status> {
     let identity = request_identity(request)?;
-    admit_request(state, &identity)?;
+    admit_request(state, &identity, RequestKind::Control)?;
     open_desktop_slot(state, desktop, &identity)
 }
 

@@ -207,6 +207,7 @@ fn round(rig: &mut Rig) -> Result<Seen, Box<dyn Error>> {
             reloader: &Reloader {
                 runner: &succeeding_runner,
                 readback: &|_: &str, _: &[String], _: Duration| zone_listing(&zone),
+                now: &std::time::Instant::now,
                 audit: &*sink,
                 context: &zone_context,
             },

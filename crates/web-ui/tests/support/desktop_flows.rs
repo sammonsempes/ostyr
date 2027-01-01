@@ -525,7 +525,12 @@ async fn every_open_refusal_code_has_its_own_fixed_text() -> TestResult {
         set_open_reply(&rig, Some((StatusCode::FORBIDDEN, error_body(code))))?;
         let reply = write_form(&rig, &session, OPEN_PATH, &[("request_id", id)]).await?;
         assert_eq!(reply.status, StatusCode::FORBIDDEN);
-        assert!(reply.body.contains("You do not have the permission to see this page."), "{code}");
+        assert!(
+            reply
+                .body
+                .contains("Your account has no access to this page. Ask the Ostyr administrator for this right."),
+            "{code}"
+        );
     }
     let french = {
         set_open_reply(&rig, Some((StatusCode::FORBIDDEN, error_body("mfa_missing"))))?;

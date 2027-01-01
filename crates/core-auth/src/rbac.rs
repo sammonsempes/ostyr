@@ -93,6 +93,14 @@ pub const PERMISSION_COMMAND_AV_SCAN: &str = "command.av_scan";
 pub const PERMISSION_DEPLOYMENT_RUN: &str = "deployment.run";
 
 
+/// Shows what will be installed as root, and where.
+pub const PERMISSION_DEPLOYMENT_READ: &str = "deployment.read";
+
+
+/// Asks for a root terminal: each opening still needs the requester's passkey.
+pub const PERMISSION_REMOTE_SHELL_OPEN: &str = "remote_shell.open";
+
+
 pub const PERMISSION_RESPONSE_EXECUTE: &str = "response.execute";
 
 
@@ -219,6 +227,9 @@ pub fn builtin_catalog() -> RoleCatalog {
         PERMISSION_COMMAND_CHANGE_POLICY,
         PERMISSION_COMMAND_APPROVE,
         PERMISSION_COMMAND_AV_SCAN,
+        PERMISSION_DEPLOYMENT_READ,
+        PERMISSION_DEPLOYMENT_RUN,
+        PERMISSION_REMOTE_SHELL_OPEN,
     ];
     let auditor = [
         PERMISSION_EVENTS_READ,

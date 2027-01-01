@@ -9,7 +9,7 @@ use crate::types::{Failure, TestError, TestResult};
 use axum::body::Body;
 use axum::http::StatusCode;
 use core_api::model::{ApiIdentity, Requirement};
-use core_auth::rbac::builtin_catalog;
+use core_auth::rbac::{builtin_catalog, ROLE_ADMINISTRATOR, ROLE_ANALYST, ROLE_AUDITOR, ROLE_READER, ROLE_RESPONDER};
 use remote_shell::access_api::{
     access_requests_access, access_requests_document, approve_flow, deployment_created_view, deployment_flow, parse_deployment, pending_flow,
     BODY_LIMIT, COMMAND_APPROVE_PATH, DEPLOYMENT_PATH, DESKTOP_APPROVE_PATH, SHELL_APPROVE_PATH, SHELL_PATH,
@@ -348,7 +348,7 @@ async fn the_approve_and_pending_flows_refuse_the_kind_before_any_store_call() -
 
 
 #[test]
-fn the_three_routes_need_the_run_permission_and_no_approve_name_is_mounted_or_built_in() -> TestResult {
+fn the_three_routes_need_the_run_permission_and_no_approve_name_is_mounted() -> TestResult {
     let table = access_requests_access();
     let run = Requirement::Permission(PERMISSION_DEPLOYMENT_RUN.to_owned());
     for path in [DEPLOYMENT_PATH, DEPLOYMENT_STEP_UP_BEGIN_PATH, DEPLOYMENT_STEP_UP_COMPLETE_PATH] {
@@ -364,16 +364,36 @@ fn the_three_routes_need_the_run_permission_and_no_approve_name_is_mounted_or_bu
     for name in [PERMISSION_DEPLOYMENT_APPROVE, PERMISSION_DEPLOYMENT_READ] {
         assert!(table.values().all(|rule| rule.requirement != Requirement::Permission(name.to_owned())));
     }
-    let catalog = builtin_catalog();
-    assert!(!catalog.is_empty());
-    for (role, permissions) in &catalog {
-        assert!(permissions.iter().all(|permission| !permission.starts_with("deployment.")), "{role}");
-    }
     assert_ne!(permissions_of(AccessKind::Deployment).approve, PERMISSION_DEPLOYMENT_READ);
     let document = access_requests_document();
     for path in [DEPLOYMENT_PATH, DEPLOYMENT_STEP_UP_BEGIN_PATH, DEPLOYMENT_STEP_UP_COMPLETE_PATH] {
         assert!(document.paths.paths.contains_key(path), "{path}");
     }
+    Ok(())
+}
+
+
+#[test]
+fn each_built_in_role_holds_exactly_these_deployment_and_shell_rights() -> TestResult {
+    let held: Vec<(String, Vec<String>)> = builtin_catalog()
+        .into_iter()
+        .map(|(role, permissions)| {
+            let ours = permissions
+                .into_iter()
+                .filter(|permission| permission.starts_with("deployment.") || permission.starts_with("remote_shell."))
+                .collect();
+            (role, ours)
+        })
+        .collect();
+    let all = ["deployment.read", "deployment.run", "remote_shell.open"].map(str::to_owned).to_vec();
+    let expected = [
+        (ROLE_ADMINISTRATOR.to_owned(), all),
+        (ROLE_ANALYST.to_owned(), Vec::new()),
+        (ROLE_AUDITOR.to_owned(), Vec::new()),
+        (ROLE_READER.to_owned(), Vec::new()),
+        (ROLE_RESPONDER.to_owned(), Vec::new()),
+    ];
+    assert_eq!(held, expected);
     Ok(())
 }
 

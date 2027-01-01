@@ -1,9 +1,11 @@
 use crate::types::TestResult;
 use agent_command::model::{KeyClass, PackageManager};
 use agent_windows::deploy::{
-    install_arguments, install_word, is_protected, judge_listed, judge_order, judge_shown, list_arguments, show_arguments, step_note, PackageState,
+    forced_arguments, install_arguments, install_word, is_protected, judge_listed, judge_order, judge_shown, list_arguments, show_arguments,
+    step_note, PackageState,
 };
-use agent_windows::deploy_run::StepResult;
+use agent_windows::deploy_rollback::rollback_arguments;
+use agent_windows::deploy_run::{StepResult, MAX_SLEEP_JUMPS};
 use agent_windows::deploy_show::{installer_word, parse_show, Shown, INSTALLER_TYPES};
 use agent_windows::deploy_slot::DeployOrder;
 use agent_windows::deploy_state::{class_word, deploy_state_text, DeployState};
@@ -66,6 +68,24 @@ const DEPENDENCY_FAILED: u32 = 0x8A15_0104;
 
 
 const HTTP_FORBIDDEN: u32 = 0x8019_0193;
+
+
+const BEFORE_RESTART_TO_FINISH: u32 = 0x8A15_0108;
+
+
+const RESTART_TO_FINISH: u32 = 0x8A15_0109;
+
+
+const AFTER_RESTART_TO_FINISH: u32 = 0x8A15_010A;
+
+
+const RESTART_STARTED: u32 = 0x8A15_010B;
+
+
+const INSTALLER_ABORTED: u32 = 0x8A15_010C;
+
+
+const AFTER_INSTALLER_ABORTED: u32 = 0x8A15_010D;
 
 
 const SEQUENCE: u64 = 11;
@@ -260,6 +280,21 @@ fn the_whole_argument_vector_of_each_step_is_pinned() -> TestResult {
 
 
 #[test]
+fn only_an_inno_installer_is_told_to_answer_its_own_boxes() -> TestResult {
+    let line = |kind: &str| {
+        format!("install|--id|GitHub.cli|--exact|--source|winget|--version|2.107.0|--scope|machine|--installer-type|{kind}|--silent|--accept-package-agreements|--accept-source-agreements|--disable-interactivity")
+    };
+    INSTALLER_TYPES.into_iter().for_each(|kind| {
+        let end = if kind == "inno" { "|--custom|/SUPPRESSMSGBOXES" } else { "" };
+        assert_eq!(install_arguments(GH, "2.107.0", kind).join("|"), format!("{}{end}", line(kind)));
+        assert_eq!(forced_arguments(GH, "2.107.0", kind).join("|"), format!("{}{end}|--force", line(kind)));
+    });
+    assert_eq!(rollback_arguments(GH, "2.107.0").join("|"), format!("{}|--force", line("nullsoft")));
+    Ok(())
+}
+
+
+#[test]
 fn every_exit_code_of_an_install_has_its_word() -> TestResult {
     [
         (NO_PACKAGE, "unknown_package"),
@@ -272,6 +307,12 @@ fn every_exit_code_of_an_install_has_its_word() -> TestResult {
         (SOURCE_CERTIFICATE, "download_failed"),
         (DEPENDENCY_FAILED, "install_failed"),
         (HTTP_FORBIDDEN, "install_failed"),
+        (BEFORE_RESTART_TO_FINISH, "install_failed"),
+        (RESTART_TO_FINISH, "repair_after_restart"),
+        (AFTER_RESTART_TO_FINISH, "install_failed"),
+        (RESTART_STARTED, "repair_after_restart"),
+        (INSTALLER_ABORTED, "installer_aborted"),
+        (AFTER_INSTALLER_ABORTED, "install_failed"),
         (1, "install_failed"),
     ]
     .iter()
@@ -289,12 +330,19 @@ fn a_note_holds_the_step_and_its_code_and_never_the_output() -> TestResult {
             dropped: 1,
             pipe_held,
             tree_running,
+            sleeps: 0,
         })
     };
     assert_eq!(step_note("list", &done(false, false)), "list=0x8A150014");
     assert_eq!(step_note("install", &done(true, false)), "install=0x8A150014+pipe_held");
     assert_eq!(step_note("install", &done(true, true)), "install=0x8A150014+tree_running+pipe_held");
-    assert_eq!(step_note("show", &Err(DeployRunError::Deadline)), "show=deadline");
+    assert_eq!(step_note("show", &Err(DeployRunError::Deadline(0))), "show=deadline");
+    let slept = done(true, true).map(|ended| StepResult {
+        sleeps: MAX_SLEEP_JUMPS,
+        ..ended
+    });
+    assert_eq!(step_note("install", &slept), "install=0x8A150014+tree_running+pipe_held+slept=16");
+    assert_eq!(step_note("install", &Err(DeployRunError::Deadline(1))), "install=deadline+slept=1");
     assert_eq!(step_note("show", &Err(DeployRunError::Stopped)), "show=stopped");
     assert_eq!(step_note("show", &Err(DeployRunError::TooLarge(1))), "show=output_capped");
     let job = ConsoleError::Windows { operation: "x", code: 1 };

@@ -11,8 +11,9 @@ use agent_windows::deploy_slot::{
     LOCK_WAIT_SECONDS, MAX_LOCK_LOOKS,
 };
 use agent_windows::deploy_words::{
-    DEPLOY_WORDS, NOTE_CAUSE, NOTE_FOUND, NOTE_LEFT_IN_PLACE, NOTE_ROLLBACK_UNSUPPORTED, WORD_ALREADY_INSTALLED, WORD_APPLY_FAILED, WORD_BUSY,
-    WORD_INSTALL_DEADLINE, WORD_LOCK_BUSY, WORD_OK, WORD_STATE_CORRUPT, WORD_STATE_MISMATCH, WORD_UNCHANGED, WORD_UNSUPPORTED,
+    DEPLOY_WORDS, NOTE_CAUSE, NOTE_FOUND, NOTE_LEFT_IN_PLACE, NOTE_MARKER_KEPT, NOTE_PENDING, NOTE_PENDING_BEFORE, NOTE_ROLLBACK_UNSUPPORTED,
+    WORD_ALREADY_INSTALLED, WORD_APPLY_FAILED, WORD_BUSY, WORD_FORCED, WORD_INSTALL_DEADLINE, WORD_LOCK_BUSY, WORD_OK, WORD_STATE_CORRUPT,
+    WORD_STATE_MISMATCH, WORD_STILL_BROKEN, WORD_UNCHANGED, WORD_UNREADABLE, WORD_UNSUPPORTED,
 };
 use agent_windows::dispatch::{
     admin_queue, command_kind, kind_name, run_admin_worker, run_order, AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE, COMMAND_MODULE, MAX_ORDER_POLLS,
@@ -317,6 +318,8 @@ fn every_word_of_the_agent_is_in_the_shared_failure_list() -> TestResult {
             "rolled_back",
             "rollback_failed",
             "rollback_unavailable",
+            "repair_after_restart",
+            "installer_aborted",
         ]
     );
     assert_eq!([WORD_OK], DEPLOY_SUCCESS_WORDS);
@@ -328,6 +331,12 @@ fn every_word_of_the_agent_is_in_the_shared_failure_list() -> TestResult {
         (NOTE_LEFT_IN_PLACE, "left_in_place"),
         (NOTE_FOUND, "found"),
         (NOTE_CAUSE, "cause"),
+        (NOTE_PENDING, "pending"),
+        (NOTE_PENDING_BEFORE, "pending_before"),
+        (NOTE_MARKER_KEPT, "marker=kept"),
+        (WORD_UNREADABLE, "unreadable"),
+        (WORD_STILL_BROKEN, "still_broken"),
+        (WORD_FORCED, "forced"),
     ]
     .iter()
     .for_each(|(word, text)| {
@@ -558,7 +567,7 @@ fn a_winget_lock_whose_holder_unwound_is_free() -> TestResult {
 fn a_deadline_has_its_word_a_stop_writes_nothing_and_other_failures_are_the_callers() -> TestResult {
     let job = ConsoleError::Windows { operation: "x", code: 1 };
     assert_eq!(
-        install_end(&DeployRunError::Deadline),
+        install_end(&DeployRunError::Deadline(0)),
         Some(DeployEnd::Settled(Err(WORD_INSTALL_DEADLINE)))
     );
     assert_eq!(install_end(&DeployRunError::Stopped), Some(DeployEnd::Stopped));

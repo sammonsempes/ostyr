@@ -24,6 +24,9 @@ pub const WORD_CODES_SOURCE_FULL: &str = "codes_source_full";
 pub const WORD_RANDOM: &str = "random_failed";
 
 
+pub const WORD_SESSION_ENDED: &str = "session_ended";
+
+
 /// Why a code was not minted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CodeRefusal {
@@ -33,6 +36,8 @@ pub enum CodeRefusal {
     SourceFull,
     #[error("the random source failed")]
     Random,
+    #[error("the sign-in session has ended")]
+    SessionEnded,
 }
 
 
@@ -45,6 +50,7 @@ pub struct NewCode<'a> {
     pub binding: &'a str,
     pub target: &'a str,
     pub source: &'a str,
+    pub session_end: u64,
 }
 
 
@@ -96,13 +102,13 @@ pub fn lock_codes(codes: &Codes) -> MutexGuard<'_, BTreeMap<String, CodeEntry>> 
 }
 
 
-/// A code lives while `now < expires`.
+/// A code lives while `now < expires` and the sign-in it comes from has not ended.
 pub fn is_live(entry: &CodeEntry, now: u64) -> bool {
-    now < entry.expires
+    now < entry.expires && now < entry.session_end
 }
 
 
-/// Mints a code under the table's own lock: expired entries go first, then both caps are checked at the insert.
+/// Mints a code under the table's own lock: expired entries go first, then the sign-in's end and both caps are checked at the insert.
 pub fn mint_code(codes: &Codes, random: RandomFn, now: u64, new: &NewCode<'_>) -> Result<String, CodeRefusal> {
     let code = random_array::<CODE_BYTES>(random)
         .inspect_err(|error| tracing::error!(%error, "code random failed"))
@@ -111,7 +117,9 @@ pub fn mint_code(codes: &Codes, random: RandomFn, now: u64, new: &NewCode<'_>) -
     let mut map = lock_codes(codes);
     map.retain(|_, held| is_live(held, now));
     let from_source = map.values().filter(|held| held.source == new.source).count();
-    if map.len() >= CODES_MAX {
+    if now >= new.session_end {
+        Err(CodeRefusal::SessionEnded)
+    } else if map.len() >= CODES_MAX {
         Err(CodeRefusal::TableFull)
     } else if from_source >= CODES_PER_SOURCE_MAX {
         Err(CodeRefusal::SourceFull)
@@ -126,6 +134,7 @@ pub fn mint_code(codes: &Codes, random: RandomFn, now: u64, new: &NewCode<'_>) -
                 target: new.target.to_owned(),
                 source: new.source.to_owned(),
                 expires: now.saturating_add(CODE_SECONDS),
+                session_end: new.session_end,
             },
         );
         Ok(code)
@@ -144,5 +153,6 @@ pub fn refusal_word(refusal: CodeRefusal) -> &'static str {
         CodeRefusal::TableFull => WORD_CODES_FULL,
         CodeRefusal::SourceFull => WORD_CODES_SOURCE_FULL,
         CodeRefusal::Random => WORD_RANDOM,
+        CodeRefusal::SessionEnded => WORD_SESSION_ENDED,
     }
 }

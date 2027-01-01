@@ -69,9 +69,6 @@ const ENGINE_BYTES: &[u8] = b".+~-";
 const MAX_DATABASE_DIGITS: usize = 10;
 
 
-const DATE_BYTES: usize = 24;
-
-
 const DATE_FORMAT_VERSION: usize = 2;
 
 
@@ -110,7 +107,12 @@ pub fn ping<Stream: Read + Write>(connection: Stream) -> Result<(), ClamdError> 
 /// Asks clamd for its engine and database versions.
 pub fn version<Stream: Read + Write>(connection: Stream) -> Result<ClamdVersion, ClamdError> {
     let reply = ask(connection, b"zVERSION\0")?;
-    parse_version(&reply).ok_or(ClamdError::Unrecognised)
+    let found = parse_version(&reply).ok_or(ClamdError::Unrecognised)?;
+    if read_ctime(&found.database_date_text).is_some() {
+        Ok(found)
+    } else {
+        Err(ClamdError::UnreadableDate)
+    }
 }
 
 
@@ -289,7 +291,7 @@ fn text_of(bytes: &[u8], max: usize, extra: &[u8]) -> Option<String> {
 }
 
 
-/// Parses `ClamAV <engine>/<database>/<date>`; clamd without a database gives the engine alone, which is refused.
+/// Splits `ClamAV <engine>/<database>/<date>`, the date not judged yet; clamd without a database gives the engine alone, which is refused.
 fn parse_version(reply: &[u8]) -> Option<ClamdVersion> {
     let text = std::str::from_utf8(reply).ok()?.strip_prefix("ClamAV ")?;
     let (engine, rest) = text.split_once('/')?;
@@ -297,18 +299,18 @@ fn parse_version(reply: &[u8]) -> Option<ClamdVersion> {
     let engine_version =
         text_of(engine.as_bytes(), MAX_ENGINE_BYTES, ENGINE_BYTES).filter(|kept| kept.starts_with(|first: char| first.is_ascii_digit()))?;
     let database_version = Some(database).filter(|kept| filled_with(kept, u8::is_ascii_digit) && kept.len() <= MAX_DATABASE_DIGITS)?;
-    let database_date_text = Some(date).filter(|kept| is_ctime(kept))?;
     Some(ClamdVersion {
         engine_version,
         database_version: database_version.to_owned(),
-        database_date_text: database_date_text.to_owned(),
+        database_date_text: date.to_owned(),
     })
 }
 
 
-/// Tells whether the text is a date as C `ctime` writes it, such as `Tue Dec  1 06:27:30 2026`.
-fn is_ctime(text: &str) -> bool {
-    text.len() == DATE_BYTES
-        && time::format_description::parse_borrowed::<DATE_FORMAT_VERSION>(DATE_FORMAT)
-            .is_ok_and(|format| PrimitiveDateTime::parse(text, &format).is_ok())
+/// Reads a date exactly as C `ctime` writes it, such as `Tue Dec  1 06:27:30 2026`; a weekday that is not that of the date is refused.
+pub fn read_ctime(text: &str) -> Option<PrimitiveDateTime> {
+    let format = time::format_description::parse_borrowed::<DATE_FORMAT_VERSION>(DATE_FORMAT).ok()?;
+    PrimitiveDateTime::parse(text, &format)
+        .ok()
+        .filter(|date| date.format(&format).is_ok_and(|written| written == text))
 }

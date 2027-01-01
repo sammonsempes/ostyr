@@ -1,7 +1,7 @@
 #!/bin/bash -p
 # Usage: sudo deploy/compose/take-images.sh [--check | --pull]      (root, in a clone that stands on a release)
 # Takes the images of a release by digest, in place of build.sh. --check: do the commits of this clone fit the images that images.digests names? Writes nothing. --pull: takes the images too.
-# Without an argument it also gives them the names of compose.yaml and puts the watch of the host where stack-watch.sh takes it. It never starts, stops or restarts a container.
+# Without an argument it also gives them the names of compose.yaml and puts the watch of the host where stack-watch.sh takes it, and last the agents of the release: Linux in /srv/ostyr-stage, Windows in /srv/ostyr-windows. It never starts, stops or restarts a container.
 set -euo pipefail
 PATH=/usr/bin:/bin
 unset CDPATH
@@ -36,6 +36,10 @@ readonly CALL_SECONDS=300
 readonly PULL_SECONDS=1800
 readonly KILL_SECONDS=10
 readonly SHOWN_BYTES=2000
+readonly STAGES_DIR=/srv
+readonly RUN_DIR=/run/ostyr-take-images
+readonly STAGE_WORK="$STAGES_DIR/.ostyr-stage.work"
+readonly STAGE_SECONDS=60
 readonly NO_IMAGE_LABEL=ostyr.no-image-has-it
 
 # fail <what> [<English> <French>]
@@ -97,10 +101,15 @@ refuse_clone() {
     elif git_clone merge-base --is-ancestor "$release" HEAD; then
         way=("This clone is newer than the last release: build, or wait for the next release." "Ce clone est plus récent que la dernière version : construisez, ou attendez la prochaine.")
     else
-        way=("Follow \"Upgrade\" in deploy/compose/README.md." "Suivez « Upgrade » dans deploy/compose/README.md.")
+        way=("Follow \"Upgrade by hand\" in deploy/compose/README.md." "Suivez « Upgrade by hand » dans deploy/compose/README.md.")
     fi
     fail "this clone is not the one the images were built from: nothing was changed" "${way[@]}" \
         "Or build from source: ./install.sh <public-host> --from-source for a first installation, ./build.sh after it." "Ou construisez depuis les sources : ./install.sh <public-host> --from-source à la première installation, ./build.sh ensuite."
+}
+
+# take_lock <descriptor> <name>: whoever can open a file or a directory can hold its lock, so ours are in a directory of root alone.
+take_lock() {
+    install -d -m 0700 -- "$RUN_DIR" && [ ! -L "$RUN_DIR" ] && eval "exec $1>\"\$RUN_DIR/$2\"" && flock -n "$1"
 }
 
 docker_call() {
@@ -123,8 +132,7 @@ take_images() {
     local -a disks
     "$BASH" -p "$COMPOSE_DIR/stack-watch.sh" --check >/dev/null || fail "this clone cannot be used: nothing was changed"
     mkdir -p -- "${WATCH_BIN%/*}"
-    exec 9<"$BUILD_DIR"
-    flock -n 9 || fail "another take-images.sh runs: nothing was changed"
+    take_lock 9 images || fail "another take-images.sh runs: nothing was changed"
     docker_root="$(docker_call info --format '{{.DockerRootDir}}')" && [[ $docker_root == /* ]] || fail_taking "Docker does not say where it keeps its data"
     disks=("$docker_root")
     [ ! -d "$CONTAINERD_DIR" ] || disks+=("$CONTAINERD_DIR")
@@ -170,6 +178,69 @@ put_in_place() {
     [ "$status" -eq 0 ] || fail_taking "$WATCH_BIN is not the program of the image"
 }
 
+# none_found <find expression>...: a search that fails is a no.
+none_found() {
+    local found
+    found="$(find "$@" -print -quit)" && [ -z "$found" ]
+}
+
+# is_whole <directory>: files and directories of root alone, the program, RELEASE of this release (compared, never read), every sum. $marker and what follows it are those of put_stage.
+# With a number of entries, the stage holds that many and no more, with the modes of the image: install.ps1 refuses any other file.
+is_whole() {
+    none_found "$1" \( ! -type f ! -type d -o ! -uid 0 -o ! -gid 0 -o -perm /022 -o -type f -links +1 \) && [ -f "$1/$marker" ] && [ -f "$1/$program" ] && [ -s "$1/$program" ] \
+        && printf 2>/dev/null 'version %s\ncommit %s\n' "$version" "$commit" | cmp -s -- - "$1/RELEASE" \
+        && { [ -z "$entries" ] || { [ "$(find "$1" -mindepth 1 -printf x | wc -c)" -eq "$entries" ] && none_found "$1" \( -type f ! -perm 0644 -o -type d ! -perm 0755 \); }; } && (cd -- "$1/$sums" && bounded "$STAGE_SECONDS" sha256sum -c --strict --status SHA256SUMS)
+}
+
+# stage_warns <what>: the platform does not need the stage, so the script ends well.
+stage_warns() {
+    local en="There is no stage in $stage." fr="Il n'y a rien dans $stage."
+    if [ -z "$stages_refused" ] && is_whole "$stage" 2>/dev/null; then
+        en="The stage in $stage is the one of $version." fr="Le contenu de $stage est celui de la version $version."
+    elif [ -e "$stage" ] || [ -L "$stage" ]; then
+        en="The stage in $stage is not of this release: do not copy it." fr="Le contenu de $stage n'est pas celui de cette version : ne le copiez pas."
+    fi
+    printf '%s\n' "take-images: warning: the $system agent was not put in $stage: $1" "$en The platform is not concerned. Run \`sudo ./take-images.sh\` again in deploy/compose." \
+        "$fr La plateforme n'est pas concernée. Relancez \`sudo ./take-images.sh\` dans deploy/compose." >&2
+}
+
+# fill_work: the stage of the image, judged and on the disk before it takes a place.
+fill_work() {
+    local container status=0
+    why="Docker does not give it"
+    mkdir -m 0700 -- "$STAGE_WORK" && container="$(bounded "$STAGE_SECONDS" docker create --network none --pull never "${wanted[0]}" /none)" || return 1
+    bounded "$STAGE_SECONDS" docker cp "$container:$in_image" "$STAGE_WORK/new" >/dev/null || status=1
+    bounded "$STAGE_SECONDS" docker rm "$container" >/dev/null || status=1
+    [ "$status" -eq 0 ] || return 1
+    why="the one of the image is not whole"
+    is_whole "$STAGE_WORK/new" || return 1
+    why="it cannot be written to the disk"
+    sync -f -- "$STAGE_WORK"
+}
+
+# put_stage <system> <directory in the image> <stage> <marker> <program> <directory of SHA256SUMS> [<number of entries>]: each failure is a warning, and what was in the stage is still there, byte for byte.
+# The place is taken by renameat2: RENAME_EXCHANGE (2) of the former stage and the new one, RENAME_NOREPLACE (1) where there is none, so a cut leaves one or the other, whole.
+put_stage() {
+    local system="$1" in_image="$2" stage="$3" marker="$4" program="$5" sums="$6" entries="${7:-}" flag=1 why="$stages_refused"
+    # Of a mount only its place counts (field 5, where the kernel writes a space as \040): its source is free text of whoever mounts.
+    [ -n "$why" ] || at="$stage/" work="$STAGE_WORK/" awk '{p = $5 "/"} index(p, ENVIRON["at"]) == 1 || index(p, ENVIRON["work"]) == 1 {found = 1} END {exit found || !NR}' /proc/self/mountinfo || why="something is mounted there"
+    [ -n "$why" ] || { [ ! -L "$STAGE_WORK" ] && { [ -d "$STAGE_WORK" ] || [ ! -e "$STAGE_WORK" ]; } && rm -rf --one-file-system -- "$STAGE_WORK"; } || why="$STAGE_WORK cannot be removed"
+    [ -z "$why" ] || { stage_warns "$why"; return 0; }
+    if [ -L "$stage" ] || { [ -e "$stage" ] && [ -z "$(find "$stage" -maxdepth 0 -type d -empty)" ] && [ "$(find "$stage/$marker" "$stage/RELEASE" -maxdepth 0 -type f 2>/dev/null | wc -l)" -ne 2 ]; }; then
+        printf '%s\n' "take-images: warning: $stage was not put there by this script and was not touched. To take the stage of $version: \`sudo mv $stage $stage.own\`, then \`sudo ./take-images.sh\` again." \
+            "$stage n'a pas été mis là par ce script et n'a pas été touché. Pour prendre l'agent $system de la version $version : \`sudo mv $stage $stage.own\`, puis de nouveau \`sudo ./take-images.sh\`." >&2
+        return 0
+    fi
+    [ ! -e "$stage" ] || flag=2
+    if [ "$flag" -eq 1 ] || ! is_whole "$stage"; then
+        fill_work && why="it cannot take its place" && perl -e 'exit !(syscall(316, -100, $ARGV[0], -100, $ARGV[1], $ARGV[2] + 0) == 0)' "$STAGE_WORK/new" "$stage" "$flag" \
+            && why="it cannot be written to the disk" && sync -f -- "$STAGES_DIR" || { stage_warns "$why"; rm -rf --one-file-system -- "$STAGE_WORK"; return 0; }
+        rm -rf --one-file-system -- "$STAGE_WORK"
+    fi
+    printf '%s\n' "take-images: the $system agent of $version is in $stage: copy it to your machines: docs/quickstart.md, section 3" \
+        "take-images : l'agent $system de la version $version est dans $stage : copiez-le sur vos machines : docs/quickstart.md, section 3"
+}
+
 readonly MODE="${1:-}"
 [ $# -le 1 ] && [[ $# -eq 0 || $MODE == --check || $MODE == --pull ]] || fail "usage: take-images.sh [--check | --pull]"
 [ "$(id -u)" -eq 0 ] || fail "run as root"
@@ -180,4 +251,13 @@ echo "take-images: this clone fits the images of $version"
 take_images
 [ "$MODE" != --pull ] || exit 0
 put_in_place
+exec 9>&-
 echo "take-images: the images of $version are in place"
+stages_refused=""
+if ! none_found "$STAGES_DIR" -maxdepth 0 \( ! -type d -o ! -uid 0 -o -perm /022 \); then
+    stages_refused="$STAGES_DIR must be a directory of root that nobody else can write"
+elif ! take_lock 8 stage; then
+    stages_refused="another take-images.sh writes there"
+fi
+put_stage Linux /usr/share/ostyr/agent-linux "$STAGES_DIR/ostyr-stage" .ostyr-agent-linux-stage usr/local/bin/ostyr-agent-linux . || true
+put_stage Windows /usr/share/ostyr/agent-windows "$STAGES_DIR/ostyr-windows" .ostyr-agent-windows-stage stage/ostyr-agent-windows.exe stage 5 || true

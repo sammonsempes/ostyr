@@ -3,7 +3,9 @@
 #        deploy/agent-linux/install.sh --uninstall-remote-desktop
 #        deploy/agent-linux/install.sh --replace-keys <bundle dir> <bundle sha256>
 # R02K1B: --replace-keys (no stage, nothing else with it) puts the command-keys.yaml of a newer bundle on an installed, running agent, waits for the line in which the agent says that it took
-# the file, and puts the old file back when it does not come. Nothing else is written and nothing is restarted; see "Three command keys" in README.md.
+# the file, and puts the old file back when it does not come. Nothing else is written and nothing is restarted; see "Command keys" in README.md.
+# R02K2AL: a keys file holds three keys (19 lines) or six (37), always the first rows of KEY_IDS. A bundle that adds keys is refused while an agent that this run does not restart is running, a
+# bundle with fewer keys than the installed file is refused always, and a full install ends with what the agent says of its keys.
 # RD3B-S4D: --with-remote-desktop (bundle form only) also installs the patched RustDesk endpoint, its unit and root's endpoint configuration; see the "Remote desktop endpoint" section of README.md. Without the flag nothing about the endpoint is read or written.
 # LA4CR: --release-keys (bundle form only) also installs the owner's public release keys as /etc/ostyr/release-keys.yaml and never replaces a different file there; see the "Release keys" section of README.md. Without the option nothing about that file is read, written or printed.
 # R01AX7: an update keeps the owner's linux.yaml: the sections this script does not write, byte for byte, and what he switched off. What it cannot keep is named and a copy of the file is
@@ -156,14 +158,22 @@ readonly AUDIT_ATTEMPTS=60
 readonly AUDIT_WAIT_SECONDS=2
 readonly SAME_COMMAND_LINE="run the same command again"
 readonly OLD_KEYS_LINE="the old keys are in place again and are still obeyed"
+readonly KEYS_NOT_SAID_LINE="the agent has not said yet that it takes its command keys: look in journalctl -u ostyr-agent-linux for a line that names command-keys.yaml"
 readonly NOT_CONNECTED_LINE="this does not say that the host is connected"
-readonly MAX_KEYS_BYTES=1024
-readonly KEY_IDS=(routine-1 update-1 policy-1)
-readonly KEY_CLASSES=(routine sensitive sensitive)
-readonly KEY_ACTIONS=('[ping, collect_status]' '[update]' '[change_policy]')
-readonly KEY_COUNT=3
+readonly START_KEYS_ATTEMPTS=10
+readonly START_KEYS_WAIT_SECONDS=1
+readonly RECORD_TIME_RE='^\{"timestamp":"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}[.0-9]*Z)"'
+readonly STOP_SIGNALS=(INT TERM HUP QUIT PIPE)
+readonly KEYS_REFUSED_RE='(agent run failed|configuration reload refused).*command-keys\.yaml'
+readonly MAX_KEYS_BYTES=2048
+readonly KEY_IDS=(routine-1 update-1 policy-1 scan-1 deploy-1 shell-1)
+readonly KEY_CLASSES=(routine sensitive sensitive sensitive sensitive sensitive)
+readonly KEY_ACTIONS=('[ping, collect_status]' '[update]' '[change_policy]' '[av_scan]' '[deploy_package]' '[open_shell]')
+readonly KEY_COUNT=6
+readonly FIRST_KEY_COUNT=3
 readonly KEY_LINES=6
-readonly KEYS_LINE_COUNT=19
+readonly KEYS_LINE_COUNT=37
+readonly FIRST_KEYS_LINE_COUNT=19
 readonly LEGACY_KEYS_LINE_COUNT=7
 readonly KEYS_ALLOWED_BYTES='a-z0-9_ :,\n[]-'
 readonly KEYS_PUBLIC_KEY_LINE='    public_key: [0-9a-f]{64}'
@@ -181,6 +191,11 @@ EARLIER_RUN=none
 KEYS_VERDICT=none
 UNIT_RUNNING=0
 INSTALLED_KEY_COUNT=0
+BUNDLE_KEY_COUNT=0
+KEYS_BEFORE=""
+JOURNAL_CURSOR=""
+AUDIT_MARK=0
+START_VERDICT=none
 READ_PUBLIC_KEYS=()
 READ_NOT_BEFORE=()
 readonly SUMS_LINE='[0-9a-f]{64}  usr/[A-Za-z0-9._/-]+'
@@ -383,10 +398,14 @@ check_bundle_keys() {
     check_keys_bytes "$file" "$KEYS_NAME"
     lines_in_file="$(wc -l <"$file")"
     [ "$lines_in_file" -ne "$LEGACY_KEYS_LINE_COUNT" ] || fail "$KEYS_NAME holds the routine key only: rerun init.sh on the compose host and reissue the bundle"
-    [ "$lines_in_file" -eq "$KEYS_LINE_COUNT" ] && [ "$(tail -c 1 "$file" | wc -l)" -eq 1 ] || fail "$KEYS_NAME is not exactly $KEYS_LINE_COUNT LF-terminated lines"
-    read_keys "$file" "$KEYS_NAME" "$KEY_COUNT"
-    [ "${READ_PUBLIC_KEYS[0]}" != "${READ_PUBLIC_KEYS[1]}" ] && [ "${READ_PUBLIC_KEYS[0]}" != "${READ_PUBLIC_KEYS[2]}" ] && [ "${READ_PUBLIC_KEYS[1]}" != "${READ_PUBLIC_KEYS[2]}" ] ||
-        fail "$KEYS_NAME names one public key twice"
+    [ "$(tail -c 1 "$file" | wc -l)" -eq 1 ] || lines_in_file=0
+    case "$lines_in_file" in
+        "$FIRST_KEYS_LINE_COUNT") BUNDLE_KEY_COUNT="$FIRST_KEY_COUNT" ;;
+        "$KEYS_LINE_COUNT") BUNDLE_KEY_COUNT="$KEY_COUNT" ;;
+        *) fail "$KEYS_NAME is not exactly $FIRST_KEYS_LINE_COUNT or $KEYS_LINE_COUNT LF-terminated lines" ;;
+    esac
+    read_keys "$file" "$KEYS_NAME" "$BUNDLE_KEY_COUNT"
+    [ "$(printf '%s\n' "${READ_PUBLIC_KEYS[@]}" | sort -u | wc -l)" -eq "$BUNDLE_KEY_COUNT" ] || fail "$KEYS_NAME names one public key twice"
 }
 
 check_server() {
@@ -1146,11 +1165,23 @@ unit_property() {
     "$SYSTEMCTL" show -p "$1" --value "$UNIT_NAME"
 }
 
+# Before any write: with the new keys in place and the old program still running, the agent would go deaf.
+refuse_drop_ins() {
+    local drop_ins
+    systemd_accepts "nothing was changed" daemon-reload
+    drop_ins="$(unit_property DropInPaths)" || fail "DropInPaths of $UNIT_NAME unknown, nothing was changed"
+    [ -z "$drop_ins" ] ||
+        fail "$UNIT_NAME has drop-in files ($(quoted "$drop_ins")): --restart-running does not restart such a unit, nothing was changed; move them away, run systemctl daemon-reload and the same command again, or keep them and follow 'A unit with drop-in files' in README.md"
+}
+
 stop_if_allowed() {
     local refuse_manual_stop
     refuse_manual_stop="$(unit_property RefuseManualStop)" || fail "RefuseManualStop unknown"
     case "$refuse_manual_stop" in
-        yes) RUNNING_OLD=1 ;;
+        yes)
+            if [ "$RESTART_RUNNING" -eq 0 ]; then refuse_added_keys; else refuse_drop_ins; fi
+            RUNNING_OLD=1
+            ;;
         no)
             "$SYSTEMCTL" stop "$UNIT_NAME" || fail "systemctl stop $UNIT_NAME failed"
             STOPPED_HERE=1
@@ -1206,6 +1237,8 @@ restart_running_agent() {
     old_pid="$(unit_property MainPID)" || fail "MainPID of $UNIT_NAME unknown"
     old_restarts="$(unit_property NRestarts)" || fail "NRestarts of $UNIT_NAME unknown"
     [[ $old_pid =~ ^[1-9][0-9]*$ ]] && [[ $old_restarts =~ ^[0-9]+$ ]] || fail "MainPID or NRestarts of $UNIT_NAME unknown"
+    # The program that ends here may already have taken the new keys: its record says nothing about the next one.
+    mark_audit
     "$SYSTEMCTL" kill --kill-who=main --signal=SIGTERM "$UNIT_NAME" || fail "systemctl kill $UNIT_NAME failed"
     while [ "$replaced" -eq 0 ] && [ "$attempt" -lt "$RESTART_WAIT_ATTEMPTS" ]; do
         sleep "$RESTART_POLL_SECONDS"
@@ -1261,8 +1294,9 @@ count_installed_keys() {
     [ "$(tail -c 1 "$keys" | wc -l)" -eq 1 ] || lines_in_file=0
     case "$lines_in_file" in
         "$LEGACY_KEYS_LINE_COUNT") INSTALLED_KEY_COUNT=1 ;;
+        "$FIRST_KEYS_LINE_COUNT") INSTALLED_KEY_COUNT="$FIRST_KEY_COUNT" ;;
         "$KEYS_LINE_COUNT") INSTALLED_KEY_COUNT="$KEY_COUNT" ;;
-        *) fail "$label is not $LEGACY_KEYS_LINE_COUNT or $KEYS_LINE_COUNT LF-terminated lines" ;;
+        *) fail "$label is not $LEGACY_KEYS_LINE_COUNT, $FIRST_KEYS_LINE_COUNT or $KEYS_LINE_COUNT LF-terminated lines" ;;
     esac
     read_keys "$keys" "$label" "$INSTALLED_KEY_COUNT"
 }
@@ -1274,7 +1308,9 @@ refuse_keys_older_than() {
     count_installed_keys "$keys" "$label"
     installed_keys=("${READ_PUBLIC_KEYS[@]}")
     installed_not_before=("${READ_NOT_BEFORE[@]}")
-    read_keys "$BUNDLE_COPY/$KEYS_NAME" "$KEYS_NAME" "$KEY_COUNT"
+    [ "$BUNDLE_KEY_COUNT" -ge "$INSTALLED_KEY_COUNT" ] ||
+        fail "$KEYS_NAME: the bundle holds fewer command keys than $label: issue a new bundle with all of them (the way back to fewer keys: 'Command keys' in README.md), nothing was changed"
+    read_keys "$BUNDLE_COPY/$KEYS_NAME" "$KEYS_NAME" "$BUNDLE_KEY_COUNT"
     for ((j = 0; j < INSTALLED_KEY_COUNT; j++)); do
         { [ "${READ_PUBLIC_KEYS[j]}" = "${installed_keys[j]}" ] && [ "${READ_NOT_BEFORE[j]}" = "${installed_not_before[j]}" ]; } ||
             number_is_below "${installed_not_before[j]}" "${READ_NOT_BEFORE[j]}" ||
@@ -1286,6 +1322,19 @@ refuse_older_keys() {
     local keys="$DEST$CONFIG_DIR/$KEYS_NAME" marker="$DEST$CONFIG_DIR/$KEYS_MARKER_NAME"
     if [ "$HAS_KEYS" -eq 1 ] && [ -e "$keys" ] && ! keys_are_empty "$keys" && keys_may_be_replaced "$keys" "$marker"; then
         refuse_keys_older_than "$keys" "the installed $(quoted "$keys")"
+    fi
+}
+
+# For an agent that goes on with its old program: that program may not know the added keys. It would refuse the whole file at its next session and send nothing more.
+refuse_added_keys() {
+    local keys="$DEST$CONFIG_DIR/$KEYS_NAME" marker="$DEST$CONFIG_DIR/$KEYS_MARKER_NAME" previous="$DEST$CONFIG_DIR/$KEYS_PREVIOUS_NAME"
+    local file="$keys"
+    case "$EARLIER_RUN" in open | missing) file="$previous" ;; esac
+    if [ "$HAS_KEYS" -eq 1 ] && { [ "$file" = "$previous" ] || [ ! -e "$file" ] || keys_may_be_replaced "$file" "$marker"; }; then
+        INSTALLED_KEY_COUNT=0
+        if [ -e "$file" ] && ! keys_are_empty "$file"; then count_installed_keys "$file" "$(quoted "$file")"; fi
+        [ "$BUNDLE_KEY_COUNT" -le "$INSTALLED_KEY_COUNT" ] ||
+            fail "this bundle adds command keys, and the running agent would keep its old program: run the same command with --restart-running, or give the keys alone with --replace-keys, nothing was changed"
     fi
 }
 
@@ -1313,9 +1362,13 @@ judge_earlier_run() {
 }
 
 last_keys_verdict() {
-    local digest="$1" audit="$DEST$CHANNEL_AUDIT" copy="$BUNDLE_COPY/render/audit.tail"
-    local record=""
-    if [ -f "$audit" ] && [ ! -L "$audit" ] && tail -c "$AUDIT_TAIL_BYTES" "$audit" >"$copy"; then
+    local digest="$1" mark="${2:-0}" audit="$DEST$CHANNEL_AUDIT" copy="$BUNDLE_COPY/render/audit.tail"
+    local record="" bytes="$AUDIT_TAIL_BYTES" fresh=0
+    if [ "$mark" -gt 0 ] && [ -f "$audit" ]; then
+        fresh=$(($(stat -c %s "$audit") - mark))
+        if [ "$fresh" -ge 0 ] && [ "$fresh" -lt "$bytes" ]; then bytes="$fresh"; fi
+    fi
+    if [ -f "$audit" ] && [ ! -L "$audit" ] && tail -c "$bytes" "$audit" >"$copy"; then
         record="$("$RD_HEAD" -n "$(wc -l <"$copy")" "$copy" | grep -aoE "$KEYS_RECORD_RE" | tail -n 1 || true)"
     fi
     if [[ $record =~ $KEYS_RECORD_RE ]] && [ "${BASH_REMATCH[1]}" = "$digest" ]; then echo "${BASH_REMATCH[2]}"; else echo none; fi
@@ -1330,6 +1383,86 @@ wait_keys_verdict() {
         sleep "$AUDIT_WAIT_SECONDS"
         KEYS_VERDICT="$(last_keys_verdict "$digest")"
     done
+}
+
+# The last record says "applied", but an earlier program may have written it: did the running process refuse the file after it? "unread": the journal gave no answer.
+verdict_since_the_record() {
+    local copy="$BUNDLE_COPY/render/audit.tail" pid line moment="" refusals
+    pid="$(unit_property MainPID)" || pid=0
+    line="$("$RD_HEAD" -n "$(wc -l <"$copy")" "$copy" | grep -aE "$KEYS_RECORD_RE" | tail -n 1 || true)"
+    if [[ $line =~ $RECORD_TIME_RE ]]; then moment="$(date -u -d "${BASH_REMATCH[1]}" +%s.%6N)" || moment=""; fi
+    if [ -n "$moment" ] && [[ $pid =~ ^[1-9][0-9]*$ ]] && refusals="$(read_journal -b -o cat "--since=@$moment" "_PID=$pid" | { grep -aEc "$KEYS_REFUSED_RE" || true; })"; then
+        if [ "$refusals" -eq 0 ]; then echo applied; else echo refused; fi
+    else
+        echo unread
+    fi
+}
+
+read_journal() {
+    "$TIMEOUT_PROGRAM" "$SYSTEMCTL_TIMEOUT_SECONDS" "$DEST$JOURNALCTL_PROGRAM" -q --no-pager "$@" 2>/dev/null
+}
+
+mark_audit() {
+    if [ -f "$DEST$CHANNEL_AUDIT" ]; then AUDIT_MARK="$(stat -c %s "$DEST$CHANNEL_AUDIT")"; fi
+}
+
+# Before the first change: what the agent says of its keys counts from here on.
+note_keys_start() {
+    local keys="$DEST$CONFIG_DIR/$KEYS_NAME"
+    if [ -f "$keys" ]; then KEYS_BEFORE="$(file_digest "$keys")"; fi
+    mark_audit
+    if is_runnable "$JOURNALCTL_PROGRAM"; then JOURNAL_CURSOR="$(read_journal -n 0 --show-cursor | sed -n 's/^-- cursor: //p' || true)"; fi
+}
+
+# Only the running program is asked, by its process id, and only since the cursor. Its refusal in the journal wins, except over a record of a new file that an agent which was not restarted wrote:
+# such an agent may have refused the file of before after the cursor. For a file that did not change, the record can be older than the program: the journal is asked since the record. "unread": the journal was not read to its end.
+read_start_verdict() {
+    local digest="$1" journal="$BUNDLE_COPY/render/journal.tail"
+    local pid record whole=0
+    pid="$(unit_property MainPID)" || pid=0
+    if [[ $pid =~ ^[1-9][0-9]*$ ]] && read_journal -b -o cat ${JOURNAL_CURSOR:+"--after-cursor=$JOURNAL_CURSOR"} "_PID=$pid" | "$RD_HEAD" -c $((AUDIT_TAIL_BYTES + 1)) >"$journal" &&
+        [ "$(stat -c %s "$journal")" -le "$AUDIT_TAIL_BYTES" ]; then
+        whole=1
+    fi
+    record="$(last_keys_verdict "$digest" "$AUDIT_MARK")"
+    if [ -f "$journal" ] && grep -aEq "$KEYS_REFUSED_RE" "$journal" && ! { is_left_running && [ "$digest" != "$KEYS_BEFORE" ] && [ "$record" = applied ]; }; then
+        START_VERDICT=refused
+    elif is_left_running && [ "$digest" = "$KEYS_BEFORE" ] && [ "$record" = applied ]; then
+        START_VERDICT="$(verdict_since_the_record)"
+    elif [ "$record" != none ]; then
+        START_VERDICT="$record"
+    elif [ "$whole" -eq 1 ]; then
+        START_VERDICT=none
+    else
+        START_VERDICT=unread
+    fi
+}
+
+is_left_running() {
+    [ "$RUNNING_OLD" -eq 1 ] && [ "$RESTART_RUNNING" -eq 0 ]
+}
+
+# An agent that was not restarted and whose file did not change writes nothing new: its last record counts, however old.
+ask_started_agent() {
+    local digest attempt
+    digest="$(file_digest "$DEST$CONFIG_DIR/$KEYS_NAME")"
+    if is_left_running && [ "$digest" = "$KEYS_BEFORE" ]; then AUDIT_MARK=0; fi
+    read_start_verdict "$digest"
+    for ((attempt = 1; attempt < START_KEYS_ATTEMPTS; attempt++)); do
+        [ "$START_VERDICT" != applied ] || break
+        sleep "$START_KEYS_WAIT_SECONDS"
+        read_start_verdict "$digest"
+    done
+    case "$START_VERDICT" in
+        applied) echo "the agent took its command keys ($NOT_CONNECTED_LINE)" ;;
+        none) echo "$KEYS_NOT_SAID_LINE" ;;
+        unread) echo "$KEYS_NOT_SAID_LINE (the script could not read the journal to its end)" ;;
+    esac
+}
+
+refuse_deaf_agent() {
+    [ "$START_VERDICT" != refused ] ||
+        fail "the agent runs but refuses its command keys and sends nothing (reason in journalctl -u ostyr-agent-linux): its program is older than the keys, or a key is not valid; run the same command with --restart-running and a stage of the platform's release, or issue a new bundle"
 }
 
 place_key_file() {
@@ -1355,8 +1488,13 @@ remove_previous_keys() {
 
 put_previous_keys_back() {
     mv -fT "$DEST$CONFIG_DIR/$KEYS_PREVIOUS_NAME" "$DEST$CONFIG_DIR/$KEYS_NAME" ||
-        fail "the old $KEYS_NAME could not be put back: the NEW file is still in place, $SAME_COMMAND_LINE"
+        fail "the old $KEYS_NAME could not be put back: the NEW file is still in place, the old keys are in $(quoted "$DEST$CONFIG_DIR/$KEYS_PREVIOUS_NAME"), $SAME_COMMAND_LINE"
     sync "$DEST$CONFIG_DIR"
+}
+
+# While the new file waits for its answer: a program older than the keys refuses it and goes deaf, so a stop never leaves it in place without a word.
+put_back_on_a_stop() {
+    trap 'trap "" "${STOP_SIGNALS[@]}"; put_previous_keys_back; fail "stopped before the agent answered: $OLD_KEYS_LINE"' "${STOP_SIGNALS[@]}"
 }
 
 # The full install asks once and never waits: its unit may be stopped. --replace-keys keeps an open copy as its way back.
@@ -1364,6 +1502,7 @@ end_earlier_run() {
     local attempts="$1"
     if [ "$EARLIER_RUN" = open ]; then
         wait_keys_verdict "$(file_digest "$DEST$CONFIG_DIR/$KEYS_NAME")" "$attempts"
+        trap '' "${STOP_SIGNALS[@]}"
         if [ "$KEYS_VERDICT" = applied ]; then
             mark_installed_keys
             EARLIER_RUN=ended
@@ -1379,6 +1518,7 @@ end_earlier_run() {
             echo "an earlier run was cut: $OLD_KEYS_LINE, this run goes on"
             ;;
     esac
+    [ "$EARLIER_RUN" = open ] || trap - "${STOP_SIGNALS[@]}"
 }
 
 place_keys() {
@@ -1411,7 +1551,9 @@ check_bundle_of_this_host() {
 complete_keys() {
     local keys="$DEST$CONFIG_DIR/$KEYS_NAME" render="$BUNDLE_COPY/render/$KEYS_NAME"
     local text="no proof that the agent took the new keys: its program is older than this script (update it first), or it could not read or write its files (see journalctl -u ostyr-agent-linux)"
+    echo "the new keys are in place: waiting for the agent to take them, two minutes at most" || true
     wait_keys_verdict "$(file_digest "$render")" "$AUDIT_ATTEMPTS"
+    trap '' "${STOP_SIGNALS[@]}"
     if [ "$KEYS_VERDICT" = applied ] && ! cmp -s "$render" "$keys"; then
         KEYS_VERDICT=differs
         text="the agent took the new keys but the file is no longer the one that was placed: $SAME_COMMAND_LINE"
@@ -1430,6 +1572,11 @@ complete_keys() {
 confirm_installed_keys() {
     wait_keys_verdict "$(file_digest "$BUNDLE_COPY/render/$KEYS_NAME")" "$AUDIT_ATTEMPTS"
     [ "$KEYS_VERDICT" != refused ] || fail "the agent refuses the installed keys (reason in channel-audit.log): issue a new bundle, nothing was changed"
+    if [ "$KEYS_VERDICT" = applied ]; then KEYS_VERDICT="$(verdict_since_the_record)"; fi
+    [ "$KEYS_VERDICT" != refused ] ||
+        fail "the running agent refuses the installed keys and sends nothing (reason in journalctl -u ostyr-agent-linux): its program is older than the keys; run install.sh --restart-running with a stage of the platform's release and this bundle, nothing was changed"
+    [ "$KEYS_VERDICT" != unread ] ||
+        fail "the command keys are in place, but the script could not read in the journal whether the running agent refuses them: look in journalctl -u ostyr-agent-linux for a line that names $KEYS_NAME, nothing was changed"
     [ "$KEYS_VERDICT" = applied ] ||
         fail "the command keys are in place, but the agent has not said that it uses them: restart it (systemctl kill --kill-who=main --signal=SIGTERM ostyr-agent-linux), then $SAME_COMMAND_LINE, nothing was changed"
     mark_installed_keys
@@ -1442,6 +1589,7 @@ switch_keys() {
         mark_installed_keys
         place_key_file "$keys" "$previous" "$(stat -c %a "$keys")"
     fi
+    put_back_on_a_stop
     place_key_file "$BUNDLE_COPY/render/$KEYS_NAME" "$keys" 644
     complete_keys
 }
@@ -1460,7 +1608,7 @@ refuse_unready_agent() {
     if [ ! -e "$keys" ]; then
         [ "$EARLIER_RUN" = missing ] || fail "$(quoted "$keys") is missing and no copy of it is left: run the full install (install.sh <stage dir> <bundle dir> <bundle sha256>), nothing was changed"
     elif [ "$EARLIER_RUN" != open ] && ! cmp -s "$BUNDLE_COPY/$KEYS_NAME" "$keys"; then
-        keys_may_be_replaced "$keys" "$marker" || fail "$(quoted "$keys") holds keys that this script did not place (see 'Three command keys' in README.md), nothing was changed"
+        keys_may_be_replaced "$keys" "$marker" || fail "$(quoted "$keys") holds keys that this script did not place (see 'Command keys' in README.md), nothing was changed"
         refuse_older_keys
     fi
 }
@@ -1470,6 +1618,7 @@ replace_keys() {
     mkdir "$BUNDLE_COPY/render"
     refuse_unready_agent
     cat "$BUNDLE_COPY/$KEYS_NAME" >"$render"
+    if [ "$EARLIER_RUN" = open ]; then put_back_on_a_stop; fi
     if [ "$EARLIER_RUN" = open ] && cmp -s "$render" "$keys"; then
         complete_keys
     else
@@ -1932,6 +2081,7 @@ if [ -n "$BUNDLE_ARG" ]; then
     if service_managed && unit_is_running "$UNIT_NAME" "nothing was changed"; then
         stop_if_allowed
     fi
+    note_keys_start
     end_earlier_run 1
 fi
 
@@ -1980,7 +2130,9 @@ if [ -n "$BUNDLE_ARG" ]; then
         elif [ "$RUNNING_OLD" -eq 1 ]; then
             echo "$OLD_BINARY_LINE"
         fi
+        ask_started_agent
     fi
     if [ "$RD_ENABLED" -eq 1 ]; then install_remote_desktop; fi
     name_decoys
+    refuse_deaf_agent
 fi

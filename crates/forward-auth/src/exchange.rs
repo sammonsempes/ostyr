@@ -99,7 +99,7 @@ pub fn exchange_mint_refusal(error: &SessionError) -> Verdict {
 }
 
 
-/// The groups filtered again against the current rights, then the host's own cookie and the cleared start cookie.
+/// The groups filtered again against the current rights, then the host's own cookie, never beyond the sign-in's end, and the cleared start cookie.
 pub fn redeemed_session(runtime: &Runtime, parts: (&Rights, &SessionKeys, &SessionSettings), entry: CodeEntry) -> Result<Verdict, Verdict> {
     let (rights, keys, settings) = parts;
     let groups = host_groups(rights, &entry.host, &entry.groups);
@@ -110,11 +110,12 @@ pub fn redeemed_session(runtime: &Runtime, parts: (&Rights, &SessionKeys, &Sessi
             subject: &entry.subject,
             groups: &groups,
             host: &entry.host,
+            sign_in_end: Some(entry.session_end),
         };
         let minted = mint_cookie(keys, settings, &request, &runtime.clock, runtime.random).map_err(|error| exchange_mint_refusal(&error))?;
         Ok(Verdict::Redeemed {
             location: entry.target,
-            cookies: [set_cookie_text(&minted, settings), clear_start_cookie_text()],
+            cookies: [set_cookie_text(&minted), clear_start_cookie_text()],
         })
     }
 }

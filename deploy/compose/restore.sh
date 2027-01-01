@@ -465,20 +465,25 @@ service_line() {
 
 all_ready() {
     local states service name state code health
+    unready=docker
     states="$(compose ps -a --format '{{.Service}} {{.State}} {{.ExitCode}} {{.Health}}')" || return 1
     for service in "${RUNNING_SERVICES[@]}" "${extra_services[@]}"; do
+        unready="$service"
         read -r name state code health <<<"$(service_line "$service" "$states")"
         [ "$state" = running ] || return 1
         [ -z "${health:-}" ] || [ "${health:-}" = healthy ] || return 1
     done
     for service in "${RUNNING_WITHOUT_HEALTH_SERVICES[@]}"; do
+        unready="$service"
         read -r name state code health <<<"$(service_line "$service" "$states")"
         [ "$state" = running ] || return 1
     done
     for service in "${COMPLETED_SERVICES[@]}"; do
+        unready="$service"
         read -r name state code health <<<"$(service_line "$service" "$states")"
         [ "$state" = exited ] && [ "$code" = 0 ] || return 1
     done
+    unready=waf
     clean "$CURL" -q --noproxy '*' --silent --fail --max-time 5 --cacert "$SECRETS_DIR/ca.crt" --resolve "$PUBLIC_HOST:$API_PORT:127.0.0.1" "https://$PUBLIC_HOST:$API_PORT/health" >/dev/null || return 1
     clean "$CURL" -q --noproxy '*' --silent --fail --max-time 5 --cacert "$SECRETS_DIR/ca.crt" --resolve "$PUBLIC_HOST:$PASSKEY_PORT:127.0.0.1" "https://$PUBLIC_HOST:$PASSKEY_PORT/enrol" >/dev/null
 }
@@ -498,6 +503,7 @@ wait_ready() {
         fi
     done
     compose ps -a >&2 || true
+    echo "restore: still not ready: $unready" >&2
     return 1
 }
 

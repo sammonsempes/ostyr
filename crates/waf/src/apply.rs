@@ -6,16 +6,18 @@ use crate::front_directory::check_front_directory;
 use crate::limits::{
     ADMIN_LISTEN_PREFIX, APPLIED_RESULT, APPLY_SECTION, CADDY_PROGRAM, DEADLINE_STATE_KEY, EPOCH_STATE_KEY, FILE_LABEL, FINAL_NAME,
     FRONT_KEY_POINTER, ID_HEX_CHARS, ID_PREFIX, LATE_PARAMETER, MAX_DEADLINE_SECONDS, MAX_DIRECTORY_SCAN, MAX_FILE_BYTES, MAX_JSON_BYTES,
-    MAX_RECHECK_SECONDS, MAX_REFUSED_LISTED, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MIN_DEADLINE_SECONDS, MIN_RECHECK_SECONDS,
-    RECHECK_STATE_KEY, REFUSED_RESULT, REFUSED_STATE_KEY, RELOAD_STEP, RESULT_PARAMETER, RETIRED_PROGRAM_SETTING, ROUTES_STATE_KEY, SETTINGS_LABEL,
-    STAGE_MODE, STAGE_PREFIX, STAGE_SUFFIX, START_DIFF, STATUS_OK, TEMP_PREFIX, TEMP_SUFFIX, UNTRUSTED_PROGRAM, UNTRUSTED_ROUTES,
-    UNTRUSTED_ROUTES_FILE, UNTRUSTED_SETTINGS, UNTRUSTED_SETTINGS_FILE, VALIDATE_STEP,
+    MAX_OPEN_HOSTS, MAX_RECHECK_SECONDS, MAX_REFUSED_HOSTS, MAX_REFUSED_LISTED, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MIN_DEADLINE_SECONDS,
+    MIN_RECHECK_SECONDS, OPEN_HOSTS_NOT_SET, OPEN_HOSTS_STATE_KEY, RECHECK_STATE_KEY, REFUSED_HOSTS_STATE_KEY, REFUSED_RESULT, REFUSED_STATE_KEY,
+    RELOAD_STEP, RESULT_PARAMETER, RETIRED_PROGRAM_SETTING, ROUTES_STATE_KEY, SETTINGS_LABEL, STAGE_MODE, STAGE_PREFIX, STAGE_SUFFIX, START_DIFF,
+    STATUS_OK, TEMP_PREFIX, TEMP_SUFFIX, UNTRUSTED_PROGRAM, UNTRUSTED_ROUTES, UNTRUSTED_ROUTES_FILE, UNTRUSTED_SETTINGS, UNTRUSTED_SETTINGS_FILE,
+    VALIDATE_STEP,
 };
-use crate::model::{Applied, ApplySettings, Budget, CommandStatus, Delivery, Placement, Rendered};
+use crate::model::{Applied, ApplySettings, Budget, CommandStatus, Delivery, HostRules, Placement, Rendered};
 use crate::render::{admin_section, render_text_placed};
 use crate::serve::error_line;
 use crate::tls::system_now;
 use crate::types::{AuditProbeFn, DirectoryIdentityFn, RunnerFn};
+use crate::validate::check_host;
 use core_audit::error::AuditError;
 use core_audit::model::Outcome;
 use core_config::error::ConfigError;
@@ -67,7 +69,23 @@ pub fn path_text_ok(text: &str) -> bool {
 }
 
 
-/// Every path setting is a plain absolute path and the deadline is in range.
+/// The names of the list `setting` lowercased; a bad name or one past `max` refuses the settings by its index, never its text.
+pub fn check_host_list(setting: &str, names: &[String], max: usize) -> Result<Vec<String>, ConfigError> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            if index >= max {
+                Err(refuse_setting(format!("{setting}[{index}] is past the limit of {max} names")))
+            } else {
+                check_host(name).map_err(|_| refuse_setting(format!("{setting}[{index}] is not a host name")))
+            }
+        })
+        .collect()
+}
+
+
+/// Every path setting is a plain absolute path, the deadline is in range and both host lists hold lowercased names.
 pub fn check_settings(settings: ApplySettings) -> Result<ApplySettings, ConfigError> {
     (!settings.retired_caddy_program)
         .then_some(())
@@ -100,7 +118,17 @@ pub fn check_settings(settings: ApplySettings) -> Result<ApplySettings, ConfigEr
         .contains(&settings.recheck_seconds)
         .then_some(())
         .ok_or_else(|| refuse_setting(format!("recheck_seconds is outside {MIN_RECHECK_SECONDS} to {MAX_RECHECK_SECONDS}")))?;
-    Ok(settings)
+    let refused_hosts = check_host_list("refused_hosts", &settings.refused_hosts, MAX_REFUSED_HOSTS)?;
+    let open_hosts = settings
+        .open_hosts
+        .as_deref()
+        .map(|names| check_host_list("open_hosts", names, MAX_OPEN_HOSTS))
+        .transpose()?;
+    Ok(ApplySettings {
+        refused_hosts,
+        open_hosts,
+        ..settings
+    })
 }
 
 
@@ -147,8 +175,8 @@ pub fn load_trusted_settings_file(path: &Path) -> Result<ApplySettings, ConfigEr
 }
 
 
-/// The routes file read through its judged directory, then rendered from those bytes; the front pair sits in `front` when given.
-pub fn load_trusted_routes(path: &Path, front: Option<&Path>) -> Result<Rendered, ConfigError> {
+/// The routes file read through its judged directory, then rendered from those bytes; the front pair sits in `front` when given, `hosts` is what the settings decide.
+pub fn load_trusted_routes(path: &Path, front: Option<&Path>, hosts: HostRules) -> Result<Rendered, ConfigError> {
     let text = read_trusted_text(path, FILE_LABEL, UNTRUSTED_ROUTES, UNTRUSTED_ROUTES_FILE, MAX_FILE_BYTES)?;
     let budget = Budget {
         upstreams: MAX_RENDERED_UPSTREAMS,
@@ -158,7 +186,7 @@ pub fn load_trusted_routes(path: &Path, front: Option<&Path>) -> Result<Rendered
         routes: path.parent(),
         front,
     };
-    render_text_placed(&text, &budget, system_now, placement).map_err(config_error)
+    render_text_placed(&text, &budget, system_now, placement, hosts).map_err(config_error)
 }
 
 
@@ -196,7 +224,7 @@ pub fn config_error(failure: WafError) -> ConfigError {
 }
 
 
-/// A start-only setting (`routes_file`, `out_dir`, `admin_socket`, `audit_file`, `front_directory`) that differs from the running one is refused, never half applied.
+/// A start-only setting (`routes_file`, `out_dir`, `admin_socket`, `audit_file`, `front_directory`, `crowdsec_instance`) that differs from the running one is refused, never half applied.
 pub fn check_start_only(running: &ApplySettings, loaded: &ApplySettings) -> Result<(), ConfigError> {
     let fields = [
         ("routes_file", running.routes_file == loaded.routes_file),
@@ -204,6 +232,7 @@ pub fn check_start_only(running: &ApplySettings, loaded: &ApplySettings) -> Resu
         ("admin_socket", running.admin_socket == loaded.admin_socket),
         ("audit_file", running.audit_file == loaded.audit_file),
         ("front_directory", running.front_directory == loaded.front_directory),
+        ("crowdsec_instance", running.crowdsec_instance == loaded.crowdsec_instance),
     ];
     fields.iter().try_for_each(|(name, same)| {
         same.then_some(())
@@ -237,7 +266,13 @@ pub fn render_applied(settings: &ApplySettings, program: &Path, epoch: u64) -> R
 
 /// `render_applied` that refuses a configuration whose JSON exceeds `max_json_bytes`.
 pub fn render_applied_capped(settings: &ApplySettings, program: &Path, epoch: u64, max_json_bytes: usize) -> Result<Applied, ConfigError> {
-    let mut rendered = load_trusted_routes(Path::new(&settings.routes_file), settings.front_directory.as_deref().map(Path::new))?;
+    let front = settings.front_directory.as_deref().map(Path::new);
+    let hosts = HostRules {
+        refused: &settings.refused_hosts,
+        open: settings.open_hosts.as_deref(),
+        crowdsec: settings.crowdsec_instance,
+    };
+    let mut rendered = load_trusted_routes(Path::new(&settings.routes_file), front, hosts)?;
     let root_path = rendered
         .ca_root
         .as_ref()
@@ -291,6 +326,12 @@ pub fn refused_text(applied: &Applied) -> String {
 }
 
 
+/// The open list as audited text; an absent list, which lets every site be open, never reads as an empty one.
+pub fn open_hosts_text(names: Option<&[String]>) -> String {
+    names.map_or_else(|| OPEN_HOSTS_NOT_SET.to_owned(), |list| list.join(","))
+}
+
+
 pub fn applied_state(applied: &Applied) -> ConfigState {
     ConfigState::from([
         (ROUTES_STATE_KEY.to_owned(), applied.json.clone()),
@@ -298,6 +339,8 @@ pub fn applied_state(applied: &Applied) -> ConfigState {
         (EPOCH_STATE_KEY.to_owned(), applied.epoch.to_string()),
         (DEADLINE_STATE_KEY.to_owned(), applied.settings.deadline_seconds.to_string()),
         (RECHECK_STATE_KEY.to_owned(), applied.settings.recheck_seconds.to_string()),
+        (REFUSED_HOSTS_STATE_KEY.to_owned(), applied.settings.refused_hosts.join(",")),
+        (OPEN_HOSTS_STATE_KEY.to_owned(), open_hosts_text(applied.settings.open_hosts.as_deref())),
     ])
 }
 

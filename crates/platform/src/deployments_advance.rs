@@ -2,10 +2,12 @@
 #![cfg(unix)]
 
 
+use crate::agents::{presence_of, Presence};
 use crate::commands::{audit_record, parse_json, publish_action, refusal_of, Caller, Refusal, ACTION_PUBLISH_UNCONFIRMED, INVALID_TARGET, POOL_FULL};
 use crate::deployments::{
-    entry_of, file_of, hold_of, run_devices, stopper_of, store_refusal, DeploymentsBackend, Hold, BAD_REQUEST, DIGEST_CHANGED, INTERNAL,
-    INVALID_DEVICE, REQUEST_MISMATCH, REQUEST_NOT_AVAILABLE, RUN_ROWS_FULL, STEP_UP_UNAVAILABLE, STOPPED,
+    entry_of, file_of, hold_of, millis_of, run_devices, stopper_of, store_refusal, DeploymentsBackend, Hold, ADVANCE_TOO_SLOW, BAD_REQUEST,
+    DIGEST_CHANGED, INTERNAL, INVALID_DEVICE, NO_MACHINE_PRESENT, PRESENCE_UNAVAILABLE, REQUEST_MISMATCH, REQUEST_NOT_AVAILABLE, RUN_ROWS_FULL,
+    STEP_UP_UNAVAILABLE, STOPPED,
 };
 use crate::deployments_outcome::{settle_parameters, settle_runs, SettleReport, Settling};
 use crate::deployments_store::{
@@ -52,7 +54,7 @@ pub const ACTION_REFRESH: &str = "deployment.refresh";
 pub const MAX_ISSUE_PER_ADVANCE: usize = 64;
 
 
-/// Once spent, no new device is started; the reads of earlier outcomes come first on the same clock; the worst case adds the one read or issue in flight.
+/// Once spent, no device but the first is started; the reads of earlier outcomes and of the heartbeats come first on the same clock; the worst case adds the one read or issue in flight.
 pub const ADVANCE_BUDGET_SECONDS: u64 = 20;
 
 
@@ -113,7 +115,7 @@ pub const REASON_OTHER_DEPLOYMENT: &str = "other_deployment";
 pub const REASON_OTHER_DIGEST: &str = "other_digest";
 
 
-pub const ADVANCE_DECLARED_KEYS: [&str; 24] = [
+pub const ADVANCE_DECLARED_KEYS: [&str; 25] = [
     "reason",
     "deployment",
     "deployment_request",
@@ -126,6 +128,7 @@ pub const ADVANCE_DECLARED_KEYS: [&str; 24] = [
     "issued",
     "devices",
     "deferred",
+    "absent",
     "failed",
     "already_taken",
     "stopped",
@@ -166,6 +169,8 @@ pub struct AdvanceView {
     pub digest: String,
     pub issued: Vec<String>,
     pub deferred: Vec<String>,
+    /// Not heard from in the last two minutes: off, or busy with an installation. No order, no row and no failure; the next advance asks again
+    pub absent: Vec<String>,
     pub failed: Vec<FailedDevice>,
     pub already_taken: Vec<String>,
     #[schema(value_type = Option<String>)]
@@ -204,10 +209,11 @@ pub struct Target {
 }
 
 
-/// The next devices, or why there are none.
+/// The next devices, or why there are none; `absent` are those of the wave that are not there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub devices: Vec<String>,
+    pub absent: Vec<String>,
     pub word: Option<&'static str>,
 }
 
@@ -428,7 +434,11 @@ pub fn plan_of(entry: &Deployment, rows: &[RunRow], now: time::OffsetDateTime) -
             stopped_by: Some(hold.device),
             ..denied(STOPPED, hold.word)
         }),
-        (None, Decision::Issue { devices, .. }) => Ok(Plan { devices, word: None }),
+        (None, Decision::Issue { devices, .. }) => Ok(Plan {
+            devices,
+            absent: Vec::new(),
+            word: None,
+        }),
         (None, Decision::Soaking { .. }) => Ok(empty_plan(WORD_SOAKING)),
         (None, Decision::Complete) => Ok(empty_plan(WORD_COMPLETE)),
         (None, _) => Ok(empty_plan(WORD_WAITING)),
@@ -439,7 +449,43 @@ pub fn plan_of(entry: &Deployment, rows: &[RunRow], now: time::OffsetDateTime) -
 pub fn empty_plan(word: &'static str) -> Plan {
     Plan {
         devices: Vec::new(),
+        absent: Vec::new(),
         word: Some(word),
+    }
+}
+
+
+pub fn left_of_budget(started: Instant) -> Duration {
+    Duration::from_secs(ADVANCE_BUDGET_SECONDS).saturating_sub(started.elapsed())
+}
+
+
+/// The plan without the machines that are not there, from one read of the heartbeats; an empty plan asks nothing. The caller holds its place of the pool and locks no row meanwhile.
+pub async fn present_plan(caller: &Caller, backend: &DeploymentsBackend, key: &RunKey, plan: Plan, started: Instant) -> Result<Plan, Denied> {
+    if plan.devices.is_empty() {
+        Ok(plan)
+    } else {
+        let wait = left_of_budget(started);
+        (!wait.is_zero()).then_some(()).ok_or(denied_as(ADVANCE_TOO_SLOW))?;
+        let now_ms = millis_of((caller.app.clock)());
+        let presence = presence_of(&backend.agents, key.scope.clone(), &plan.devices, now_ms, wait)
+            .await
+            .map_err(|error| {
+                let cause = format!("{error:?}");
+                tracing::warn!(cause, "the machines of a wave could not be asked for");
+                denied_as(PRESENCE_UNAVAILABLE)
+            })?;
+        let (devices, absent): (Vec<String>, Vec<String>) = plan
+            .devices
+            .into_iter()
+            .partition(|device| presence.get(device) == Some(&Presence::There));
+        (!devices.is_empty()).then_some(()).ok_or(denied_as(NO_MACHINE_PRESENT))?;
+        (!left_of_budget(started).is_zero()).then_some(()).ok_or(denied_as(ADVANCE_TOO_SLOW))?;
+        Ok(Plan {
+            devices,
+            absent,
+            word: plan.word,
+        })
     }
 }
 
@@ -594,7 +640,7 @@ pub fn deployment_note(target: &Target, request_id: &str) -> Vec<(&'static str, 
 }
 
 
-/// The devices in file order; after a stop, a spent budget or the cap of one call, every other one is named `deferred`.
+/// The devices in file order; after a stop, a spent budget or the cap of one call, every other one is named `deferred`. The first is tried whatever the clock says: the confirmation is used.
 pub async fn advance_devices(
     caller: &Caller,
     backend: &DeploymentsBackend,
@@ -603,14 +649,15 @@ pub async fn advance_devices(
     plan: &Plan,
     started: Instant,
 ) -> AdvanceView {
-    let budget = Duration::from_secs(ADVANCE_BUDGET_SECONDS);
     let mut view = AdvanceView {
         digest: target.key.digest.clone(),
+        absent: plan.absent.clone(),
         stopped: plan.word,
         ..AdvanceView::default()
     };
     for (index, device) in plan.devices.iter().enumerate() {
-        if index >= MAX_ISSUE_PER_ADVANCE || view.stopped.is_some() || started.elapsed() >= budget {
+        let spent = index > 0 && left_of_budget(started).is_zero();
+        if index >= MAX_ISSUE_PER_ADVANCE || view.stopped.is_some() || spent {
             view.deferred.push(device.clone());
         } else if let Some(word) = order_fault(caller, backend, target) {
             defer_rest(&mut view, device, word, None);
@@ -646,6 +693,7 @@ pub fn advance_parameters(target: &Target, request_id: &str, view: &AdvanceView)
         ("issued", view.issued.len().to_string()),
         ("devices", view.issued.join(",")),
         ("deferred", view.deferred.len().to_string()),
+        ("absent", view.absent.join(",")),
         ("failed", failed.join(",")),
         ("already_taken", view.already_taken.len().to_string()),
         ("stopped", view.stopped.unwrap_or(NO_SERVICE).to_owned()),
@@ -693,7 +741,7 @@ pub fn record_denied(caller: &Caller, action: &str, name: Option<&str>, request_
 }
 
 
-/// The checks, the outcomes of the earlier orders, and the one use of the confirmation; nothing was ordered when this refuses.
+/// The checks, the outcomes of the earlier orders, the machines that are there, and the one use of the confirmation; nothing was ordered when this refuses.
 pub async fn admitted(
     caller: &Caller,
     backend: &DeploymentsBackend,
@@ -715,7 +763,8 @@ pub async fn admitted(
     settle_runs(&settling, settled).await.map_err(denied_as)?;
     let now = (caller.app.clock)();
     let rows = settled_rows(&tools.store, &target.key, now.unix_timestamp()).await.map_err(denied_as)?;
-    let plan = plan_of(&target.entry, &rows, now)?;
+    let decided = plan_of(&target.entry, &rows, now)?;
+    let plan = present_plan(caller, backend, &target.key, decided, started).await?;
     use_confirmation(caller, &tools.store, &target.key, &body.request_id).await?;
     Ok((target, tools, plan))
 }

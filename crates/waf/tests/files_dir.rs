@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use waf::apply::{load_trusted_routes, staged_json};
 use waf::error::{DeliverError, WafError};
 use waf::limits::{CA_FILE_OUTSIDE, CERTIFICATE_OUTSIDE, FRONT_KEY_PLACEHOLDER, KEY_OUTSIDE, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS};
-use waf::model::{Applied, ApplySettings, Budget};
+use waf::model::{Applied, ApplySettings, Budget, CrowdsecInstance, HostRules};
 use waf::render::render_text_in;
 use waf::validate::in_directory;
 
@@ -182,6 +182,9 @@ fn applied_with(json_text: &str, key: Option<&str>) -> Applied {
             recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
             audit_file: None,
             front_directory: None,
+            refused_hosts: Vec::new(),
+            open_hosts: None,
+            crowdsec_instance: CrowdsecInstance::Platform,
         },
         program: "/usr/bin/caddy".into(),
         json: json_text.to_owned(),
@@ -258,8 +261,8 @@ fn the_routes_file_loader_demands_the_files_in_its_own_directory() -> Result<(),
     fs::copy(CA_PEM, &outside)?;
     let routes = routes_dir.path().join("routes.yaml");
     fs::write(&routes, routes_with_ca(&inside.to_string_lossy()))?;
-    assert!(load_trusted_routes(&routes, None)?.refused.is_empty());
+    assert!(load_trusted_routes(&routes, None, HostRules::default())?.refused.is_empty());
     fs::write(&routes, routes_with_ca(&outside.to_string_lossy()))?;
-    assert_eq!(load_trusted_routes(&routes, None)?.refused.len(), 1);
+    assert_eq!(load_trusted_routes(&routes, None, HostRules::default())?.refused.len(), 1);
     Ok(())
 }

@@ -1,8 +1,9 @@
 use crate::error::ReloadError;
 use crate::limits::{
-    MAX_CAPTURE_BYTES, NEW_ZONE_ON_DISK, READBACK_SUBCOMMAND, REAP_GRACE_SECONDS, RELOAD_AUDIT_ACTION, RELOAD_SUBCOMMAND, SERIAL_WORD,
+    FAST_RELOAD_SUBCOMMAND, MAX_CAPTURE_BYTES, NEW_ZONE_ON_DISK, READBACK_SUBCOMMAND, REAP_GRACE_SECONDS, RELOAD_AUDIT_ACTION, SERIAL_WORD,
+    ZONE_RELOAD_SUBCOMMAND,
 };
-use crate::model::{Capture, CommandStatus, ReloadVerdict, Reloader};
+use crate::model::{Capture, CommandStatus, ReloadAttempt, ReloadVerdict, Reloader};
 use crate::policy::{Action, Policy};
 use crate::types::{GroupKillFn, RunnerFn};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
@@ -14,7 +15,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 use time::OffsetDateTime;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use wait_timeout::ChildExt;
 
 
@@ -210,11 +211,10 @@ pub fn reload_entry(context: &ReloadContext, zone: &str, outcome: Outcome, resul
 }
 
 
-/// Asks Unbound to reload the zone; the settings come from the policy given, so a live swap applies to the next call.
-pub fn run_reload(policy: &Policy, runner: &RunnerFn) -> Result<(), ReloadError> {
+/// Runs one control command of the policy's Unbound; only its status is kept, never its text.
+pub fn run_reload(policy: &Policy, runner: &RunnerFn, arguments: &[String], limit: Duration) -> Result<(), ReloadError> {
     let unbound = &policy.unbound;
-    let arguments = [RELOAD_SUBCOMMAND.to_owned(), policy.zone.clone()];
-    match runner(&unbound.command, &arguments, Duration::from_secs(unbound.timeout_seconds))? {
+    match runner(&unbound.command, arguments, limit)? {
         CommandStatus::Success => Ok(()),
         CommandStatus::Failed(code) => Err(ReloadError::Failed(code)),
         CommandStatus::TimedOut => Err(ReloadError::TimedOut(unbound.timeout_seconds)),
@@ -237,13 +237,47 @@ pub fn read_verdict(policy: &Policy, reloader: &Reloader, serial: u32) -> (Reloa
 }
 
 
+/// One reload command, then the serial Unbound serves after it.
+pub fn attempt_reload(policy: &Policy, reloader: &Reloader, serial: u32, arguments: &[String], limit: Duration) -> ReloadAttempt {
+    let status =
+        run_reload(policy, reloader.runner, arguments, limit).map_or_else(|failure| failure.to_string(), |()| "the command succeeded".to_owned());
+    let (verdict, observed) = read_verdict(policy, reloader, serial);
+    ReloadAttempt {
+        verdict,
+        observed,
+        command: format!("{}: {status}", arguments.join(" ")),
+    }
+}
+
+
+/// `fast_reload` answers clients meanwhile; `auth_zone_reload`, which silences Unbound, runs once in the time left when the new serial is not served.
+pub fn reload_with_fallback(policy: &Policy, reloader: &Reloader, serial: u32) -> ReloadAttempt {
+    let budget = Duration::from_secs(policy.unbound.timeout_seconds);
+    let started = (reloader.now)();
+    let fast = attempt_reload(policy, reloader, serial, &[FAST_RELOAD_SUBCOMMAND.to_owned()], budget);
+    let left = budget.saturating_sub((reloader.now)().saturating_duration_since(started));
+    if fast.verdict == ReloadVerdict::Applied {
+        fast
+    } else if left.is_zero() {
+        ReloadAttempt {
+            command: format!("{}; {ZONE_RELOAD_SUBCOMMAND}: not started, no time left", fast.command),
+            ..fast
+        }
+    } else {
+        warn!(zone = policy.zone, command = %fast.command, observed = %fast.observed, "fast_reload did not serve the new zone");
+        let arguments = [ZONE_RELOAD_SUBCOMMAND.to_owned(), policy.zone.clone()];
+        let second = attempt_reload(policy, reloader, serial, &arguments, left);
+        ReloadAttempt {
+            command: format!("{}, then {}; {}", fast.command, fast.observed, second.command),
+            ..second
+        }
+    }
+}
+
+
 /// Reloads the zone, reads back what Unbound serves, then logs and audits that outcome; the new zone is on disk whatever the verdict.
 pub fn reload_zone(policy: &Policy, reloader: &Reloader, serial: u32) -> ReloadVerdict {
-    let result = run_reload(policy, reloader.runner);
-    let command = result
-        .as_ref()
-        .map_or_else(|failure| failure.to_string(), |()| "the command succeeded".to_owned());
-    let (verdict, observed) = read_verdict(policy, reloader, serial);
+    let ReloadAttempt { verdict, observed, command } = reload_with_fallback(policy, reloader, serial);
     let (outcome, text) = match verdict {
         ReloadVerdict::Applied => (Outcome::Success, format!("applied: {observed}; {command}")),
         ReloadVerdict::Failed => (Outcome::Failure, format!("failed: {observed}; {command}; {NEW_ZONE_ON_DISK}")),

@@ -33,7 +33,7 @@ use waf::apply::{
 };
 use waf::error::{DeliverError, OpenError, WafError};
 use waf::limits::CADDY_PROGRAM;
-use waf::model::{Applied, ApplySettings, CaRoot, CommandStatus, Refusal};
+use waf::model::{Applied, ApplySettings, CaRoot, CommandStatus, CrowdsecInstance, HostRules, Refusal};
 use waf::runner::{leave_alone, logged, run_child, run_child_with_hook, run_with_deadline, stop, wait_child};
 use waf::types::{AuditIdentity, AuditProbeFn};
 
@@ -183,6 +183,9 @@ fn settings_of(fixture: &Fixture) -> ApplySettings {
         recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
         audit_file: None,
         front_directory: None,
+        refused_hosts: Vec::new(),
+        open_hosts: None,
+        crowdsec_instance: CrowdsecInstance::Platform,
     }
 }
 
@@ -575,6 +578,9 @@ fn the_refused_list_is_cut_with_a_visible_marker() -> Result<(), Box<dyn Error>>
             recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
             audit_file: None,
             front_directory: None,
+            refused_hosts: Vec::new(),
+            open_hosts: None,
+            crowdsec_instance: CrowdsecInstance::Platform,
         },
         json: "{}".to_owned(),
         ca_root: None,
@@ -590,7 +596,7 @@ fn the_refused_list_is_cut_with_a_visible_marker() -> Result<(), Box<dyn Error>>
 }
 
 
-const STATE_KEYS: usize = 5;
+const STATE_KEYS: usize = 7;
 
 
 #[test]
@@ -1446,19 +1452,21 @@ const SECOND_ROUTE: &str = "routes:\n  - hosts: [b.example.test]\n    backends: 
 #[test]
 fn a_routes_file_open_to_others_or_linked_or_in_an_open_directory_or_missing_is_refused() -> Result<(), Box<dyn Error>> {
     let fixture = fixture(ONE_ROUTE)?;
-    assert!(load_trusted_routes(&fixture.routes, None).is_ok());
+    assert!(load_trusted_routes(&fixture.routes, None, HostRules::default()).is_ok());
     fs::set_permissions(&fixture.routes, fs::Permissions::from_mode(WORLD_WRITABLE_FILE))?;
-    assert!(load_trusted_routes(&fixture.routes, None).is_err_and(|failure| failure.to_string().contains(ROUTES_FILE_TEXT)));
+    assert!(load_trusted_routes(&fixture.routes, None, HostRules::default()).is_err_and(|failure| failure.to_string().contains(ROUTES_FILE_TEXT)));
     fs::set_permissions(&fixture.routes, fs::Permissions::from_mode(OPEN_DIRECTORY))?;
     let link = fixture.dir.path().join("link.yaml");
     symlink(&fixture.routes, &link)?;
-    assert!(load_trusted_routes(&link, None).is_err_and(|failure| failure.to_string().contains(ROUTES_FILE_TEXT)));
-    assert!(load_trusted_routes(&fixture.dir.path().join("none.yaml"), None).is_err());
-    assert!(load_trusted_routes(&fixture.out, None).is_err());
-    assert!(load_trusted_routes(Path::new("/"), None).is_err_and(|failure| failure.to_string().contains(ROUTES_DIRECTORY_TEXT)));
-    assert!(load_trusted_routes(Path::new("relative.yaml"), None).is_err());
+    assert!(load_trusted_routes(&link, None, HostRules::default()).is_err_and(|failure| failure.to_string().contains(ROUTES_FILE_TEXT)));
+    assert!(load_trusted_routes(&fixture.dir.path().join("none.yaml"), None, HostRules::default()).is_err());
+    assert!(load_trusted_routes(&fixture.out, None, HostRules::default()).is_err());
+    assert!(load_trusted_routes(Path::new("/"), None, HostRules::default()).is_err_and(|failure| failure.to_string().contains(ROUTES_DIRECTORY_TEXT)));
+    assert!(load_trusted_routes(Path::new("relative.yaml"), None, HostRules::default()).is_err());
     fs::set_permissions(fixture.dir.path(), fs::Permissions::from_mode(GROUP_WRITABLE_DIRECTORY))?;
-    assert!(load_trusted_routes(&fixture.routes, None).is_err_and(|failure| failure.to_string().contains(ROUTES_DIRECTORY_TEXT)));
+    assert!(
+        load_trusted_routes(&fixture.routes, None, HostRules::default()).is_err_and(|failure| failure.to_string().contains(ROUTES_DIRECTORY_TEXT))
+    );
     Ok(())
 }
 

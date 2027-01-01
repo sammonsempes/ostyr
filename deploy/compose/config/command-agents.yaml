@@ -1,0 +1,4 @@
+tenant: default
+agents:
+  - agent_id: example-agent
+    asset: example-asset

@@ -1,5 +1,6 @@
 #!/bin/bash
 # Run as root on the e2e-linux client VM: POST /commands/<action>/requests over real PostgreSQL (AC2E3), approval by the store function, consume by rshell_command.
+# Copy live-heartbeat.sh beside it.
 # Usage: live-request.sh <bin-dir with ostyr-platform, ostyr-auth and rshell_command>
 set -uo pipefail
 BIN=$1
@@ -10,6 +11,7 @@ set -a
 . "$ENV_FILE"
 set +a
 umask 077
+. "$(dirname "${BASH_SOURCE[0]}")/live-heartbeat.sh"
 failures=0
 check() { if [[ "$2" == "$3" ]]; then echo "PASS $1: $3"; else echo "FAIL $1: expected [$2] got [$3]"; failures=$((failures + 1)); fi; }
 contains() { if [[ "$3" == *"$2"* ]]; then echo "PASS $1: found $2"; else echo "FAIL $1: expected [$2] in [$3]"; failures=$((failures + 1)); fi; }
@@ -82,13 +84,16 @@ for pair in "rita responder" "alice analyst"; do
     check "create-$1" ok "$created"
 done
 exec {AP[1]}>&-
+heartbeat_reader
+check heartbeat-reader 0 "$?"
 cat >"$WORK/module.yaml" <<EOT
 name: platform
 version: "1"
 tenant: lab
 listen: "127.0.0.1:7472"
 settings:
-  modules: "commands"
+  modules: "commands, events"
+  events.settings_file: $WORK/events.yaml
   pg_settings: $WORK/pg.yaml
   accounts_store: $WORK/accounts.json
   audit_log: $WORK/audit.log
@@ -117,7 +122,10 @@ for _ in 1 2 3; do
 done
 ALICE=$(curl -s -X POST -H "Content-Type: application/json" -d "{\"username\":\"alice\",\"password\":\"$USERPASS\"}" $U/auth/login | sed 's/.*"token":"\([^"]*\)".*/\1/')
 RITA=$(curl -s -X POST -H "Content-Type: application/json" -d "{\"username\":\"rita\",\"password\":\"$USERPASS\"}" $U/auth/login | sed 's/.*"token":"\([^"]*\)".*/\1/')
-post() { curl -s -o "$WORK/body" -w '%{http_code}' -X POST -H "Authorization: Bearer $1" -H "Content-Type: application/json" -d "$3" "$U$2"; }
+post() {
+    [[ "$2" == /commands/update* ]] && beat agent1
+    curl -s -o "$WORK/body" -w '%{http_code}' -X POST -H "Authorization: Bearer $1" -H "Content-Type: application/json" -d "$3" "$U$2"
+}
 SHA=$(printf 'ab%.0s' $(seq 1 32))
 SIG=$(printf 'cd%.0s' $(seq 1 64))
 UPDATE="{\"agent\":\"agent1\",\"version\":\"1.2.3\",\"sha256\":\"$SHA\",\"size\":1000,\"release_signature\":\"$SIG\"}"

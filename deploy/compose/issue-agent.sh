@@ -1,7 +1,7 @@
 #!/bin/bash -p
 # Usage: sudo deploy/compose/issue-agent.sh <tenant> <agent-id> <out-dir> <relay-ipv4>      (as root, on the compose host, after init.sh)
 # Writes the agent bundle of backlog/V0.md into the new directory <out-dir> (created here, root 0700): agent.crt, agent.key, platform-ca.pem, enrol.yaml and
-# command-keys.yaml (CP5P2: the routine public key of secrets/command-keys.yaml, read once, checked whole, and that checked text is written).
+# command-keys.yaml (the six public keys of secrets/command-keys.yaml, read once, checked whole, and that checked text is written).
 # The leaf is signed by secrets/agent_ca.key, which is read by openssl only and never copied. Prints the out-dir, the manifest digest the endpoint installer
 # takes as its third argument, the leaf serial (lowercase hex, the form config/revoked.yaml lists) and the SHA-256 fingerprint of the leaf.
 # One agent CA serves every tenant: root or a docker-group member on this host holds the key and can enrol an agent into any tenant (named residual).
@@ -30,13 +30,14 @@ readonly OUT_RE='^/[A-Za-z0-9._/-]+$'
 readonly MAX_OCTET=255
 readonly BUNDLE_FILES=(agent.crt agent.key platform-ca.pem enrol.yaml command-keys.yaml)
 readonly KEYS_NAME=command-keys.yaml
-readonly MAX_KEYS_BYTES=1024
-readonly KEY_IDS=(routine-1 update-1 policy-1)
-readonly KEY_CLASSES=(routine sensitive sensitive)
-readonly KEY_ACTIONS=('[ping, collect_status]' '[update]' '[change_policy]')
-readonly KEY_COUNT=3
+readonly MAX_KEYS_BYTES=2048
+readonly KEY_IDS=(routine-1 update-1 policy-1 scan-1 deploy-1 shell-1)
+readonly KEY_CLASSES=(routine sensitive sensitive sensitive sensitive sensitive)
+readonly KEY_ACTIONS=('[ping, collect_status]' '[update]' '[change_policy]' '[av_scan]' '[deploy_package]' '[open_shell]')
+readonly KEY_COUNT=6
 readonly KEY_LINES=6
-readonly KEYS_LINE_COUNT=19
+readonly KEYS_LINE_COUNT=37
+readonly FIRST_KEYS_LINE_COUNT=19
 readonly LEGACY_KEYS_LINE_COUNT=7
 readonly KEYS_ALLOWED_BYTES='a-z0-9_ :,\n[]-'
 readonly KEYS_PUBLIC_KEY_RE='^    public_key: [0-9a-f]{64}$'
@@ -122,12 +123,13 @@ number_is_below() {
 }
 
 check_keys_text() {
-    local text="$1" lf_only not_before not_after j base
+    local text="$1" lf_only not_before not_after i j base
     local -a lines public_keys=()
     [ "${#text}" -le "$MAX_KEYS_BYTES" ] || fail "$KEYS_NAME is larger than $MAX_KEYS_BYTES bytes: rerun init.sh"
     [ -z "$(printf '%s' "$text" | tr -d "$KEYS_ALLOWED_BYTES")" ] || fail "$KEYS_NAME holds a byte outside the allowed set: rerun init.sh"
     lf_only="${text//[!$'\n']/}"
-    [ "${#lf_only}" -ne "$LEGACY_KEYS_LINE_COUNT" ] || fail "$KEYS_NAME holds the routine key only: rerun init.sh to upgrade it to three keys, then reissue"
+    [ "${#lf_only}" -ne "$LEGACY_KEYS_LINE_COUNT" ] && [ "${#lf_only}" -ne "$FIRST_KEYS_LINE_COUNT" ] ||
+        fail "$KEYS_NAME is the file of an older version (${#lf_only} lines, $KEYS_LINE_COUNT now): run the block of \"Upgrade\" in deploy/compose/README.md (rerun init.sh), then issue again"
     [ "${#lf_only}" -eq "$KEYS_LINE_COUNT" ] && [ "${text%$'\n'}" != "$text" ] || fail "$KEYS_NAME is not exactly $KEYS_LINE_COUNT LF-terminated lines: rerun init.sh"
     mapfile -t lines < <(printf '%s' "$text")
     [ "${lines[0]}" = 'keys:' ] || fail "$KEYS_NAME line 1 is not 'keys:': rerun init.sh"
@@ -144,8 +146,11 @@ check_keys_text() {
         [ "${lines[base + 5]}" = "    actions: ${KEY_ACTIONS[j]}" ] || fail "$KEYS_NAME line $((base + 6)) is not the scope ${KEY_ACTIONS[j]}: rerun init.sh"
         number_is_below "$not_before" "$not_after" || fail "$KEYS_NAME not_before is not before not_after for ${KEY_IDS[j]}: rerun init.sh"
     done
-    [ "${public_keys[0]}" != "${public_keys[1]}" ] && [ "${public_keys[0]}" != "${public_keys[2]}" ] && [ "${public_keys[1]}" != "${public_keys[2]}" ] ||
-        fail "$KEYS_NAME names one public key twice: rerun init.sh"
+    for ((i = 0; i < KEY_COUNT; i++)); do
+        for ((j = i + 1; j < KEY_COUNT; j++)); do
+            [ "${public_keys[i]}" != "${public_keys[j]}" ] || fail "$KEYS_NAME names one public key twice (${KEY_IDS[i]} and ${KEY_IDS[j]}): rerun init.sh"
+        done
+    done
 }
 
 [ -d "$SECRETS_DIR" ] && [ ! -L "$SECRETS_DIR" ] && [ "$(stat -c %u:%a "$SECRETS_DIR")" = 0:700 ] || fail "$SECRETS_DIR must be a root-owned directory, mode 0700"

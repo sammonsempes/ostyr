@@ -5,13 +5,13 @@ use crate::exec_events::now_text;
 use crate::journal_scan::read_entry;
 use crate::lanes::{append_lane, gap_line, JOURNAL_LANE};
 use crate::model::{
-    CursorPlace, JournalCounts, JournalEnd, JournalEntry, JournalEnv, JournalMemory, JournalPace, JournalRound, JournalSettings, JournalSpec,
-    SourceSettings,
+    CursorPlace, JournalCounts, JournalEnd, JournalEntry, JournalEnv, JournalMemory, JournalPace, JournalRound, JournalScope, JournalSettings,
+    JournalSpec, SourceSettings,
 };
 use crate::sensor::{kill_group, GroupKill};
 use crate::types::{JournalSink, SharedJournal, SharedSource};
 use agent_channel::types::{ClockFn, PauseFn};
-use core_export::ecs::to_json;
+use core_export::ecs::{to_json, EcsEvent};
 use ecs_normalise::convert::Outcome;
 use ecs_normalise::journald::{is_cursor, parse_journal, BAD_LABEL_PREFIX, MAX_CURSOR_BYTES};
 use ecs_normalise::stream::MAX_LINE_BYTES;
@@ -66,6 +66,18 @@ pub const JOURNAL_CATCH_UP_ROUNDS: u64 = 30;
 
 /// The pause after a refused lane, whose entries are still to be read.
 pub const JOURNAL_FULL_RETRY_SECONDS: u64 = 10;
+
+
+/// The units whose own words leave in `system`: process 1 and the journal, compared whole.
+pub const SYSTEM_UNITS: [&str; 2] = ["init.scope", "systemd-journald.service"];
+
+
+/// The two facilities of sign-ins and `sudo` (`auth` and `authpriv`), as the mapper writes them.
+pub const SIGN_IN_FACILITIES: [&str; 2] = ["4", "10"];
+
+
+/// The records of the audit and of the kernel name programs and files; journald gives every audit record facility 4.
+pub const RECORD_DATASETS: [&str; 2] = ["journald.audit", "journald.kernel"];
 
 
 const CURSOR_SOURCE: &str = "s=";
@@ -245,11 +257,24 @@ pub fn keep_line(
 }
 
 
-/// One entry: its scanned cursor is the only cursor source; a line with none, one the mapper refuses and an event over the batch limit are each skipped and counted alone.
+/// Whether an entry may leave the machine. In `system`: the two units, or a sign-in facility that is not on an audit or kernel record, whatever the program, the unit or the user.
+pub fn in_scope(scope: JournalScope, event: &EcsEvent) -> bool {
+    let holds = |label: &str, words: &[&str]| event.labels.get(label).is_some_and(|found| words.contains(&found.as_str()));
+    let record = event.event.dataset.as_deref().is_some_and(|found| RECORD_DATASETS.contains(&found));
+    scope == JournalScope::All || holds("journal_unit", &SYSTEM_UNITS) || (holds("journal_facility", &SIGN_IN_FACILITIES) && !record)
+}
+
+
+/// One entry: its scanned cursor is the only cursor source; a line with none, one the mapper refuses, one out of the scope and an event over the batch limit are each skipped and counted alone.
 pub fn take_entry(round: &mut JournalRound, env: &JournalEnv, cap: u64, text: &str, cursor: Option<String>) -> Result<bool, SourceError> {
     match (cursor, parse_journal(text)) {
         (None, _) => {
             round.counts.no_cursor += 1;
+            Ok(true)
+        }
+        (Some(found), Ok(Outcome::Event(event))) if !in_scope(round.scope, &event) => {
+            pass_to(round, found);
+            round.counts.out_of_scope += 1;
             Ok(true)
         }
         (Some(found), Ok(Outcome::Event(event))) => {
@@ -347,6 +372,7 @@ pub fn journal_round(env: &JournalEnv, settings: &JournalSettings, cap: u64, sec
     let entries = if stalled { 1 } else { settings.max_entries_per_round };
     let spec = journal_spec(&env.program, settings, entries, stored.as_deref());
     let mut round = JournalRound {
+        scope: settings.scope,
         saved_cursor: stored.clone(),
         counts: JournalCounts {
             cursor_invalid: invalid,
@@ -429,7 +455,7 @@ pub fn note_faults(memory: JournalMemory, counts: &JournalCounts) -> JournalMemo
 }
 
 
-/// The counts of a round, numbers only: one warning when it lost entries, one when lines were too large for the share, one when it kept entries with unusable fields.
+/// The counts of a round, numbers only: one warning when it lost entries, one when lines were too large for the share, one when it kept entries with unusable fields, one line for what the scope left out.
 pub fn log_counts(counts: &JournalCounts) {
     let lost = counts.refused
         + counts.oversized
@@ -459,6 +485,10 @@ pub fn log_counts(counts: &JournalCounts) {
     if counts.unusable > 0 {
         let unusable = counts.unusable;
         tracing::warn!(unusable, "journal round kept entries with unusable fields");
+    }
+    if counts.out_of_scope > 0 {
+        let out_of_scope = counts.out_of_scope;
+        tracing::info!(out_of_scope, "journal entries out of the scope stay on this machine");
     }
 }
 

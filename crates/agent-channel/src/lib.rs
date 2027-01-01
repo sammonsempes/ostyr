@@ -3,6 +3,7 @@
 
 pub mod agent_app;
 pub mod app;
+pub mod authority;
 pub mod blocking;
 pub mod client;
 pub mod commands;

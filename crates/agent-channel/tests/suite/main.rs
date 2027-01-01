@@ -1,4 +1,5 @@
 mod app;
+mod authorities;
 mod beat;
 mod blocking;
 mod bounds;
@@ -10,6 +11,8 @@ mod feature_guard;
 mod fetch;
 #[cfg(unix)]
 mod fetch_again;
+#[cfg(windows)]
+mod fetch_windows;
 mod harness;
 mod healthy;
 mod hostile;
@@ -63,6 +66,7 @@ mod status_wire;
 mod subscribe_source;
 mod tick;
 mod tls;
+mod two_counts;
 mod types;
 mod unary;
 mod version;

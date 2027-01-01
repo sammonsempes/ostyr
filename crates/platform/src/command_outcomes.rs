@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use command_issue::issue::check_agent_id;
-use command_issue::limits::LIFETIME_SECONDS;
+use command_issue::limits::{ISSUE_LIFETIME_SECONDS, LIFETIME_SECONDS};
 use core_api::failure::error_response;
 use core_api::model::{ApiError, ApiIdentity, Requirement, Rule};
 use core_api::routes::route_key;
@@ -33,7 +33,35 @@ use utoipa::{OpenApi, ToSchema};
 pub const OUTCOME_PATH: &str = "/commands/{kind}/{agent}/{sequence}/{issued_at}";
 
 
-pub const KINDS: [&str; 2] = ["ping", "collect_status"];
+/// The longest an agent runs one scan: the platform depends on no agent crate, so nothing but this number follows theirs.
+pub const AV_SCAN_MAX_RUN_SECONDS: u64 = 3_600;
+
+
+/// Each command word that is served, with the seconds after its issue at which the agent can still write its last outcome.
+pub const KIND_SPANS: [(&str, u64); 3] = [
+    ("ping", LIFETIME_SECONDS),
+    ("collect_status", LIFETIME_SECONDS),
+    ("av_scan", ISSUE_LIFETIME_SECONDS + AV_SCAN_MAX_RUN_SECONDS),
+];
+
+
+/// How a person is told each answer, `av_scan` above all: the words come from the agents and are never turned into health.
+pub const OUTCOME_WORDING: &str = "The outcome the agent reported, or a named state. \
+`state` alone is never enough to show an `av_scan`: on Windows every scan is a `failure`. How to show an `av_scan`, by `state` and `reason`:\n\n\
+- `success`, `ok`: \"no threat found in what was scanned\"; never \"clean\" or \"safe\"\n\
+- `failure`, `threat_found`: \"threat found\"\n\
+- `failure`, `spool_full` or `append_failed`: \"threat found, its event was not stored: read the audit log of the machine\"\n\
+- `failure`, `scan_ended`: \"ended, nothing proved: look at the malware events of the machine\"\n\
+- `failure`, any other word: \"no result\", with the word as it is, and \"a threat may have been found: look at the malware events of the machine\"\n\
+- `outcome_unknown`: \"no answer: running, refused, lost, or the machine is offline\"; a scan takes up to one hour\n\
+- `outcome_conflict`, `reason_invalid`, `outcome_invalid`: \"unreadable answer: look at the malware events of the machine\"\n\n\
+Malware events are matched by path, never by time.";
+
+
+/// The 503 also stands for a read that no retry can serve, which only the log names.
+pub const UNAVAILABLE_WORDING: &str = "The event store cannot be read now. \
+A tenant with more than 10 000 000 events in the time the read covers (86 minutes for `av_scan`, 30 for the others) gets it at each retry; \
+the log of the platform then says `read_limit`.";
 
 
 pub const MAX_DECIMAL_DIGITS: usize = 20;
@@ -102,11 +130,11 @@ pub fn decimal(text: &str) -> Option<u64> {
 }
 
 
-/// The key of one command from the four path parts; `expires_at` is the issue time plus the platform's own lifetime, never a parameter.
+/// The key of one command from the four path parts; `expires_at` is the issue time plus the span of the kind, never a parameter.
 pub fn key_of(kind: &str, agent: &str, sequence: &str, issued_at: &str) -> Option<OutcomeKey> {
     let issued = decimal(issued_at)?;
-    let expires_at = issued.checked_add(LIFETIME_SECONDS)?;
-    KINDS.contains(&kind).then_some(())?;
+    let span = KIND_SPANS.iter().find_map(|(word, seconds)| (*word == kind).then_some(*seconds))?;
+    let expires_at = issued.checked_add(span)?;
     check_agent_id(agent).ok()?;
     Some(OutcomeKey {
         kind: kind.to_owned(),
@@ -268,19 +296,19 @@ pub async fn outcome_flow(
     get,
     path = "/commands/{kind}/{agent}/{sequence}/{issued_at}",
     params(
-        ("kind" = String, Path, description = "ping or collect_status"),
+        ("kind" = String, Path, description = "ping, collect_status or av_scan"),
         ("agent" = String, Path, description = "The agent id"),
         ("sequence" = u64, Path, description = "The sequence returned when the command was issued"),
         ("issued_at" = u64, Path, description = "The issued_at returned when the command was issued")
     ),
     security(("bearer" = [])),
     responses(
-        (status = 200, description = "The reported outcome, or a named state", body = OutcomeView),
+        (status = 200, description = OUTCOME_WORDING, body = OutcomeView),
         (status = 400, description = "A path part or a query string is refused"),
         (status = 401, description = "No valid session"),
         (status = 403, description = "Permission denied"),
         (status = 429, description = "Too many reads at once"),
-        (status = 503, description = "The event store cannot be read now")
+        (status = 503, description = UNAVAILABLE_WORDING)
     )
 )]
 pub async fn outcome_endpoint(

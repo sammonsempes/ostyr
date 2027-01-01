@@ -125,11 +125,12 @@ pub fn parse_policy(bytes: &[u8]) -> Result<PolicyFile, &'static str> {
 }
 
 
-/// Each section present replaces the same section of the file whole; the FIM plan and the mounts, which the overlay cannot name, stay.
+/// Each section present replaces the same section of the file whole; the FIM plan and the mounts, which the overlay cannot name, stay. The probe runs only when the file and the overlay both say so.
 pub fn merge_policy(file: LinuxFile, policy: PolicyFile) -> LinuxFile {
     let plan = file.settings.fim.clone();
     let (mounts, all_disks) = (file.metrics.mounts.clone(), file.metrics.all_disks);
-    let decoys = file.exec_probe.decoys.clone();
+    let (decoys, file_probe) = (file.exec_probe.decoys.clone(), file.exec_probe.enabled);
+    let asked = policy.exec_probe.as_ref().is_some_and(|probe| probe.enabled);
     LinuxFile {
         settings: policy.settings.map_or(file.settings, |settings| SourceSettings { fim: plan, ..settings }),
         sensor: policy.sensor.unwrap_or(file.sensor),
@@ -140,7 +141,11 @@ pub fn merge_policy(file: LinuxFile, policy: PolicyFile) -> LinuxFile {
             all_disks,
             ..metrics
         }),
-        exec_probe: policy.exec_probe.map_or(file.exec_probe, |probe| ExecProbeSettings { decoys, ..probe }),
+        exec_probe: policy.exec_probe.map_or(file.exec_probe, |probe| ExecProbeSettings {
+            enabled: probe.enabled && file_probe,
+            decoys,
+        }),
+        probe_kept_off_by_file: asked && !file_probe,
         ..file
     }
 }

@@ -1,8 +1,8 @@
 use crate::limits::{
     ADMIN_PORT, APPSEC_PORT, BAD_FORWARD_AUTH, CROWDSEC_ADDRESS, CROWDSEC_NAME, DEFAULT_HEALTH_PATH, DEFAULT_INTERVAL_SECONDS, DOUBLE_SLASH,
-    FORWARD_AUTH_KEY, HOSTS_KEY, HTTP_PORT, LAPI_PORT, LISTEN_PORT, MAX_BACKENDS, MAX_HOSTS, MAX_HOST_BYTES, MAX_INTERVAL_SECONDS, MAX_LABEL_BYTES,
-    MAX_PATHS, MAX_PATH_BYTES, MAX_PORT_DIGITS, MIN_INTERVAL_SECONDS, NO_FORWARD_AUTH_SECTION, RESERVED_EXCHANGE_PATH, SSO_EXCHANGE_PATH, TLS_PORT,
-    UNPROTECTED_HOST,
+    FORWARD_AUTH_KEY, HOSTS_KEY, HTTP_PORT, LAPI_PORT, LARGE_NOT_ALLOWED, LISTEN_PORT, MAX_BACKENDS, MAX_HOSTS, MAX_HOST_BYTES, MAX_INTERVAL_SECONDS,
+    MAX_LABEL_BYTES, MAX_PATHS, MAX_PATH_BYTES, MAX_PORT_DIGITS, MIN_INTERVAL_SECONDS, NO_FORWARD_AUTH_SECTION, OWN_CROWDSEC_ADDRESS,
+    OWN_CROWDSEC_NAME, RESERVED_EXCHANGE_PATH, RESERVED_HOST, SITE_WITHOUT_SIGN_IN, SSO_EXCHANGE_PATH, TLS_PORT, UNPROTECTED_HOST,
 };
 use crate::model::{ForwardAuth, RawForwardAuth, RawHealth, RawRoute, RawUpstreamTls, Route};
 use crate::tls::check_upstream_tls_in;
@@ -123,17 +123,19 @@ pub fn is_local(host: &str) -> bool {
 }
 
 
-/// The CrowdSec container by name, by address, or by any numeric form that is not the canonical dotted quad of another address.
+/// Either CrowdSec container by name, by address, or by any numeric form that is not the canonical dotted quad of another address.
 pub fn is_crowdsec(host: &str) -> bool {
     if is_numeric(host) {
-        host.parse::<Ipv4Addr>().map_or(true, |address| address.to_string() == CROWDSEC_ADDRESS)
+        host.parse::<Ipv4Addr>().map_or(true, |address| {
+            [CROWDSEC_ADDRESS, OWN_CROWDSEC_ADDRESS].contains(&address.to_string().as_str())
+        })
     } else {
-        host == CROWDSEC_NAME
+        [CROWDSEC_NAME, OWN_CROWDSEC_NAME].contains(&host)
     }
 }
 
 
-/// `host:port` with a valid host and a port from 1 to 65535, never the local admin API, listen, CrowdSec API or AppSec port, and never the CrowdSec container on any port.
+/// `host:port` with a valid host and a port from 1 to 65535, never the local admin API, listen, CrowdSec API or AppSec port, and never a CrowdSec container on any port.
 pub fn check_backend(backend: &str) -> Result<String, &'static str> {
     let (host, port) = backend.rsplit_once(':').ok_or(BAD_BACKEND)?;
     let digits = port.len() <= MAX_PORT_DIGITS && port.chars().all(|character| character.is_ascii_digit());
@@ -281,7 +283,39 @@ pub fn convert_route_in(value: Value, directory: Option<&Path>) -> Result<Route,
             upstream_tls,
             protected: raw.forward_auth,
             auth: None,
+            large_transfers: raw.large_transfers,
         })
+    }
+}
+
+
+/// A route naming one of `refused_hosts` (lowercased names, from the settings) is refused whole, its other hosts included.
+pub fn check_reserved(route: Route, refused_hosts: &[String]) -> Result<Route, &'static str> {
+    if route.hosts.iter().any(|host| refused_hosts.contains(host)) {
+        Err(RESERVED_HOST)
+    } else {
+        Ok(route)
+    }
+}
+
+
+/// With an `open` list (lowercased names, from the settings), a route without sign-in is refused whole unless every host of it is named there.
+pub fn check_named_open(route: Route, open: Option<&[String]>) -> Result<Route, &'static str> {
+    let unnamed = open.is_some_and(|names| route.hosts.iter().any(|host| !names.contains(host)));
+    if unnamed && !route.protected {
+        Err(SITE_WITHOUT_SIGN_IN)
+    } else {
+        Ok(route)
+    }
+}
+
+
+/// Long transfers are for the firewall of the owner's sites, the one whose settings hold `open_hosts` (`allowed`); elsewhere the route is refused whole.
+pub fn check_large_transfers(route: Route, allowed: bool) -> Result<Route, &'static str> {
+    if route.large_transfers && !allowed {
+        Err(LARGE_NOT_ALLOWED)
+    } else {
+        Ok(route)
     }
 }
 

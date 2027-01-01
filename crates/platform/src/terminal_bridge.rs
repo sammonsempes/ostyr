@@ -3,9 +3,10 @@
 
 
 use crate::commands_nats::{connect_options, NatsSettings};
+use crate::serve::PLATFORM_STOPPING;
 use crate::shell_open::ShellPath;
 use crate::terminal_caps::{
-    close_unrecorded, reserve, session_sides, AgentSide, CapRefusal, LiveKey, QueuedItem, Reservation, SessionTerms, STATE_CLOSING,
+    asked_to_stop, close_unrecorded, reserve, session_sides, AgentSide, CapRefusal, LiveKey, QueuedItem, Reservation, SessionTerms, STATE_CLOSING,
 };
 use crate::terminal_wire::ClientItem;
 use crate::types::{RowAttempt, TerminalClock};
@@ -181,6 +182,7 @@ pub struct SessionEnds {
     pub wiring: Wiring,
     pub subscription: Subscriber,
     pub loss: watch::Receiver<Option<NatsLoss>>,
+    pub stop: watch::Receiver<bool>,
     pub poll: Duration,
     pub max_steps: u64,
     pub input: Receiver<ClientItem>,
@@ -397,6 +399,7 @@ pub async fn bridge_ends(path: &ShellPath, request: &BridgeRequest) -> Result<Se
         wiring,
         subscription,
         loss,
+        stop: runtime.terminal.stop.subscribe(),
         poll: millis(POLL_MILLIS),
         max_steps: MAX_SESSION_STEPS,
         input,
@@ -540,6 +543,14 @@ pub fn tick_step(wiring: &Wiring, session: &mut FrameSession, started: u64) -> S
 pub fn end_step(session: &mut FrameSession, now: u64, told: Result<CloseReason, RecvError>) -> Step {
     let reason = told.map_or(CloseReason::ChannelDead, demoted);
     on_browser(session, now, BrowserItem::Close(reason))
+}
+
+
+/// The platform is stopping: the agent's side is closed `channel_dead`, a reason the register knows; the log has the precise word.
+pub fn stop_step(session: &mut FrameSession, now: u64) -> Step {
+    let named = session.identity.session_id.as_str();
+    tracing::info!(session = named, terminal_stopped = PLATFORM_STOPPING);
+    on_browser(session, now, BrowserItem::Close(CloseReason::ChannelDead))
 }
 
 
@@ -746,6 +757,7 @@ pub async fn run_session(ends: SessionEnds) -> CloseReason {
         wiring,
         mut subscription,
         mut loss,
+        mut stop,
         poll,
         max_steps,
         mut input,
@@ -758,12 +770,17 @@ pub async fn run_session(ends: SessionEnds) -> CloseReason {
     let mut session = start(wiring.identity.clone(), started);
     let mut ticker = interval(poll);
     let mut told = false;
+    let mut stopping = false;
     let closed: Mutex<Option<Closed>> = Mutex::new(None);
     for _step in (0..max_steps).take_while(|_step| closed_of(&closed).is_none()) {
         let window_open = takes_input(&session);
         let step = tokio::select! {
             biased;
             first = next_loss(&mut loss) => loss_step(&mut session, (wiring.clock)(), first),
+            () = asked_to_stop(&mut stop), if !stopping => {
+                stopping = true;
+                stop_step(&mut session, (wiring.clock)())
+            }
             end = &mut agent_end, if !told => {
                 told = true;
                 end_step(&mut session, (wiring.clock)(), end)

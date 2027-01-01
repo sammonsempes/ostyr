@@ -104,6 +104,7 @@ pub fn result(exit: u32, output: &[u8]) -> StepResult {
         dropped: 0,
         pipe_held: false,
         tree_running: false,
+        sleeps: 0,
     }
 }
 
@@ -226,7 +227,8 @@ pub fn ended(made: &Site) -> Result<(String, String, bool), Box<dyn std::error::
     let outcome = if reason == "ok" { "success" } else { "failure" };
     assert_eq!(text(&line, "/event/outcome"), outcome);
     let all = records(made)?;
-    let last = all.last().ok_or("no record")?;
+    let marker = json!("command.deploy.marker");
+    let last = all.iter().rfind(|record| record.get("action") != Some(&marker)).ok_or("no record")?;
     assert_eq!(
         (text(last, "/action"), text(last, "/outcome")),
         ("command.deploy_package".to_owned(), outcome.to_owned())
@@ -400,7 +402,7 @@ fn an_unresolved_target_or_an_unreadable_machine_installs_nothing() -> TestResul
         (vec![says(NO_PACKAGE, b"")], WANTED, "unknown_package", "show"),
         (vec![held(0, SHOW_WIX)], WANTED, "show_unreadable", "show"),
         (vec![fails(DeployRunError::TooLarge(CAP))], WANTED, "show_unreadable", "show"),
-        (vec![fails(DeployRunError::Deadline)], WANTED, "show_unreadable", "show"),
+        (vec![fails(DeployRunError::Deadline(0))], WANTED, "show_unreadable", "show"),
         (vec![resolved(), says(0, b"garbage")], WANTED, "previous_unreadable", "show list"),
         (vec![resolved(), held(0, LIST_NEWER)], WANTED, "previous_unreadable", "show list"),
         (
@@ -424,7 +426,7 @@ fn a_failed_first_install_has_its_word_no_health_check_and_one_more_reading() ->
     let cases: Vec<(Reply, &str, &str)> = vec![
         (says(NOT_AN_UPGRADE, b""), "newer_installed", "install=0x8A15002B"),
         (says(1, b""), "install_failed", "install=0x00000001"),
-        (fails(job_error()), "install_failed", "install=no_exit_code"),
+        (fails(job_error()), "repair_after_restart", "install=no_exit_code"),
     ];
     cases.into_iter().try_for_each(|(install, word, note)| -> TestResult {
         let (reason, notes, ran) = settled(
@@ -432,7 +434,8 @@ fn a_failed_first_install_has_its_word_no_health_check_and_one_more_reading() ->
             &wanted(),
         )?;
         assert_eq!((reason.as_str(), ran.as_str()), (word, "show list install list"));
-        assert!(notes.ends_with(&format!("{note} list=0x8A150014 left_in_place=absent")), "{notes}");
+        let left = if word == "repair_after_restart" { "found" } else { "left_in_place" };
+        assert!(notes.ends_with(&format!("{note} list=0x8A150014 {left}=absent")), "{notes}");
         Ok(())
     })
 }
@@ -440,7 +443,7 @@ fn a_failed_first_install_has_its_word_no_health_check_and_one_more_reading() ->
 
 /// One order whose install ends at its deadline, then these runs of `list`.
 fn past_the_deadline(after: Vec<Reply>, service: Option<&str>) -> Result<(String, String, String), Box<dyn std::error::Error>> {
-    let before = vec![says(0, SHOW_WIX), says(NO_PACKAGE, LIST_ABSENT), fails(DeployRunError::Deadline)];
+    let before = vec![says(0, SHOW_WIX), says(NO_PACKAGE, LIST_ABSENT), fails(DeployRunError::Deadline(0))];
     settled(before.into_iter().chain(after).collect(), &deploy_of(WANTED, service))
 }
 
@@ -454,7 +457,7 @@ fn an_install_past_its_deadline_is_a_success_only_when_the_machine_shows_it_heal
         (says(0, LIST_NEWER), None, "install_deadline"),
         (says(NO_PACKAGE, LIST_ABSENT), None, "install_deadline"),
         (says(0, b"garbage"), None, "install_deadline"),
-        (fails(DeployRunError::Deadline), None, "install_deadline"),
+        (fails(DeployRunError::Deadline(0)), None, "install_deadline"),
     ];
     cases.into_iter().try_for_each(|(after, service, word)| -> TestResult {
         let (reason, notes, ran) = past_the_deadline(vec![after, says(0, LIST_WANTED)], service)?;
@@ -470,7 +473,7 @@ fn a_stop_after_the_deadline_is_a_stop() -> TestResult {
     let replies = vec![
         says(0, SHOW_WIX),
         says(NO_PACKAGE, LIST_ABSENT),
-        fails(DeployRunError::Deadline),
+        fails(DeployRunError::Deadline(0)),
         fails(DeployRunError::Stopped),
     ];
     let (made, _asked) = scripted(replies)?;
@@ -650,7 +653,7 @@ fn looks_at_the_health_check(install: Reply) -> Result<(String, u64), Box<dyn st
 
 #[test]
 fn an_order_settles_before_its_health_check() -> TestResult {
-    [says(0, b""), fails(DeployRunError::Deadline)]
+    [says(0, b""), fails(DeployRunError::Deadline(0))]
         .into_iter()
         .try_for_each(|install| -> TestResult {
             assert_eq!(looks_at_the_health_check(install)?, ("ok".to_owned(), SETTLE_LOOKS));

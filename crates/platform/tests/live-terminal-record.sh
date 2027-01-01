@@ -10,6 +10,9 @@ REC=/srv/terminal-recordings
 DATABASE=shellrec
 PASS="lab-quartz-harbor-77-ok"
 PORT=18090
+SERVER=${SERVER:-terminal_record_probe}
+ASKER=alice
+MACHINE=host-1
 U=http://127.0.0.1:$PORT
 PARTITION=/srv/terminal-recordings.img
 set -a
@@ -26,27 +29,28 @@ token_of() { curl -s -X POST "$U/auth/login" -H 'content-type: application/json'
 http() { curl -s -o "$WORK/body" -w '%{http_code}' -X "$1" -H "authorization: Bearer $3" -H 'content-type: application/json' ${4:+--data-binary "$4"} "$U$2"; }
 order() { printf '%s\n' "$1" >"$WORK/orders.fifo"; }
 seen() { for _ in $(seq 1 "$2"); do grep -q "$1" "$WORK/err.log" && break; sleep 0.25; done; grep "$1" "$WORK/err.log" || echo "not seen: $1"; }
-play() { timeout 900 python3 "$BIN/live-terminal-record.py" "$PORT" "$(token_of alice)" "$@"; }
-shells() { echo "agent processes of ostyr-shell: $(ps -u ostyr-shell --no-headers -o args 2>/dev/null | wc -l)"; }
+play() { timeout "${PLAY_SECONDS:-900}" python3 "$BIN/live-terminal-record.py" "$PORT" "$(token_of "$ASKER")" "$@"; }
+shells() { echo "agent processes of ostyr-shell: $(ps -u ostyr-shell --no-headers -o args 2>/dev/null | grep -vc defunct)"; }
 row() { sql "SELECT close_reason, closed_at - opened_at AS seconds, recording_frames, recording_bytes, recording_file_bytes, encode(recording_hash, 'hex') FROM remote_shell_sessions WHERE session_id = '$1'"; }
 verify() { "$BIN/shell_record" verify "$REC/$(ls "$REC" | grep "$1")" 2>&1 | cut -c1-300 | head -3; }
 
-# One approved request of alice, ready to open; its id is in $ID and the answer to its approval in $APPROVED.
+# One approved request of $ASKER, ready to open; its id is in $ID and the answer to its approval in $APPROVED.
 approve_session() {
     local created
-    created=$("$BIN/rshell_request" "$WORK/pg.yaml" lab create alice shell host-1 INC-7 "$(date +%s)")
+    created=$("$BIN/rshell_request" "$WORK/pg.yaml" lab create "$ASKER" shell "$MACHINE" INC-7 "$(date +%s)")
     ID=$(grep -o '[0-9a-f]\{32\}' <<<"$created" | head -1)
     APPROVED=$(http POST "/access-requests/shell/$ID/approve" "$(token_of bob)" '')
-    order "proof lab alice $ID"
-    seen "seeded lab alice $ID" 40 >/dev/null
+    sleep "${PROOF_WAIT:-0}"
+    order "proof lab $ASKER $ID"
+    seen "seeded lab $ASKER $ID" 40 >/dev/null
 }
 
-# One approved and opened session of alice. Nothing redeems a ticket here, and a user has two at most for 30 s: a 429 is tried again.
+# One approved and opened session of $ASKER. Nothing redeems a ticket here, and a user has two at most for 30 s: a 429 is tried again.
 open_session() {
     local status answer=429
     approve_session
     for _ in $(seq 1 6); do
-        [[ "$answer" == 429 ]] && { answer=$(http POST /remote-shell/sessions "$(token_of alice)" "{\"request_id\":\"$ID\"}"); [[ "$answer" == 429 ]] && sleep 7; }
+        [[ "$answer" == 429 ]] && { answer=$(http POST /remote-shell/sessions "$(token_of "$ASKER")" "{\"request_id\":\"$ID\"}"); [[ "$answer" == 429 ]] && sleep 7; }
     done
     status="$APPROVED $answer"
     [[ "$status" == "200 201" ]] || echo "open $ID: approve and open answered $status $(cat "$WORK/body")"
@@ -156,7 +160,7 @@ part_serve() {
     rm -f "$WORK/orders.fifo"
     mkfifo "$WORK/orders.fifo"
     : >"$WORK/err.log"
-    setsid timeout 10800 "$BIN/terminal_record_probe" "$WORK/module.yaml" <>"$WORK/orders.fifo" >>"$WORK/app.log" 2>>"$WORK/err.log" &
+    setsid timeout 10800 "$BIN/$SERVER" "$WORK/module.yaml" <>"$WORK/orders.fifo" >>"$WORK/app.log" 2>>"$WORK/err.log" &
     echo $! >"$WORK/pid"
     for _ in $(seq 1 120); do curl -s -o /dev/null "$U/health" && break; sleep 0.5; done
     echo "health $(curl -s -o /dev/null -w '%{http_code}' "$U/health") $(cat "$WORK/err.log" | head -3)"
@@ -166,8 +170,8 @@ server_pid() { ps -o pid= --ppid "$(cat "$WORK/pid")" | tr -d ' '; }
 
 part_stop() {
     kill "$(server_pid)"
-    for _ in $(seq 1 40); do [[ -z "$(server_pid)" ]] && break; sleep 0.25; done
-    echo "servers left: $(ps -C terminal_record_probe --no-headers | wc -l)"
+    for _ in $(seq 1 "${STOP_POLLS:-40}"); do [[ -z "$(server_pid)" ]] && break; sleep 0.25; done
+    echo "servers left: $(ps -C "$SERVER" --no-headers | wc -l)"
 }
 
 # Back to the disk of the VM after an attack on a small one.

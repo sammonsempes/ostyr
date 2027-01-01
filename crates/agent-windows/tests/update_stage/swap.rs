@@ -215,16 +215,19 @@ fn a_staged_file_that_cannot_be_read_or_differs_from_the_signed_bytes_is_refused
     fs::write(staged_path(&other), b"other bytes of the same length as new....")?;
     assert_eq!(install_once(&other)?.result, Err(WORD_DIGEST_MISMATCH));
     nothing_changed(&other)?;
+    assert!(!staged_path(&other).exists());
     let longer = fixture(|_env| {})?;
     fs::write(staged_path(&longer), [NEW_IMAGE, b"x"].concat())?;
     assert_eq!(install_once(&longer)?.result, Err(WORD_DIGEST_MISMATCH));
     let shorter = fixture(|_env| {})?;
     fs::write(staged_path(&shorter), NEW_IMAGE.get(1..).ok_or("short image")?)?;
     assert_eq!(install_once(&shorter)?.result, Err(WORD_DIGEST_MISMATCH));
+    assert!(!staged_path(&longer).exists() && !staged_path(&shorter).exists());
     let directory = fixture(|_env| {})?;
     fs::remove_file(staged_path(&directory))?;
     fs::create_dir(staged_path(&directory))?;
     assert_eq!(install_once(&directory)?.result, Err(WORD_FETCH_FAILED));
+    assert!(staged_path(&directory).is_dir());
     Ok(())
 }
 
@@ -329,7 +332,7 @@ fn a_highest_that_is_not_a_version_line_is_state_unreadable() -> TestResult {
     fs::write(highest_path(&site), "garbage")?;
     assert_eq!(install_once(&site)?.result, Err(WORD_STATE_UNREADABLE));
     assert_eq!(fs::read_to_string(highest_path(&site))?, "garbage");
-    assert!(!marker_path(&site).exists() && !temporary(&site).exists());
+    assert!(!marker_path(&site).exists() && !temporary(&site).exists() && !staged_path(&site).exists());
     fs::write(highest_path(&site), NOT_UTF8_LINE)?;
     assert_eq!(prior_highest(isolation::open_plain, &site.update.path), Err(WORD_STATE_UNREADABLE));
     fs::write(highest_path(&site), PRIOR)?;
@@ -350,7 +353,7 @@ fn an_existing_temporary_is_never_replaced_or_removed() -> TestResult {
     assert_eq!(fs::read(temporary(&site))?, b"another install's temporary");
     assert!(!marker_path(&site).exists() && !highest_path(&site).exists());
     assert_eq!(fs::read(current(&site))?, isolation::OLD_IMAGE);
-    assert!(staged_path(&site).exists());
+    assert!(!staged_path(&site).exists());
     Ok(())
 }
 
@@ -447,7 +450,7 @@ fn an_intent_that_is_not_on_disk_refuses_the_install_before_any_rename_and_resto
     assert_eq!(outcome.seen_at_intent.len(), 1);
     assert_eq!(snapshot(&site)?, "current=old previous=false marker=false highest=true temp=false");
     assert_eq!(fs::read_to_string(highest_path(&site))?, format!("{PRIOR}\n"));
-    assert!(staged_path(&site).exists());
+    assert!(!staged_path(&site).exists());
     Ok(())
 }
 
@@ -459,7 +462,7 @@ fn a_first_rename_that_fails_undoes_the_record_and_the_old_code_goes_on() -> Tes
     assert_eq!(outcome.result, Err(WORD_INSTALL_FAILED));
     assert_eq!(outcome.seen_at_intent.len(), 1);
     nothing_changed(&site)?;
-    assert!(staged_path(&site).exists());
+    assert!(!staged_path(&site).exists());
     assert_eq!(outcome.broken, 0);
     Ok(())
 }
@@ -471,7 +474,7 @@ fn a_second_rename_that_fails_puts_the_old_program_back_and_undoes_the_record() 
     let outcome = install_once(&site)?;
     assert_eq!(outcome.result, Err(WORD_INSTALL_FAILED));
     nothing_changed(&site)?;
-    assert!(staged_path(&site).exists());
+    assert!(!staged_path(&site).exists());
     assert_eq!(outcome.broken, 0);
     Ok(())
 }

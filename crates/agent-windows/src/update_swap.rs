@@ -248,12 +248,21 @@ pub fn swap_images(plan: &Install<'_>, files: &StateFiles<'_>, marker: &PendingM
 }
 
 
-/// The whole install from the staged file: read again, room, program directory judged, image identity, the temporary written, then the swap.
+/// The install, then the staged file removed whatever its end: a refused install leaves nothing that would make a later order `busy`.
 pub fn install_staged(env: &StageEnv, order: &UpdateOrder, dirs: (&ProtectedDir, &ProtectedDir), sinks: &Sinks<'_>) -> Result<(), &'static str> {
-    let swap = &env.swap;
     let (update, stage) = dirs;
     let staged_path = stage.path.join(staged_file_name(&order.sha256).ok_or(WORD_DIGEST_MISMATCH)?);
-    let bytes = read_staged(env, &staged_path, order)?;
+    let installed = install_from(env, order, (update, &staged_path), sinks);
+    remove_logged(&staged_path);
+    installed
+}
+
+
+/// The whole install from the staged file: read again, room, program directory judged, image identity, the temporary written, then the swap.
+pub fn install_from(env: &StageEnv, order: &UpdateOrder, places: (&ProtectedDir, &Path), sinks: &Sinks<'_>) -> Result<(), &'static str> {
+    let swap = &env.swap;
+    let (update, staged_path) = places;
+    let bytes = read_staged(env, staged_path, order)?;
     check_room(swap, order.size)?;
     let program = (swap.judge)(&swap.program_dir).map_err(|error| refused(&error))?;
     check_same_image(&swap.image, &swap.program_path, (swap.identity, swap.reopen_program))?;
@@ -278,5 +287,5 @@ pub fn install_staged(env: &StageEnv, order: &UpdateOrder, dirs: (&ProtectedDir,
     };
     let swapped = swap_images(&plan, &files, &marker, sinks);
     drop(held);
-    swapped.inspect(|()| remove_logged(&staged_path))
+    swapped
 }

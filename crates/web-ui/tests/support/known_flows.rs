@@ -1,4 +1,4 @@
-use crate::harness::{fire, get, get_with, harness, location_of, menu, sign_in, without_tokens, Harness, Reply, Req, WALL_NOW};
+use crate::harness::{fire, get, get_with, harness, location_of, menu, sign_in, terminal_switched, without_tokens, Harness, Reply, Req, WALL_NOW};
 use crate::stub::{id_of, vuln_asset, vuln_good, vuln_item, vuln_list, Mode, LEAK, STATE_NEXT_CURSOR, VULN_NEXT_CURSOR};
 use crate::types::{TestError, TestResult};
 use axum::http::StatusCode;
@@ -489,6 +489,9 @@ async fn a_hidden_link_leaves_the_bar_and_its_page_still_answers() -> TestResult
     let rig = harness(Mode::Normal).await?;
     let session = sign_in(&rig).await?;
     let every: Vec<String> = NAV.iter().map(|(path, _)| (*path).to_owned()).collect();
+    let without: Vec<String> = every.iter().filter(|page| *page != "/terminal").cloned().collect();
+    assert_eq!(bar_of(&page_in(&rig, "/alerts", &session, "en").await?.body), without);
+    terminal_switched(&rig.state, true);
     assert_eq!(bar_of(&page_in(&rig, "/alerts", &session, "en").await?.body), every);
     rig.state.hidden_links.store(Arc::new(pages_of(&["/vulnerabilities", "/backups"])));
     let kept: Vec<String> = every
@@ -512,7 +515,10 @@ async fn a_hidden_link_leaves_the_bar_and_its_page_still_answers() -> TestResult
 async fn only_a_403_on_an_absent_page_says_that_the_page_is_not_switched_on() -> TestResult {
     let rig = harness(Mode::Normal).await?;
     let session = sign_in(&rig).await?;
-    let (absent, forbidden) = ("This page is not switched on.", "You do not have the permission to see this page.");
+    let (absent, forbidden) = (
+        "This page is not switched on.",
+        "Your account has no access to this page. Ask the Ostyr administrator for this right.",
+    );
     let set_mode = |mode: Mode| -> TestResult {
         *rig.stub.state.mode.lock().map_err(|_| "poisoned")? = mode;
         Ok(())

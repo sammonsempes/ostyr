@@ -158,9 +158,9 @@ A device used remotely or on the move, without VPN, stays protected and managed 
 | Linux | Kernel 5.4 or later: Debian 11 to 13, Ubuntu 22.04 to 26.04; RHEL/Rocky/Alma 8 and 9 and SUSE 15 are not in the current versions | Full Tetragon mode (eBPF) |
 | Older Linux | Kernel 4.18 to 5.3 | Reduced mode: Tetragon with only the eBPF probes available on that kernel, reactive blocking only |
 
-Today the Linux agent ships its own eBPF probes and does not install Tetragon, which is still planned. The agent was also proved on Debian 13 in a lab.
+Today the Linux agent ships its own eBPF probes; Tetragon is installed only for the optional watch of system files (`deploy/agent-linux/file-integrity.sh`). The agent was also proved on Debian 13 in a lab.
 
-The exact compatibility list is published and tested in continuous integration on every release. The macOS agent and the management of iPhones, iPads and Android devices are not planned (section 19); the Android design, through Ostyr's own device policy controller, is in section 21.
+The exact compatibility list is published and tested in continuous integration on every release (not built yet). The macOS agent and the management of iPhones, iPads and Android devices are not planned (section 19); the Android design, through Ostyr's own device policy controller, is in section 21.
 
 ### Non-persistent virtual desktops
 
@@ -683,7 +683,7 @@ Git is the source of truth for the whole platform. The interface, the CLI and th
 
 | Layer | What is provided |
 | --- | --- |
-| Deployment | Docker Compose, Helm charts, deb, rpm and msi packages and Ansible roles; there are no OpenTofu or Terraform modules |
+| Deployment | Docker Compose, Helm charts, deb, rpm and msi packages and Ansible roles (today: Docker Compose, install scripts and one example deb); there are no OpenTofu or Terraform modules |
 | Platform configuration | Declarative YAML files: modules, connectors, roles, tenants, retention, circuit breakers, every other module setting (hot-reloaded, see below) |
 | Security content | Sigma and YARA rules, ASR, App Control, TracingPolicies, exclusions, SCA policies, honeytokens, playbooks, parsers, forensic artefacts, GRC frameworks |
 | Agents | Policies per endpoint group, selected by tags, with no manual configuration on the endpoint |
@@ -718,7 +718,7 @@ A platform that can run commands on every endpoint is a prime target: compromisi
 
 | Threat | Measures |
 | --- | --- |
-| Theft of an administrator account | Mandatory MFA (TOTP or WebAuthn), SSO, short sessions, alert on unusual login |
+| Theft of an administrator account | Mandatory passkey (WebAuthn), SSO, short sessions, alert on unusual login |
 | Abuse of the remote shell or of actions | Dedicated role, dual approval on critical assets, full recording, quotas |
 | Compromised server driving the agents | Commands signed by an offline key or an HSM for sensitive actions; the agent refuses any unsigned or replayed command |
 | Booby-trapped update (supply chain) | Releases signed with the project's own key, verified by the agent before installing, a published SBOM and deployment rings; no Sigstore and no reproducible builds (not yet built) |
@@ -740,7 +740,7 @@ The Rust code follows the project coding rules, written in English like all the 
 
 - **Code**: no `unsafe` outside two isolated system interface crates (Windows API, eBPF probes), reviewed by two people and documented block by block, no possible panic (`unwrap`, `expect`, direct indexing forbidden), a single exit point per function, neither recursion nor `break`, no magic numbers, no global mutable state, existing crates preferred to home-made code.
 - **Tests**: 100 % line and branch coverage, module by module, without any exclusion; error paths are covered by injecting failing dependencies.
-- **Single gate**: a pre-commit hook chains `rustfmt`, `clippy`, `custom_lint`, `cargo llvm-cov` and `coverage_gate`. The `custom_lint` (rules Clippy does not cover) and `coverage_gate` (branch coverage threshold) tools are part of the project to be developed.
+- **Single gate**: a pre-commit hook chains `rustfmt`, `clippy`, `custom_lint`, `cargo llvm-cov`, `coverage_gate` and the doc tests. `custom_lint` (rules Clippy does not cover) and `coverage_gate` (branch coverage threshold) are in `tools/`.
 - **Git**: one-line commits, one coherent change per commit, never a direct push to `main`.
 
 ## 13. Interface
@@ -1008,6 +1008,7 @@ Licences to be checked at every release; state known at the time of writing:
 | YARA-X, Unbound, OpenCanary, ipmitool | BSD | No particular constraint |
 | lldpd | ISC | No particular constraint |
 | Atomic Red Team, CrowdSec, Ollama, ProjectDiscovery tools (subfinder, naabu, httpx, nuclei), gitleaks, winget | MIT | No particular constraint |
+| OWASP CRS, chrony, xterm.js | Apache 2.0, GPLv2, MIT | Separate programs or files, unmodified |
 | Kea | MPL 2.0 | Changes to the files concerned must be published |
 | Suricata | GPLv2 | Run as a separate process, not linked to the platform code |
 | USBGuard, smartmontools, NUT | GPLv2 or later (NUT Python scripts GPLv3 or later) | Run as separate processes, not linked to the platform code |
@@ -1263,7 +1264,7 @@ These functions belong to the RMM module. They are the highest-risk part of the 
 
 ### Site collector
 
-- **What it does.** An Ostyr role installed at a remote site that receives, on the local network, what agentless equipment pushes: syslog, SNMP traps, NetFlow, sFlow and IPFIX, and Redfish events. It runs checks (section 20) and probes (section 23) from that site, buffers on disk and forwards to the platform.
+- **What it does.** An Ostyr role installed at a remote site that receives, on the local network, what agentless equipment pushes: syslog, SNMP traps, NetFlow, sFlow and IPFIX, and Redfish events (sFlow and Redfish: not built yet). It runs checks (section 20) and probes (section 23) from that site, buffers on disk and forwards to the platform.
 - **Components.** The Ostyr agent in collector role, which receives syslog and flows itself (`site-collector`); the agent channel outbound only.
 - **State.** A bounded disk buffer on the collector; everything else on the platform.
 - **Requirements.**
@@ -1276,11 +1277,11 @@ These functions belong to the RMM module. They are the highest-risk part of the 
 ### Network devices
 
 - **What it does.** Visibility on switches, routers, firewalls, access points and printers: interface state and counters, errors, topology through LLDP and CDP, flows, configuration changes and events.
-- **Components.** The site collector for traps, flows and syslog; SNMP v3 decoding in the Rust code; polling by SNMP, and an opt-in SSH console to agentless equipment, only when enabled per device: an in-house SSH client (`russh`) in the site collector, streamed to the Ostyr interface over the collector's outbound channel, under the remote shell rules (dedicated role, MFA at each opening, full recording).
+- **Components.** The site collector for traps, flows and syslog; SNMP v3 decoding in the Rust code (not built yet for traps); polling by SNMP, and an opt-in SSH console to agentless equipment, only when enabled per device: an in-house SSH client (`russh`) in the site collector, streamed to the Ostyr interface over the collector's outbound channel, under the remote shell rules (dedicated role, MFA at each opening, full recording).
 - **State.** Metrics and flows in ClickHouse; devices and links in the CMDB (PostgreSQL); device declarations in Git.
 - **Requirements.**
   - Push is the default; SNMP polling is an explicit per-device opt-in in the device file, never applied to a device that runs an agent.
-  - SNMP v3 with authentication and privacy is required; v1 and v2c are refused unless the file accepts them for a named device, with a warning in the CMDB.
+  - SNMP v3 with authentication and privacy is required; v1 and v2c are refused unless the file accepts them for a named device, with a warning in the CMDB. Not built yet for traps: today the site collector takes v1 and v2c only and refuses v3.
   - Trap and flow volumes are bounded per device; sampling rates are respected when computing traffic.
   - LLDP and CDP data builds the topology graph with a timestamp per link; a link not seen for a declared time is marked stale.
   - Credentials live in the secrets files and never appear in a log or an error.

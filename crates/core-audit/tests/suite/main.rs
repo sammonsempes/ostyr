@@ -1,4 +1,5 @@
 mod chain;
+mod cut_log;
 mod declared;
 mod ecs_redact;
 #[path = "../support/failing_reader.rs"]
@@ -20,6 +21,8 @@ mod swap;
 mod tenant;
 #[cfg(unix)]
 mod torn_repair;
+#[cfg(unix)]
+mod torn_steps;
 mod torn_tail;
 #[cfg(unix)]
 mod trusted;
@@ -27,4 +30,6 @@ mod trusted;
 mod types;
 #[cfg(windows)]
 mod windows_sharing;
+#[cfg(windows)]
+mod windows_torn;
 mod writable;

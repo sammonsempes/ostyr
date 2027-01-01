@@ -4,7 +4,7 @@ use crate::state::default_state;
 use agent_channel::client::{connect_channel, heartbeat};
 use agent_channel::error::{error_class, ChannelError};
 use agent_channel::identity::serial_from_certificate;
-use agent_channel::model::{Admission, ClientTlsPaths, ServerTlsPaths, ALPN_H2};
+use agent_channel::model::{Admission, AgentAuthorities, ClientTlsPaths, ServerTlsPaths, ALPN_H2};
 use agent_channel::proto::BeatReply;
 use agent_channel::server::{run_connection, serve};
 use agent_channel::services::channel_router;
@@ -178,13 +178,14 @@ pub async fn start_single_with(paths: &ServerTlsPaths, revocation: Revocation) -
 }
 
 
-pub fn single_admission(state: &SharedState, agent_only: Option<AgentOnlyVerifier>) -> Admission {
+pub fn single_admission(state: &SharedState, agent_only: Option<AgentOnlyVerifier>, agents: Arc<AgentAuthorities>) -> Admission {
     let (_never_evicted, evicted) = oneshot::channel();
     Admission {
         connections: Arc::new(Semaphore::new(settings_of(state).max_total_connections)),
         capacity: settings_of(state).max_total_connections,
         evicted,
         agent_only,
+        agents,
     }
 }
 
@@ -196,9 +197,10 @@ pub async fn start_single_state(paths: &ServerTlsPaths, revocation: Revocation, 
     let tls = server_config(paths)?;
     let acceptor = TlsAcceptor::from(tls.config);
     let agent_only = tls.agent_only;
+    let agents = tls.agents;
     let handle = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.map_err(|error| ChannelError::Handshake(error_class(&error)))?;
-        let admission = single_admission(&state, agent_only);
+        let admission = single_admission(&state, agent_only, agents);
         run_connection(stream, acceptor, channel_router(Arc::clone(&state)), state, revocation.watcher, admission).await
     });
     Ok(SingleServer {

@@ -1,13 +1,16 @@
 //! The single deploy slot, the thread that holds it and the winget lock it shares with the rounds: the admin worker claims, starts and returns.
 
+use crate::deploy_marker::{forget_marker, marker_goes, Marker};
+use crate::deploy_restart::{forget_key, key_goes, RestartKeys};
 use crate::deploy_state::{forget_deploy_state, previous_text, DeployState, DEPLOY_STATE_FILE};
 use crate::deploy_words::{
-    NOTE_CAUSE, WORD_APPLY_FAILED, WORD_BUSY, WORD_INSTALL_DEADLINE, WORD_INTERRUPTED, WORD_LOCK_BUSY, WORD_OK, WORD_STATE_CORRUPT, WORD_UNSUPPORTED,
+    NOTE_CAUSE, NOTE_KEY_KEPT, NOTE_MARKER_KEPT, WORD_APPLY_FAILED, WORD_BUSY, WORD_INSTALL_DEADLINE, WORD_INTERRUPTED, WORD_LOCK_BUSY, WORD_OK,
+    WORD_STATE_CORRUPT, WORD_UNSUPPORTED,
 };
 use crate::dispatch::{command_entry, finish_order, queue_order, AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE, COMMAND_DECLARED_KEYS};
 use crate::error::DeployRunError;
 use crate::outcome::OutcomeSink;
-use crate::types::{ClockFn, DeployBodyFn, DeployStepFn, HookFn, LinksFn, LocateFn, OpenFn, ProtectFn, ServiceReadFn, WingetLock};
+use crate::types::{ClockFn, DeployBodyFn, DeployStepFn, HookFn, LinksFn, LocateFn, OpenFn, ProtectFn, RegistryFn, ServiceReadFn, WingetLock};
 use crate::update_stage::{audit_logged, entry_exists, settle_with, StageEnv, PENDING_FILE, UPDATE_DIR};
 use agent_channel::model::ExecuteRefusal;
 use agent_channel::types::ExecuteFn;
@@ -44,6 +47,13 @@ pub const STARTED_DEPLOY_RESULT: &str = "started";
 
 /// The intent record of a rollback: every check passed, the previous version is about to be installed.
 pub const ROLLBACK_DEPLOY_ACTION: &str = "command.deploy.rollback";
+
+
+/// The record that follows a settled one when the marker of the package or its restart key could not be deleted.
+pub const MARKER_DEPLOY_ACTION: &str = "command.deploy.marker";
+
+
+pub const KEPT_MARKER_RESULT: &str = "kept";
 
 
 /// The record of a run the end of the service cut, or of a state file that tells no run, written at the next start.
@@ -97,17 +107,21 @@ pub struct DeployEnv {
     pub run: Arc<DeployStepFn>,
     pub locate: LocateFn,
     pub service: ServiceReadFn,
+    pub registry: RegistryFn,
+    pub restart: RestartKeys,
     pub protect: ProtectFn,
     pub open: OpenFn,
     pub links: LinksFn,
 }
 
 
-/// What one run leaves beside its end: `announce` and `rollback` write its intent records, `state_created` says the state file is its own, `notes` are fixed words and exit codes for the settled record.
+/// What one run leaves beside its end: `announce` and `rollback` write its intent records, `state_created` says the state file is its own, `marker` what it knows of the marker of its package, `key_made` that the restart key is its own, `notes` are fixed words and exit codes for the settled record.
 pub struct DeployTrail<'a> {
     pub announce: &'a dyn Fn(&DeployState) -> bool,
     pub rollback: &'a dyn Fn(&DeployState, &'static str) -> bool,
     pub state_created: Cell<bool>,
+    pub marker: Cell<Marker>,
+    pub key_made: Cell<bool>,
     pub notes: RefCell<Vec<String>>,
 }
 
@@ -168,7 +182,7 @@ pub fn lock_winget(env: &DeployEnv) -> Result<MutexGuard<'_, ()>, DeployEnd> {
 /// The end of a deploy whose install step gave no exit code because of time: a deadline has its word, a stop writes nothing; any other failure is the caller's to name.
 pub fn install_end(failure: &DeployRunError) -> Option<DeployEnd> {
     match failure {
-        DeployRunError::Deadline => Some(DeployEnd::Settled(Err(WORD_INSTALL_DEADLINE))),
+        DeployRunError::Deadline(_) => Some(DeployEnd::Settled(Err(WORD_INSTALL_DEADLINE))),
         DeployRunError::Stopped => Some(DeployEnd::Stopped),
         DeployRunError::Job(_) | DeployRunError::TooLarge(_) => None,
     }
@@ -295,6 +309,13 @@ pub fn rollback_entry(context: &ReloadContext, state: &DeployState, cause: &str)
 }
 
 
+/// The record of a marker that stays (the next order installs the package once more) or of a restart key that stays (it waits for a restart).
+pub fn kept_marker_entry(context: &ReloadContext, sequence: u64, kept: &str) -> NewEntry {
+    let step = (MARKER_DEPLOY_ACTION, KEPT_MARKER_RESULT);
+    intent_entry(context, sequence, step, kept.to_owned())
+}
+
+
 fn cut_entry(context: &ReloadContext, sequence: u64, reason: &str, justification: Option<String>) -> NewEntry {
     let step = (INTERRUPTED_DEPLOY_ACTION, INTERRUPTED_RESULT);
     NewEntry {
@@ -340,7 +361,7 @@ pub fn settled_entry(context: &ReloadContext, order: AdminOrder, result: Result<
 }
 
 
-/// What the deploy thread runs: the body, the settled audit record, the outcome line, then the end of the state file this run created; a stopped body or a lost line leaves the file to the next start.
+/// What the deploy thread runs: the body, the settled audit record, the outcome line, then the end of the state file this run created, of its restart key and of a marker no longer needed, in that order; a stopped body or a lost line leaves them all.
 pub fn run_deploy(env: &DeployEnv, sinks: (&AuditLog<File>, &ReloadContext, &OutcomeSink), deploy: &DeployOrder) {
     let (audit, context, _outcomes) = sinks;
     let sequence = deploy.order.sequence;
@@ -350,6 +371,8 @@ pub fn run_deploy(env: &DeployEnv, sinks: (&AuditLog<File>, &ReloadContext, &Out
         announce: &announce,
         rollback: &rollback,
         state_created: Cell::new(false),
+        marker: Cell::new(Marker::Absent),
+        key_made: Cell::new(false),
         notes: RefCell::new(Vec::new()),
     };
     match (env.body)(env, deploy, &trail) {
@@ -360,6 +383,12 @@ pub fn run_deploy(env: &DeployEnv, sinks: (&AuditLog<File>, &ReloadContext, &Out
             let reported = settle_with(sinks, deploy.order, entry, result);
             if trail.state_created.get() && reported {
                 forget_deploy_state(&env.state_dir, env.protect);
+            }
+            if reported && key_goes(trail.key_made.get(), result) && !forget_key(env, &deploy.package) {
+                audit_logged(audit, kept_marker_entry(context, sequence, NOTE_KEY_KEPT));
+            }
+            if reported && marker_goes(trail.marker.get(), result) && !forget_marker(&env.state_dir, env.protect, &deploy.package) {
+                audit_logged(audit, kept_marker_entry(context, sequence, NOTE_MARKER_KEPT));
             }
         }
         DeployEnd::Stopped => warn!(sequence, "deploy ended by the stop of the service, no outcome line"),

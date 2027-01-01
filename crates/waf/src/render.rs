@@ -1,10 +1,10 @@
 use crate::caddy::{
     AccessLog, Active, Admin, AdminConfig, Apps, AppsecProxy, AuthHandler, Authorities, AutomaticHttps, Automation, CaddyConfig, CaddyRoute,
     Certificates, ConnectionPolicy, CrowdsecApp, DefaultLog, ErrorRoutes, FieldFilter, GuardHandler, Handle, Handler, Headers, HeadersHandler,
-    HealthChecks, Http, IssuerConfig, KeepAlive, LoadBalancing, LoadPem, LocalAuthority, LogEncoder, LogWriter, Logging, Logs, MapHandler, Mapping,
-    Matcher, MethodMatch, NotEmpty, PkiApp, PlainTransport, Policy, Replacement, ReplyRule, RequestHeaders, ResponseHandler, ResponseMatch,
-    ResponseRoute, ResponseStep, Rewrite, Server, ServerLogs, StaticResponse, StatusMatch, TlsApp, Transport, TransportTls, Upstream, VarsMatcher,
-    WrappedEncoder,
+    HealthChecks, Http, IdleBounds, IssuerConfig, KeepAlive, LoadBalancing, LoadPem, LocalAuthority, LogEncoder, LogWriter, Logging, Logs,
+    MapHandler, Mapping, Matcher, MethodMatch, NotEmpty, PkiApp, PlainTransport, Policy, Replacement, ReplyRule, RequestBodyHandler, RequestHeaders,
+    ResponseHandler, ResponseMatch, ResponseRoute, ResponseStep, Rewrite, Server, ServerLogs, StaticResponse, StatusMatch, TimeoutsHandler, TlsApp,
+    Transport, TransportTls, Upstream, VarsMatcher, WrappedEncoder,
 };
 use crate::error::WafError;
 use crate::limits::{
@@ -15,21 +15,24 @@ use crate::limits::{
     AUTH_HEALTH_PATH, AUTH_RESPONSE_TIMEOUT, AUTH_REWRITE_METHOD, CONNECTION_HEADER, CONNECTION_REMOTE_PATTERN, COOKIE_HEADER, COPY_RESPONSE_HANDLER,
     CROWDSEC_HANDLER, FILE_LABEL, FILTER_DELETE, FILTER_REGEXP, FORWARDED_CLIENT, FORWARDED_FOR_LEGACY, FORWARDED_HEADER, FORWARDED_HEALTH,
     FORWARDED_HOST_HEADER, FORWARDED_HOST_VALUE, FORWARDED_METHOD_HEADER, FORWARDED_URI_HEADER, FRONT_KEY_PLACEHOLDER, HEADERS_HANDLER, HSTS_HEADER,
-    HTTP_PORT, IDLE_TIMEOUT, INTERNAL_MODULE, IPV6_FORWARDED, IPV6_PATTERN, LAPI_URL, LOCATION_HEADER, LOG_ENCODER_FORMAT, LOG_WRAPPED_FORMAT,
-    LOOP_DETECTED, MAP_HANDLER, MAX_FILE_BYTES, MAX_HEADER_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND,
-    PEER_PLACEHOLDER, PORT_SERVER_PREFIX, PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, QUERY_PATTERN, READ_HEADER_TIMEOUT, READ_TIMEOUT,
-    REDIRECT_LOCATION, REDIRECT_SERVER_NAME, REDIRECT_STATUS, REMOTE_GROUPS_HEADER, REMOTE_GROUPS_PLACEHOLDER, REMOTE_USER_HEADER,
-    REMOTE_USER_PLACEHOLDER, REQUEST_HEADERS_FIELD, REQUEST_URI_FIELD, RESPONSE_HEADERS_FIELD, ROLL_KEEP, ROLL_KEEP_DAYS, ROLL_SIZE_MB, SERVER_NAME,
-    SERVER_PROTOCOLS, SPOOFED_HEADERS, SSO_COOKIE_PATTERN, SSO_EXCHANGE_PATH, STATIC_RESPONSE, STATUS_CLASS_SUCCESS, TRANSPORT_PROTOCOL,
-    UPGRADE_HEADER, UPGRADE_KEPT, UPGRADE_PATTERN, VARS_HANDLER, VERIFY_PATH, WRITE_TIMEOUT,
+    HTTP_PORT, IDLE_TIMEOUT, INTERNAL_MODULE, IPV6_FORWARDED, IPV6_PATTERN, LAPI_URL, LARGE_CAP, LARGE_MAX_BODY_BYTES, LARGE_READ_NANOSECONDS,
+    LARGE_READ_RATE, LARGE_WRITE_NANOSECONDS, LOCATION_HEADER, LOG_ENCODER_FORMAT, LOG_WRAPPED_FORMAT, LOOP_DETECTED, MAP_HANDLER, MAX_FILE_BYTES,
+    MAX_HEADER_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND, OWN_APPSEC_DIAL, OWN_LAPI_URL, PEER_PLACEHOLDER,
+    PORT_SERVER_PREFIX, PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, QUERY_PATTERN, READ_HEADER_TIMEOUT, READ_TIMEOUT, REDIRECT_LOCATION,
+    REDIRECT_SERVER_NAME, REDIRECT_STATUS, REMOTE_GROUPS_HEADER, REMOTE_GROUPS_PLACEHOLDER, REMOTE_USER_HEADER, REMOTE_USER_PLACEHOLDER,
+    REQUEST_BODY_HANDLER, REQUEST_HEADERS_FIELD, REQUEST_URI_FIELD, RESPONSE_HEADERS_FIELD, ROLL_KEEP, ROLL_KEEP_DAYS, ROLL_SIZE_MB, SERVER_NAME,
+    SERVER_PROTOCOLS, SPOOFED_HEADERS, SSO_COOKIE_PATTERN, SSO_EXCHANGE_PATH, STATIC_RESPONSE, STATUS_CLASS_SUCCESS, TIMEOUTS_HANDLER,
+    TRANSPORT_PROTOCOL, UNREACHABLE_RATE, UPGRADE_HEADER, UPGRADE_KEPT, UPGRADE_PATTERN, VARS_HANDLER, VERIFY_PATH, WRITE_TIMEOUT,
 };
-use crate::model::{Budget, ForwardAuth, Issuer, Placement, RawFile, Refusal, Rendered, Route, RouteCount, Tls};
+use crate::model::{
+    Budget, CrowdsecAddresses, CrowdsecInstance, ForwardAuth, HostRules, Issuer, Placement, RawFile, Refusal, Rendered, Route, RouteCount, Tls,
+};
 use crate::order::{cap_listen_ports, cap_rendered, place, route_keys};
 use crate::tls::{check_covered, check_tls_in, system_now};
 use crate::types::NowFn;
 use crate::validate::{
-    check_auth_loop, check_forward_auth_in, check_listener_loop, check_protection, check_secure_port, convert_route_in, effective_port,
-    path_patterns, protected_hosts,
+    check_auth_loop, check_forward_auth_in, check_large_transfers, check_listener_loop, check_named_open, check_protection, check_reserved,
+    check_secure_port, convert_route_in, effective_port, path_patterns, protected_hosts,
 };
 use core_config::parse::{parse_document, read_text_capped};
 use std::cmp::Reverse;
@@ -52,8 +55,9 @@ pub fn caddy_route(route: &Route, key: &str, hsts: Option<&str>, crowdsec: bool)
             path: paths,
             header: BTreeMap::new(),
         }],
-        handle: guard_handlers(crowdsec)
+        handle: large_handlers(route.large_transfers)
             .into_iter()
+            .chain(guard_handlers(crowdsec))
             .chain(auth_handlers(route.auth.as_deref()))
             .chain([Handle::Proxy(Box::new(Handler {
                 handler: REVERSE_PROXY,
@@ -91,6 +95,43 @@ pub fn caddy_route(route: &Route, key: &str, hsts: Option<&str>, crowdsec: bool)
                 }),
             }))])
             .collect(),
+    }
+}
+
+
+/// The first handlers of a `large_transfers` route, before AppSec reads the body: its own idle bounds, then the largest body; none on another route.
+pub fn large_handlers(large_transfers: bool) -> Vec<Handle> {
+    if large_transfers {
+        vec![
+            Handle::Bound(TimeoutsHandler {
+                handler: TIMEOUTS_HANDLER,
+                read_timeout: LARGE_READ_NANOSECONDS,
+                read_min_rate: LARGE_READ_RATE,
+                write_timeout: LARGE_WRITE_NANOSECONDS,
+            }),
+            Handle::Limit(RequestBodyHandler {
+                handler: REQUEST_BODY_HANDLER,
+                max_size: LARGE_MAX_BODY_BYTES,
+            }),
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
+
+/// The server with the total cap of long transfers; the bounds it had come back as idle bounds at a rate nobody reaches, for every route without its own.
+pub fn large_server(server: Server) -> Server {
+    Server {
+        read_timeout: LARGE_CAP,
+        write_timeout: LARGE_CAP,
+        idle_bounds: Some(IdleBounds {
+            read_idle_timeout: READ_TIMEOUT,
+            read_min_rate: UNREACHABLE_RATE,
+            write_idle_timeout: WRITE_TIMEOUT,
+            write_min_rate: UNREACHABLE_RATE,
+        }),
+        ..server
     }
 }
 
@@ -311,10 +352,25 @@ pub fn guard_handlers(crowdsec: bool) -> Vec<Handle> {
 }
 
 
+/// The one place an instance becomes addresses: both move together.
+pub fn crowdsec_addresses(instance: CrowdsecInstance) -> CrowdsecAddresses {
+    match instance {
+        CrowdsecInstance::Platform => CrowdsecAddresses {
+            lapi_url: LAPI_URL,
+            appsec_dial: APPSEC_DIAL,
+        },
+        CrowdsecInstance::Own => CrowdsecAddresses {
+            lapi_url: OWN_LAPI_URL,
+            appsec_dial: OWN_APPSEC_DIAL,
+        },
+    }
+}
+
+
 /// The bouncer app: URLs from consts, the key left to Caddy's replacer, and fail closed (500) when the `appsec` server brings no verdict.
-pub fn crowdsec_app() -> CrowdsecApp {
+pub fn crowdsec_app(instance: CrowdsecInstance) -> CrowdsecApp {
     CrowdsecApp {
-        api_url: LAPI_URL,
+        api_url: crowdsec_addresses(instance).lapi_url,
         api_key: API_KEY_PLACEHOLDER,
         appsec_url: APPSEC_URL,
         enable_hard_fails: false,
@@ -339,11 +395,11 @@ pub fn no_verdict_route() -> CaddyRoute {
 
 
 /// The proxy to AppSec: tries to connect for `APPSEC_GRACE`, sends a request once, and passes on nothing but a verdict.
-pub fn appsec_proxy() -> AppsecProxy {
+pub fn appsec_proxy(instance: CrowdsecInstance) -> AppsecProxy {
     AppsecProxy {
         handler: REVERSE_PROXY,
         upstreams: vec![Upstream {
-            dial: APPSEC_DIAL.to_string(),
+            dial: crowdsec_addresses(instance).appsec_dial.to_string(),
         }],
         trusted_proxies: vec![APPSEC_PEER],
         load_balancing: LoadBalancing {
@@ -381,13 +437,14 @@ pub fn appsec_proxy() -> AppsecProxy {
 
 
 /// The loopback server between the bouncer and AppSec: a request waits there for a CrowdSec that restarts, and every failure is a refusal.
-pub fn appsec_server() -> Server {
+pub fn appsec_server(instance: CrowdsecInstance) -> Server {
     Server {
         listen: vec![APPSEC_LISTEN.to_string()],
         protocols: SERVER_PROTOCOLS.to_vec(),
         read_header_timeout: READ_HEADER_TIMEOUT,
         read_timeout: APPSEC_READ_TIMEOUT,
         write_timeout: WRITE_TIMEOUT,
+        idle_bounds: None,
         idle_timeout: APPSEC_IDLE_TIMEOUT,
         max_header_bytes: APPSEC_MAX_HEADER_BYTES,
         logs: None,
@@ -399,7 +456,7 @@ pub fn appsec_server() -> Server {
         tls_connection_policies: Vec::new(),
         routes: vec![CaddyRoute {
             matchers: Vec::new(),
-            handle: vec![Handle::Judge(Box::new(appsec_proxy()))],
+            handle: vec![Handle::Judge(Box::new(appsec_proxy(instance)))],
         }],
         errors: Some(ErrorRoutes {
             routes: vec![no_verdict_route()],
@@ -612,12 +669,13 @@ pub fn server_for(port: Option<u16>, routes: &[&Route], tls: Option<&Tls>, crowd
     ordered.extend(exchange_for(routes, crowdsec));
     ordered.extend(entries.into_iter().map(|(route, key)| caddy_route(route, key, hsts, crowdsec)));
     ordered.push(not_found_route());
-    Server {
+    let server = Server {
         listen: vec![format!(":{}", effective_port(port, secured))],
         protocols: SERVER_PROTOCOLS.to_vec(),
         read_header_timeout: READ_HEADER_TIMEOUT,
         read_timeout: READ_TIMEOUT,
         write_timeout: WRITE_TIMEOUT,
+        idle_bounds: None,
         idle_timeout: IDLE_TIMEOUT,
         max_header_bytes: MAX_HEADER_BYTES,
         logs: crowdsec.then_some(ServerLogs {
@@ -635,6 +693,11 @@ pub fn server_for(port: Option<u16>, routes: &[&Route], tls: Option<&Tls>, crowd
         },
         routes: ordered,
         errors: None,
+    };
+    if routes.iter().any(|route| route.large_transfers) {
+        large_server(server)
+    } else {
+        server
     }
 }
 
@@ -662,18 +725,24 @@ pub fn server_name(port: Option<u16>) -> String {
 
 
 /// One server per listen port, the default one always there, and the `appsec` one with CrowdSec; `routes` only feed the tls subjects.
-pub fn config_from_groups(groups: &BTreeMap<Option<u16>, Vec<&Route>>, routes: &[Route], tls: Option<&Tls>, crowdsec: bool) -> CaddyConfig {
+pub fn config_from_groups(
+    groups: &BTreeMap<Option<u16>, Vec<&Route>>,
+    routes: &[Route],
+    tls: Option<&Tls>,
+    crowdsec: Option<CrowdsecInstance>,
+) -> CaddyConfig {
+    let guarded = crowdsec.is_some();
     let servers = groups
         .iter()
-        .map(|(port, members)| (server_name(*port), server_for(*port, members, tls, crowdsec)))
-        .chain(tls.map(|_| (REDIRECT_SERVER_NAME.to_string(), redirect_server(crowdsec))))
-        .chain(crowdsec.then(|| (APPSEC_SERVER_NAME.to_string(), appsec_server())))
+        .map(|(port, members)| (server_name(*port), server_for(*port, members, tls, guarded)))
+        .chain(tls.map(|_| (REDIRECT_SERVER_NAME.to_string(), redirect_server(guarded))))
+        .chain(crowdsec.map(|instance| (APPSEC_SERVER_NAME.to_string(), appsec_server(instance))))
         .collect();
     CaddyConfig {
         admin: None,
-        logging: Some(logging_block(crowdsec)),
+        logging: Some(logging_block(guarded)),
         apps: Apps {
-            crowdsec: crowdsec.then(crowdsec_app),
+            crowdsec: crowdsec.map(crowdsec_app),
             http: Http { servers },
             tls: tls.map(|value| tls_app(value, routes)),
             pki: tls
@@ -685,7 +754,7 @@ pub fn config_from_groups(groups: &BTreeMap<Option<u16>, Vec<&Route>>, routes: &
 
 
 /// The configuration of routeless servers on `ports`, to measure what a server costs in bytes.
-pub fn ports_config(ports: &BTreeSet<Option<u16>>, tls: Option<&Tls>, crowdsec: bool) -> CaddyConfig {
+pub fn ports_config(ports: &BTreeSet<Option<u16>>, tls: Option<&Tls>, crowdsec: Option<CrowdsecInstance>) -> CaddyConfig {
     let mut groups: BTreeMap<Option<u16>, Vec<&Route>> = ports.iter().map(|port| (*port, Vec::new())).collect();
     groups.entry(None).or_default();
     config_from_groups(&groups, &[], tls, crowdsec)
@@ -693,7 +762,7 @@ pub fn ports_config(ports: &BTreeSet<Option<u16>>, tls: Option<&Tls>, crowdsec: 
 
 
 /// The routes grouped by listen port into one server each.
-pub fn caddy_config(routes: Vec<Route>, tls: Option<&Tls>, crowdsec: bool) -> CaddyConfig {
+pub fn caddy_config(routes: Vec<Route>, tls: Option<&Tls>, crowdsec: Option<CrowdsecInstance>) -> CaddyConfig {
     let mut groups: BTreeMap<Option<u16>, Vec<&Route>> = BTreeMap::from([(None, Vec::new())]);
     routes.iter().for_each(|route| groups.entry(route.listen_port).or_default().push(route));
     config_from_groups(&groups, &routes, tls, crowdsec)
@@ -730,12 +799,12 @@ pub fn render_text_in(text: &str, budget: &Budget, now: NowFn, directory: Option
         routes: directory,
         front: None,
     };
-    render_text_placed(text, budget, now, placement)
+    render_text_placed(text, budget, now, placement, HostRules::default())
 }
 
 
-/// `render_text_in` with a directory of its own for the front pair when `placement` names one.
-pub fn render_text_placed(text: &str, budget: &Budget, now: NowFn, placement: Placement) -> Result<Rendered, WafError> {
+/// `render_text_in` with a directory of its own for the front pair when `placement` names one, and what the settings decide.
+pub fn render_text_placed(text: &str, budget: &Budget, now: NowFn, placement: Placement, hosts: HostRules) -> Result<Rendered, WafError> {
     let directory = placement.routes;
     let counted: RouteCount = parse_document(text, FILE_LABEL)?;
     let count = counted.routes.len();
@@ -743,6 +812,10 @@ pub fn render_text_placed(text: &str, budget: &Budget, now: NowFn, placement: Pl
         Err(WafError::TooManyRoutes { count, max: MAX_ROUTES })
     } else {
         let file: RawFile = parse_document(text, FILE_LABEL)?;
+        let crowdsec = file.crowdsec.as_ref().is_some_and(|section| section.enabled).then_some(hosts.crowdsec);
+        if hosts.crowdsec == CrowdsecInstance::Own && crowdsec.is_none() {
+            Err(WafError::CrowdsecOff)?;
+        }
         let (tls, front_key) = match file.tls.map(|raw| check_tls_in(raw, now, placement)).transpose()? {
             Some((checked_tls, key)) => (Some(checked_tls), key),
             None => (None, None),
@@ -761,9 +834,12 @@ pub fn render_text_placed(text: &str, budget: &Budget, now: NowFn, placement: Pl
             .into_iter()
             .map(|outcome| {
                 outcome
+                    .and_then(|route| check_reserved(route, hosts.refused))
                     .and_then(|route| check_secure_port(route, secured))
                     .and_then(|route| check_covered(route, tls.as_ref().map(|front| &front.issuer)))
                     .and_then(|route| check_protection(route, auth.as_ref(), &protected))
+                    .and_then(|route| check_named_open(route, hosts.open))
+                    .and_then(|route| check_large_transfers(route, hosts.open.is_some()))
             })
             .collect();
         let listeners: BTreeSet<u16> = checked
@@ -797,7 +873,6 @@ pub fn render_text_placed(text: &str, budget: &Budget, now: NowFn, placement: Pl
             .collect();
         let (unique, shadowed) = place(converted);
         let (placed, over_ports) = cap_listen_ports(unique);
-        let crowdsec = file.crowdsec.is_some_and(|section| section.enabled);
         let (routes, over_cap) = cap_rendered(placed, budget, (tls.as_ref(), crowdsec))?;
         refused.extend(shadowed);
         refused.extend(over_ports);

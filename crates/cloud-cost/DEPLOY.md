@@ -39,7 +39,7 @@ The user has no `readonly` profile (each read sends `readonly=2` itself), no row
 
 ## ClickHouse reader of the cost route
 
-`GET /costs/daily` (`cost_router`, mounted by a later platform slice) reads with its own user, never the writer above (`cost_backend` refuses a reader named among the loader users). It needs `SELECT` on the cost table and on `<table>_load_state` only:
+`GET /costs/daily` (`cost_router`, mounted by the platform when its module `cost` is selected) reads with its own user, never the writer above (`cost_backend` refuses a reader named among the loader users). It needs `SELECT` on the cost table and on `<table>_load_state` only:
 
 ```sql
 GRANT SELECT ON <database>.cloud_cost_daily TO <reader>

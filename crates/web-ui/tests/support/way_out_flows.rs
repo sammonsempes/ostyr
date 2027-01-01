@@ -3,8 +3,8 @@ use super::{
     MANY_ATTEMPTS, SESSION_COOKIE,
 };
 use crate::harness::{
-    fire, get, get_with, harness, harness_custom, location_of, login_body, login_csrf, post_form, post_login, set_cookie_of, sign_in, without_tokens,
-    Harness, Reply, Req,
+    fire, get, get_with, harness, harness_custom, location_of, login_body, login_csrf, post_form, post_login, set_cookie_of, sign_in,
+    terminal_switched, without_tokens, Harness, Reply, Req,
 };
 use crate::stub::{id_of, Mode, DESKTOP_CREATED_ID, LEAK};
 use crate::types::TestResult;
@@ -27,6 +27,8 @@ use web_ui::pages::{NAV, PASSKEY_OUTCOMES, PASSKEY_SCRIPT};
 use web_ui::passkey::refusal_status;
 use web_ui::routes::{posture_failure, CSP, LOGIN_CSP, LOGIN_CSP_PATHS};
 use web_ui::strings::{text, MISSING_TEXT};
+use web_ui::terminal::TERMINAL_PATH;
+use web_ui::terminal_page::TERMINAL_FORM;
 use web_ui::types::Form;
 use web_ui::way_out::{list_of, location_value, object_address, object_of, parent_of, redirect_to, ObjectPage, Refusal, DONE_WORDS, OBJECT_ROUTES};
 
@@ -48,7 +50,7 @@ const REDIRECTED: [&str; 8] = [
 
 
 /// The posts whose answer is shown once: a reload would lose what it says, and the search of events must not be in an address.
-const IN_PLACE: [&str; 10] = [
+const IN_PLACE: [&str; 12] = [
     "/remote-desktop/requests",
     "/status-incidents",
     "/events",
@@ -57,9 +59,15 @@ const IN_PLACE: [&str; 10] = [
     "/step-up/change_policy",
     "/orders/change_policy",
     "/step-up/deployment",
+    "/step-up/shell",
+    "/terminal/open",
     "/deployments/{name}/advance",
     "/deployments/{name}/refresh",
 ];
+
+
+/// The posts that redirect to a page of their own, named by the reply: `suite/scan.rs` holds their tests.
+const OWN_PAGE: [&str; 1] = ["/orders/av_scan"];
 
 
 /// The writes of the session itself, which keep their own answers.
@@ -75,7 +83,17 @@ const SESSION_WRITES: [&str; 7] = [
 
 
 /// The routes that never draw a page.
-const NOT_PAGES: [&str; 6] = ["/", "/style.css", "/health", "/passkey.js", "/step-up.js", "/login"];
+pub const NOT_PAGES: [&str; 9] = [
+    "/",
+    "/style.css",
+    "/health",
+    "/passkey.js",
+    "/step-up.js",
+    "/xterm.js",
+    "/xterm.css",
+    "/terminal.js",
+    "/login",
+];
 
 
 const EVIL: &str = "https://evil.example/x";
@@ -97,7 +115,7 @@ const PASSKEY_PORT_STATUSES: [u16; 6] = [400, 401, 403, 429, 502, 503];
 
 
 /// The path and the methods of every route of the router.
-fn routes() -> Vec<(&'static str, &'static str)> {
+pub fn routes() -> Vec<(&'static str, &'static str)> {
     ROUTES_SOURCE
         .lines()
         .filter_map(|line| line.trim().strip_prefix(".route(\"")?.split_once("\", "))
@@ -115,7 +133,7 @@ fn post_routes() -> BTreeSet<&'static str> {
 
 
 /// An address of the route that the checks of this crate accept.
-fn sample(route: &str) -> String {
+pub fn sample(route: &str) -> String {
     let id = if route.starts_with("/alerts/") {
         id_of('a')
     } else if route.starts_with("/certificates/") {
@@ -132,7 +150,10 @@ fn sample(route: &str) -> String {
         .replace("{id}", &id)
         .replace("{asset}", "srv-1")
         .replace("{account}", "acc-1")
+        .replace("{agent}", "pc01")
         .replace("{name}", "agent")
+        .replace("{sequence}", "7")
+        .replace("{issued_at}", "7")
         .replace("{fingerprint}", &id)
 }
 
@@ -148,7 +169,7 @@ fn ways_out(body: &str) -> Vec<String> {
 
 
 /// The deployments of the stub do not follow its mode.
-fn plant_deployments(rig: &Harness, status: StatusCode) -> TestResult {
+pub fn plant_deployments(rig: &Harness, status: StatusCode) -> TestResult {
     *rig.stub.state.deployment_reply.lock().map_err(|_| "poisoned")? = Some((status, "{\"deployments\":[]}".to_owned()));
     Ok(())
 }
@@ -175,7 +196,15 @@ async fn assert_way_out(rig: &Harness, session: &str, route: &str, reply: &Reply
 
 #[tokio::test]
 async fn every_read_route_made_to_fail_has_links_that_answer() -> TestResult {
+    every_failed_read_has_links(true).await?;
+    every_failed_read_has_links(false).await
+}
+
+
+/// While the terminal is off its page is missing, so no refusal may send there.
+async fn every_failed_read_has_links(terminal: bool) -> TestResult {
     let rig = harness(Mode::Normal).await?;
+    terminal_switched(&rig.state, terminal);
     let session = sign_in(&rig).await?;
     let mut failed = 0;
     for (route, methods) in routes() {
@@ -199,8 +228,14 @@ async fn every_read_route_made_to_fail_has_links_that_answer() -> TestResult {
                 if reply.status.as_u16() >= StatusCode::BAD_REQUEST.as_u16() {
                     failed += 1;
                     assert_hardened(&reply);
-                    assert_way_out(&rig, &session, route, &reply).await?;
+                    if route == TERMINAL_PATH {
+                        assert_eq!((terminal, reply.status), (false, StatusCode::NOT_FOUND));
+                        assert_eq!(ways_out(&reply.body), ["/"]);
+                    } else {
+                        assert_way_out(&rig, &session, route, &reply).await?;
+                    }
                 }
+                assert_eq!(reply.body.contains("action=\"/terminal\""), terminal, "{route} {status}");
             }
         }
     }
@@ -444,7 +479,7 @@ fn good_posts() -> Vec<GoodPost> {
 
 #[test]
 fn every_write_route_is_in_one_list() -> TestResult {
-    let listed: Vec<&str> = [&REDIRECTED[..], &IN_PLACE[..], &SESSION_WRITES[..]].concat();
+    let listed: Vec<&str> = [&REDIRECTED[..], &IN_PLACE[..], &OWN_PAGE[..], &SESSION_WRITES[..]].concat();
     let known: BTreeSet<&str> = listed.iter().copied().collect();
     assert_eq!(known.len(), listed.len());
     assert_eq!(post_routes(), known);
@@ -606,6 +641,8 @@ fn an_address_is_a_fixed_prefix_and_a_checked_id() -> TestResult {
     }
     assert_eq!(list_of("/cases/{id}/comment"), Some(("/cases".to_owned(), "nav_cases")));
     assert_eq!(list_of("/step-up/update"), Some(("/orders".to_owned(), "nav_orders")));
+    assert_eq!(list_of("/step-up/shell"), Some(("/terminal".to_owned(), "nav_terminal")));
+    assert_eq!(list_of("/terminal/open"), Some(("/terminal".to_owned(), "nav_terminal")));
     assert!(list_of("/step-up/{kind}/{id}/begin").is_none());
     assert!(list_of("").is_none() && list_of("/nothing").is_none() && list_of("//evil.example").is_none());
     assert!(object_of("/cases/{id}", "/cases/case-1").is_none());
@@ -686,6 +723,7 @@ fn bad_fields() -> Vec<BadField> {
     }
     for name in ["asset", "ticket"] {
         all.push(bad("/remote-desktop/requests".to_owned(), &DESKTOP_FORM, desktop(), name, MARKUP));
+        all.push(bad("/step-up/shell".to_owned(), &TERMINAL_FORM, desktop(), name, MARKUP));
     }
     let update = || {
         vec![
@@ -753,6 +791,7 @@ fn put_back(control: Control, name: &str, value: &str) -> Vec<String> {
 #[tokio::test]
 async fn a_refused_field_is_named_with_its_rule_and_the_other_values_come_back() -> TestResult {
     let rig = harness(Mode::Normal).await?;
+    terminal_switched(&rig.state, true);
     let session = sign_in(&rig).await?;
     let mut tested = BTreeSet::new();
     for case in bad_fields() {
@@ -820,6 +859,7 @@ async fn a_refused_field_is_named_with_its_rule_and_the_other_values_come_back()
         &LEASE_MAC_FORM,
         &UPDATE_FORM,
         &POLICY_FORM,
+        &TERMINAL_FORM,
     ]
     .iter()
     .flat_map(|spec| spec.fields)

@@ -11,11 +11,11 @@ use std::error::Error;
 use std::io::Write;
 
 
-const OTHER_ROLES: [Role; 5] = [Role::Routine, Role::Release, Role::Policy, Role::Desktop, Role::Shell];
+const OTHER_ROLES: [Role; 6] = [Role::Routine, Role::Release, Role::Policy, Role::Desktop, Role::Shell, Role::AvScan];
 
 
 /// Far above the sequences the run issued, inside the agent's advance cap: only the key can refuse these.
-const FORGED_SEQUENCE: u64 = 500;
+pub const FORGED_SEQUENCE: u64 = 500;
 
 
 fn with_deploy<'a>(issuer: &OrderIssuer<'a>, deploy: Option<&'a ArcSwap<Pair>>, keys: &'a TrustedKeys) -> OrderIssuer<'a> {
@@ -23,7 +23,7 @@ fn with_deploy<'a>(issuer: &OrderIssuer<'a>, deploy: Option<&'a ArcSwap<Pair>>, 
 }
 
 
-fn with_slot<'a>(issuer: &OrderIssuer<'a>, role: Role, holder: &'a ArcSwap<Pair>) -> OrderIssuer<'a> {
+pub fn with_slot<'a>(issuer: &OrderIssuer<'a>, role: Role, holder: &'a ArcSwap<Pair>) -> OrderIssuer<'a> {
     match role {
         Role::Routine => OrderIssuer { pairs: holder, ..*issuer },
         Role::Release => OrderIssuer {
@@ -44,6 +44,10 @@ fn with_slot<'a>(issuer: &OrderIssuer<'a>, role: Role, holder: &'a ArcSwap<Pair>
         },
         Role::Deploy => OrderIssuer {
             deploy: Some(holder),
+            ..*issuer
+        },
+        Role::AvScan => OrderIssuer {
+            av_scan: Some(holder),
             ..*issuer
         },
     }
@@ -96,7 +100,7 @@ pub async fn report_refusals(issuer: &OrderIssuer<'_>, agent: &str, actions: &[I
 }
 
 
-fn sign_as(pair: &Pair, role: Role, agent: &str, action: &IssueAction, sequence: u64) -> Result<String, Box<dyn Error>> {
+pub fn sign_as(pair: &Pair, role: Role, agent: &str, action: &IssueAction, sequence: u64) -> Result<String, Box<dyn Error>> {
     let now = now_seconds();
     let command = Command {
         key_id: pair.key_id.clone(),

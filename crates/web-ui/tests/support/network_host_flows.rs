@@ -393,9 +393,9 @@ fn broken_counters(host: &str, metric: &str) -> Stored {
 async fn a_reset_is_named_and_a_missing_bucket_or_metric_is_n_a() -> TestResult {
     let rig = host_rig(|_| agents(&["reset", "point", "middle", "absent"]), broken_counters).await?;
     let body = network_body(&rig).await?;
-    assert_eq!(body.matches(&host_cells("n/a", "n/a", "n/a reset", "0 B/s")).count(), 1, "{body}");
+    assert_eq!(body.matches(&host_cells("n/a", "n/a", "n/a counter reset", "0 B/s")).count(), 1, "{body}");
     assert_eq!(body.matches(&host_cells("n/a", "n/a", "n/a", "n/a")).count(), READS - 1, "{body}");
-    assert!(!body.contains("reads stopped"), "{body}");
+    assert!(!body.contains("Incomplete list"), "{body}");
     Ok(())
 }
 
@@ -446,8 +446,8 @@ async fn a_429_on_the_second_host_stops_every_later_read_and_says_so() -> TestRe
     let body = network_body(&rig).await?;
     assert!(body.contains(&full_cells()), "{body}");
     assert_eq!(body.matches(&held_host("busy")).count(), PAIR, "{body}");
-    assert!(body.contains("reads stopped: busy; 2 of 3 hosts not read"), "{body}");
-    assert!(!body.contains("devices not read"), "{body}");
+    assert!(body.contains("Incomplete list: 2 of 3 machines could not be checked (busy)."), "{body}");
+    assert!(!body.contains("devices could not be checked"), "{body}");
     assert_eq!(calls_of(&rig).len(), READS + 1 + 1, "{:?}", calls_of(&rig));
     Ok(())
 }
@@ -474,14 +474,17 @@ async fn a_host_stopped_half_way_keeps_its_cells_and_counts_as_not_read() -> Tes
     let late = host_rig(one_host, forbidden_traffic).await?;
     let late_body = network_body(&late).await?;
     assert!(
-        late_body.contains(&host_cells("up 2 / down 0", "none down", "1 KiB/s", "n/a forbidden")),
+        late_body.contains(&host_cells("up 2 / down 0", "none down", "1 KiB/s", "n/a access denied")),
         "{late_body}"
     );
-    assert!(late_body.contains("reads stopped: forbidden; 1 of 1 hosts not read"), "{late_body}");
+    assert!(
+        late_body.contains("Incomplete list: 1 of 1 machines could not be checked (access denied)."),
+        "{late_body}"
+    );
     let early = host_rig(one_host, forbidden_receive).await?;
     let early_body = network_body(&early).await?;
     assert!(
-        early_body.contains(&host_cells("up 2 / down 0", "none down", "n/a forbidden", "n/a forbidden")),
+        early_body.contains(&host_cells("up 2 / down 0", "none down", "n/a access denied", "n/a access denied")),
         "{early_body}"
     );
     assert_eq!(count_of(&calls_of(&early), "series:"), READS - 1);
@@ -500,8 +503,8 @@ async fn a_stop_among_the_devices_leaves_every_host_unread() -> TestResult {
     let body = network_body(&rig).await?;
     assert!(body.contains(&held("busy")), "{body}");
     assert_eq!(body.matches(&held_host("busy")).count(), PAIR, "{body}");
-    assert!(body.contains("reads stopped: busy; 1 of 1 devices not read"), "{body}");
-    assert!(body.contains("reads stopped: busy; 2 of 2 hosts not read"), "{body}");
+    assert!(body.contains("Incomplete list: 1 of 1 devices could not be checked (busy)."), "{body}");
+    assert!(body.contains("Incomplete list: 2 of 2 machines could not be checked (busy)."), "{body}");
     assert_eq!(calls_of(&rig), ["assets?limit=100", "asset:name:netdev:recent"]);
     Ok(())
 }
@@ -525,8 +528,12 @@ async fn the_deadline_answers_with_the_hosts_read_so_far() -> TestResult {
     assert_eq!(started.elapsed(), TEN_SECONDS);
     assert_eq!(reply.status, StatusCode::OK);
     assert!(reply.body.contains(&full_cells()), "{}", reply.body);
-    assert!(reply.body.contains(&held_host("timeout")), "{}", reply.body);
-    assert!(reply.body.contains("reads stopped: timeout; 1 of 2 hosts not read"), "{}", reply.body);
+    assert!(reply.body.contains(&held_host("too slow")), "{}", reply.body);
+    assert!(
+        reply.body.contains("Incomplete list: 1 of 2 machines could not be checked (too slow)."),
+        "{}",
+        reply.body
+    );
     assert_eq!(calls_of(&rig).len(), READS + 1 + 1, "{:?}", calls_of(&rig));
     Ok(())
 }
@@ -585,12 +592,17 @@ async fn a_malformed_or_oversize_series_is_a_word_in_its_cell_only() -> TestResu
     let rig = host_rig(two_hosts, hostile_replies).await?;
     let body = network_body(&rig).await?;
     assert_eq!(
-        body.matches(&host_cells("n/a bound", "n/a bound", "n/a bound", "n/a unavailable"))
-            .count(),
+        body.matches(&host_cells(
+            "n/a too much data",
+            "n/a too much data",
+            "n/a too much data",
+            "n/a unavailable"
+        ))
+        .count(),
         PAIR,
         "{body}"
     );
-    assert!(!body.contains("<b>") && !body.contains("reads stopped"), "{body}");
+    assert!(!body.contains("<b>") && !body.contains("Incomplete list"), "{body}");
     assert_eq!(calls_of(&rig).len(), READS + READS + 1);
     Ok(())
 }

@@ -285,6 +285,20 @@ fn read_and_execute_for_users_is_accepted() -> TestResult {
 }
 
 
+const FORMER_PROGRAM_USERS_RIGHTS: u32 = 0x0012_00a9;
+
+
+#[test]
+fn a_program_with_the_list_of_today_or_the_former_one_is_accepted() -> TestResult {
+    let today = vec![allow(SYSTEM, FILE_ALL_ACCESS), allow(ADMINISTRATORS, FILE_ALL_ACCESS)];
+    let mut former = today.clone();
+    former.push(allow(USERS, FORMER_PROGRAM_USERS_RIGHTS));
+    judge_as(SYSTEM, &descriptor(ADMINISTRATORS, today))?;
+    judge_as(SYSTEM, &descriptor(ADMINISTRATORS, former))?;
+    Ok(())
+}
+
+
 #[test]
 fn every_allow_layout_is_judged() -> TestResult {
     [KIND_ALLOWED, KIND_ALLOWED_OBJECT, KIND_ALLOWED_CALLBACK, KIND_ALLOWED_CALLBACK_OBJECT]

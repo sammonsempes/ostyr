@@ -61,7 +61,10 @@ pub const LAST_SEEN: &str = "agent.last_seen";
 pub const IDENTITY_REFUSED: &str = "agent.identity_refused";
 
 
-pub const OS_TYPES: [&str; 2] = ["linux", "windows"];
+pub const WINDOWS_OS_TYPE: &str = "windows";
+
+
+pub const OS_TYPES: [&str; 2] = ["linux", WINDOWS_OS_TYPE];
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,6 +284,16 @@ pub fn refused_text(descriptive: &Descriptive) -> String {
 }
 
 
+/// A workstation is an accepted `host.os.type` of `windows`; anything else, a refused or absent type included, is a server.
+pub fn asset_kind(descriptive: &Descriptive) -> AssetKind {
+    descriptive
+        .values
+        .get(OS_TYPE)
+        .filter(|found| found.as_str() == WINDOWS_OS_TYPE)
+        .map_or(AssetKind::Server, |_| AssetKind::Workstation)
+}
+
+
 /// The one observation of an agent: key `agent:<id>` from the message id, never the payload; it passes `cmdb::reconcile::check_observation`.
 pub fn agent_observation(agent_id: &str, descriptive: &Descriptive, stored_nanos: i128) -> Result<Observation, AgentAssetRefusal> {
     let key = format!("{KEY_PREFIX}{agent_id}");
@@ -297,7 +310,7 @@ pub fn agent_observation(agent_id: &str, descriptive: &Descriptive, stored_nanos
     attributes.insert(IDENTITY_REFUSED.to_owned(), refused_text(descriptive));
     let observation = Observation {
         source: AGENT_SOURCE.to_owned(),
-        kind: AssetKind::Server,
+        kind: asset_kind(descriptive),
         keys: BTreeMap::from([(IdentityKey::Name, key)]),
         attributes,
     };

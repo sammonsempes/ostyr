@@ -1,18 +1,25 @@
-//! The caps of the terminal bridges, counted from their creation to their end under one lock; the session key doubles as the per-session lock.
+//! The caps of the terminal bridges, counted from their creation to their end under one lock; and the table of the client sources.
 #![cfg(unix)]
 
 
+use crate::serve::PLATFORM_STOPPING;
 use crate::terminal_bridge::ITEMS_CAPACITY;
 use crate::terminal_socket::INPUT_ITEMS;
 use crate::terminal_wire::ClientItem;
 use crate::types::TerminalClock;
+use core_api::middleware::rate_key;
 use remote_shell::frames_model::AgentItem;
 use remote_shell::session::CloseReason;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
+use thiserror::Error;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
-use tokio::sync::{oneshot, OwnedSemaphorePermit};
+use tokio::sync::{oneshot, watch, OwnedSemaphorePermit};
+use tokio::time::timeout;
 
 
 /// Live bridges of one subject (a user of a tenant).
@@ -131,11 +138,25 @@ pub struct LiveEntry {
 }
 
 
-/// The live bridges under their one lock: caps, session lock and registry are the same table.
+/// What the one lock of the table covers: the live bridges, and whether the platform is stopping.
+#[derive(Default)]
+pub struct LiveSet {
+    pub entries: Vec<LiveEntry>,
+    pub stopping: bool,
+}
+
+
+/// The live bridges under their one lock: caps, session lock and registry are the same table. `stop` wakes every bridge, `count` follows the entries for the drain.
 pub struct CapTable {
     pub limits: CapLimits,
-    pub live: Mutex<Vec<LiveEntry>>,
+    pub live: Mutex<LiveSet>,
+    pub stop: watch::Sender<bool>,
+    pub count: watch::Sender<usize>,
 }
+
+
+/// The longest wait for the sessions still live when the platform stops: a hung disk, a blocked publish and a silent register in a row take 56 s.
+pub const TERMINAL_DRAIN_SECONDS: u64 = 75;
 
 
 /// Why a browser could not join a bridge; a word for the route's log.
@@ -144,6 +165,7 @@ pub enum JoinRefusal {
     Unknown,
     Taken,
     Closing,
+    Stopping,
 }
 
 
@@ -153,6 +175,7 @@ impl fmt::Display for JoinRefusal {
             JoinRefusal::Unknown => "no_bridge",
             JoinRefusal::Taken => "already_joined",
             JoinRefusal::Closing => "bridge_closing",
+            JoinRefusal::Stopping => PLATFORM_STOPPING,
         })
     }
 }
@@ -168,6 +191,7 @@ pub enum CapRefusal {
     SubjectFull,
     TenantFull,
     GlobalFull,
+    Stopping,
 }
 
 
@@ -178,6 +202,7 @@ impl fmt::Display for CapRefusal {
             CapRefusal::SubjectFull => "subject_full",
             CapRefusal::TenantFull => "tenant_full",
             CapRefusal::GlobalFull => "global_full",
+            CapRefusal::Stopping => PLATFORM_STOPPING,
         })
     }
 }
@@ -197,23 +222,76 @@ pub struct Reservation {
 pub fn new_table(limits: CapLimits) -> Arc<CapTable> {
     Arc::new(CapTable {
         limits,
-        live: Mutex::new(Vec::new()),
+        live: Mutex::new(LiveSet::default()),
+        stop: watch::Sender::new(false),
+        count: watch::Sender::new(0),
     })
 }
 
 
-pub fn held(table: &CapTable) -> MutexGuard<'_, Vec<LiveEntry>> {
+pub fn held(table: &CapTable) -> MutexGuard<'_, LiveSet> {
     table.live.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 
 pub fn live_count(table: &CapTable) -> usize {
-    held(table).len()
+    held(table).entries.len()
 }
 
 
-pub fn refusal_of(live: &[LiveEntry], key: &LiveKey, limits: &CapLimits) -> Option<CapRefusal> {
-    if live
+/// Closes the table for good and wakes every bridge; the sessions still live, or none when it was closed before.
+pub fn stop_table(table: &CapTable) -> Option<usize> {
+    let mut live = held(table);
+    let first = !live.stopping;
+    live.stopping = true;
+    table.stop.send_replace(true);
+    first.then_some(live.entries.len())
+}
+
+
+pub fn is_stopping(table: &CapTable) -> bool {
+    held(table).stopping
+}
+
+
+/// The sessions of one tenant that live in this process, whatever their state.
+pub fn live_sessions(table: &CapTable, tenant: &str) -> BTreeSet<String> {
+    held(table)
+        .entries
+        .iter()
+        .filter(|entry| entry.key.tenant == tenant)
+        .map(|entry| entry.key.session.clone())
+        .collect()
+}
+
+
+/// Waits until every reservation is gone, woken by their drops, at most `TERMINAL_DRAIN_SECONDS`; the sessions left.
+pub async fn drain_table(table: &CapTable) -> usize {
+    let mut count = table.count.subscribe();
+    let emptied = timeout(Duration::from_secs(TERMINAL_DRAIN_SECONDS), count.wait_for(|live| *live == 0))
+        .await
+        .is_ok();
+    if emptied {
+        0
+    } else {
+        live_count(table)
+    }
+}
+
+
+/// Ends once the platform was asked to stop, before the call too; a table that is gone counts as stopped.
+pub async fn asked_to_stop(stop: &mut watch::Receiver<bool>) {
+    if stop.wait_for(|stopping| *stopping).await.is_err() {
+        tracing::debug!("the table of the terminals is gone");
+    }
+}
+
+
+pub fn refusal_of(set: &LiveSet, key: &LiveKey, limits: &CapLimits) -> Option<CapRefusal> {
+    let live = &set.entries;
+    if set.stopping {
+        Some(CapRefusal::Stopping)
+    } else if live
         .iter()
         .any(|other| other.key.tenant == key.tenant && other.key.session == key.session)
     {
@@ -269,13 +347,14 @@ pub fn reserve(table: &Arc<CapTable>, key: LiveKey, terms: SessionTerms, client:
                 table: Arc::clone(table),
                 key: key.clone(),
             });
-            live.push(LiveEntry {
+            live.entries.push(LiveEntry {
                 key,
                 terms,
                 client: Some(client),
                 state,
                 reservation: Arc::downgrade(&reservation),
             });
+            table.count.send_replace(live.entries.len());
             Ok(reservation)
         }
     }
@@ -284,7 +363,9 @@ pub fn reserve(table: &Arc<CapTable>, key: LiveKey, terms: SessionTerms, client:
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        held(&self.table).retain(|other| other.key != self.key);
+        let mut live = held(&self.table);
+        live.entries.retain(|other| other.key != self.key);
+        self.table.count.send_replace(live.entries.len());
     }
 }
 
@@ -292,10 +373,15 @@ impl Drop for Reservation {
 /// A browser takes the bridge once, under the table lock. The slot is upgraded last: a refusal after it would drop it, and lock the table twice.
 pub fn join(table: &CapTable, tenant: &str, session: &str) -> Result<Joined, JoinRefusal> {
     let mut live = held(table);
-    let entry = live
-        .iter_mut()
-        .find(|entry| entry.key.tenant == tenant && entry.key.session == session)
-        .ok_or(JoinRefusal::Unknown)?;
+    let wanted = if live.stopping {
+        Err(JoinRefusal::Stopping)
+    } else {
+        live.entries
+            .iter_mut()
+            .find(|entry| entry.key.tenant == tenant && entry.key.session == session)
+            .ok_or(JoinRefusal::Unknown)
+    };
+    let entry = wanted?;
     match entry
         .state
         .compare_exchange(STATE_WAITING, STATE_JOINED, Ordering::SeqCst, Ordering::SeqCst)
@@ -336,4 +422,113 @@ pub fn close_unrecorded(state: &AtomicU8) -> Result<u8, u8> {
     state
         .compare_exchange(STATE_WAITING, STATE_CLOSING, Ordering::SeqCst, Ordering::SeqCst)
         .or_else(|_not_waiting| state.compare_exchange(STATE_JOINED, STATE_CLOSING, Ordering::SeqCst, Ordering::SeqCst))
+}
+
+
+/// Attempts of one source in one window, valid or not.
+pub const TERMINAL_ATTEMPTS_PER_MINUTE: u32 = 20;
+
+
+pub const ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
+
+
+/// Terminal sockets one source holds at once.
+pub const TERMINAL_SOCKETS_PER_SOURCE: usize = 8;
+
+
+/// What one source did in its window and holds now; the time is monotonic, so a wall clock that steps back locks nobody out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceEntry {
+    pub started: Instant,
+    pub attempts: u32,
+    pub sockets: usize,
+}
+
+
+/// The sources of the terminal route under their one lock, keyed by `rate_key`.
+#[derive(Debug, Default)]
+pub struct SourceTable {
+    pub sources: Mutex<BTreeMap<IpAddr, SourceEntry>>,
+}
+
+
+/// Why a source is refused; the word is for the log, the client reads `busy` for the first two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum SourceRefusal {
+    #[error("attempts_full")]
+    Attempts,
+    #[error("sockets_full")]
+    Sockets,
+    #[error("sources_full")]
+    Table,
+}
+
+
+/// One socket of a source, freed by its drop: it moves with the socket and lives until the pump returns.
+pub struct SourcePermit {
+    table: Arc<SourceTable>,
+    key: IpAddr,
+}
+
+
+pub fn held_sources(table: &SourceTable) -> MutexGuard<'_, BTreeMap<IpAddr, SourceEntry>> {
+    table.sources.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+
+pub fn window_running(entry: &SourceEntry, now: Instant) -> bool {
+    now.saturating_duration_since(entry.started) < ATTEMPT_WINDOW
+}
+
+
+/// Counts one attempt, then takes one socket; an attempt refused for its sockets is counted too.
+pub fn take_socket(entry: &mut SourceEntry, now: Instant) -> Result<(), SourceRefusal> {
+    if !window_running(entry, now) {
+        entry.started = now;
+        entry.attempts = 0;
+    }
+    if entry.attempts >= TERMINAL_ATTEMPTS_PER_MINUTE {
+        Err(SourceRefusal::Attempts)
+    } else {
+        entry.attempts += 1;
+        if entry.sockets >= TERMINAL_SOCKETS_PER_SOURCE {
+            Err(SourceRefusal::Sockets)
+        } else {
+            entry.sockets += 1;
+            Ok(())
+        }
+    }
+}
+
+
+/// Rate, then live cap, under one lock; `source` is what core-api's `edge` resolved. In a full table, expired entries without a socket leave first.
+pub fn admit_terminal(table: &Arc<SourceTable>, max_sources: usize, source: IpAddr, now: Instant) -> Result<SourcePermit, SourceRefusal> {
+    let key = rate_key(source);
+    let mut sources = held_sources(table);
+    let known = sources.contains_key(&key);
+    if !known && sources.len() >= max_sources {
+        sources.retain(|_, entry| entry.sockets > 0 || window_running(entry, now));
+    }
+    if known || sources.len() < max_sources {
+        let entry = sources.entry(key).or_insert(SourceEntry {
+            started: now,
+            attempts: 0,
+            sockets: 0,
+        });
+        take_socket(entry, now).map(|()| SourcePermit {
+            table: Arc::clone(table),
+            key,
+        })
+    } else {
+        Err(SourceRefusal::Table)
+    }
+}
+
+
+impl Drop for SourcePermit {
+    fn drop(&mut self) {
+        if let Some(entry) = held_sources(&self.table).get_mut(&self.key) {
+            entry.sockets = entry.sockets.saturating_sub(1);
+        }
+    }
 }

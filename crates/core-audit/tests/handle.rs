@@ -12,7 +12,9 @@ use core_audit::log::{
     append_declared, check_private, continue_locked_log, create_new, handle_facts, judge_handle, log_cleanup_failure, open_checked, open_file_log,
     open_file_log_with, open_read_with, open_with, owner_only, HandleFacts, Opener, SYSTEM_OPENER,
 };
-use core_audit::torn::{lock_shared, log_cut_back_failure, log_kept_copy, refuse_repair};
+use core_audit::tail::{log_cut_back_failure, log_kept_copy};
+use core_audit::torn::{lock_shared, refuse_repair};
+use core_audit::torn_exclusive::refuse_held;
 use core_audit::verify::{empty_scan, verify_capped, MAX_RECORD_BYTES};
 use rustix::fs::{FlockOperation, OFlags};
 use rustix::io::Errno;
@@ -143,6 +145,9 @@ const THREE_RECORDS: usize = 3;
 
 
 const FOURTH_LINE: usize = 4;
+
+
+const HELD_BY_ANOTHER: i32 = 32;
 
 
 const MANY_RECORDS: usize = 300;
@@ -751,5 +756,15 @@ fn a_parent_without_read_permission_still_creates_the_log() -> TestResult {
     fs::set_permissions(&parent, fs::Permissions::from_mode(OWNER_ALL))?;
     drop(created?);
     assert!(parent.join("a.log").exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_cut_log_held_by_a_program_is_named_once_in_the_log_without_its_line() -> TestResult {
+    let held = std::io::Error::from_raw_os_error(HELD_BY_ANOTHER);
+    let noted = logged(|| assert!(matches!(refuse_held(&held, FOURTH_LINE), AuditError::Broken { line: FOURTH_LINE, .. })));
+    assert_eq!(noted.lines().count(), 1);
+    assert!(noted.contains("cut audit log held by a program, not repaired") && noted.contains(&held.to_string()));
     Ok(())
 }

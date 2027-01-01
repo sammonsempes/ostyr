@@ -138,6 +138,7 @@ fn rig() -> Result<Rig, Box<dyn std::error::Error>> {
         spawn: spawn_named,
         host: None,
         store: store_cursor,
+        read_names,
     };
     Ok(Rig { dir, env, containers })
 }
@@ -566,6 +567,7 @@ fn the_names_age_by_one_and_a_refresh_failure_leaves_them_empty() -> TestResult 
     let prior = DockerNames {
         container: Some("old".to_owned()),
         service: Some("old".to_owned()),
+        whole: true,
         age: 1,
     };
     let (young, counts1) = next_names(&directory, &id, prior.clone());

@@ -2,6 +2,7 @@ use crate::binary::{accepting, edit_then_reload, fake_with, refused_with, run_to
 use crate::claim_wire::{inject, start_wire, wait_for};
 use crate::command_confirm::{confirm_policy, confirm_update, with_request, REQUEST_ID};
 use crate::commands::{audit_text, body_of, code_of, desktop_of, post, published, site, site_with_desktop, site_with_extra, site_with_shell, Site};
+use crate::commands_scan::{scan_setting_lines, SCAN_KEY_ID, SCAN_SEED_BYTE};
 use crate::commands_sensitive::{admin_post, policies, policy_body, sensitive_lines, update_body, FULL};
 use crate::commands_site::{
     capture, commands_lines, logged, private_text, public_hex, seed_hex, ROUTINE_ACTIONS, ROUTINE_KEY_ID, ROUTINE_SEED_BYTE, STATUS_CREATED,
@@ -12,6 +13,7 @@ use crate::desktop_claim::{
     authority, claim_payload, claim_store, eventually, issue_leaf, replies_to as desktop_replies, settings_for,
     start_session as start_desktop_session,
 };
+use crate::events::write_settings;
 use crate::fixture::{login, ANALYST, COMMANDER};
 use crate::remote_desktop::{desktop_lines, order as desktop_order, DESKTOP_KEY_ID, DESKTOP_SEED_BYTE};
 use crate::shell_claim::{
@@ -29,6 +31,7 @@ use ed25519_dalek::{Signature, SigningKey};
 use platform::commands::{append_record, date_text, now_seconds, open_commands, refusal_of, sign_claim_reply, CommandsFiles, CommandsRuntime};
 use platform::deployments::issue_deployment;
 use platform::desktop_claim::claim_context_of;
+use platform::events::SETTING_EVENTS_SETTINGS;
 use platform::shell_open::shell_issuer;
 use remote_desktop::api::refusal_of_order;
 use remote_desktop::claim_responder::refusal_count;
@@ -78,7 +81,7 @@ const FAULTS: usize = 4;
 const SEED_LENGTH: usize = 32;
 
 
-const ALL_MODULES: &str = "remote_shell, commands, remote_desktop";
+const ALL_MODULES: &str = "remote_shell, commands, remote_desktop, events";
 
 
 const SAID: &str = "command key out of its dates";
@@ -113,12 +116,13 @@ const NOT_YET: (u64, u64) = (FAR_FUTURE, FAR_FUTURE + 1);
 
 
 /// The slots `open_commands` opens: role, key id, seed byte, class, scope.
-const SLOTS: [(Role, &str, u8, &str, &str); 5] = [
+const SLOTS: [(Role, &str, u8, &str, &str); 6] = [
     (Role::Routine, ROUTINE_KEY_ID, ROUTINE_SEED_BYTE, "routine", ROUTINE_ACTIONS),
     (Role::Release, "release-1", RELEASE_SEED_BYTE, "sensitive", "[update]"),
     (Role::Policy, "policy-1", POLICY_SEED_BYTE, "sensitive", "[change_policy]"),
     (Role::Shell, SHELL_KEY_ID, SHELL_SEED_BYTE, "sensitive", "[open_shell]"),
     (Role::Deploy, "deploy-1", DEPLOY_SEED_BYTE, "sensitive", "[deploy_package]"),
+    (Role::AvScan, SCAN_KEY_ID, SCAN_SEED_BYTE, "sensitive", "[av_scan]"),
 ];
 
 
@@ -130,7 +134,7 @@ fn entry(id: &str, class: &str, byte: u8, actions: &str) -> String {
 }
 
 
-/// The settings of the six slots, every file they name, and one keys file that lists the six keys.
+/// The settings of the seven slots, every file they name, and one keys file that lists the seven keys.
 fn all_lines(dir: &Path) -> Result<String, TestError> {
     let lines = [
         commands_lines(dir)?,
@@ -138,6 +142,8 @@ fn all_lines(dir: &Path) -> Result<String, TestError> {
         desktop_lines(dir)?,
         shell_lines(dir)?,
         deploy_lines(dir)?,
+        scan_setting_lines(dir)?,
+        format!("  {SETTING_EVENTS_SETTINGS}: {}\n", write_settings(dir, CLOSED_PORT)?.display()),
     ]
     .concat();
     let entries: String = SLOTS
@@ -192,7 +198,7 @@ fn set_dates(dir: &Path, key_id: &str, (not_before, not_after): (u64, u64)) -> T
 }
 
 
-/// A module file of the six slots, written once.
+/// A module file of the seven slots, written once.
 fn all_site(dir: &Path) -> Result<(PathBuf, CommandsFiles), TestError> {
     let lines = all_lines(dir)?;
     let module_file = write_site(dir, CLOSED_PORT, "", ALL_MODULES, &lines)?;
@@ -212,6 +218,7 @@ fn pair_in(runtime: &CommandsRuntime, role: Role) -> Result<Arc<Pair>, TestError
         Role::Policy => runtime.policy.as_ref().map(|held| &held.engine),
         Role::Shell => runtime.shell.as_ref().map(|held| &held.engine),
         Role::Deploy => runtime.deploy.as_ref().map(|held| &held.engine),
+        Role::AvScan => runtime.av_scan.as_ref().map(|held| &held.engine),
         Role::Desktop => None,
     };
     Ok(current_config(slot.ok_or("no such slot")?))
@@ -331,6 +338,7 @@ fn every_other_fault_refuses_the_start_and_the_reload_alone_and_with_dates_that_
                     Role::Release => &running.release.as_ref().ok_or("no slot")?.engine,
                     Role::Policy => &running.policy.as_ref().ok_or("no slot")?.engine,
                     Role::Shell => &running.shell.as_ref().ok_or("no slot")?.engine,
+                    Role::AvScan => &running.av_scan.as_ref().ok_or("no slot")?.engine,
                     _other => &running.deploy.as_ref().ok_or("no slot")?.engine,
                 };
                 assert!(matches!(reload(engine), ReloadOutcome::Refused { .. }), "{role:?} {fault} {dates:?}");
@@ -342,7 +350,7 @@ fn every_other_fault_refuses_the_start_and_the_reload_alone_and_with_dates_that_
 
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_served_platform_starts_with_each_of_the_six_keys_ended_and_names_it() -> TestResult {
+async fn the_served_platform_starts_with_each_of_the_seven_keys_ended_and_names_it() -> TestResult {
     let dir = tempdir()?;
     let (fake, ca_pem) = fake_with(accepting()).await?;
     let lines = all_lines(dir.path())?;

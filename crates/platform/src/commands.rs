@@ -1,15 +1,18 @@
-//! The `commands` module: `POST /commands/<action>` signs one command (ping, collect_status, update, change_policy) for one agent on the `command-issue` library.
+//! The `commands` module: `POST /commands/<action>` signs one command (ping, collect_status, update, change_policy, av_scan) for one agent on the `command-issue` library.
 #![cfg(unix)]
 
 
-use crate::command_approval::{gate, open_approval, request_id_of, ApprovalRuntime, GateInput};
+use crate::agents::{agents_source, fetch_seen, presence_of, AgentsSource, Presence};
+use crate::command_approval::{gate, gate_denied, looked, open_approval, request_id_of, requires_approval, ApprovalRuntime, GateInput};
 use crate::command_requests::{pg_store_fn, request_access, request_document, request_routes};
 use crate::commands_nats::{nats_loader, new_publisher, publish_order, settings_of, settings_state, Publisher};
+use crate::deployments::millis_of;
 use crate::error::PlatformError;
+use crate::events::EventsRuntime;
 use crate::model::Module;
 use crate::policies::{policy_path, read_policy, valid_policy_name};
 use crate::traces::context_of;
-use crate::types::{AppendFn, EncodeFn, GateNote, StoreCommandFn, TenantCounters};
+use crate::types::{AppendFn, EncodeFn, GateNote, SeenReadFn, StoreCommandFn, TenantCounters};
 use agent_command::action::{validate_action, validate_change_policy};
 use agent_command::keys::{keys_loader, open_keys_engine};
 use agent_command::model::{Action, TrustedKeys, MAX_POLICY_BYTES, RELEASE_SIGNATURE_BYTES};
@@ -30,7 +33,7 @@ use command_issue::error::IssueError;
 use command_issue::issue::{action_of, check_agent_id, IssueAction, IssueRequest, Issued};
 use command_issue::key::{check_key, load_pair, pair_state, LoadedPair, Pair, Role};
 use command_issue::limits::Limits;
-use command_issue::order::{issue_order, Order, OrderIssuer, PublishRefusal, MAX_ORDER_BYTES};
+use command_issue::order::{check_order_target, issue_order, Order, OrderIssuer, PublishRefusal, MAX_ORDER_BYTES};
 pub use command_issue::sequence::{MIGRATIONS, MIGRATION_NAMESPACE};
 use command_issue::types::PublishFuture;
 use core_api::failure::error_response;
@@ -39,12 +42,16 @@ use core_api::routes::route_key;
 use core_api::types::{AccessTable, SharedListener, SharedState};
 use core_audit::log::append_declared;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
-use core_auth::rbac::{PERMISSION_COMMAND_CHANGE_POLICY, PERMISSION_COMMAND_COLLECT_STATUS, PERMISSION_COMMAND_PING, PERMISSION_COMMAND_UPDATE};
+use core_auth::rbac::{
+    PERMISSION_COMMAND_AV_SCAN, PERMISSION_COMMAND_CHANGE_POLICY, PERMISSION_COMMAND_COLLECT_STATUS, PERMISSION_COMMAND_PING,
+    PERMISSION_COMMAND_UPDATE,
+};
 use core_config::error::ConfigError;
 use core_config::load::load_module;
 use core_config::reload::{current_config, open_engine, ReloadEngine};
 use core_config::rfc3339::format_unix;
 use core_config::types::{ConfigState, LoaderFn, SettingsMap};
+use core_pg::scope::tenant_scope;
 use core_pg::settings::PgSettings;
 use ed25519_dalek::Signer;
 use patch_rollout::deploy_file::{manager_word, NO_SERVICE};
@@ -56,7 +63,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::task::JoinError;
 use utoipa::openapi::OpenApi as OpenApiDocument;
@@ -84,6 +91,12 @@ pub const SETTING_RELEASE_SEED_FILE: &str = "commands.release_seed_file";
 pub const SETTING_POLICY_SEED_FILE: &str = "commands.policy_seed_file";
 
 
+pub const SETTING_AV_SCAN_SEED_FILE: &str = "commands.av_scan_seed_file";
+
+
+pub const SETTING_AV_SCAN_KEY_ID: &str = "commands.av_scan_key_id";
+
+
 pub const SETTING_RELEASE_KEY_ID: &str = "commands.release_key_id";
 
 
@@ -103,6 +116,9 @@ pub const UPDATE_PATH: &str = "/commands/update";
 
 
 pub const CHANGE_POLICY_PATH: &str = "/commands/change_policy";
+
+
+pub const AV_SCAN_PATH: &str = "/commands/av_scan";
 
 
 pub const POLICY_DIGEST_BYTES: usize = 6;
@@ -132,7 +148,7 @@ pub const ACTION_ISSUE: &str = "command.issue";
 pub const INVALID_TARGET: &str = "<invalid>";
 
 
-pub const AUDIT_DECLARED_KEYS: [&str; 23] = [
+pub const AUDIT_DECLARED_KEYS: [&str; 24] = [
     "agent",
     "action",
     "sequence",
@@ -156,10 +172,15 @@ pub const AUDIT_DECLARED_KEYS: [&str; 23] = [
     "deployment",
     "entry_digest",
     "deployment_request",
+    "path",
 ];
 
 
 pub const REASON_NOT_COMMITTED: &str = "not_committed";
+
+
+/// The longest wait of each of the two reads that ask whether a machine is there.
+pub const PRESENCE_WAIT: Duration = Duration::from_secs(3);
 
 
 pub const ACTION_PUBLISH_FAILED: &str = "command.publish_failed";
@@ -177,7 +198,7 @@ pub struct CommandsFiles {
 }
 
 
-/// An optional sensitive pair (release, policy, shell or deploy): its live engine and the seed path it was opened from.
+/// An optional sensitive pair (release, policy, shell, deploy or scan): its live engine and the seed path it was opened from.
 #[derive(Clone)]
 pub struct RolePair {
     pub engine: Arc<ReloadEngine<Pair>>,
@@ -195,6 +216,7 @@ pub struct CommandsRuntime {
     pub policy: Option<RolePair>,
     pub shell: Option<RolePair>,
     pub deploy: Option<RolePair>,
+    pub av_scan: Option<RolePair>,
     pub policies_dir: Option<PathBuf>,
     pub counters: Arc<TenantCounters>,
     pub limits: Limits,
@@ -202,15 +224,18 @@ pub struct CommandsRuntime {
     pub append: AppendFn,
     pub encode: EncodeFn,
     pub store_request: StoreCommandFn,
+    pub seen: SeenReadFn,
     pub approval: Option<ApprovalRuntime>,
 }
 
 
+/// `agents` reads the heartbeats at the places of the events module; none when that module is not served, and then no update and no scan leaves.
 #[derive(Clone)]
 pub struct CommandsState {
     pub runtime: CommandsRuntime,
     pub engine: Arc<ReloadEngine<PgSettings>>,
     pub permits: Arc<Semaphore>,
+    pub agents: Option<AgentsSource>,
 }
 
 
@@ -254,6 +279,14 @@ pub struct PolicyBody {
     pub policy_name: String,
     #[serde(default)]
     pub request_id: Option<String>,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScanBody {
+    pub agent: String,
+    pub path: String,
 }
 
 
@@ -328,6 +361,20 @@ pub const ORDERS_TIMEOUT: Refusal = Refusal {
     status: StatusCode::GATEWAY_TIMEOUT,
     code: "orders_timeout",
     message: "the order publish was not confirmed in time",
+};
+
+
+pub const MACHINE_ABSENT: Refusal = Refusal {
+    status: StatusCode::CONFLICT,
+    code: "machine_absent",
+    message: "this machine was not heard from in the last two minutes: off, or busy with an installation; nothing was ordered and no request is used",
+};
+
+
+pub const UPDATE_PRESENCE_UNAVAILABLE: Refusal = Refusal {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "presence_unavailable",
+    message: "whether this machine is there cannot be read now: nothing was ordered and no request is used",
 };
 
 
@@ -438,10 +485,22 @@ pub const INTERNAL: Refusal = Refusal {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(ping_endpoint, collect_status_endpoint, update_endpoint, change_policy_endpoint),
-    components(schemas(IssuedView, IssueBody, UpdateBody, PolicyBody))
+    paths(ping_endpoint, collect_status_endpoint, update_endpoint, change_policy_endpoint, av_scan_endpoint),
+    components(schemas(IssuedView, IssueBody, UpdateBody, PolicyBody, ScanBody))
 )]
 pub struct CommandsDoc;
+
+
+pub const AV_SCAN_WORDING: &str = "Orders a malware scan of one path on one machine; it takes up to one hour.\n\n\
+- Windows: a file, a folder or a drive; Defender scans it and may quarantine or remove what it finds.\n\
+- Linux: one regular file, and nothing is removed.\n\n\
+The 201 says that the order was sent, not that the scan runs: a machine runs one scan at a time; an order sent during a scan is refused by the machine: \
+on Linux its outcome is `scan_busy`, on Windows it stays without answer. \
+Read the outcome at `GET /commands/av_scan/{agent}/{sequence}/{issued_at}`, with the values of this answer. \
+A threat found is also a malware event of the machine.\n\n\
+The body holds 1024 bytes at most. They count the JSON, where each `\\` and each `\"` of the path takes two: \
+a path the machine would take can be too long for this route. \
+The path is written whole in the audit log: put no secret in it.";
 
 
 pub fn now_seconds() -> u64 {
@@ -454,6 +513,12 @@ pub fn commands_files_of(settings: &SettingsMap, modules: &[Module]) -> Result<O
     if modules.contains(&Module::Commands) {
         if settings.contains_key(SETTING_COMMANDS_DIR) {
             Err(PlatformError::RemovedCommandsSetting(SETTING_COMMANDS_DIR))?;
+        }
+        if settings.contains_key(SETTING_RELEASE_SEED_FILE) && !modules.contains(&Module::Events) {
+            Err(PlatformError::UpdatesNeedEvents)?;
+        }
+        if settings.contains_key(SETTING_AV_SCAN_SEED_FILE) && !modules.contains(&Module::Events) {
+            Err(PlatformError::ScansNeedEvents)?;
         }
         let file_of = |key: &'static str| settings.get(key).map(PathBuf::from).ok_or(PlatformError::MissingCommandsSetting(key));
         Ok(Some(CommandsFiles {
@@ -476,6 +541,7 @@ pub fn key_id_setting(role: Role) -> &'static str {
         Role::Desktop => "commands.desktop_key_id",
         Role::Shell => "commands.shell_key_id",
         Role::Deploy => "commands.deploy_key_id",
+        Role::AvScan => SETTING_AV_SCAN_KEY_ID,
     }
 }
 
@@ -614,6 +680,7 @@ pub fn open_commands(
         policy: open_role(Role::Policy)?,
         shell: open_role(Role::Shell)?,
         deploy: open_role(Role::Deploy)?,
+        av_scan: open_role(Role::AvScan)?,
         policies_dir: settings.get(SETTING_POLICIES_DIR).map(PathBuf::from),
         counters: Arc::new(Mutex::new(BTreeMap::new())),
         limits: Limits::default(),
@@ -621,6 +688,7 @@ pub fn open_commands(
         append: append_record,
         encode: postcard::to_stdvec::<Action>,
         store_request: pg_store_fn(),
+        seen: Arc::new(fetch_seen),
         approval: open_approval(&settings, tenant, module, listener)?,
     })
 }
@@ -650,6 +718,7 @@ pub fn action_text(action: &IssueAction) -> &'static str {
         IssueAction::OpenDesktop { .. } => "open_desktop",
         IssueAction::OpenShell { .. } => "open_shell",
         IssueAction::DeployPackage { .. } => "deploy_package",
+        IssueAction::AvScan { .. } => "av_scan",
     }
 }
 
@@ -804,6 +873,7 @@ pub fn action_parameters(action: &IssueAction) -> Vec<(&'static str, String)> {
             ("service", service.clone().unwrap_or_else(|| NO_SERVICE.to_owned())),
             ("settle_seconds", settle_seconds.to_string()),
         ],
+        IssueAction::AvScan { path } => vec![("path", path.clone())],
         IssueAction::Ping | IssueAction::CollectStatus | IssueAction::OpenDesktop { .. } => Vec::new(),
     }
 }
@@ -932,6 +1002,7 @@ pub struct IssueSlots {
     pub release: Option<ArcSwap<Pair>>,
     pub policy: Option<ArcSwap<Pair>>,
     pub deploy: Option<ArcSwap<Pair>>,
+    pub av_scan: Option<ArcSwap<Pair>>,
 }
 
 
@@ -972,6 +1043,7 @@ pub async fn issue_leased(
         desktop: None,
         shell: None,
         deploy: slots.deploy.as_ref(),
+        av_scan: slots.av_scan.as_ref(),
         limits: runtime.limits,
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: held.deadline,
@@ -995,6 +1067,59 @@ pub fn check_generic(action: &IssueAction) -> Result<(), Refusal> {
 }
 
 
+/// Whether an action leaves only for a machine that is there; exhaustive, so a new action is asked about or not by name.
+pub fn needs_presence(action: &IssueAction) -> bool {
+    match action {
+        IssueAction::Update { .. } => true,
+        IssueAction::Ping => false,
+        IssueAction::CollectStatus => false,
+        IssueAction::ChangePolicy { .. } => false,
+        IssueAction::OpenDesktop { .. } => false,
+        IssueAction::OpenShell { .. } => false,
+        IssueAction::DeployPackage { .. } => false,
+        IssueAction::AvScan { .. } => true,
+    }
+}
+
+
+/// One read of the heartbeats of this machine, in the tenant of the identity: not there is a 409, not readable a 503, never one for the other.
+pub async fn check_present(caller: &Caller, commands: &CommandsState, agent: &str) -> Result<(), Refusal> {
+    let source = commands.agents.as_ref().ok_or(UPDATE_PRESENCE_UNAVAILABLE)?;
+    let scope = tenant_scope(&caller.identity.tenant).map_err(|_refused| INTERNAL)?;
+    let asked = [agent.to_owned()];
+    let presence = presence_of(source, scope, &asked, millis_of((caller.app.clock)()), PRESENCE_WAIT)
+        .await
+        .map_err(|error| {
+            let cause = format!("{error:?}");
+            tracing::warn!(cause, "the machine of an order could not be asked for");
+            UPDATE_PRESENCE_UNAVAILABLE
+        })?;
+    (presence.get(agent) == Some(&Presence::There)).then_some(()).ok_or(MACHINE_ABSENT)
+}
+
+
+/// For a gated action every check of the gate, on a connection given back at once; then the machine is asked for with no connection held. `run_issue` checks the gate again.
+pub async fn check_target(
+    caller: &Caller,
+    commands: &CommandsState,
+    action: &IssueAction,
+    body: &IssueBody,
+    input: &GateInput<'_>,
+) -> Result<(), Refusal> {
+    let class = if requires_approval(action) {
+        let held = lease(&commands.engine, &commands.permits)
+            .await
+            .map_err(|error| audited_denial(caller, action, body, pool_refusal(&error)))?;
+        looked((caller, commands, &held), (action, input)).await?
+    } else {
+        GateNote::new()
+    };
+    check_present(caller, commands, input.agent)
+        .await
+        .map_err(|refusal| gate_denied(caller, action, input.agent, (refusal.code, class), refusal))
+}
+
+
 /// Leases one connection, issues under it and drops it whatever the result, success included: a failed unlock never reaches another request.
 pub async fn run_issue(
     caller: &Caller,
@@ -1004,13 +1129,16 @@ pub async fn run_issue(
     request_id: Option<&str>,
 ) -> Result<Issued, Refusal> {
     check_generic(action).map_err(|refusal| audited_denial(caller, action, body, refusal))?;
-    let held = lease(&commands.engine, &commands.permits)
-        .await
-        .map_err(|error| audited_denial(caller, action, body, pool_refusal(&error)))?;
     let input = GateInput {
         agent: &body.agent_id,
         request_id,
     };
+    if needs_presence(action) {
+        check_target(caller, commands, action, body, &input).await?;
+    }
+    let held = lease(&commands.engine, &commands.permits)
+        .await
+        .map_err(|error| audited_denial(caller, action, body, pool_refusal(&error)))?;
     let gated = gate((caller, commands, &held), (action, &input)).await?;
     let noted = &Caller {
         note: caller.note.iter().cloned().chain(gated).collect(),
@@ -1021,6 +1149,7 @@ pub async fn run_issue(
         release: slot_of(runtime.release.as_ref()),
         policy: slot_of(runtime.policy.as_ref()),
         deploy: None,
+        av_scan: slot_of(runtime.av_scan.as_ref()),
     };
     let request = IssueRequest {
         tenant: &noted.identity.tenant,
@@ -1079,6 +1208,11 @@ pub fn stub_policy() -> IssueAction {
 }
 
 
+pub fn stub_scan() -> IssueAction {
+    IssueAction::AvScan { path: String::new() }
+}
+
+
 /// 128 lowercase hex characters, the 64 bytes of the owner's offline signature; the agent verifies it, the platform only carries it.
 pub fn signature_of(text: &str) -> Option<[u8; RELEASE_SIGNATURE_BYTES]> {
     let digits = (text.len() == RELEASE_SIGNATURE_BYTES * HEX_DIGITS_PER_BYTE)
@@ -1129,6 +1263,31 @@ pub async fn issue_update(caller: &Caller, commands: &CommandsState, body: &Upda
             agent_id: body.agent.clone(),
         },
         request_id,
+    )
+    .await
+}
+
+
+/// The refusals before the machine is asked for: the agent id, the path, then the configuration.
+pub fn scan_action(caller: &Caller, commands: &CommandsState, body: &ScanBody) -> Result<IssueAction, Refusal> {
+    check_order_target(&caller.identity.tenant, &body.agent).map_err(|error| refusal_of(&error))?;
+    let action = IssueAction::AvScan { path: body.path.clone() };
+    validate_action(&action_of(&action)).map_err(|_refused| INVALID_PAYLOAD)?;
+    commands.runtime.av_scan.as_ref().ok_or(NOT_CONFIGURED)?;
+    Ok(action)
+}
+
+
+pub async fn issue_scan(caller: &Caller, commands: &CommandsState, body: &ScanBody) -> Result<Issued, Refusal> {
+    let action = scan_action(caller, commands, body).map_err(|refusal| denied_record(caller, &stub_scan(), &target_of(&body.agent), refusal))?;
+    run_issue(
+        caller,
+        commands,
+        &action,
+        &IssueBody {
+            agent_id: body.agent.clone(),
+        },
+        None,
     )
     .await
 }
@@ -1188,6 +1347,15 @@ pub async fn policy_task(caller: Caller, commands: CommandsState, input: Result<
     let outcome = match input {
         Ok(body) => issue_policy(&caller, &commands, &body).await,
         Err(refusal) => Err(denied_record(&caller, &stub_policy(), INVALID_TARGET, refusal)),
+    };
+    answer(outcome)
+}
+
+
+pub async fn scan_task(caller: Caller, commands: CommandsState, input: Result<ScanBody, Refusal>) -> Response {
+    let outcome = match input {
+        Ok(body) => issue_scan(&caller, &commands, &body).await,
+        Err(refusal) => Err(denied_record(&caller, &stub_scan(), INVALID_TARGET, refusal)),
     };
     answer(outcome)
 }
@@ -1290,10 +1458,18 @@ pub async fn collect_status_endpoint(
             description = "Permission denied; `approval_required`: no valid `request_id`, or no approval where the class asks for one; `step_up_required`: no fresh passkey",
             body = ErrorBody
         ),
-        (status = 409, description = "Sequence gap or agent limit", body = ErrorBody),
+        (
+            status = 409,
+            description = "`machine_absent`: not heard from in the last two minutes, off or busy with an installation, and the request stays usable; or sequence gap or agent limit",
+            body = ErrorBody
+        ),
         (status = 413, description = "Body over 1 KiB", body = ErrorBody),
         (status = 429, description = "Agent queue full or pool full", body = ErrorBody),
-        (status = 503, description = "Not configured, signing key unusable, or the order could not be published", body = ErrorBody),
+        (
+            status = 503,
+            description = "`presence_unavailable`: whether the machine is there cannot be read, and the request stays usable; or not configured, signing key unusable, or the order could not be published",
+            body = ErrorBody
+        ),
         (status = 504, description = "The order publish was not confirmed in time", body = ErrorBody)
     )
 )]
@@ -1350,6 +1526,47 @@ pub async fn change_policy_endpoint(
 }
 
 
+#[utoipa::path(
+    post,
+    path = "/commands/av_scan",
+    description = AV_SCAN_WORDING,
+    request_body(content = ScanBody, content_type = "application/json"),
+    security(("bearer" = [])),
+    responses(
+        (status = 201, description = "The scan order was signed and sent; it does not say that the scan runs", body = IssuedView),
+        (status = 400, description = "Malformed body, unknown field, bad agent id, a path the machines refuse, or a query string", body = ErrorBody),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied", body = ErrorBody),
+        (
+            status = 409,
+            description = "`machine_absent`: not heard from in the last two minutes, off or busy with an installation; or sequence gap or agent limit",
+            body = ErrorBody
+        ),
+        (status = 413, description = "Body over 1 KiB", body = ErrorBody),
+        (status = 429, description = "Agent queue full or pool full", body = ErrorBody),
+        (
+            status = 503,
+            description = "`presence_unavailable`: whether the machine is there cannot be read; or not configured, signing key unusable, or the order could not be published",
+            body = ErrorBody
+        ),
+        (status = 504, description = "The order publish was not confirmed in time", body = ErrorBody)
+    )
+)]
+pub async fn av_scan_endpoint(
+    State(app): State<SharedState>,
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(commands): Extension<CommandsState>,
+    Extension(session): Extension<Authenticated>,
+    RawQuery(query): RawQuery,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let caller = caller_of(app, identity, request_id, session, &commands);
+    let input = body_bytes(query, body).and_then(|bytes| parse_json::<ScanBody>(&bytes));
+    finished(tokio::spawn(scan_task(caller, commands, input)).await)
+}
+
+
 /// The whole issue runs in its own task: a client that leaves never cancels it between the audit record and the publish.
 pub fn commands_router(state: CommandsState) -> Router<SharedState> {
     Router::new()
@@ -1360,16 +1577,27 @@ pub fn commands_router(state: CommandsState) -> Router<SharedState> {
         )
         .route(UPDATE_PATH, post(update_endpoint).layer(DefaultBodyLimit::max(BODY_LIMIT)))
         .route(CHANGE_POLICY_PATH, post(change_policy_endpoint).layer(DefaultBodyLimit::max(BODY_LIMIT)))
+        .route(AV_SCAN_PATH, post(av_scan_endpoint).layer(DefaultBodyLimit::max(BODY_LIMIT)))
         .merge(request_routes())
         .layer(Extension(state))
 }
 
 
-pub fn commands_mounted(runtime: &CommandsRuntime, engine: &Arc<ReloadEngine<PgSettings>>, permits: &Arc<Semaphore>) -> Router<SharedState> {
+/// `events` is the reader of the events module with its pool: a heartbeat read here and one on its own routes count together.
+pub fn commands_mounted(
+    runtime: &CommandsRuntime,
+    engine: &Arc<ReloadEngine<PgSettings>>,
+    permits: &Arc<Semaphore>,
+    events: Option<(&EventsRuntime, &Arc<Semaphore>)>,
+) -> Router<SharedState> {
     commands_router(CommandsState {
         runtime: runtime.clone(),
         engine: Arc::clone(engine),
         permits: Arc::clone(permits),
+        agents: events.map(|(reader, reads)| AgentsSource {
+            read: Arc::clone(&runtime.seen),
+            ..agents_source(reader, reads)
+        }),
     })
 }
 
@@ -1381,6 +1609,7 @@ pub fn commands_access() -> AccessTable {
         (COLLECT_STATUS_PATH, PERMISSION_COMMAND_COLLECT_STATUS),
         (UPDATE_PATH, PERMISSION_COMMAND_UPDATE),
         (CHANGE_POLICY_PATH, PERMISSION_COMMAND_CHANGE_POLICY),
+        (AV_SCAN_PATH, PERMISSION_COMMAND_AV_SCAN),
     ]
     .into_iter()
     .map(|(path, permission)| {

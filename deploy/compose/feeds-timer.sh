@@ -148,7 +148,7 @@ UNIT
 install_file() {
     local destination="$1" mode="$2" staged
     shift 2
-    if [ -f "$destination" ] && "$@" | cmp -s - "$destination" && [ "$(stat -c %u:%g:%a "$destination")" = "0:0:$mode" ]; then
+    if [ -f "$destination" ] && "$@" 2>/dev/null | cmp -s - "$destination" && [ "$(stat -c %u:%g:%a "$destination")" = "0:0:$mode" ]; then
         return 0
     fi
     staged="$(mktemp "${destination%/*}/$STAGE_TEMPLATE")" || return 1

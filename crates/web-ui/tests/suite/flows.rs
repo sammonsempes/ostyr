@@ -38,6 +38,8 @@ mod playbook_flows;
 mod posture_flows;
 #[path = "../support/report_flows.rs"]
 mod report_flows;
+#[path = "../support/seen_flows.rs"]
+mod seen_flows;
 #[cfg(unix)]
 #[path = "../support/served.rs"]
 mod served;
@@ -45,6 +47,8 @@ mod served;
 mod shell_flows;
 #[path = "../support/sla_flows.rs"]
 mod sla_flows;
+#[path = "../support/software_flows.rs"]
+mod software_flows;
 #[path = "../support/status_flows.rs"]
 mod status_flows;
 #[path = "../support/system_flows.rs"]
@@ -55,6 +59,8 @@ mod triage_flows;
 mod vuln_flows;
 #[path = "../support/way_out_flows.rs"]
 mod way_out_flows;
+#[path = "../support/word_flows.rs"]
+mod word_flows;
 #[path = "../support/workstation_flows.rs"]
 mod workstation_flows;
 
@@ -2219,7 +2225,7 @@ async fn the_risk_list_shows_scores_and_the_truncation_banner() -> TestResult {
         "db01",
         "alice",
         "value=\"80\"",
-        "Scores are partial.",
+        "Incomplete scores: too many alerts to count.",
         "alerts",
         "Hosts",
         "Users",
@@ -2239,7 +2245,7 @@ async fn the_risk_list_shows_scores_and_the_truncation_banner() -> TestResult {
         },
     )
     .await?;
-    assert!(french.body.contains("Scores partiels.") && french.body.contains("Machines"));
+    assert!(french.body.contains("Scores incomplets : trop d'alertes à compter.") && french.body.contains("Machines"));
     let seen = risk_requests(&rig)?;
     assert_eq!(
         seen,
@@ -2251,7 +2257,7 @@ async fn the_risk_list_shows_scores_and_the_truncation_banner() -> TestResult {
     );
     set_mode(&rig, Mode::Chunked)?;
     let empty = fire(&rig, get_with("/risk", &session)).await?;
-    assert!(empty.body.contains("No scored entity.") && !empty.body.contains("Scores are partial."));
+    assert!(empty.body.contains("No scored entity.") && !empty.body.contains("Incomplete scores: too many alerts to count."));
     Ok(())
 }
 
@@ -2301,7 +2307,7 @@ async fn a_risk_detail_reaches_the_exact_entity_and_never_another_route() -> Tes
         "web01",
         "value=\"55\"",
         "Hosts",
-        "Scores are partial.",
+        "Incomplete scores: too many alerts to count.",
         "unknown",
         "Back to the risk list",
     ] {

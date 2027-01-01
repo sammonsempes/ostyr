@@ -235,6 +235,6 @@ async fn a_worst_case_reply_renders_and_a_reply_over_the_cap_is_the_named_page()
     assert_eq!(page.status, StatusCode::BAD_GATEWAY);
     assert_hardened(&page);
     assert!(page.body.contains("The alert groups are too large to show."));
-    assert!(!page.body.contains("The service is not available"));
+    assert!(!page.body.contains("This part of Ostyr is not answering"));
     Ok(())
 }

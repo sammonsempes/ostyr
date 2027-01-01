@@ -175,6 +175,7 @@ pub fn drive_beating(rig: &Rig, heartbeat: &mut Heartbeat, wait: &WaitFn, max_ro
     let reloader = Reloader {
         runner,
         readback: &|program: &str, arguments: &[String], deadline: Duration| simulated_readback(runner, &zone, program, arguments, deadline),
+        now: &std::time::Instant::now,
         audit: audit_sink,
         context: &zone_context,
     };
@@ -467,6 +468,7 @@ fn run_round_names_which_step_failed() -> TestResult {
         let reloader = Reloader {
             runner,
             readback: &|program: &str, arguments: &[String], deadline: Duration| simulated_readback(runner, &zone_path, program, arguments, deadline),
+            now: &std::time::Instant::now,
             audit: &*sink,
             context: &zone_context,
         };
@@ -781,6 +783,7 @@ fn round_outcome(dir: &Path, policy_override: Option<&Policy>) -> Result<RoundOu
     let reloader = Reloader {
         runner: &succeeding_runner,
         readback: &|_: &str, _: &[String], _: Duration| zone_listing(&zone),
+        now: &std::time::Instant::now,
         audit: &*sink,
         context: &zone_context,
     };
@@ -886,6 +889,7 @@ fn a_round_takes_one_snapshot_for_the_zone_check_and_the_generation() -> TestRes
     let reloader = Reloader {
         runner: &succeeding_runner,
         readback: &|_: &str, _: &[String], _: Duration| zone_listing(&zone),
+        now: &std::time::Instant::now,
         audit: &*sink,
         context: &zone_context,
     };

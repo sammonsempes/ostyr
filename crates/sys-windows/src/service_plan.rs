@@ -103,7 +103,7 @@ pub const ACCOUNT_LOCAL_SYSTEM: &str = "LocalSystem";
 pub const DIRECTORY_SDDL: &str = "O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 
-pub const EXECUTABLE_SDDL: &str = "O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)";
+pub const EXECUTABLE_SDDL: &str = "O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
 
 pub const SECRET_FILE_SDDL: &str = "O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)";

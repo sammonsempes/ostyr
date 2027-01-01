@@ -1,7 +1,8 @@
 use crate::limits::{admit_request, bump, count_oversized_at};
 use crate::model::{
-    FetchPermit, FetchRefusal, FetchRun, Identity, PackageRefusal, PackagesState, FETCH_DEADLINE_SECONDS, FETCH_DIGEST_CHARS, FETCH_FRAME_BYTES,
-    FETCH_IDLE_SECONDS, FETCH_LOGGED_DIGEST_CHARS, FETCH_PATH, FETCH_QUEUE_FRAMES, MAX_CONCURRENT_FETCHES, MAX_FETCH_REQUEST_BYTES,
+    FetchPermit, FetchRefusal, FetchRun, Identity, PackageRefusal, PackagesState, RequestKind, FETCH_DEADLINE_SECONDS, FETCH_DIGEST_CHARS,
+    FETCH_FRAME_BYTES, FETCH_IDLE_SECONDS, FETCH_LOGGED_DIGEST_CHARS, FETCH_PATH, FETCH_QUEUE_FRAMES, MAX_CONCURRENT_FETCHES,
+    MAX_FETCH_REQUEST_BYTES,
 };
 use crate::proto::{FetchRequest, PackageFrame};
 use crate::services::{channel_router, guarded, identity_of};
@@ -120,7 +121,7 @@ pub async fn fetch(
     request: tonic::Request<FetchRequest>,
 ) -> Result<tonic::Response<FrameStream>, Status> {
     let identity = identity_of(&request)?;
-    admit_request(&state, &identity)?;
+    admit_request(&state, &identity, RequestKind::Control)?;
     let digest = request.get_ref().sha256.clone();
     open_fetch(state, packages, identity, &digest)
 }

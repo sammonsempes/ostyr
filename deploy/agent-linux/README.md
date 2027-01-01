@@ -1,28 +1,34 @@
 # Linux agent: install on a plain host
 
-Two commands: build the stage once, then install it with an enrolment bundle on each endpoint. Tetragon is optional: the agent's own eBPF exec probe produces the process events, and Tetragon adds file integrity (see "File integrity" below).
+Two steps: get the stage, then install it with an enrolment bundle on each endpoint. Tetragon is optional: the agent's own eBPF exec probe produces the process events, and Tetragon adds file integrity (see "File integrity" below).
 
 The agent works on Debian 11, but Debian 11 itself gets no more free updates since 2026-08-31 (`deploy/compose/config/os-end-of-life.yaml`): Ostyr tells such a machine once. Install a newer Debian.
 
-## 1. Build the stage (on the build host)
+## 1. Get the stage
 
-    deploy/agent-linux/build.sh /srv/ostyr-stage
+Two ways:
 
-The stage holds the agent binary, with its kernel object inside, the licence of that object and `SHA256SUMS`. Two builds of one commit give the same bytes, whatever the directory of the checkout and the home of the builder. Copy it to the endpoint into a root-owned directory (every ancestor root-owned and not group- or other-writable).
+- **From the server**, when the platform runs the published images: `take-images.sh` has put the stage of your version in `/srv/ostyr-stage`. `docs/quickstart.md`, section 3, has the lines that compare it with your clone and copy it.
+- **On a build host**, for a platform built from source, for a commit of your own, or to keep your machines apart from the server. "Build host" in `docs/quickstart.md` prepares it:
+
+      deploy/agent-linux/build.sh /srv/ostyr-stage
+
+The stage holds the agent binary, with its kernel object inside, the licence of that object and `SHA256SUMS`. Two builds of one commit give the same bytes, whatever the directory of the checkout and the home of the builder. A published stage also holds `RELEASE`, its version and commit. Copy it to the endpoint into a root-owned directory (every ancestor root-owned and not group- or other-writable).
 
 ## 2. Install with a bundle (on the endpoint, as root)
 
 The bundle is the directory made by `deploy/compose/issue-agent.sh` on the server (T1053): exactly `agent.crt`, `agent.key` (0600), `platform-ca.pem`, `enrol.yaml` and `command-keys.yaml`, with its manifest digest, which is the SHA-256 of the output of `sha256sum agent.crt agent.key platform-ca.pem enrol.yaml command-keys.yaml` run inside the directory. To compare it with the `manifest_digest` that the server printed: `sha256sum agent.crt agent.key platform-ca.pem enrol.yaml command-keys.yaml | sha256sum` in the bundle directory. The directory on the endpoint belongs to root only, so type `sudo -i` first, then `cd /root/ostyr-bundle`, and `exit` afterwards.
 
-Move the bundle straight into a root 0700 directory, never `/tmp`:
+Move the bundle into a root 0700 directory, never `/tmp`; `ssh -t` lets `sudo` ask its password, and the copy in `ostyr-copy` is then removed:
 
-    tar -C /path/to/bundle -cf - . | ssh host 'sudo install -d -m 0700 /root/ostyr-bundle && sudo tar -C /root/ostyr-bundle -xpf -'
+    tar -C /path/to/bundle -cf - . | ssh host 'install -d -m 0700 ostyr-copy && umask 077 && cat > ostyr-copy/bundle.tar' &&
+    ssh -t host 'trap "rm -rf ostyr-copy" EXIT; sudo install -d -m 0700 /root/ostyr-bundle && sudo tar -C /root/ostyr-bundle -xpf ostyr-copy/bundle.tar'
 
 then install:
 
     sudo /bin/bash -p install.sh /srv/ostyr-stage /root/ostyr-bundle <bundle-sha256>
 
-`install.sh` checks the stage and the bundle (owners, modes, links, the four files `agent.crt agent.key platform-ca.pem enrol.yaml` and an optional fifth `command-keys.yaml` (CP5P2, LA4C0: the three public keys `routine-1` (class `routine`, scope `[ping, collect_status]`), `update-1` (class `sensitive`, `[update]`) and `policy-1` (class `sensitive`, `[change_policy]`), checked as an ASCII allowlist of exactly 19 lines and at most 1024 bytes, each id, class and scope exact, no duplicate public key, `not_before` below `not_after`, inside the manifest digest; the old seven-line routine-only file is refused by name: rerun `init.sh` on the compose host and reissue the bundle), `enrol.yaml` grammar, the certificate identity `urn:ostyr:agent:<tenant>:<agent_id>`, key and certificate match, not expired, one CA certificate, the digest) on a root 0700 copy before it writes anything. Then it writes `/etc/ostyr/agent.yaml`, `command-keys.yaml` (the bundle's file, or `keys: []` from a four-file bundle), `linux.yaml` (exec probe on, plus the journal, package inventory and update sources measured from the host: `journal` when `/usr/bin/journalctl` is executable, `packages` when `/usr/bin/dpkg-query` is, `updates.manager` `apt` when `/usr/bin/apt-get` is, else `dnf` when `/usr/bin/dnf` is, else `none`; fixed paths, never `PATH`; the installer prints `sources: journal=on packages=on updates=apt`, and a rerun measures them again, but what is off in the file stays off: see "What an update keeps"), the credentials, `/var/lib/ostyr-agent` (root 0700), `ostyr-agent-linux.service` and its rollback timer (see "Agent updates" below), replaces the files and starts the service (see the `RefuseManualStop` note below for a running agent). A rerun with the same stage and bundle on an unchanged host changes no file, the agent's binary included; another bundle replaces the four credential and setting files atomically. An invalid bundle changes nothing. The agent counts as started when two readings 3 seconds apart show it active with the same process and no restart in between, within about 30 seconds; otherwise `install.sh` exits 1 with `ostyr-agent-linux did not start`, the files are in place and the same command can be run again.
+`install.sh` checks the stage and the bundle (owners, modes, links, the four files `agent.crt agent.key platform-ca.pem enrol.yaml` and an optional fifth `command-keys.yaml` (the platform's public keys, three or six, see "Command keys" below; checked as an ASCII allowlist of exactly 19 or 37 lines and at most 2048 bytes, each id, class and scope exact, no duplicate public key, `not_before` below `not_after`, inside the manifest digest; the old seven-line routine-only file is refused by name: rerun `init.sh` on the compose host and reissue the bundle), `enrol.yaml` grammar, the certificate identity `urn:ostyr:agent:<tenant>:<agent_id>`, key and certificate match, not expired, one CA certificate, the digest) on a root 0700 copy before it writes anything. Then it writes `/etc/ostyr/agent.yaml`, `command-keys.yaml` (the bundle's file, or `keys: []` from a four-file bundle), `linux.yaml` (exec probe on, plus the journal, package inventory and update sources measured from the host: `journal` when `/usr/bin/journalctl` is executable, `packages` when `/usr/bin/dpkg-query` is, `updates.manager` `apt` when `/usr/bin/apt-get` is, else `dnf` when `/usr/bin/dnf` is, else `none`; fixed paths, never `PATH`; the installer prints `sources: journal=on packages=on updates=apt`, and a rerun measures them again, but what is off in the file stays off: see "What an update keeps"), the credentials, `/var/lib/ostyr-agent` (root 0700), `ostyr-agent-linux.service` and its rollback timer (see "Agent updates" below), replaces the files and starts the service (see the `RefuseManualStop` note below for a running agent). A rerun with the same stage and bundle on an unchanged host changes no file, the agent's binary included; another bundle replaces the four credential and setting files atomically. An invalid bundle changes nothing. The agent counts as started when two readings 3 seconds apart show it active with the same process and no restart in between, within about 30 seconds; otherwise `install.sh` exits 1 with `ostyr-agent-linux did not start`, the files are in place and the same command can be run again.
 
 Check: `systemctl status ostyr-agent-linux`, `journalctl -u ostyr-agent-linux`.
 
@@ -63,6 +69,8 @@ What to expect after an update:
 
 - A new binary that hangs is undone about one timer period (a minute) after 420 s.
 - A new binary that crashes before it counts its own start is undone at the third start. One that crashes after that is undone at the second start.
+- **A version that stops again and again after its install, with no restart of the machine in between, is refused for ever**, and so is one that says another version than its order. The journal says `rolled_back_before` at the next order of it. The way out is a higher version: order that one. After a power cut or a network cut the old version comes back too, but the same version can be ordered again.
+- The first update of an agent older than this rule still refuses the version for ever after a power cut, because the old program is the one that judges. The way out is the same.
 - An older stage given to `install.sh` puts the older binary back, but the agent remembers the highest version it accepted: it then refuses a signed update to that version or a lower one as `not_newer`. Install the newer stage instead.
 - `--restart-running` looks for drop-in files of `ostyr-agent-linux.service` only, not of the rollback units.
 - The rollback also works with SELinux enforcing (measured on Rocky 8 and 9). A host installed before this version needs one run of `install.sh` with its bundle to get the new units, because a remote update replaces the binary only. Use the stage of the version the host runs, or a newer one: an older stage puts the older binary back. A host where an update is already stuck refuses the installer: follow "Interrupted update" first.
@@ -114,9 +122,9 @@ In every case, run the same command again: it repairs both.
 - The unit runs as root with `Delegate=yes` and none of the sandboxing options (`ProtectSystem`, `PrivateTmp`, `NoNewPrivileges`, ...) because each breaks the eBPF probe, the kill handler, osquery or the IR shell. Residual: the agent is unconfined root by design.
 - The unit sets `LimitNOFILE=8192` (systemd's default soft limit of 1 024 is too low for `docker_logs.max_files` near its ceiling of 512, at two or three descriptors per container). A running agent gets the new limit only when it is replaced: `install.sh --restart-running`, a signed stop or a reboot.
 - The unit has `RefuseManualStop=yes`: `systemctl stop` and `restart` are refused. On a rerun `install.sh` reads the installed unit's `RefuseManualStop` (`systemctl show`) while the agent runs: `yes` means no `stop` is tried, `no` means it stops the unit and any failure is fatal, anything else (empty, other text, two lines) is fatal before a file is written. With `yes`, the files are staged and the running agent keeps its old binary: the installer prints `ostyr-agent-linux is running with its old binary: rerun with --restart-running, or issue a signed stop` and exits 0. It prints that line for every full run over a running agent, also when the program in the stage is the same: that is normal. To replace the running program, run the same command with `--restart-running` (next point).
-- `install.sh --restart-running <stage> <bundle> <sha256>` (the flag is the first argument, exact, once, with a bundle; any other spelling or place is a usage refusal before anything is touched) replaces a running agent: after the files are placed and `daemon-reload` ran, it refuses unless the unit reads `Restart=always` with no drop-in, records `MainPID` and `NRestarts`, sends `systemctl kill --kill-who=main --signal=SIGTERM ostyr-agent-linux.service` and waits up to 20 s for `ActiveState=active`, a higher `NRestarts`, a new `MainPID` whose `/proc/<pid>/exe` is exactly `/usr/local/bin/ostyr-agent-linux` (the old process shows ` (deleted)`). The new process must then pass the start check above (two equal readings 3 seconds apart, within about 30 seconds) and the same comparison once more, else it fails with the journal hint. SIGTERM ends the agent with exit 0 and `Restart=always` starts it again with the new binary. Residual (T947D): no `agent.tamper` and no audit line records this end, because the agent spools nothing when no stop marker exists; recording an unauthorised end is T947D. The flag run while a signed `stop` holds the agent inactive restarts it early (`resumed_early`), which is unchanged behaviour. A signed `stop` exits 78 and is not restarted (`RestartPreventExitStatus=78`), a crash still restarts after 2 s.
+- `install.sh --restart-running <stage> <bundle> <sha256>` (the flag is the first argument, exact, once, with a bundle; any other spelling or place is a usage refusal before anything is touched) replaces a running agent. A unit with drop-in files is refused before anything is written (see "A unit with drop-in files" below). After the files are placed and `daemon-reload` ran, it refuses unless the unit reads `Restart=always` with no drop-in, records `MainPID` and `NRestarts`, sends `systemctl kill --kill-who=main --signal=SIGTERM ostyr-agent-linux.service` and waits up to 20 s for `ActiveState=active`, a higher `NRestarts`, a new `MainPID` whose `/proc/<pid>/exe` is exactly `/usr/local/bin/ostyr-agent-linux` (the old process shows ` (deleted)`). The new process must then pass the start check above (two equal readings 3 seconds apart, within about 30 seconds) and the same comparison once more, else it fails with the journal hint. SIGTERM ends the agent with exit 0 and `Restart=always` starts it again with the new binary. Residual (T947D): no `agent.tamper` and no audit line records this end, because the agent spools nothing when no stop marker exists; recording an unauthorised end is T947D. The flag run while a signed `stop` holds the agent inactive restarts it early (`resumed_early`), which is unchanged behaviour. A signed `stop` exits 78 and is not restarted (`RestartPreventExitStatus=78`), a crash still restarts after 2 s.
 - A signed command is refused with "command issued before the sequence state was recreated" when its issue time is earlier than the agent's first start plus 31 s while `/var/lib/ostyr-agent/command-state` does not exist (a fresh install, or the file was lost): that is the replay rule of `crates/agent-command` (`check_floor`), not a fault. The platform or the operator must issue the command at least 31 s after the agent's first start (the log line `verifier state absent, commands issued before the floor are refused` marks it) and the first accepted command creates `command-state` with the floor, after which the rule no longer applies; a command signed before the install, or in the first 31 s, is refused without burning its sequence number and is issued again. Measured live (F100B, 2026-12-10, `ubuntu-single`, `channel_server` and `command_tool` on one VM): a `stop` with sequence 1 signed before the install, or at first start plus 10 s, was refused with that text; the same `stop` signed at first start plus 40 s was accepted and wrote `command-state` as `routine 0 sensitive 1 floor <first start + 31>`.
-- `/etc/ostyr/command-keys.yaml` (CP5P2): written when absent (the bundle's file, or `keys: []` from a four-file bundle). A five-file bundle also writes `/etc/ostyr/command-keys.issued` (the SHA-256 of the bytes placed, then LF) and replaces an existing keys file only when that file is exactly `keys: []` or its SHA-256 equals the marker; any other file (provisioned or edited by hand, even in the exact bundle shape, and every file when the bundle has four files) is kept with `warning: <path> holds keys this bundle did not issue, it was kept` on stderr. When the installed file already equals the bundle's, the marker is written again if it is missing or differs. For a key rotation or a recovery, see "Three command keys" below. An invalid keys file in the bundle, or a marker that is not a regular root file with one link holding 64 hex digits and LF, is refused by name before anything is written. A four-file bundle gives an agent that refuses every order (`keys: []`).
+- `/etc/ostyr/command-keys.yaml` (CP5P2): written when absent (the bundle's file, or `keys: []` from a four-file bundle). A five-file bundle also writes `/etc/ostyr/command-keys.issued` (the SHA-256 of the bytes placed, then LF) and replaces an existing keys file only when that file is exactly `keys: []` or its SHA-256 equals the marker; any other file (provisioned or edited by hand, even in the exact bundle shape, and every file when the bundle has four files) is kept with `warning: <path> holds keys this bundle did not issue, it was kept` on stderr. When the installed file already equals the bundle's, the marker is written again if it is missing or differs. For a key rotation or a recovery, see "Command keys" below. An invalid keys file in the bundle, or a marker that is not a regular root file with one link holding 64 hex digits and LF, is refused by name before anything is written. A four-file bundle gives an agent that refuses every order (`keys: []`).
 - `server` in `enrol.yaml` is the relay address the agent dials (the bundle has no `relays` list); on the `e2e-linux` lab the gateway's direct port is loopback-only, so the bundle names the relay port.
 - An encrypted `agent.key` is refused (`openssl pkey` runs with `-passin pass:` and never prompts): give the agent an unencrypted key, which stays root 0600.
 - A `/etc/ostyr/shell.yaml` from an earlier install is refused by name (remove it, or keep it deliberately by deleting the refusal's cause first); every destination (`/etc/ostyr`, the state directories, the lab unit in any systemd unit search path, asked of `systemctl` on a live install, even a dangling link) is checked before the service is stopped or killed, so a refusal never leaves the agent stopped with a new binary.
@@ -241,7 +249,7 @@ A decoy is a trap: nothing on the machine needs it, so whoever opens it is looki
 
 ### Leave the decoys out of your backups
 
-A backup of `/root` opens the decoys: up to three high alerts (one for each file), each night for a `tar` that runs each night. A program that reads only new and changed files, such as `restic`, sends them at its first run. An alert does not name the program that opened the file, so no exception for a backup program can be written: the files must stay out of the backup. `install.sh` ends with the list of the decoys in place, also when it is run again. Nothing is lost: their content is fake.
+A backup of `/root` opens the decoys: up to three high alerts (one for each file), each night for a `tar` that runs each night. A program that reads only new and changed files, such as `restic`, sends them at its first run. The alert names the program that opened the file. When the agent could not read which one, the alert shows no program (the agent's own record says `program_unread`). Do not write an exception for the name of your backup program: an intruder can give that name to his own. The files must stay out of the backup. `install.sh` ends with the list of the decoys in place, also when it is run again. Nothing is lost: their content is fake.
 
 Copy the options for your program and for the way it is started. Leave out only the files that `install.sh` listed: a path it did not list may be a file of yours. Always write the whole path as below: a name alone, such as `credentials`, would also leave your real files of that name out of the backup. If a file that the installer named is yours, it is not a trap: the installer knows its decoys by owner, rights and size only, so look at the date of the file first. These options are for `/root` only: used for another folder, they leave out real files of the same names.
 
@@ -290,7 +298,26 @@ Tests: `tests/bundle-test.sh` (`ONLY="decoys:"` runs the decoy checks alone).
 
 `sudo deploy/agent-linux/docker-logs.sh [--containers-dir <abs path>]` (root, after `install.sh` with a bundle) turns the agent's `docker_logs` section on in `/etc/ostyr/linux.yaml` when Docker's `json-file` directory exists (default `/var/lib/docker/containers`; another data root is the flag: an absolute path of `[A-Za-z0-9._/-]`, no `..`, no component starting with `-`). It refuses by name, writing nothing, when the directory is missing. It appends `docker_logs: {enabled: true, containers_dir: <path>}` when the file has no `docker_logs` key (plain or quoted); an operator's section is kept as it is. The agent applies it by live reload, no restart. One `flock` on `/run/ostyr-docker-logs/lock` (0700 root) serialises runs; a rerun changes nothing. It never touches `/etc/docker/daemon.json` and never switches a log driver.
 
-Privacy: once on, the `message` of every container's log is collected as an event. Every run says so. To switch it off set `docker_logs.enabled: false` in `/etc/ostyr/linux.yaml` (applied on SIGHUP or live reload). A later `install.sh` with a bundle carries the `docker_logs` section over byte for byte. Tests (by hand, as root): `tests/docker-logs-test.sh` and `tests/docker-logs-test.sh mutants`.
+Privacy: once on, the `message` of every container's log is collected as an event. Every run says so. To switch it off set `docker_logs.enabled: false` in `/etc/ostyr/linux.yaml` (applied on SIGHUP or live reload). A later `install.sh` with a bundle carries the `docker_logs` section over byte for byte.
+
+To leave a container out, write its Compose service, or its name, in `docker_logs.exclude_names`. The agent applies it without a restart:
+
+```yaml
+docker_logs:
+  enabled: true
+  containers_dir: /var/lib/docker/containers
+  exclude_names: [photos, messages]
+```
+
+- At most 64 names. Write whole names; upper and lower case count. Write `[]` for no name: a key left empty is refused.
+- A name has up to 64 characters: the first is a letter or a figure, the others are letters without accents, figures, `_`, `.` or `-`. With any other name in the list the file is refused: the agent does not start, or, when you change the file while it runs, it keeps the old list and says so in its journal.
+- Prefer the **service**: it stays the same when the image is updated, while an id in `exclude_ids` changes. Every container with that service name is left out, in every project.
+- While the list is not empty, a container whose name or service cannot be read is left out too (`excluded_unnamed` in the agent's journal).
+- Taken off the list, a container gives only the lines written from then on, and at most those of the last `interval_seconds` before. If the agent was stopped or the source off, those of that time come too.
+- Lines already collected stay. Only the logs are left out: the exec probe still names the programs started in such a container.
+- **An agent older than this setting refuses the file and does not start**: remove the line before you go back to one.
+
+Tests (by hand, as root): `tests/docker-logs-test.sh` and `tests/docker-logs-test.sh mutants`.
 
 ## The health of the disks (R01AY2)
 
@@ -298,7 +325,7 @@ Install the tool that reads them, on each machine with real disks: `sudo apt ins
 
 ## File integrity (R01FM2, R01FM3, optional)
 
-On the build host, make the stage: the pinned release of Tetragon (`tetragon.pin`: version, URL, SHA-256, size), about 90 MB, the list of watched files (role `homelab` of `crates/linux-fim/roles/linux.yaml`) and the 16 policies made from it. The second argument is a tarball you already have.
+On the server, or on the build host, make the stage: the pinned release of Tetragon (`tetragon.pin`: version, URL, SHA-256, size), about 90 MB, the list of watched files (role `homelab` of `crates/linux-fim/roles/linux.yaml`) and the 16 policies made from it. The second argument is a tarball you already have.
 
     deploy/agent-linux/file-integrity-stage.sh /srv/ostyr-fim-stage [<tarball>]
 
@@ -397,14 +424,50 @@ On the owner's machine, for each build (`<sha256>` and `<size>` in bytes are tho
 
 `install.sh` never replaces a different file: it stops before any change and prints the SHA-256 and the key ids of the one in place. Make the new file on the owner's machine, in a new, empty directory: the recipe run again where the old keys were made overwrites `release.seed`, and a lost seed means a new key on every host. For a new key, run the recipe there with another `id`; for a revocation, copy the old `release-keys.yaml` there, set `revoked: true` on that key and keep the entry. To revoke the only key, make a new key first, in another new, empty directory, and add its entry (the lines after `keys:`) to the file that holds the revoked one: without a second valid key, the proof can never print `accepted`, and the agent refuses every update. Prove the new file as above (`release-sign` takes the path of the seed of a key that stays valid), then on each endpoint review the old file, run `sudo rm /etc/ostyr/release-keys.yaml` and the `install.sh` command with the new file. Between the two, updates are refused. Each host has its own copy: a key stays trusted on every host where this was not done.
 
-## Three command keys (LA4C0)
+## Command keys
 
-- A 3-key bundle makes the agent accept signed `update` and `change_policy` orders. An agent older than LA3A refuses a keys file that names `update` or `change_policy` and fails every run before the dial: install a 3-key bundle only with a stage that ships LA3A.
+`command-keys.yaml` holds the platform's command public keys, each limited to its own actions. A bundle holds the first three (19 lines) or all six (37 lines), always in this order; any other number is refused.
+
+| Key | Class | It may order |
+| --- | --- | --- |
+| `routine-1` | routine | `ping`, `collect_status` |
+| `update-1` | sensitive | `update` |
+| `policy-1` | sensitive | `change_policy` |
+| `scan-1` | sensitive | `av_scan` |
+| `deploy-1` | sensitive | `deploy_package` |
+| `shell-1` | sensitive | `open_shell` |
+
+- **The agent first, then the keys.** An agent whose program does not know one of the actions refuses the whole file, never connects again and sends no event. So a bundle that adds keys is refused, and nothing is written, while an agent runs that `install.sh` would leave on its old program: run the same command with `--restart-running` (the program of the stage then reads the keys), or, when the program is already the platform's release, give the keys alone with `--replace-keys` below. A file that is `keys: []` or missing counts as no key.
+- A bundle that holds fewer keys than the installed file is refused, by both commands. To go back to fewer keys on purpose, run `sudo rm /etc/ostyr/command-keys.yaml`, then the full run with `--restart-running`. This also removes the comparison of the dates: do it only when no key has leaked.
+- A 3-key bundle makes the agent accept signed `update` and `change_policy` orders. A 6-key bundle adds the orders for an antivirus scan, a package and a remote shell.
 - An agent already enrolled learns the new keys only from a reissued bundle (`issue-agent.sh`, same tenant and agent id). There are two ways to give it: `--replace-keys` below, which changes the keys and nothing else, and the full run `install.sh <stage> <bundle> <digest>`, which also installs the program of the stage, the certificate and the settings.
-- A bundle holding the old routine-only file is refused by name: rerun `init.sh` on the compose host (it upgrades the file) and reissue the bundle.
-- Key rotation, or recovery after a leaked key: on the compose host remove all four files, `secrets/command_routine_seed`, `secrets/command_update_seed`, `secrets/command_policy_seed` and `secrets/command-keys.yaml` (`init.sh` refuses a partial set), rerun `init.sh`, run `docker compose up -d --force-recreate platform`, issue a new bundle for every agent and give it with `--replace-keys` (below) or with a full run of `install.sh`. If `--replace-keys` refuses the keys file as not its own, or the full run warns that it was kept (edited by hand), that agent still trusts the old keys: remove `/etc/ostyr/command-keys.yaml` there and do the full run. Then delete every bundle issued before the recovery, on every host: it holds the old keys.
-- `install.sh` refuses a bundle whose command keys are older than the installed ones: `command-keys.yaml: the bundle's key <id> (issued <date>) is not newer than the installed one (issued <date>): issue a new bundle`. It then stops no agent and changes no file. A key passes when it is the installed one (same key, same start date) or when it starts later. The rule applies only to an installed file that `install.sh` may replace (see the marker above), and such a file that does not hold one or three well-formed keys is refused by name: remove it and rerun with the bundle issued after the last recovery.
-- To go back to older keys on purpose (the platform was restored from a backup, or its clock was set back), run `sudo rm /etc/ostyr/command-keys.yaml` on the endpoint, then `install.sh` again. Do this only when no key has leaked: with no installed file, `install.sh` cannot tell that a bundle is old. One case is the exception: when the leaked keys were issued while the platform's clock was running ahead, the bundle issued after the recovery is itself refused; there, and only there, remove the keys file and then install that recovered bundle, never an older one.
+- A bundle holding the old file with one key is refused by name: rerun `init.sh` on the compose host (it upgrades the file) and reissue the bundle.
+- Key rotation, or recovery after a leaked key: on the compose host follow "A lost or damaged command key" in `deploy/compose/README.md` (after a leak: all seven files, the six `secrets/command_*_seed` and `secrets/command-keys.yaml`, are removed, then `init.sh`, then `docker compose --profile passkey up -d --force-recreate platform`), issue a new bundle for every agent and give it with `--replace-keys` (below) or with a full run of `install.sh`. If `--replace-keys` refuses the keys file as not its own, or the full run warns that it was kept (edited by hand), that agent still trusts the old keys: compare the file with the bundle's, remove `/etc/ostyr/command-keys.yaml` there and do the full run with `--restart-running`. Until then it learns no new key either. Then delete every bundle issued before the recovery, on every host: it holds the old keys.
+- `install.sh` refuses a bundle whose command keys are older than the installed ones: `command-keys.yaml: the bundle's key <id> (issued <date>) is not newer than the installed one (issued <date>): issue a new bundle`. It then stops no agent and changes no file. A key passes when it is the installed one (same key, same start date) or when it starts later. The rule applies only to an installed file that `install.sh` may replace (see the marker above), and a key that the installed file does not hold is compared with nothing. Such a file that does not hold one, three or six well-formed keys is refused by name: remove it and rerun with the bundle issued after the last recovery.
+- To go back to older keys on purpose (the platform was restored from a backup, or its clock was set back), run `sudo rm /etc/ostyr/command-keys.yaml` on the endpoint, then `install.sh --restart-running` with the stage and the bundle. Do this only when no key has leaked: with no installed file, `install.sh` cannot tell that a bundle is old. One case is the exception: when the leaked keys were issued while the platform's clock was running ahead, the bundle issued after the recovery is itself refused; there, and only there, remove the keys file and then install that recovered bundle, never an older one.
+
+### A unit with drop-in files
+
+`--restart-running` does not restart an agent whose unit has drop-in files, yours or one that counts for every service (`service.d`): it names them, exits 1, and nothing was changed. There are two ways on.
+
+- **Move the drop-in files away for the time of the run**: move each file that the message names out of its directory, run `sudo systemctl daemon-reload` and the same command again, then put them back and run `sudo systemctl daemon-reload` once more. They count from the next start of the agent.
+- **Keep them**: install the program alone, restart the agent by hand, then give the keys:
+
+      sudo /bin/bash -p install.sh <stage>
+      sudo systemctl kill --kill-who=main --signal=SIGTERM ostyr-agent-linux.service
+      sudo /bin/bash -p install.sh --replace-keys <bundle> <bundle-sha256>
+
+  The certificate and the settings come with a full run without `--restart-running` after that: it adds no key any more, so it is accepted.
+
+### What a full run says of the keys
+
+The agent reads its keys before it connects, so a running service says nothing about them. The full run asks the agent, once a second for at most ten seconds, and prints one of these lines:
+
+| It says | Exit | What to do |
+| --- | --- | --- |
+| `the agent took its command keys` | 0 | nothing. It does not say that the host is connected |
+| `the agent has not said yet that it takes its command keys` | 0 | this is no proof, for or against (a program older than this script never says it): run `sudo journalctl -u ostyr-agent-linux` and look for a line that names `command-keys.yaml` |
+| `the agent runs but refuses its command keys and sends nothing` | 1 | everything is installed, but the agent is deaf. Its program is older than the keys: run the same command with `--restart-running` and a stage of the platform's release. If the stage is the right one, the journal names the bad key: issue a new bundle. The events collected meanwhile wait in the agent's queue |
 
 ### New keys for an installed agent (R02K1B)
 
@@ -421,11 +484,14 @@ It takes no stage and no other argument. Only `command-keys.yaml` and its marker
 | `the agent took the new keys`, or `already in place: the agent took them` | 0 | the new keys are obeyed; orders of the replaced keys are refused. It does not say that the host is connected: send a `ping` |
 | `the agent refused the new keys` | 1 | the old keys are in place again and are **still obeyed**. The reason is in `channel-audit.log`; issue a new bundle |
 | `no proof that the agent took the new keys` | 1 | the old keys are in place again and are **still obeyed**, a leaked one too. Update the program, or look in `journalctl -u ostyr-agent-linux`, then run the command again |
+| `stopped before the agent answered` | 1 | you stopped the command (Ctrl-C, a closed terminal): the old keys are in place again and are **still obeyed**. Run it again |
+| `the running agent refuses the installed keys` | 1 | nothing changed, and the agent is deaf: its program is older than the keys. Do the full run with `--restart-running` and a stage of the platform's release |
+| `could not read in the journal` | 1 | nothing changed: look in `journalctl -u ostyr-agent-linux` for a line that names `command-keys.yaml` |
 | `in place, but the agent has not said that it uses them` | 1 | nothing changed: restart the agent with the command it prints, then run the same command again |
-| `the NEW file is still in place` | 1 | the new file could not be taken back: run the same command again |
-| another line, before any wait | 1 | nothing changed; the line names the reason: the bundle of another agent, a key older than the installed one, a stopped agent, an update that runs or waits, a file edited by hand, another run |
+| `the NEW file is still in place` | 1 | the new file could not be taken back: run the same command again. The line names the file that holds the old keys |
+| another line, before any wait | 1 | nothing changed; the line names the reason: the bundle of another agent, a key older than the installed one, fewer keys than installed, a stopped agent, an update that runs or waits, a file edited by hand, another run |
 
-**If the terminal was closed or the host lost power on the way**, run the same command again: it ends the first run. The old file waits beside the new one as `/etc/ostyr/command-keys.previous`.
+**Ctrl-C and a closed terminal put the old keys back.** If the host lost power on the way, or the command was killed with `kill -9`, run the same command again at once: it ends the first run, and until then an agent with an older program can be deaf. The old file waits beside the new one as `/etc/ostyr/command-keys.previous`.
 
 - After a power cut the old file can be in force again although the change had been seen, and a bundle unpacked just before can hold damaged files: when it is refused, copy the bundle again.
 - When more than 1 MiB of audit was written since the agent's line, the repeated command cannot find it any more. It then puts the old keys back with exit 1 and `no proof`: run the same command again.

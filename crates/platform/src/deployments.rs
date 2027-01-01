@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 
+use crate::agents::{agents_source, heard_agents, presence_at, AgentsSource, AgentsView, Presence, MILLIS_PER_SECOND};
 use crate::command_outcomes::outcome_state;
 use crate::commands::{
     audit_after_hook, body_bytes, finished, issue_leased, refusal_response, slot_of, Caller, CommandsRuntime, CommandsState, IssueSlots, Refusal,
@@ -17,7 +18,7 @@ use crate::error::PlatformError;
 use crate::events::{EventsRuntime, SETTING_EVENTS_SETTINGS};
 use crate::model::Module;
 use crate::traces::context_of;
-use crate::types::{AdvanceToolsFn, DeployFileFn, ReadStoreFn};
+use crate::types::{AdvanceToolsFn, DeployFileFn, HeardTimes, ReadStoreFn};
 use alerts::backend::lease;
 use alerts::settings::module_audit;
 use axum::body::Bytes;
@@ -34,13 +35,16 @@ use core_api::routes::route_key;
 use core_api::types::{AccessTable, SharedListener, SharedState, StartupReloadFn};
 use core_audit::log::append_declared;
 use core_audit::model::NewEntry;
-use core_config::reload::{current_config, reload, ReloadEngine};
+use core_config::reload::{current_config, ReloadEngine, ReloadOutcome};
+use core_config::rfc3339::{parse_rfc3339, Rfc3339Refusals};
 use core_config::types::SettingsMap;
-use core_pg::scope::tenant_scope;
+use core_pg::scope::{tenant_scope, TenantScope};
 use core_pg::settings::PgSettings;
+use hunt_packs::events::EventsError;
+use hunt_packs::events_api::error_category;
 use patch_rollout::deploy::{next_devices, INTERRUPTED, PROTECTED_PACKAGE_LOST, ROLLBACK_FAILED, TOO_MANY_FAILURES};
 use patch_rollout::deploy_file::{manager_word, valid_deployment_name};
-use patch_rollout::deploy_load::open_deployments_engine;
+use patch_rollout::deploy_load::{load_at_start, open_deployments_engine};
 use patch_rollout::types::{Decision, Deployment, DeploymentFile, DeviceRun, DeviceStatus, FailureReason, LoadedDeployments, Wave};
 use remote_shell::backend::{pg_execute, pg_store_fn};
 use remote_shell::error::StoreError;
@@ -51,8 +55,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
+use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
+use tokio::time::timeout;
 use utoipa::openapi::OpenApi as OpenApiDocument;
 use utoipa::{OpenApi, ToSchema};
 
@@ -166,6 +172,38 @@ pub const STOPPED: Refusal = Refusal {
 };
 
 
+/// Fixed text: the detail page names the machines.
+pub const NO_MACHINE_PRESENT: Refusal = Refusal {
+    status: StatusCode::CONFLICT,
+    code: "no_machine_present",
+    message: "no machine to order was heard from in the last two minutes: nothing was ordered and the confirmation is not used, but a later press may ask for the passkey again",
+};
+
+
+pub const PRESENCE_UNAVAILABLE: Refusal = Refusal {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "presence_unavailable",
+    message: "which machines are there cannot be read now: nothing was ordered and the confirmation is not used, but a later press may ask for the passkey again",
+};
+
+
+pub const ADVANCE_TOO_SLOW: Refusal = Refusal {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "advance_too_slow",
+    message: "the reads before the first order took too long: nothing was ordered and the confirmation is not used, but a later press may ask for the passkey again",
+};
+
+
+/// How long the detail page waits for the last heartbeats; without them it is still a page.
+pub const PAGE_PRESENCE_WAIT: Duration = Duration::from_secs(2);
+
+
+pub const PRESENCE_READ: &str = "ok";
+
+
+pub const PRESENCE_NOT_READ: &str = "unavailable";
+
+
 pub const RUN_ROWS_FULL: Refusal = Refusal {
     status: StatusCode::SERVICE_UNAVAILABLE,
     code: "run_rows_full",
@@ -224,13 +262,14 @@ pub struct Hold {
 }
 
 
-/// What the routes work through; a test replaces the file, the store, the issuer and the outcome reader.
+/// What the routes work through; a test replaces the file, the store, the issuer and the two readers of the events.
 #[derive(Clone)]
 pub struct DeploymentsBackend {
     pub file: DeployFileFn,
     pub read: ReadStoreFn,
     pub advance: AdvanceToolsFn,
     pub outcomes: DeployOutcomes,
+    pub agents: AgentsSource,
 }
 
 
@@ -258,6 +297,8 @@ pub struct DeviceView {
     #[schema(value_type = String)]
     pub state: &'static str,
     pub reason: Option<String>,
+    /// Last heartbeat (RFC 3339, UTC) of a machine with no order yet. Null: it has a row, it was not heard in 24 hours, or `presence` is `unavailable`
+    pub last_seen: Option<String>,
 }
 
 
@@ -286,6 +327,11 @@ pub struct DeploymentView {
     pub stopped: Option<&'static str>,
     /// The machine whose failure holds the deployment
     pub stopped_by: Option<String>,
+    /// `ok`, or `unavailable` when the last heartbeats could not be read: `held_by` and `last_seen` then say nothing
+    #[schema(value_type = String)]
+    pub presence: &'static str,
+    /// The machines an advance would order now and that were not heard from in the last two minutes: off, or busy with an installation. The next wave waits for them
+    pub held_by: Vec<String>,
 }
 
 
@@ -354,10 +400,15 @@ pub fn open_deployments(
 }
 
 
-/// Runs once the audit log is open and before the first request: the first file is an audited reload like every later one.
+/// Runs once the audit log is open and before the first request: the first file is an audited reload like every later one, no file is one INFO.
 pub fn deployments_startup(runtime: &DeploymentsRuntime) -> StartupReloadFn {
     let engine = Arc::clone(&runtime.file);
-    Box::new(move || reload(&engine))
+    Box::new(move || {
+        load_at_start(&engine).unwrap_or_else(|| {
+            tracing::info!("no deployments file, none loaded");
+            ReloadOutcome::Unchanged
+        })
+    })
 }
 
 
@@ -528,7 +579,7 @@ pub fn summary_of(entry: &Deployment, counts: &[StateCount]) -> DeploymentSummar
 }
 
 
-pub fn device_view(device: &str, state: Option<&RunState>) -> DeviceView {
+pub fn device_view(device: &str, state: Option<&RunState>, heard: Option<&HeardTimes>) -> DeviceView {
     let (word, reason) = match state {
         None => (STATE_NOT_ISSUED, None),
         Some(RunState::Issuing { .. }) => ("issuing", None),
@@ -540,11 +591,65 @@ pub fn device_view(device: &str, state: Option<&RunState>) -> DeviceView {
         device: device.to_owned(),
         state: word,
         reason,
+        last_seen: heard
+            .filter(|_times| state.is_none())
+            .and_then(|times| times.get(device))
+            .map(|(shown, _seen_ms)| shown.clone()),
     }
 }
 
 
-pub fn detail_of(entry: &Deployment, rows: &[RunRow], now: OffsetDateTime) -> Result<DeploymentView, Refusal> {
+/// The platform's clock in the unit of the heartbeats, to the second.
+pub fn millis_of(now: OffsetDateTime) -> i64 {
+    now.unix_timestamp().saturating_mul(MILLIS_PER_SECOND)
+}
+
+
+/// Each machine of the list with its last heartbeat, as shown and in milliseconds.
+pub fn heard_times(view: AgentsView) -> Result<HeardTimes, EventsError> {
+    let refusals = Rfc3339Refusals::default();
+    view.agents
+        .into_iter()
+        .map(|seen| {
+            let at = parse_rfc3339(&seen.last_seen, &refusals).map_err(|_source| EventsError::Malformed)?;
+            Ok((seen.agent, (seen.last_seen, millis_of(at))))
+        })
+        .collect()
+}
+
+
+/// The one read of the page, for `PAGE_PRESENCE_WAIT` at most; none when it fails, never an empty answer. A read cut here ends by the same wait, which it was given.
+pub async fn page_heard(source: &AgentsSource, scope: TenantScope, now: OffsetDateTime) -> Option<HeardTimes> {
+    timeout(PAGE_PRESENCE_WAIT, heard_agents(source, scope, millis_of(now), PAGE_PRESENCE_WAIT))
+        .await
+        .unwrap_or(Err(EventsError::Unavailable))
+        .and_then(heard_times)
+        .map_err(|error| {
+            let category = error_category(&error);
+            tracing::warn!(category, "a deployment page without its last heartbeats");
+        })
+        .ok()
+}
+
+
+/// The machines of the decision itself that are not there, by the rule of `presence_of`: a stopped, soaking, waiting or complete deployment waits for nobody.
+pub fn held_by(decision: &Decision, heard: Option<&HeardTimes>, now: OffsetDateTime) -> Vec<String> {
+    match (decision, heard) {
+        (Decision::Issue { devices, .. }, Some(times)) => devices
+            .iter()
+            .filter(|device| {
+                times
+                    .get(*device)
+                    .is_none_or(|(_shown, seen_ms)| presence_at(*seen_ms, millis_of(now)) == Presence::NotHeard)
+            })
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+
+pub fn detail_of(entry: &Deployment, rows: &[RunRow], now: OffsetDateTime, heard: Option<&HeardTimes>) -> Result<DeploymentView, Refusal> {
     let runs = device_runs(entry, rows)?;
     let decision = next_devices(entry, &runs, now).map_err(|error| {
         tracing::error!(%error, "deployment runs refused");
@@ -569,12 +674,14 @@ pub fn detail_of(entry: &Deployment, rows: &[RunRow], now: OffsetDateTime) -> Re
                 devices: wave
                     .devices
                     .iter()
-                    .map(|device| device_view(device, states.get(device.as_str()).copied()))
+                    .map(|device| device_view(device, states.get(device.as_str()).copied(), heard))
                     .collect(),
             })
             .collect(),
         stopped: hold.as_ref().map(|held| held.word),
         stopped_by: hold.map(|held| held.device),
+        presence: heard.map_or(PRESENCE_NOT_READ, |_times| PRESENCE_READ),
+        held_by: held_by(&decision, heard, now),
     })
 }
 
@@ -624,6 +731,13 @@ pub async fn list_flow(backend: DeploymentsBackend, tenant: String, query: Optio
 }
 
 
+/// The rows of one page, on one connection that goes back to the pool before anything else is asked.
+pub async fn page_rows(backend: &DeploymentsBackend, key: &RunKey) -> Result<Vec<RunRow>, Refusal> {
+    let store = (backend.read)().await.map_err(|error| store_refusal(&error))?;
+    run_devices(&store, key).await
+}
+
+
 pub async fn detail_flow(
     backend: DeploymentsBackend,
     app: SharedState,
@@ -639,9 +753,10 @@ pub async fn detail_flow(
         deployment: entry.name.clone(),
         digest: entry.entry_digest.clone(),
     };
-    let store = (backend.read)().await.map_err(|error| store_refusal(&error))?;
-    let rows = run_devices(&store, &key).await?;
-    detail_of(&entry, &rows, (app.clock)())
+    let rows = page_rows(&backend, &key).await?;
+    let now = (app.clock)();
+    let heard = page_heard(&backend.agents, key.scope, now).await;
+    detail_of(&entry, &rows, now, heard.as_ref())
 }
 
 
@@ -683,7 +798,7 @@ pub async fn list_endpoint(
     params(("name" = String, Path, description = "The deployment name of the file")),
     security(("bearer" = [])),
     responses(
-        (status = 200, description = "Every value the digest covers and the stored state of each device", body = DeploymentView),
+        (status = 200, description = "Every value the digest covers and the stored state of each device; `held_by` names the machines the open wave waits for. When the last heartbeats cannot be read within two seconds the page is still a 200, with `presence` `unavailable`", body = DeploymentView),
         (status = 400, description = "`bad_request`: not a name, or a query string", body = ErrorBody),
         (status = 401, description = "No valid session", body = ErrorBody),
         (status = 403, description = "Permission denied", body = ErrorBody),
@@ -726,16 +841,16 @@ pub fn caller_of(app: SharedState, identity: Arc<ApiIdentity>, session: (Extensi
     request_body(content = AdvanceBody, content_type = "application/json"),
     security(("bearer" = [])),
     responses(
-        (status = 200, description = "The confirmation is used; first what the devices reported on earlier orders (`settled_succeeded`, `settled_failed` and the counts), then what was ordered, deferred, already taken or failed, device by device. `stopped` says why the rest was deferred: the word of a failure with its machine in `stopped_by`, `digest_changed` when the entry changed in the file meanwhile, `permission_removed` when the caller lost the right. Every other status but `run_rows_full` and `internal` means that this call ordered nothing", body = AdvanceView),
+        (status = 200, description = "The confirmation is used; first what the devices reported on earlier orders (`settled_succeeded`, `settled_failed` and the counts), then what was ordered, deferred, already taken or failed, device by device. `absent` names the machines not heard from in the last two minutes (off, or busy with an installation): no order and no failure, the next advance asks again. `stopped` says why the rest was deferred: the word of a failure with its machine in `stopped_by`, `digest_changed` when the entry changed in the file meanwhile, `permission_removed` when the caller lost the right. Every other status but `run_rows_full` and `internal` means that this call ordered nothing", body = AdvanceView),
         (status = 400, description = "`bad_request`: not a name, a malformed body or a query string; nothing ordered", body = ErrorBody),
         (status = 401, description = "No valid session; nothing ordered", body = ErrorBody),
         (status = 403, description = "Permission denied, `mfa_missing`, `mfa_not_fresh`, `mfa_expired`, another `mfa_` code or `request_mismatch`; nothing ordered", body = ErrorBody),
         (status = 404, description = "`deployment_not_found` or `request_not_available`; nothing ordered by this call", body = ErrorBody),
-        (status = 409, description = "`digest_changed`, or `deployment_stopped`: a failed device holds it until its entry changes, one whose failure this call has just read included, and the message names it; nothing ordered", body = ErrorBody),
+        (status = 409, description = "`digest_changed`, or `deployment_stopped`: a failed device holds it until its entry changes, one whose failure this call has just read included, and the message names it; or `no_machine_present`: every machine to order is absent, or the heartbeats do not arrive; nothing ordered", body = ErrorBody),
         (status = 413, description = "`payload_too_large`: body over 1 KiB; nothing ordered", body = ErrorBody),
         (status = 429, description = "`too_many_requests`: the pool is full; nothing ordered", body = ErrorBody),
         (status = 500, description = "`stored_value`: nothing ordered. `internal`: unknown, read the deployment", body = ErrorBody),
-        (status = 503, description = "`step_up_unavailable`, `deployments_not_loaded`, `deployment_tenant_mismatch`, `invalid_device`, `rows_over_bound` or `deployments_unavailable`: nothing ordered. `run_rows_full`: some devices may have their order", body = ErrorBody)
+        (status = 503, description = "`step_up_unavailable`, `deployments_not_loaded`, `deployment_tenant_mismatch`, `invalid_device`, `rows_over_bound`, `deployments_unavailable`, `presence_unavailable` or `advance_too_slow`: nothing ordered. `run_rows_full`: some devices may have their order", body = ErrorBody)
     )
 )]
 pub async fn advance_endpoint(
@@ -833,6 +948,7 @@ pub fn advance_tools(commands: &CommandsRuntime, engine: &Arc<ReloadEngine<PgSet
         runtime: commands.clone(),
         engine: Arc::clone(engine),
         permits: Arc::clone(&own),
+        agents: None,
     });
     Some(AdvanceTools {
         store: pg_store_fn(engine, &own),
@@ -865,6 +981,7 @@ pub fn deployments_backend(
             turn: Arc::new(AtomicUsize::new(0)),
             late_turn: Arc::new(AtomicUsize::new(0)),
         },
+        agents: agents_source(events, reads),
     }
 }
 
@@ -879,7 +996,7 @@ pub fn deployments_router(backend: DeploymentsBackend) -> Router<SharedState> {
 }
 
 
-/// `reads` is the pool of the events module: an outcome read here and one on its own route count together.
+/// `reads` is the pool of the events module: an outcome or a heartbeat read here and one on its own route count together.
 pub fn deployments_mounted(
     runtime: &DeploymentsRuntime,
     engine: &Arc<ReloadEngine<PgSettings>>,
@@ -891,7 +1008,7 @@ pub fn deployments_mounted(
 }
 
 
-/// Neither permission is in a built-in role: a custom role grants them. Sensitive, so every call is also an `api.request` record.
+/// Among the built-in roles the administrator alone holds the two permissions. Sensitive, so every call is also an `api.request` record.
 pub fn deployments_access() -> AccessTable {
     [
         ("GET", LIST_PATH, PERMISSION_DEPLOYMENT_READ),

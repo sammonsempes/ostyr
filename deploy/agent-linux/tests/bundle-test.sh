@@ -9,6 +9,8 @@
 # R01AX7: the checks named `settings:` run an update over the owner's linux.yaml; the fields of the agent's LinuxFile are read from crates/agent-linux/src/model.rs.
 # R02K1B: the checks named `replace:` run --replace-keys against a stand-in for the agent (AGENT_TICK), called once for each pause of the script: it reads the installed file once every `cycle`
 # pauses and writes a line only when the digest or the result changes. The two lines are the ones a real agent wrote in the lab R02K1B, with the digest replaced.
+# R02K2AL: the checks named `six:` are about a file of six keys, those named `started:` about what a full install says of its keys. For these a stub journalctl reads STUB_DIR/journal
+# ("<pid> TAB <line>" a line); `on-start`, `on-kill` and `on-wait` in STUB_DIR are what the agent does then. The refusals are lines of a real agent (lab R02K2AL).
 # LA4CU2: fixtures/systemctl-verbs-255.txt holds what systemd 255 answered to every verb the installer uses on a host with a running agent, one "<call> TAB <exit code> <output, LF as |>" a line
 # (a process id is written N; the agent's restart count, which depends on the host's history, is compared as any number). The stub must answer the same, unit by unit.
 set -euo pipefail
@@ -55,6 +57,10 @@ readonly KEY_POLICY=555555555555555555555555555555555555555555555555555555555555
 readonly KEY_TWO=2222222222222222222222222222222222222222222222222222222222222222
 readonly KEY_UPDATE_NEW=6666666666666666666666666666666666666666666666666666666666666666
 readonly KEY_POLICY_NEW=7777777777777777777777777777777777777777777777777777777777777777
+readonly KEY_SCAN=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+readonly KEY_DEPLOY=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+readonly KEY_SHELL=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+readonly KEY_SHELL_NEW=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 readonly ROUTINE_SCOPE='[ping, collect_status]'
 readonly GOOD5="$HARNESS/bundle-good5"
 readonly MARKER_NAME=command-keys.issued
@@ -153,6 +159,27 @@ keys_text() {
 
 recovered_keys_text() {
     keys_text "$KEY_TWO" 1700000001 1800000000 "$ROUTINE_SCOPE" 1700000001 1700000001 "$KEY_UPDATE_NEW" "$KEY_POLICY_NEW"
+}
+
+key_row() {
+    printf '  - id: %s\n    class: sensitive\n    public_key: %s\n    not_before: %s\n    not_after: 1800000000\n    actions: [%s]\n' "$1" "$2" "$3" "$4"
+}
+
+# The first three keys as they are given, then the three others: their start dates, and the public key of the last one.
+six_text() {
+    printf '%s\n' "${1:-$(keys_text)}"
+    key_row scan-1 "$KEY_SCAN" "${2:-1700000000}" av_scan
+    key_row deploy-1 "$KEY_DEPLOY" "${3:-1700000000}" deploy_package
+    key_row shell-1 "${5:-$KEY_SHELL}" "${4:-1700000000}" open_shell
+}
+
+newer_six_text() {
+    six_text "$(recovered_keys_text)" 1700000001 1700000001 1700000001 "$KEY_SHELL_NEW"
+}
+
+seven_text() {
+    six_text
+    key_row query-1 "$KEY_TWO" 1700000000 query
 }
 
 make_bundle_keys() {
@@ -748,6 +775,7 @@ readonly GOOD_EXE=/usr/local/bin/ostyr-agent-linux
 readonly FAST_INSTALL="$HARNESS/install-without-sleep.sh"
 readonly SHORT_TIMEOUT="$HARNESS/timeout-of-one-second.sh"
 readonly AGENT_TICK="$HARNESS/agent-tick.sh"
+readonly START_TICK="$HARNESS/start-tick.sh"
 readonly SECOND_STAGE="$HARNESS/stage-second"
 readonly NOT_STARTED="ostyr-agent-linux did not start: the agent's files are in place, the same command can be run again (see journalctl -u ostyr-agent-linux)"
 readonly STUB_KILL_LINE='kill --kill-who=main --signal=SIGTERM ostyr-agent-linux.service'
@@ -790,7 +818,10 @@ state_of() {
 }
 case "$1" in
     is-active) lost is-active; [ "$(state_of)" = active ] || exit 3 ;;
-    daemon-reload) lost "$1" ;;
+    daemon-reload)
+        lost "$1"
+        if [ -e "$state/dropin-on-disk" ]; then mv "$state/dropin-on-disk" "$state/dropin"; fi
+        ;;
     enable)
         if [ "$2" = --now ]; then lost enable timer; else lost enable; fi
         [ "$unit" != ostyr-linux-agent.service ] || exit 1
@@ -800,6 +831,7 @@ case "$1" in
         [ ! -e "$state/startfail" ] || exit 1
         [ "$unit" != ostyr-linux-agent.service ] || exit 5
         [ "$unit" != ostyr-agent-linux.service ] || touch "$state/active"
+        if [ -e "$state/on-start" ]; then . "$state/on-start"; fi
         ;;
     show)
         case "$3 $4" in
@@ -844,6 +876,7 @@ case "$1" in
     kill)
         if [ -e "$state/killfail" ]; then exit 1; fi
         if [ ! -e "$state/nokill" ]; then touch "$state/killed"; fi
+        if [ -e "$state/on-kill" ]; then . "$state/on-kill"; fi
         ;;
 esac
 STUB
@@ -926,7 +959,7 @@ flag_restart_not_always() {
 }
 
 flag_dropin_refused() {
-    flag_refused_with 'has drop-in files' always '/etc/systemd/system/ostyr-agent-linux.service.d/x.conf' "$GOOD_EXE" && never_called kill
+    flag_refused_with 'has drop-in files (/etc/systemd/system/ostyr-agent-linux.service.d/x.conf)' always '/etc/systemd/system/ostyr-agent-linux.service.d/x.conf' "$GOOD_EXE" && never_called kill && nothing_written
 }
 
 flag_exe_deleted() {
@@ -1085,13 +1118,15 @@ four_file_never_replaces_an_issued_file() {
 }
 
 without_sleep() {
-    printf '#!/bin/bash\necho "limit $1" >>"$STUB_STATE/limits"\nexec /usr/bin/timeout 1 "${@:2}"\n' >"$SHORT_TIMEOUT"
+    printf '#!/bin/bash\necho "limit $1 ${2##*/}" >>"$STUB_STATE/limits"\nexec /usr/bin/timeout 1 "${@:2}"\n' >"$SHORT_TIMEOUT"
     sed -E 's/^( +)sleep "\$START_WAIT_SECONDS"$/\1echo "sleep $START_WAIT_SECONDS" >>"$STUB_STATE\/calls"/
         s/^( +)sleep "\$SYSTEMCTL_WAIT_SECONDS"$/\1echo "pause $SYSTEMCTL_WAIT_SECONDS" >>"$STUB_STATE\/calls"/
         s/^( +)sleep "\$RESTART_POLL_SECONDS"$/\1echo "poll $RESTART_POLL_SECONDS" >>"$STUB_STATE\/calls"/
+        s#^( +)sleep "\$START_KEYS_WAIT_SECONDS"$#\1'"$START_TICK"' "$START_KEYS_WAIT_SECONDS"#
         s#^( +)sleep "\$AUDIT_WAIT_SECONDS"$#\1'"$AGENT_TICK"' "$AUDIT_WAIT_SECONDS"#
         s#^readonly TIMEOUT_PROGRAM=/usr/bin/timeout$#readonly TIMEOUT_PROGRAM='"$SHORT_TIMEOUT"'#' "$FILE_INSTALL" >"$FAST_INSTALL"
-    chmod 0755 "$FAST_INSTALL" "$SHORT_TIMEOUT"
+    printf '#!/bin/bash\nstate="$STUB_STATE"\necho "answer $1" >>"$state/calls"\nif [ -e "$state/on-wait" ]; then . "$state/on-wait"; fi\n' >"$START_TICK"
+    chmod 0755 "$FAST_INSTALL" "$SHORT_TIMEOUT" "$START_TICK"
     ! cmp -s "$FILE_INSTALL" "$FAST_INSTALL"
 }
 
@@ -1157,7 +1192,7 @@ damaged_with_nul() {
 }
 
 damaged_with_tail() {
-    install_issued_keys < <(keys_text; printf '  - id: x') && refused_before_any_change 'command-keys.yaml is not 7 or 19 LF-terminated lines' "$(recovered_keys_text)"
+    install_issued_keys < <(keys_text; printf '  - id: x') && refused_before_any_change 'command-keys.yaml is not 7, 19 or 37 LF-terminated lines' "$(recovered_keys_text)"
 }
 
 newer_file_with_a_foreign_marker_is_kept() {
@@ -1440,7 +1475,7 @@ no_old_directory_no_warning() {
 }
 
 tried() {
-    called_times "$1" "$2" && called_times "$(($1 - 1))" 'pause 3' && [ "$(sort -u "$STUB_DIR/limits")" = 'limit 30' ]
+    called_times "$1" "$2" && called_times "$(($1 - 1))" 'pause 3' && [ "$(grep -v ' journalctl$' "$STUB_DIR/limits" | cut -d ' ' -f 1,2 | sort -u)" = 'limit 30' ]
 }
 
 state_read_after() {
@@ -1841,12 +1876,12 @@ units_of_before_are_replaced() {
         grep -Fxq 'ExecStart=/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check /var/lib/ostyr-agent/source timer' "$directory/ostyr-agent-linux-rollback.service" || return 1
     rm "$STUB_DIR/calls"
     install_as "$form" && unit_holds && cmp -s <(expected_rollback_service) "$directory/ostyr-agent-linux-rollback.service" && [ "$before" = "$(previous_state)" ] &&
-        [ "$(grep -E '^(daemon-reload|enable|start|stop|restart|kill)' "$STUB_DIR/calls")" = "$(printf '%s\n' daemon-reload "$TIMER_CALL" "enable $MAIN_UNIT" "start $MAIN_UNIT" ${last_call:+"$last_call"})" ]
+        [ "$(grep -E '^(daemon-reload|enable|start|stop|restart|kill)' "$STUB_DIR/calls")" = "$(printf '%s\n' ${last_call:+daemon-reload} daemon-reload "$TIMER_CALL" "enable $MAIN_UNIT" "start $MAIN_UNIT" ${last_call:+"$last_call"})" ]
 }
 
 timer_starts_before_the_agent() {
     prepare_plain
-    install_as restart && [ "$(grep -E '^(daemon-reload|enable|start|stop|kill)' "$STUB_DIR/calls")" = "$(printf '%s\n' daemon-reload "$TIMER_CALL" "enable $MAIN_UNIT" "start $MAIN_UNIT" "$STUB_KILL_LINE")" ]
+    install_as restart && [ "$(grep -E '^(daemon-reload|enable|start|stop|kill)' "$STUB_DIR/calls")" = "$(printf '%s\n' daemon-reload daemon-reload "$TIMER_CALL" "enable $MAIN_UNIT" "start $MAIN_UNIT" "$STUB_KILL_LINE")" ]
 }
 
 stage_form_has_no_unit() {
@@ -2603,6 +2638,7 @@ both_accept() {
 }
 
 readonly OLD_KEYS_BACK='the old keys are in place again and are still obeyed'
+readonly KEYS_WAITING='the new keys are in place: waiting for the agent to take them, two minutes at most'
 readonly KEYS_TAKEN='command keys replaced: the agent took the new keys (this does not say that the host is connected)'
 readonly NOT_INSTALLED='the certificate and the private key of the bundle were not installed: delete the bundle, and revoke its serial if it was lost'
 readonly NEW_BUNDLE="$HARNESS/bundle-replace"
@@ -2662,6 +2698,8 @@ prepare_replace() {
     echo 3 >"$STUB_DIR/cycle"
     : >"$STUB_DIR/refused"
     : >"$STUB_DIR/ticks"
+    : >"$STUB_DIR/journal"
+    write_journalctl
     agent_says "$(text_digest <"$ROOT/etc/ostyr/command-keys.yaml")" 1
     make_keys_bundle "$NEW_BUNDLE" < <(recovered_keys_text)
     make_keys_bundle "$NEWEST_BUNDLE" < <(newest_keys_text)
@@ -2703,7 +2741,8 @@ replace_succeeds() {
     before="$(rest_state)"
     run_replace "$NEW_BUNDLE" && new_keys_hold "$(recovered_keys_text)" && [ "$before" = "$(rest_state)" ] && never_touched_the_unit && waits_are 3 &&
         [ "$(stat -c '%a %U:%G' "$ROOT/etc/ostyr/command-keys.yaml")" = '644 root:root' ] &&
-        [ "$(cat "$HARNESS/last.out")" = "$KEYS_TAKEN, /etc/ostyr/command-keys.yaml SHA-256 $(recovered_keys_text | text_digest)
+        [ "$(cat "$HARNESS/last.out")" = "$KEYS_WAITING
+$KEYS_TAKEN, /etc/ostyr/command-keys.yaml SHA-256 $(recovered_keys_text | text_digest)
 $NOT_INSTALLED" ]
 }
 
@@ -2772,7 +2811,8 @@ replace_put_back() {
     chmod "$mode" "$ROOT/etc/ostyr/command-keys.yaml"
     "$@" || return 1
     ! run_replace "$NEW_BUNDLE" && installed_keys_are "$(keys_text)" && marker_is_digest_of "$(keys_text)" && nothing_left && waits_are "$waits" && never_touched_the_unit &&
-        [ "$(stat -c '%a %U:%G' "$ROOT/etc/ostyr/command-keys.yaml")" = "$mode root:root" ] && [ "$(cat "$HARNESS/last.out")" = "agent-linux-install: $text; $OLD_KEYS_BACK" ] &&
+        [ "$(stat -c '%a %U:%G' "$ROOT/etc/ostyr/command-keys.yaml")" = "$mode root:root" ] && [ "$(cat "$HARNESS/last.out")" = "$KEYS_WAITING
+agent-linux-install: $text; $OLD_KEYS_BACK" ] &&
         run_fast "$STAGE" "$NEW_BUNDLE" "$(digest_of "$NEW_BUNDLE")" && new_keys_hold "$(recovered_keys_text)"
 }
 
@@ -2820,7 +2860,7 @@ replace_put_back_fails() {
     sed 's#^    mv -fT "$DEST$CONFIG_DIR/$KEYS_PREVIOUS_NAME"#    false "$DEST$CONFIG_DIR/$KEYS_PREVIOUS_NAME"#' "$FAST_INSTALL" >"$failing"
     chmod 0755 "$failing"
     ! cmp -s "$failing" "$FAST_INSTALL" || return 1
-    ! FAST_INSTALL_NOW="$failing" run_cut "$NEW_BUNDLE" && grep -Fq 'the old command-keys.yaml could not be put back: the NEW file is still in place, run the same command again' "$HARNESS/last.out" &&
+    ! FAST_INSTALL_NOW="$failing" run_cut "$NEW_BUNDLE" && grep -Fq 'the old command-keys.yaml could not be put back: the NEW file is still in place, the old keys are in '"$ROOT/etc/ostyr/$PREVIOUS_NAME"', run the same command again' "$HARNESS/last.out" &&
         ! grep -Fq "$OLD_KEYS_BACK" "$HARNESS/last.out" && installed_keys_are "$(recovered_keys_text)" && marker_is_digest_of "$(keys_text)" && cmp -s "$ROOT/etc/ostyr/$PREVIOUS_NAME" <(keys_text)
 }
 
@@ -2840,10 +2880,117 @@ same_bundle_again() {
         agent_says "$(new_digest)" 2
         before="$(keys_state; rest_state)"
         ! run_replace "$NEW_BUNDLE" && waits_are 0 && grep -Fq 'the agent refuses the installed keys (reason in channel-audit.log): issue a new bundle, nothing was changed' "$HARNESS/last.out"
+    elif [ "$1" = deaf ]; then
+        journal_holds "$AFTER_THE_RECORD" "$2"
+        before="$(keys_state; rest_state)"
+        ! run_replace "$NEW_BUNDLE" && waits_are 0 && grep -Fq 'the running agent refuses the installed keys and sends nothing' "$HARNESS/last.out" && grep -Fq 'nothing was changed' "$HARNESS/last.out"
+    elif [ "$1" = unread ]; then
+        : >"$STUB_DIR/no-journal"
+        before="$(keys_state; rest_state)"
+        ! run_replace "$NEW_BUNDLE" && waits_are 0 && grep -Fq 'the script could not read in the journal whether the running agent refuses them' "$HARNESS/last.out"
     else
+        if [ "$1" = recovered ]; then journal_holds "$BEFORE_THE_RECORD" "$RUN_REFUSED_LINE"; fi
+        if [ "$1" = other-process ]; then journal_holds "$AFTER_THE_RECORD" "$RUN_REFUSED_LINE" 110; fi
         before="$(keys_state; rest_state)"
         run_replace "$NEW_BUNDLE" && waits_are 0 && grep -Fxq 'command keys already in place: the agent took them (this does not say that the host is connected), the keys were not changed' "$HARNESS/last.out"
     fi && [ "$before" = "$(keys_state; rest_state)" ] && never_touched_the_unit
+}
+
+# The lines of a journal hold no time: `at TAB <epoch>` gives the time of what follows it (none: now). The record of the fixture is of 1798328529.919275.
+readonly BEFORE_THE_RECORD=1798328529.919274
+readonly AFTER_THE_RECORD=1798328529.919276
+
+journal_holds() {
+    printf 'at\t%s\n%s\t%s\n' "$1" "${3:-111}" "$2" >>"$STUB_DIR/journal"
+}
+
+# The script is stopped by a signal at a pause: the old file is back and the last line says so.
+stops_at() {
+    local signal="$1" pause="$2"
+    sed -i "/^if \[ -e \"\$state\/silent\"/i if [ \"\$ticks\" -eq $pause ]; then kill -$signal \"\$PPID\"; fi" "$AGENT_TICK"
+}
+
+old_keys_after_a_stop() {
+    installed_keys_are "$(keys_text)" && marker_is_digest_of "$(keys_text)" && nothing_left && [ "$(tail -n 1 "$HARNESS/last.out")" = "agent-linux-install: stopped before the agent answered: $OLD_KEYS_BACK" ]
+}
+
+replace_stopped_by() {
+    prepare_replace < <(keys_text) && agent_is_silent && stops_at "$1" 3 || return 1
+    ! run_stoppable "$FAST_INSTALL" "$NEW_BUNDLE" && old_keys_after_a_stop && waits_are 3 && grep -Fxq "$KEYS_WAITING" "$HARNESS/last.out" && never_touched_the_unit
+}
+
+# INT is ignored in what a shell starts behind its back: the tests may run so.
+run_stoppable() {
+    STUB_LOSSES="$RECORDED_LOSSES" STUB_STATE="$STUB_DIR" AGENT_INSTALL_ROOT="$ROOT" timeout "$HANG_GUARD_SECONDS" env --default-signal=INT,TERM,HUP,QUIT,PIPE "$1" --replace-keys "$2" "$(digest_of "$2")" >"$HARNESS/last.out" 2>&1
+}
+
+# patched_install <sed expression>: a copy of the script with one line more.
+patched_install() {
+    sed "$1" "$FAST_INSTALL" >"$REPLACE_CUT"
+    chmod 0755 "$REPLACE_CUT"
+    ! cmp -s "$REPLACE_CUT" "$FAST_INSTALL"
+}
+
+# A second stop right after the old file is back.
+replace_stopped_twice() {
+    prepare_replace < <(keys_text) && agent_is_silent && stops_at INT 3 && patched_install '/^put_previous_keys_back() {$/,/^}$/s/^    sync .*$/&\nkill -INT $$; kill -TERM $$/' || return 1
+    ! run_stoppable "$REPLACE_CUT" "$NEW_BUNDLE" && old_keys_after_a_stop
+}
+
+replace_stopped_after_the_file() {
+    prepare_replace < <(keys_text) && agent_is_silent && patched_install '/^switch_keys() {$/,/^}$/s/^    place_key_file .*$/&\nkill -HUP $$/' || return 1
+    ! run_stoppable "$REPLACE_CUT" "$NEW_BUNDLE" && old_keys_after_a_stop && waits_are 0
+}
+
+replace_stopped_no_way_back() {
+    prepare_replace < <(keys_text) && agent_is_silent && stops_at HUP 3 && patched_install 's#^    mv -fT "$DEST$CONFIG_DIR/$KEYS_PREVIOUS_NAME"#    false "$DEST$CONFIG_DIR/$KEYS_PREVIOUS_NAME"#' || return 1
+    ! run_stoppable "$REPLACE_CUT" "$NEW_BUNDLE" && installed_keys_are "$(recovered_keys_text)" && cmp -s "$ROOT/etc/ostyr/$PREVIOUS_NAME" <(keys_text) &&
+        [ "$(tail -n 1 "$HARNESS/last.out")" = "agent-linux-install: the old command-keys.yaml could not be put back: the NEW file is still in place, the old keys are in $ROOT/etc/ostyr/$PREVIOUS_NAME, run the same command again" ]
+}
+
+# A run cut before, then a second run stopped at a pause: `first` pauses with the same bundle, or in the wait for the earlier file (3) and for its own (70) with a newer one.
+cut_then_stopped() {
+    local bundle="$1" pause="$2"
+    prepare_replace < <(keys_text) && cut_at keys && agent_is_silent && stops_at INT "$pause" || return 1
+    ! run_stoppable "$FAST_INSTALL" "$bundle" && old_keys_after_a_stop && waits_are "$pause"
+}
+
+# The agent has answered: a stop between its record and the marker changes nothing.
+stop_after_the_answer() {
+    prepare_replace < <(keys_text) && patched_install '/^complete_keys() {$/,/^}$/s/^    mark_installed_keys$/kill -INT $$\n&/' || return 1
+    run_stoppable "$REPLACE_CUT" "$NEW_BUNDLE" && new_keys_hold "$(recovered_keys_text)"
+}
+
+stop_after_the_earlier_answer() {
+    prepare_replace < <(keys_text) && cut_at proof && patched_install '/^end_earlier_run() {$/,/^}$/s/^            mark_installed_keys$/&\nkill -INT $$/' || return 1
+    run_stoppable "$REPLACE_CUT" "$NEWEST_BUNDLE" && new_keys_hold "$(newest_keys_text)"
+}
+
+# A full run that ended a cut run can be stopped as any other.
+stop_of_a_full_run() {
+    local status=0
+    prepare_replace < <(keys_text) && cut_at keys && agent_is_silent && agent_does wait 'kill -TERM "$PPID"' || return 1
+    run_fast "$STAGE" "$NEW_BUNDLE" "$(digest_of "$NEW_BUNDLE")" || status=$?
+    [ "$status" -eq 143 ] && answers_are 1 && grep -Fxq "an earlier run was cut: $OLD_KEYS_BACK, this run goes on" "$HARNESS/last.out"
+}
+
+# The line after the change cannot be written: the run goes on to the agent's answer.
+replace_without_an_output() {
+    prepare_replace < <(keys_text) || return 1
+    STUB_LOSSES="$RECORDED_LOSSES" STUB_STATE="$STUB_DIR" AGENT_INSTALL_ROOT="$ROOT" timeout "$HANG_GUARD_SECONDS" "$FAST_INSTALL" --replace-keys "$NEW_BUNDLE" "$(digest_of "$NEW_BUNDLE")" >/dev/full 2>"$HARNESS/last.out" || true
+    waits_are 3 && new_keys_hold "$(recovered_keys_text)"
+}
+
+# Nobody reads the output any more: the first line after the change stops the run.
+replace_into_a_closed_pipe() {
+    local reader writer status=0
+    prepare_replace < <(keys_text) && agent_is_silent && rm -f "$HARNESS/pipe" && mkfifo "$HARNESS/pipe" || return 1
+    exec {reader}<>"$HARNESS/pipe"
+    exec {writer}>"$HARNESS/pipe"
+    exec {reader}<&-
+    STUB_LOSSES="$RECORDED_LOSSES" STUB_STATE="$STUB_DIR" AGENT_INSTALL_ROOT="$ROOT" timeout "$HANG_GUARD_SECONDS" env --default-signal=PIPE "$FAST_INSTALL" --replace-keys "$NEW_BUNDLE" "$(digest_of "$NEW_BUNDLE")" 1>&"$writer" 2>"$HARNESS/last.out" || status=$?
+    exec {writer}>&-
+    [ "$status" -eq 1 ] && old_keys_after_a_stop && waits_are 0
 }
 
 run_cut() {
@@ -2986,6 +3133,239 @@ lost_keys_older_bundle() {
     before="$(tree_state)"
     ! run_replace "$GOOD5" && [ "$before" = "$(tree_state)" ] && grep -Fq "the bundle's key routine-1" "$HARNESS/last.out"
 }
+
+keys_file_installs() {
+    fresh_root
+    make_keys_bundle "$HARNESS/bundle-table" < <("$@")
+    run_install "$HARNESS/bundle-table" "$(digest_of "$HARNESS/bundle-table")" >"$HARNESS/last.out" 2>&1 && installed_keys_are "$("$@")" && marker_is_digest_of "$("$@")"
+}
+
+six_mutant() {
+    keys5_raw_mutant "six_$1" "command-keys.yaml $2" "$(six_text | sed "$3")\n"
+}
+
+six_padded() {
+    keys5_raw_mutant "six_bytes_$1" "command-keys.yaml $2" "$(six_text)\n$(head -c "$(($1 - 1200))" /dev/zero | tr '\0' ' ')"
+}
+
+# The line of the public key of the key 0 to 5.
+key_line() {
+    echo $((4 + 6 * $1))
+}
+
+six_same_key() {
+    six_mutant "twice_$1_$2" 'names one public key twice' "$(key_line "$2")s/.*/$(six_text | sed -n "$(key_line "$1")p")/"
+}
+
+# An agent that runs and that this run may not stop, with the keys of the text.
+prepare_left_running() {
+    install_issued_keys < <(printf '%s\n' "$1") || return 1
+    if [ "$1" = 'keys: []' ]; then rm "$ROOT/etc/ostyr/$MARKER_NAME"; fi
+    echo yes >"$STUB_DIR/refuse"
+    touch "$STUB_DIR/active"
+}
+
+readonly ADDS_KEYS='this bundle adds command keys, and the running agent would keep its old program: run the same command with --restart-running, or give the keys alone with --replace-keys, nothing was changed'
+
+added_keys_refused() {
+    prepare_left_running "$1" && refused_before_any_change "$ADDS_KEYS" "$2"
+}
+
+no_keys_file_refused() {
+    prepare_left_running "$(keys_text)" && rm "$ROOT/etc/ostyr/command-keys.yaml" && refused_before_any_change "$ADDS_KEYS" "$(keys_text)"
+}
+
+install_second() {
+    make_second_bundle "$HARNESS/bundle-order" "$1"
+    run_fast "${@:2}" "$SECOND_STAGE" "$HARNESS/bundle-order" "$(digest_of "$HARNESS/bundle-order")"
+}
+
+added_keys_with_the_option() {
+    prepare_left_running "$1" && install_second "$2" --restart-running && installed_keys_are "$2" && marker_is_digest_of "$2" && called "$STUB_KILL_LINE"
+}
+
+# Refused as the bundle that adds keys is, and with the only call that a refusal may make; `disk`: systemd learns of the file at that call.
+drop_in_refused() {
+    local file="$DROP_IN" before
+    prepare_left_running "$1" || return 1
+    if [ "$3" = disk ]; then printf '%s' "$file" >"$STUB_DIR/dropin-on-disk"; else printf '%s' "$file" >"$STUB_DIR/dropin"; fi
+    before="$(tree_state)"
+    ! install_second "$2" --restart-running && [ "$before" = "$(tree_state)" ] && never_called kill && never_called 'stop ' && called_times 1 daemon-reload && [ "$(tail -n 1 "$HARNESS/last.out")" = "$DROP_IN_REFUSED" ]
+}
+
+drop_in_does_not_matter_without_the_option() {
+    prepare_left_running "$(keys_text)" && printf '%s' "$DROP_IN" >"$STUB_DIR/dropin" && install_second "$(recovered_keys_text)" && installed_keys_are "$(recovered_keys_text)"
+}
+
+readonly DROP_IN=/run/systemd/system/service.d/zzz-lxc-service.conf
+readonly DROP_IN_REFUSED="agent-linux-install: ostyr-agent-linux.service has drop-in files ($DROP_IN): --restart-running does not restart such a unit, nothing was changed; move them away, run systemctl daemon-reload and the same command again, or keep them and follow 'A unit with drop-in files' in README.md"
+
+same_number_without_the_option() {
+    prepare_left_running "$1" && install_second "$2" && installed_keys_are "$2" && marker_is_digest_of "$2" && never_called kill && never_called 'stop '
+}
+
+added_keys_to_a_stopped_unit() {
+    prepare_left_running "$(keys_text)" && rm "$STUB_DIR/active" && install_second "$(six_text)" && installed_keys_are "$(six_text)"
+}
+
+added_keys_to_a_foreign_file() {
+    prepare_left_running "$(keys_text)" && printf '%064d\n' 0 >"$ROOT/etc/ostyr/$MARKER_NAME" && install_second "$(six_text)" && installed_keys_are "$(keys_text)" &&
+        grep -Fq 'holds keys this bundle did not issue, it was kept' "$HARNESS/last.out"
+}
+
+# Three keys, then six of a run cut before its proof (or lost): only the copy says what the running program is known to take.
+added_keys_after_a_cut_run() {
+    prepare_replace < <(keys_text) || return 1
+    make_keys_bundle "$NEW_BUNDLE" < <(six_text)
+    cut_at keys || return 1
+    agent_is_silent
+    echo yes >"$STUB_DIR/refuse"
+    touch "$STUB_DIR/active"
+    if [ "$1" = lost ]; then rm "$ROOT/etc/ostyr/command-keys.yaml"; fi
+    refused_before_any_change "$ADDS_KEYS" "$(newer_six_text)"
+}
+
+readonly AGENT_TOOK='the agent took its command keys (this does not say that the host is connected)'
+readonly NOT_SAID='the agent has not said yet that it takes its command keys: look in journalctl -u ostyr-agent-linux for a line that names command-keys.yaml'
+readonly NOT_READ="$NOT_SAID (the script could not read the journal to its end)"
+readonly DEAF='agent-linux-install: the agent runs but refuses its command keys and sends nothing (reason in journalctl -u ostyr-agent-linux): its program is older than the keys, or a key is not valid; run the same command with --restart-running and a stage of the platform'"'"'s release, or issue a new bundle'
+readonly RUN_REFUSED_LINE=$'\033[2m2026-12-28T00:57:42.645471Z\033[0m \033[33m WARN\033[0m \033[2magent_linux::app\033[0m\033[2m:\033[0m agent run failed \033[3merror\033[0m\033[2m=\033[0m/etc/ostyr/command-keys.yaml:0:0: at `.`: key `scan-1`: unknown action `av_scan`'
+readonly RELOAD_REFUSED_LINE='2026-12-28T00:57:10.713191Z ERROR core_config::reload: configuration reload refused, old configuration kept reason=/etc/ostyr/command-keys.yaml:0:0: at `.`: key `policy-1`: weak public key (small order)'
+readonly OTHER_REFUSED_LINE='ERROR core_config::reload: configuration reload refused, old configuration kept reason=/etc/ostyr/linux.yaml:3:1: unknown field `x`'
+readonly NO_REFUSAL_LINE='INFO agent_channel::agent_app: the keys of /etc/ostyr/command-keys.yaml were read'
+
+write_journalctl() {
+    cat >"$ROOT/usr/bin/journalctl" <<'JOURNAL'
+#!/bin/bash
+state="$STUB_STATE" after=0 since=0 pid=none
+[ ! -e "$state/no-journal" ] || exit 1
+for argument in "$@"; do
+    case "$argument" in
+        --show-cursor) echo "-- cursor: s=c;i=$(wc -l <"$state/journal")"; exit 0 ;;
+        --after-cursor=*) after="${argument##*=}" ;;
+        --since=@*) since="${argument#*@}" ;;
+        _PID=*) pid="${argument#*=}" ;;
+    esac
+done
+awk -v pid="$pid" -v after="$after" -v since="$since" -F '\t' '$1 == "at" { time = $2; next } NR > after && $1 == pid && (time == "" || time + 0 >= since + 0) { print substr($0, length(pid) + 2) }' "$state/journal"
+JOURNAL
+    chmod 0755 "$ROOT/usr/bin/journalctl"
+    cat >"$STUB_DIR/says" <<'SAYS'
+audit="$AGENT_INSTALL_ROOT/var/lib/ostyr-agent/channel-audit.log"
+says() { printf '%s\t%s\n' "$1" "$2" >>"$state/journal"; }
+records() { sed -n "${1}s/DIGEST/$(sha256sum <"$AGENT_INSTALL_ROOT/etc/ostyr/command-keys.yaml" | cut -d' ' -f1)/p" "$state/records" >>"$audit"; }
+SAYS
+}
+
+# What the agent does at one of the moments start, kill and wait; the script it is written in has `says <pid> <line>` and `records <1 applied, 2 refused>`.
+agent_does() {
+    { cat "$STUB_DIR/says"; printf '%s\n' "$2"; } >"$STUB_DIR/on-$1"
+}
+
+# An agent that runs (process 111, 222 once it was restarted) with three keys that it took.
+prepare_started() {
+    prepare_replace < <(keys_text) || return 1
+    echo yes >"$STUB_DIR/refuse"
+    touch "$STUB_DIR/active"
+    printf '1\tINFO an old line\n' >"$STUB_DIR/journal"
+    : >"$STUB_DIR/calls"
+    write_journalctl
+}
+
+answers_are() {
+    [ "$(grep -Fxc 'answer 1' "$STUB_DIR/calls" || true)" -eq "$1" ]
+}
+
+# started_says <line> <waits> <moment> <what the agent does> [option]: exit 0 and the line.
+started_says() {
+    prepare_started && agent_does "$3" "$4" || return 1
+    install_second "$(recovered_keys_text)" "${@:5}" && grep -Fxq -- "$1" "$HARNESS/last.out" && [ "$(grep -Fc 'its command keys' "$HARNESS/last.out")" -eq 1 ] && answers_are "$2"
+}
+
+# The files are in place, the last line is the refusal.
+started_deaf() {
+    prepare_started && agent_does "$1" "$2" || return 1
+    ! install_second "$(recovered_keys_text)" "${@:3}" && [ "$(tail -n 1 "$HARNESS/last.out")" = "$DEAF" ] && installed_keys_are "$(recovered_keys_text)" && answers_are 9 &&
+        ! grep -Fq "$NOT_SAID" "$HARNESS/last.out"
+}
+
+started_fresh() {
+    prepare_stub 'yes\n' always '' "$GOOD_EXE"
+    rm "$STUB_DIR/active"
+    without_sleep
+    write_agent_tick
+    : >"$STUB_DIR/journal"
+    write_journalctl
+    agent_does start "$1"
+    run_fast "$STAGE" "$GOOD5" "$(digest_of "$GOOD5")"
+}
+
+started_fresh_takes() { started_fresh 'records 1' && grep -Fxq "$AGENT_TOOK" "$HARNESS/last.out" && answers_are 0; }
+started_fresh_deaf() { ! started_fresh "says 111 '$RUN_REFUSED_LINE'" && [ "$(tail -n 1 "$HARNESS/last.out")" = "$DEAF" ] && installed_keys_are "$(keys_text)"; }
+
+# The refusal was logged before this run, by the process that still runs.
+started_old_refusal() {
+    prepare_started && printf '111\t%s\n' "$RUN_REFUSED_LINE" >>"$STUB_DIR/journal" && install_second "$(recovered_keys_text)" && grep -Fxq "$NOT_SAID" "$HARNESS/last.out"
+}
+
+started_long_journal() {
+    prepare_started && agent_does start "$1; yes '111	filler filler filler' | head -c 1500000 >>\"\$state/journal\"" || return 1
+    install_second "$(recovered_keys_text)"
+}
+
+# started_journal_of <lines of 8 bytes>
+started_journal_of() {
+    prepare_started && agent_does start "yes '111	fillers' | head -n $1 >>\"\$state/journal\"" && install_second "$(recovered_keys_text)" && grep -Fxq "$2" "$HARNESS/last.out"
+}
+
+started_long_silent() { started_long_journal : && grep -Fxq "$NOT_READ" "$HARNESS/last.out"; }
+started_long_deaf() { ! started_long_journal "says 111 '$RUN_REFUSED_LINE'" && [ "$(tail -n 1 "$HARNESS/last.out")" = "$DEAF" ]; }
+
+started_without_a_journal() {
+    prepare_started && : >"$STUB_DIR/no-journal" && install_second "$(recovered_keys_text)" && grep -Fxq "$NOT_READ" "$HARNESS/last.out" && answers_are 9
+}
+
+started_without_a_cursor() {
+    prepare_started && sed -i '/--show-cursor)/s/echo .*; exit 0/exit 0/' "$ROOT/usr/bin/journalctl" && agent_does start "says 111 '$RUN_REFUSED_LINE'" || return 1
+    ! install_second "$(recovered_keys_text)" && [ "$(tail -n 1 "$HARNESS/last.out")" = "$DEAF" ]
+}
+
+# The same file twice: the record of the first time counts for the process that still runs, and not for a program that this run started.
+started_same_file() {
+    prepare_started && install_second "$(keys_text)" "${@:3}" && grep -Fxq -- "$1" "$HARNESS/last.out" && answers_are "$2"
+}
+
+# The same file, whose record is older than the program that runs: `journal_holds` says what this one wrote before the run, "$3" is what it writes meanwhile.
+started_same_file_after() {
+    prepare_started && journal_holds "$1" "$2" && agent_does start "${3:-:}" || return 1
+    install_second "$(keys_text)"
+}
+
+started_same_file_deaf() { ! started_same_file_after "$@" && [ "$(tail -n 1 "$HARNESS/last.out")" = "$DEAF" ] && ! grep -Fq "$AGENT_TOOK" "$HARNESS/last.out"; }
+started_same_file_taken() { started_same_file_after "$@" && grep -Fxq "$AGENT_TOOK" "$HARNESS/last.out" && answers_are 0; }
+
+started_same_file_unread() {
+    prepare_started && : >"$STUB_DIR/no-journal" && install_second "$(keys_text)" && grep -Fxq "$NOT_READ" "$HARNESS/last.out"
+}
+
+started_audit_replaced() {
+    prepare_started && printf '{"action":"filler"}\n' >>"$ROOT/var/lib/ostyr-agent/channel-audit.log" && agent_does kill 'rm "$audit"; records 1' && install_second "$(recovered_keys_text)" --restart-running && grep -Fxq "$AGENT_TOOK" "$HARNESS/last.out"
+}
+
+replace_with() {
+    prepare_replace < <(printf '%s\n' "$1") || return 1
+    make_keys_bundle "$NEW_BUNDLE" < <(printf '%s\n' "$2")
+    run_replace "$NEW_BUNDLE" && new_keys_hold "$2" && never_touched_the_unit
+}
+
+replace_six_refused_by_the_agent() {
+    prepare_replace < <(keys_text) || return 1
+    make_keys_bundle "$NEW_BUNDLE" < <(six_text)
+    six_text | text_digest >"$STUB_DIR/refused"
+    ! run_replace "$NEW_BUNDLE" && grep -Fq "$REFUSED_TEXT; $OLD_KEYS_BACK" "$HARNESS/last.out" && new_keys_hold "$(keys_text)"
+}
+
+plant_six() { six_text >"$ROOT/etc/ostyr/command-keys.yaml" && six_text | text_digest >"$ROOT/etc/ostyr/$MARKER_NAME"; }
 
 with_spaced_colon_id() {
     release_text 1
@@ -3169,7 +3549,7 @@ run_mutants() {
     mutant_is_caught any_line_count 'keys: a damaged installed file of 8 lines' 's/^        \*\) fail "\$label is not .*$/        *) INSTALLED_KEY_COUNT=1 ;;/'
     mutant_is_caught installed_tail_unchecked 'keys: an installed file with a piece of a line' '/^    \[ "\$\(tail -c 1 "\$keys" \| wc -l\)" -eq 1 \] \|\| lines_in_file=0$/d'
     mutant_is_caught installed_bytes_unchecked 'keys: an installed file holding a NUL' '/^    check_keys_bytes "\$keys" "\$label"$/d'
-    mutant_is_caught size_unchecked 'keys: an installed file over 1024 bytes' '/larger than \$MAX_KEYS_BYTES bytes"$/d'
+    mutant_is_caught size_unchecked 'keys: an installed file over 2048 bytes' '/larger than \$MAX_KEYS_BYTES bytes"$/d'
     mutant_is_caught first_line_unchecked 'keys: a damaged installed first line' "/line 1 is not 'keys:'\"\$/d"
     mutant_is_caught id_unchecked 'a keys file with another id is refused' '/is not the id \$\{KEY_IDS\[j\]\}"$/d'
     mutant_is_caught class_unchecked 'a class changed to routine is refused' '/is not the class \$\{KEY_CLASSES\[j\]\}"$/d'
@@ -3626,7 +4006,7 @@ settings_list_is_the_agents() {
 
 run_replace_mutants() {
     local good='replace: newer keys, the marker, nothing else' cut='replace: a run cut' switch='/^switch_keys\(\)/,/^\}/' ready='/^refuse_unready_agent\(\)/,/^\}/' judge='/^judge_earlier_run\(\)/,/^\}/'
-    local complete='/^complete_keys\(\)/,/^\}/' ending='/^end_earlier_run\(\)/,/^\}/' replace='/^replace_keys\(\)/,/^\}/' silent='replace: no record' last='/^last_keys_verdict\(\)/,/^\}/'
+    local signal check complete='/^complete_keys\(\)/,/^\}/' ending='/^end_earlier_run\(\)/,/^\}/' replace='/^replace_keys\(\)/,/^\}/' silent='replace: no record' last='/^last_keys_verdict\(\)/,/^\}/'
     mutant_is_caught replace_second_place 'replace: the option after --restart-running' 's/^        shift$/&\n        if [ "${1:-}" = --replace-keys ]; then shift; set -- "" "$@"; MODE_REPLACE=1; fi/'
     mutant_is_caught replace_any_count 'replace: a fourth argument' 's/^    \{ \[ \$# -eq 3 \] && \[\[ \$2/    { [[ $2/'
     mutant_is_caught replace_no_digest 'replace: no digest' 's/^    \{ \[ \$# -eq 3 \] && \[\[ \$2 .*$/    set -- "$1" "${2:-}" "${3:-}"/'
@@ -3659,7 +4039,7 @@ run_replace_mutants() {
     mutant_is_caught replace_quotes_dropped 'replace: an order that carries the words' "/^readonly KEYS_RECORD_RE=/s/=.*/='file_sha256[^0-9a-f]*([0-9a-f]{64}).*result[^a-z]*(applied|refused)'/"
     mutant_is_caught replace_first_record 'replace: applied, then refused' "$last"'s/\| tail -n 1 /| head -n 1 /'
     mutant_is_caught replace_half_line 'replace: a line without its end' "$last"'s/"\$RD_HEAD" -n "\$\(wc -l <"\$copy"\)" "\$copy"/cat "$copy"/'
-    mutant_is_caught replace_whole_audit 'replace: a record more than 1 MiB back' "$last"'s/tail -c "\$AUDIT_TAIL_BYTES" "\$audit"/cat "$audit"/'
+    mutant_is_caught replace_whole_audit 'replace: a record more than 1 MiB back' "$last"'s/tail -c "\$bytes" "\$audit"/cat "$audit"/'
     mutant_is_caught replace_short_tail 'replace: a record behind 1 MB' '/^readonly AUDIT_TAIL_BYTES=/s/1048576/65536/'
     mutant_is_caught replace_audit_link 'replace: an audit that is a link' "$last"'s/ && \[ ! -L "\$audit" \]//'
     mutant_is_caught replace_text_grep 'replace: a record behind 1 MB' "$last"'s/grep -aoE/grep -oE/'
@@ -3669,6 +4049,27 @@ run_replace_mutants() {
     mutant_is_caught replace_mark_first "$silent" "$switch"'s/^    complete_keys$/    mark_installed_keys\n&/'
     mutant_is_caught replace_copy_after "$silent" "$switch"'s/^        place_key_file "\$keys" "\$previous".*$/        :/; '"$switch"'s/^    complete_keys$/    place_key_file "$keys" "$previous" 644\n&/'
     mutant_is_caught replace_copy_removed_first "$silent" "$switch"'s/^    complete_keys$/    remove_previous_keys\n&/'
+    mutant_is_caught confirm_journal_unasked 'replace: the same bundle again, the running program refuses the file' '/^confirm_installed_keys\(\)/,/^\}/{/verdict_since_the_record/d}'
+    mutant_is_caught confirm_any_process 'replace: the same bundle again, another process refused the file' '/^verdict_since_the_record\(\)/,/^\}/s/ "_PID=\$pid"/ _PID=110/'
+    mutant_is_caught confirm_whole_journal 'replace: the same bundle again, refused before it was taken' 's/ "--since=@\$moment"//'
+    mutant_is_caught confirm_unread_is_taken 'replace: the same bundle again, a journal that cannot be read' '/^confirm_installed_keys\(\)/,/^\}/{/!= unread/,+1d}'
+    mutant_is_caught stop_no_trap 'replace: stopped by INT while it waits' '/^put_back_on_a_stop\(\)/,/^\}/s/^    trap .*$/    :/'
+    mutant_is_caught stop_trap_only_after_a_cut 'replace: stopped by INT while it waits' "$switch"'{/^    put_back_on_a_stop$/d}'
+    mutant_is_caught stop_trap_not_after_a_cut 'replace: a run cut after the keys, the same command stopped' "$replace"'{/put_back_on_a_stop/d}'
+    mutant_is_caught stop_trap_not_for_the_earlier "$cut after the keys, a newer bundle stopped in the first wait" "$replace"'s/^    if (.* = open \]); then put_back_on_a_stop; fi$/    if \1 \&\& cmp -s "$render" "$keys"; then put_back_on_a_stop; fi/'
+    mutant_is_caught stop_trap_after_the_file 'replace: stopped right after the new file' "$switch"'{/^    put_back_on_a_stop$/d;s/^    place_key_file "\$BUNDLE_COPY.*$/&\n    put_back_on_a_stop/}'
+    mutant_is_caught stop_says_nothing 'replace: stopped by INT while it waits' '/^put_back_on_a_stop\(\)/,/^\}/s/fail "[^"]*"/exit 1/'
+    for signal in INT TERM HUP QUIT PIPE; do
+        check="replace: stopped by $signal while it waits"
+        if [ "$signal" = PIPE ]; then check='replace: a closed pipe'; fi
+        mutant_is_caught "stop_without_$signal" "$check" "/^readonly STOP_SIGNALS=/s/( |\\()$signal( |\\))/\\1\\2/"
+    done
+    mutant_is_caught stop_second_counts 'replace: stopped twice' '/^put_back_on_a_stop\(\)/,/^\}/s/trap "" "[^"]*"; //'
+    mutant_is_caught stop_undoes_the_answer 'replace: stopped after the answer' "$complete"'{/^    trap /d}'
+    mutant_is_caught stop_undoes_the_earlier_answer 'replace: stopped after the answer to an earlier run' "$ending"'{/^        trap /d}'
+    mutant_is_caught stop_is_deaf_afterwards 'replace: a full run after a cut one can be stopped' "$ending"'{/\|\| trap - /d}'
+    mutant_is_caught output_ends_the_run 'replace: an output that cannot be written' "$complete"'s/ \|\| true$//'
+    mutant_is_caught put_back_copy_unnamed 'replace: stopped and no way back' 's/, the old keys are in \$\(quoted "[^"]*"\), /, /'
     mutant_is_caught cut_marker_after_the_removal 'replace: B taken, cut before the marker, then a bundle that is refused' "$complete"'{/^    mark_installed_keys$/d;s/^    remove_previous_keys$/&\n    mark_installed_keys/}'
     mutant_is_caught replace_copy_mode "$silent" "$switch"'s/"\$\(stat -c %a "\$keys"\)"/644/'
     mutant_is_caught replace_readback 'replace: a file changed after the record' "$complete"'s/ && ! cmp -s "\$render" "\$keys"/ \&\& false/'
@@ -3696,6 +4097,71 @@ settings_new_field_is_seen() {
     local model="$HARNESS/model.rs"
     sed 's/^    pub fim: Option<FimFile>,$/&\n    #[serde(default)]\n    pub later: LaterSettings,/' "$MODEL_FILE" >"$model"
     ! cmp -s "$model" "$MODEL_FILE" && settings_list_is_the_agents && ! MODEL_FILE="$model" settings_list_is_the_agents
+}
+
+run_six_mutants() {
+    local left='six: a running agent, '
+    mutant_is_caught six_37_refused 'six: 37 lines are installed' '/^        "\$KEYS_LINE_COUNT"\) BUNDLE_KEY_COUNT/d'
+    mutant_is_caught six_19_refused 'six: 19 lines are installed' '/^        "\$FIRST_KEYS_LINE_COUNT"\) BUNDLE_KEY_COUNT/d'
+    mutant_is_caught six_25_accepted 'six: 25 lines are refused' 's/^        "\$KEYS_LINE_COUNT"\) BUNDLE_KEY_COUNT.*$/&\n        25) BUNDLE_KEY_COUNT=4 ;;/'
+    mutant_is_caught six_tail_unchecked 'six: no last LF' '/^    \[ "\$\(tail -c 1 "\$file" \| wc -l\)" -eq 1 \] \|\| lines_in_file=0$/d; s/^    lines_in_file="\$\(wc -l <"\$file"\)"$/    lines_in_file="$(grep -c "" "$file")"/'
+    mutant_is_caught six_three_read 'six: a wider scope for deploy-1' 's/^    read_keys "\$file" "\$KEYS_NAME" "\$BUNDLE_KEY_COUNT"$/    read_keys "$file" "$KEYS_NAME" "$FIRST_KEY_COUNT"/'
+    mutant_is_caught six_twice_neighbours 'six: keys 0 and 5 are one public key' 's/ \| sort -u \| wc -l/ | uniq | wc -l/'
+    mutant_is_caught six_twice_accepted 'six: keys 3 and 5 are one public key' '/names one public key twice"$/d'
+    mutant_is_caught six_scope_begins 'six: a wider scope for shell-1' 's/\[ "\$\{lines\[base \+ 5\]\}" = "    actions: \$\{KEY_ACTIONS\[j\]\}" \]/[[ ${lines[base + 5]} == "    actions: ${KEY_ACTIONS[j]%]}"* ]]/'
+    mutant_is_caught six_id_begins 'six: a longer id for shell-1' 's/\[ "\$\{lines\[base\]\}" = "  - id: \$\{KEY_IDS\[j\]\}" \]/[[ ${lines[base]} == "  - id: ${KEY_IDS[j]}"* ]]/'
+    mutant_is_caught six_class_of_one 'six: another class for scan-1' 's/^        (\[ "\$\{lines\[base \+ 1\]\}" = )/        [ "$j" -eq 3 ] || \1/'
+    mutant_is_caught six_other_action 'six: 37 lines are installed' "/^readonly KEY_ACTIONS=/s/open_shell/update/"
+    mutant_is_caught six_cap_thousand 'six: 2049 bytes are refused' '/^readonly MAX_KEYS_BYTES=/s/$/000/'
+    mutant_is_caught six_cap_below 'six: 2048 bytes are read' '/^readonly MAX_KEYS_BYTES=/s/2048/2047/'
+    mutant_is_caught six_old_read_as_six 'six: 19 lines, then 37 newer' 's/^(        "\$FIRST_KEYS_LINE_COUNT"\) INSTALLED_KEY_COUNT=)"\$FIRST_KEY_COUNT"/\1"$KEY_COUNT"/'
+    mutant_is_caught six_installed_unread 'six: 37 lines, then the same' '/^        "\$KEYS_LINE_COUNT"\) INSTALLED_KEY_COUNT/d'
+    mutant_is_caught six_fewer_accepted 'six: 37 lines, then 19 newer are refused' '/^    \[ "\$BUNDLE_KEY_COUNT" -ge "\$INSTALLED_KEY_COUNT" \] \|\|$/,+1d'
+    mutant_is_caught six_fewer_replaced 'six: replace: 37 lines, then 19 newer' '/^    \[ "\$BUNDLE_KEY_COUNT" -ge "\$INSTALLED_KEY_COUNT" \] \|\|$/,+1d'
+    mutant_is_caught six_bundle_read_as_six 'keys: a recovery replaces the installed keys' 's/^(    read_keys "\$BUNDLE_COPY\/\$KEYS_NAME" "\$KEYS_NAME") "\$BUNDLE_KEY_COUNT"$/\1 "$KEY_COUNT"/'
+    mutant_is_caught six_first_three_compared 'six: 37 lines, then newer ones with an older scan-1' 's/^    for \(\(j = 0; j < INSTALLED_KEY_COUNT; j\+\+\)\); do$/    for ((j = 0; j < 3 \&\& j < INSTALLED_KEY_COUNT; j++)); do/'
+    mutant_is_caught six_last_not_compared 'six: replace: only an older shell-1' 's/^    for \(\(j = 0; j < INSTALLED_KEY_COUNT; j\+\+\)\); do$/    for ((j = 0; j < 5 \&\& j < INSTALLED_KEY_COUNT; j++)); do/'
+    mutant_is_caught six_added_unchecked "${left}19 to 37 lines without the option" 's/then refuse_added_keys; else/then :; else/'
+    mutant_is_caught six_added_late "${left}19 to 37 lines without the option" 's/then refuse_added_keys; else/then :; else/; s/^    place_keys$/    refuse_added_keys\n&/'
+    mutant_is_caught six_added_always "${left}37 to newer 37 lines" 's/^        \[ "\$BUNDLE_KEY_COUNT" -le "\$INSTALLED_KEY_COUNT" \] \|\|$/        false ||/'
+    mutant_is_caught six_added_despite_the_option "${left}19 to 37 lines with the option" 's/^            if .*then refuse_added_keys; else .*$/            refuse_added_keys/'
+    mutant_is_caught drop_in_after_the_write "${left}19 to 37 lines with the option and a drop-in" 's/else refuse_drop_ins; fi$/fi/'
+    mutant_is_caught drop_in_of_the_last_reload "${left}19 to 37 lines with the option and a drop-in on the disk" '/^refuse_drop_ins\(\)/,/^\}/{/daemon-reload$/d}'
+    mutant_is_caught drop_in_always "${left}newer 19 lines and a drop-in without the option" 's/then refuse_added_keys; else refuse_drop_ins; fi$/then refuse_added_keys; fi; refuse_drop_ins/'
+    mutant_is_caught six_added_to_no_keys "${left}keys: [] to 19 lines" 's/^        INSTALLED_KEY_COUNT=0$/        INSTALLED_KEY_COUNT="$BUNDLE_KEY_COUNT"/'
+    mutant_is_caught six_added_to_no_file "${left}no keys file" 's/ \|\| \[ ! -e "\$file" \] \|\| keys_may_be_replaced/ || keys_may_be_replaced/'
+    mutant_is_caught six_added_after_a_cut "${left}19 to 37 lines after a cut run: refused" '/^    case "\$EARLIER_RUN" in open \| missing\) file=/d'
+    mutant_is_caught six_added_after_a_lost_file "${left}19 to 37 lines after a cut run and a lost file" 's/^    case "\$EARLIER_RUN" in open \| missing\) file=.*$/    if [ "$EARLIER_RUN" = open ]; then file="$previous"; else file="$BUNDLE_COPY\/$KEYS_NAME"; fi/'
+    mutant_is_caught six_added_to_a_foreign_file 'six: a running agent keeps a file' 's/ \|\| keys_may_be_replaced "\$file" "\$marker"; \}; then$/ || true; }; then/'
+    mutant_is_caught started_not_asked 'started: a restarted agent takes the new keys' '/^        ask_started_agent$/d'
+    mutant_is_caught started_not_refused 'started: a restarted agent refuses the new keys' '/^    refuse_deaf_agent$/d'
+    mutant_is_caught started_old_record 'started: the same file, a restarted agent' 's/AUDIT_MARK="\$\(stat .*\)"/AUDIT_MARK=0/'
+    mutant_is_caught started_old_record_of_any 'started: the same file, a restarted agent' 's/if is_left_running && (\[ "\$digest")/if \1/'
+    mutant_is_caught started_record_of_the_replaced 'started: the program that was replaced took them' '/^    mark_audit$/{N;/SIGTERM/s/^    mark_audit\n//}'
+    mutant_is_caught started_same_file_waits 'started: the same file, the running agent' '/^    if is_left_running && \[ "\$digest" = /d'
+    mutant_is_caught started_cursor_late 'started: a restarted agent refuses the new keys' 's/^    note_keys_start$/    :/; s/^        ask_started_agent$/        note_keys_start\n&/'
+    mutant_is_caught started_no_cursor 'started: a refusal of before this run' 's/\$\{JOURNAL_CURSOR:\+"[^ ]*"\} //'
+    mutant_is_caught started_any_process 'started: a refusal of the program that was replaced' 's/"_PID=\$pid"/"_PID=111"/'
+    mutant_is_caught started_any_mention 'started: a line that names the file' "s/^(readonly KEYS_REFUSED_RE=')\(.*\)\.\*/\1/"
+    mutant_is_caught started_any_file 'started: the refusal of another file' "/^readonly KEYS_REFUSED_RE=/s/\.\*command-keys.*\$/'/"
+    mutant_is_caught started_reload_unseen 'started: the running agent refuses the new keys' 's/\|configuration reload refused\)/)/'
+    mutant_is_caught started_run_unseen 'started: a restarted agent refuses the new keys' "s/^(readonly KEYS_REFUSED_RE='\()agent run failed\|/\1/"
+    mutant_is_caught started_one_read_less 'started: an answer at the last read' '/^readonly START_KEYS_ATTEMPTS=/s/10/9/'
+    mutant_is_caught started_reads_thousand 'started: no answer is no proof' '/^readonly START_KEYS_ATTEMPTS=/s/$/000/'
+    mutant_is_caught started_wait_thousand 'started: no answer is no proof' '/^readonly START_KEYS_WAIT_SECONDS=/s/$/000/'
+    mutant_is_caught started_old_refusal_wins 'started: the running agent refused the old file' 's/ && ! \{ is_left_running && .* = applied \]; \}//'
+    mutant_is_caught started_old_program_wins 'started: the old program took them' 's/! \{ is_left_running && \[ "\$digest" != "\$KEYS_BEFORE" \]/! { true/'
+    mutant_is_caught started_applied_of_before 'started: the same file, refused during the run by a clock that was set back' 's/ && \[ "\$digest" != "\$KEYS_BEFORE" \] && \[ "\$record" = applied \]; \}/ \&\& [ "$record" = applied ]; }/'
+    mutant_is_caught started_journal_of_before_unread 'started: the same file, refused before the run' '/^    elif is_left_running && .*KEYS_BEFORE/,+1d'
+    mutant_is_caught started_whole_journal 'started: the same file, refused before it was taken' 's/ "--since=@\$moment"//'
+    mutant_is_caught started_whole_second 'started: the same file, refused before it was taken' 's/\+%s\.%6N/+%s/'
+    mutant_is_caught started_same_file_unread_is_taken 'started: the same file, a journal that cannot be read' '/^verdict_since_the_record\(\)/,/^\}/s/echo unread/echo applied/'
+    mutant_is_caught started_record_refusal_unseen 'started: only the record holds the refusal' 's/^    elif \[ "\$record" != none \]; then$/    elif [ "$record" = applied ]; then/'
+    mutant_is_caught started_cut_is_silent 'started: a journal over 1 MiB' 's/^        START_VERDICT=unread$/        START_VERDICT=none/'
+    mutant_is_caught started_size_unread 'started: a journal of 1 MiB and 8 bytes' 's/^        \[ "\$\(stat -c %s "\$journal"\)" -le "\$AUDIT_TAIL_BYTES" \]; then$/        true; then/'
+    mutant_is_caught started_size_below 'started: a journal of 1 MiB is read' '/%s "\$journal"/s/ -le / -lt /'
+    mutant_is_caught started_failure_unseen 'started: a journal that cannot be read' 's/ && read_journal -b/ \&\& { read_journal -b/; s/"_PID=\$pid" \|/"_PID=$pid" || true; } |/'
+    mutant_is_caught started_new_audit 'started: a new audit file' 's/if \[ "\$fresh" -ge 0 \] && /if /'
 }
 
 run_settings_mutants() {
@@ -3781,6 +4247,7 @@ if [ "${1:-}" = mutants ]; then
     run_trap_mutants
     run_settings_mutants
     run_replace_mutants
+    run_six_mutants
     [ "$failures" -eq 0 ] || { echo "$failures mutant(s) not caught" >&2; exit 1; }
     echo "all mutants caught"
     exit 0
@@ -3943,13 +4410,13 @@ expect "keys: a time with more digits is newer" order_accepts "$(keys_text "$KEY
 expect "keys: a time date cannot write is printed as a number" order_refuses 'installed one (issued second 9223372036854775807)' "$(keys_text "$KEY_TWO" 9223372036854775807 9223372036854775808)" "$(keys_text)"
 expect "keys: a routine-only file with the same routine-1 is upgraded" order_accepts "$(keys_text | head -n 7)" "$(keys_text)"
 expect "keys: a routine-only file with a newer routine-1 refuses the bundle" order_refuses "the bundle's key routine-1" "$(recovered_keys_text | head -n 7)" "$(keys_text)"
-expect "keys: a damaged installed file of 8 lines is refused by name" order_refuses 'command-keys.yaml is not 7 or 19 LF-terminated lines' "$(keys_text | head -n 8)" "$(recovered_keys_text)"
-expect "keys: an installed file holding keys: [] and another line is refused by name" order_refuses 'command-keys.yaml is not 7 or 19 LF-terminated lines' $'keys: []\nkeys: []' "$(recovered_keys_text)"
+expect "keys: a damaged installed file of 8 lines is refused by name" order_refuses 'command-keys.yaml is not 7, 19 or 37 LF-terminated lines' "$(keys_text | head -n 8)" "$(recovered_keys_text)"
+expect "keys: an installed file holding keys: [] and another line is refused by name" order_refuses 'command-keys.yaml is not 7, 19 or 37 LF-terminated lines' $'keys: []\nkeys: []' "$(recovered_keys_text)"
 expect "keys: an installed file with a piece of a line after the last LF is refused by name" damaged_with_tail
 expect "keys: a damaged installed first line is refused by name" order_refuses "command-keys.yaml line 1 is not 'keys:'" "$(keys_text | sed '1s/.*/keys :/')" "$(recovered_keys_text)"
 expect "keys: a damaged installed public key is refused by name" order_refuses 'command-keys.yaml line 16 is not a 64 hex digit public_key' "$(keys_text | sed '16s/7*$/x/;16s/.x$//')" "$(recovered_keys_text)"
 expect "keys: a damaged installed time is refused by name" order_refuses 'command-keys.yaml line 11 is not a not_before' "$(keys_text '' '' '' '' 0)" "$(recovered_keys_text)"
-expect "keys: an installed file over 1024 bytes is refused by name" order_refuses 'command-keys.yaml is larger than 1024 bytes' "$(keys_text)$(printf ' %.0s' $(seq 1100))" "$(recovered_keys_text)"
+expect "keys: an installed file over 2048 bytes is refused by name" order_refuses 'command-keys.yaml is larger than 2048 bytes' "$(keys_text)$(printf ' %.0s' $(seq 2100))" "$(recovered_keys_text)"
 expect "keys: an installed file holding a NUL is refused by name" damaged_with_nul
 expect "keys: a newer file whose marker does not match is kept with the warning" newer_file_with_a_foreign_marker_is_kept
 expect "keys: the right keys with another marker get their marker again" marker_is_written_again other
@@ -3994,9 +4461,9 @@ expect "a 19-digit not_before above not_after is refused by name" keys5_mutant w
 expect "a CR in the keys file is refused by name" keys5_raw_mutant cr 'command-keys.yaml holds a byte outside the allowed set' "$(keys_text | sed 's/^keys:$/keys:\r/')"
 expect "a tab in the keys file is refused by name" keys5_raw_mutant tab 'command-keys.yaml holds a byte outside the allowed set' "$(keys_text | sed 's/^keys:$/keys:\t/')"
 expect "a comment in the keys file is refused by name" keys5_raw_mutant comment 'command-keys.yaml holds a byte outside the allowed set' "$(keys_text | sed 's/^keys:$/keys: # c/')"
-expect "a keys file without its last LF is refused by name" keys5_raw_mutant no_lf 'command-keys.yaml is not exactly 19 LF-terminated lines' "$(keys_text | head -c -1)"
-expect "a keys file with a twentieth line is refused by name" keys5_raw_mutant eight_lines 'command-keys.yaml is not exactly 19 LF-terminated lines' "$(keys_text)\n\n"
-expect "a keys file over 1024 bytes is refused by name" keys5_raw_mutant big 'command-keys.yaml is larger than 1024 bytes' "$(keys_text)$(head -c 1100 /dev/zero | tr '\0' ' ')"
+expect "a keys file without its last LF is refused by name" keys5_raw_mutant no_lf 'command-keys.yaml is not exactly 19 or 37 LF-terminated lines' "$(keys_text | head -c -1)"
+expect "a keys file with a twentieth line is refused by name" keys5_raw_mutant eight_lines 'command-keys.yaml is not exactly 19 or 37 LF-terminated lines' "$(keys_text)\n\n"
+expect "a keys file over 2048 bytes is refused by name" keys5_raw_mutant big 'command-keys.yaml is larger than 2048 bytes' "$(keys_text)$(head -c 2100 /dev/zero | tr '\0' ' ')"
 expect "a keys file with another id is refused by name" keys5_raw_mutant other_id 'command-keys.yaml line 2 is not' "$(keys_text | sed 's/routine-1/routine-2/')\n"
 expect "the routine-only keys file is refused by name with the rerun hint" keys5_raw_mutant legacy 'command-keys.yaml holds the routine key only: rerun init.sh' "$(keys_text | head -n 7)\n"
 expect "update-1 widened to update and change_policy is refused by name" keys5_raw_mutant update_wide 'command-keys.yaml line 13 is not the scope [update]' "$(keys_text | sed '13s/.*/    actions: [update, change_policy]/')\n"
@@ -4009,7 +4476,7 @@ expect "a class changed to routine is refused by name" keys5_raw_mutant class_ch
 expect "the routine class changed to sensitive is refused by name" keys5_raw_mutant class_routine 'command-keys.yaml line 3 is not the class routine' "$(keys_text | sed '3s/.*/    class: sensitive/')\n"
 expect "a duplicate public key is refused by name" keys5_raw_mutant dup_key 'command-keys.yaml names one public key twice' "$(keys_text | sed "16s/.*/    public_key: $KEY_UPDATE/")\n"
 expect "a duplicate id is refused by name" keys5_raw_mutant dup_id 'command-keys.yaml line 14 is not the id policy-1' "$(keys_text | sed '14s/.*/  - id: update-1/')\n"
-expect "a fourth key is refused by name" keys5_raw_mutant fourth_key 'command-keys.yaml is not exactly 19 LF-terminated lines' "$(keys_text)\n  - id: fourth-1\n    class: sensitive\n    public_key: $KEY_ONE\n    not_before: 1\n    not_after: 2\n    actions: [update]\n"
+expect "a fourth key is refused by name" keys5_raw_mutant fourth_key 'command-keys.yaml is not exactly 19 or 37 LF-terminated lines' "$(keys_text)\n  - id: fourth-1\n    class: sensitive\n    public_key: $KEY_ONE\n    not_before: 1\n    not_after: 2\n    actions: [update]\n"
 expect "a YAML alias in the keys file is refused by name" keys5_raw_mutant alias 'command-keys.yaml holds a byte outside the allowed set' "$(keys_text | sed '9s/.*/    class: *c/')\n"
 expect "a merge key in the keys file is refused by name" keys5_raw_mutant merge 'command-keys.yaml holds a byte outside the allowed set' "$(keys_text | sed '9s/.*/    <<: x/')\n"
 expect "a non-ASCII byte in the keys file is refused by name" keys5_raw_mutant non_ascii 'command-keys.yaml holds a byte outside the allowed set' "$(keys_text | sed '9s/.*/    class: sensitivé/')\n"
@@ -4368,6 +4835,25 @@ expect "replace: a put-back that fails names the NEW file and keeps the copy" re
 expect "replace: the same bundle again changes no file" same_bundle_again applied
 expect "replace: the same bundle again without a record is exit 1, nothing changes" same_bundle_again silent
 expect "replace: the same bundle again, refused, is exit 1, nothing changes" same_bundle_again refused
+expect "replace: the same bundle again, the running program refuses the file" same_bundle_again deaf "$RUN_REFUSED_LINE"
+expect "replace: the same bundle again, the running program refused its reload" same_bundle_again deaf "$RELOAD_REFUSED_LINE"
+expect "replace: the same bundle again, refused before it was taken" same_bundle_again recovered
+expect "replace: the same bundle again, another process refused the file" same_bundle_again other-process
+expect "replace: the same bundle again, a journal that cannot be read" same_bundle_again unread
+for text in INT TERM HUP QUIT; do
+    expect "replace: stopped by $text while it waits: the old file is back and it says so" replace_stopped_by "$text"
+done
+expect "replace: stopped right after the new file: the old one is back" replace_stopped_after_the_file
+expect "replace: stopped twice: the second stop does nothing" replace_stopped_twice
+expect "replace: stopped and no way back: the line names both files" replace_stopped_no_way_back
+expect "replace: stopped after the answer: the new keys stay" stop_after_the_answer
+expect "replace: stopped after the answer to an earlier run: the run goes on" stop_after_the_earlier_answer
+expect "replace: a full run after a cut one can be stopped" stop_of_a_full_run
+expect "replace: an output that cannot be written: the run goes on" replace_without_an_output
+expect "replace: a closed pipe: the old file is back" replace_into_a_closed_pipe
+expect "replace: a run cut after the keys, the same command stopped: the old file is back" cut_then_stopped "$NEW_BUNDLE" 3
+expect "replace: a run cut after the keys, a newer bundle stopped in the first wait: the old file is back" cut_then_stopped "$NEWEST_BUNDLE" 3
+expect "replace: a run cut after the keys, a newer bundle stopped in the second wait: the old file is back" cut_then_stopped "$NEWEST_BUNDLE" 70
 for text in copy keys proof mark removed back; do
     expect "replace: a run cut after $text, then the same command, then a newer bundle" cut_then_replace "$text"
     expect "replace: a run cut after $text, then an install with the unit stopped" cut_then_install "$text"
@@ -4395,6 +4881,105 @@ expect "replace: a copy of a bad shape is refused with the rm" copy_refused repl
 expect "replace: an empty copy is refused, the printed rm, then the same command passes" damaged_copy_is_left_behind
 expect "replace: keys: [] with a marker of before: a cut run is ended" stale_marker_of_no_keys
 expect "replace: keys: [] comes back without a marker" no_keys_come_back
+
+expect "six: 19 lines are installed" keys_file_installs keys_text
+expect "six: 37 lines are installed" keys_file_installs six_text
+expect "six: the rows are 1200 bytes in 37 lines" test "$(six_text | wc -lc | tr -s ' ')" = ' 37 1200'
+for text in 13 18 20 25 31 36 38 43; do
+    expect "six: $text lines are refused" keys5_raw_mutant "lines_$text" 'command-keys.yaml is not exactly 19 or 37 LF-terminated lines' "$(seven_text | head -n "$text")\n"
+done
+for text in '20 scan-1 av_scan' '26 deploy-1 deploy_package' '32 shell-1 open_shell'; do
+    read -r line key action <<<"$text"
+    expect "six: another id for $key" six_mutant "id_$key" "line $line is not the id $key" "${line}s/$key/other-1/"
+    expect "six: a longer id for $key" six_mutant "long_id_$key" "line $line is not the id $key" "${line}s/$key/${key}2/"
+    expect "six: another class for $key" six_mutant "class_$key" "line $((line + 1)) is not the class sensitive" "$((line + 1))s/sensitive/routine/"
+    expect "six: a wider scope for $key" six_mutant "scope_$key" "line $((line + 5)) is not the scope [$action]" "$((line + 5))s/\\]/, update]/"
+    expect "six: a short public key for $key" six_mutant "short_$key" "line $((line + 2)) is not a 64 hex digit public_key" "$((line + 2))s/.\$//"
+    expect "six: reversed dates for $key" six_mutant "dates_$key" "not_before is not before not_after for $key" "$((line + 3))s/: .*/: 1800000001/"
+done
+expect "six: scan-1 and deploy-1 swapped" six_mutant swapped 'line 20 is not the id scan-1' '20s/scan-1/deploy-1/; 26s/deploy-1/scan-1/'
+expect "six: routine-1 with the scope of scan-1" six_mutant routine_scan 'line 7 is not the scope [ping, collect_status]' '7s/\]/, av_scan]/'
+for text in '0 1' '0 2' '0 3' '0 4' '0 5' '1 2' '1 3' '1 4' '1 5' '2 3' '2 4' '2 5' '3 4' '3 5' '4 5'; do
+    read -r line key <<<"$text"
+    expect "six: keys $line and $key are one public key" six_same_key "$line" "$key"
+done
+expect "six: 2048 bytes are read" six_padded 2048 'is not exactly 19 or 37 LF-terminated lines'
+expect "six: 2049 bytes are refused" six_padded 2049 'is larger than 2048 bytes'
+expect "six: a CR in the last key" six_mutant cr 'holds a byte outside the allowed set' '32s/$/\\r/'
+expect "six: a tab in the last key" six_mutant tab 'holds a byte outside the allowed set' '32s/$/\\t/'
+expect "six: a comment in the last key" six_mutant comment 'holds a byte outside the allowed set' '37s/$/ # c/'
+expect "six: an alias in the last key" six_mutant alias 'holds a byte outside the allowed set' '33s/sensitive/*c/'
+expect "six: a zero byte in the last key" six_mutant nul 'holds a byte outside the allowed set' '37s/$/\\0000/'
+expect "six: a byte order mark" six_mutant bom 'holds a byte outside the allowed set' '1s/^/\\0357\\0273\\0277/'
+expect "six: no last LF" keys5_raw_mutant six_no_lf 'command-keys.yaml is not exactly 19 or 37 LF-terminated lines' "$(six_text)"
+expect "six: routine-only, then 37 lines" order_accepts "$(keys_text | head -n 7)" "$(six_text)"
+expect "six: 19 lines, then 37 with the same first three" order_accepts "$(keys_text)" "$(six_text)"
+expect "six: 19 lines, then 37 newer" order_accepts "$(keys_text)" "$(newer_six_text)"
+expect "six: 37 lines, then the same" order_accepts "$(six_text)" "$(six_text)"
+expect "six: 37 lines, then 37 newer" order_accepts "$(six_text)" "$(newer_six_text)"
+expect "six: 19 lines, then 37 with an older first key" order_refuses "the bundle's key routine-1" "$(keys_text)" "$(six_text "$(keys_text '' 1600000000)")"
+expect "six: 37 lines, then newer ones with an older scan-1" order_refuses "the bundle's key scan-1" "$(six_text)" "$(six_text "$(recovered_keys_text)" 1600000000)"
+expect "six: 37 lines, then newer ones with an older shell-1" order_refuses "the bundle's key shell-1" "$(six_text)" "$(six_text "$(recovered_keys_text)" 1700000001 1700000001 1600000000)"
+expect "six: 37 lines, then another shell-1 of the same date" order_refuses "the bundle's key shell-1" "$(six_text)" "$(six_text '' '' '' '' "$KEY_SHELL_NEW")"
+expect "six: 37 lines, then 19 newer are refused" order_refuses 'the bundle holds fewer command keys than the installed ' "$(six_text)" "$(recovered_keys_text)"
+expect "six: 37 lines, then the same first 19 are refused" order_refuses 'the bundle holds fewer command keys than the installed ' "$(six_text)" "$(keys_text)"
+expect "six: an installed file of 25 lines is named" order_refuses 'command-keys.yaml is not 7, 19 or 37 LF-terminated lines' "$(six_text | head -n 25)" "$(newer_six_text)"
+expect "six: replace: 19 lines, then 37" replace_with "$(keys_text)" "$(six_text)"
+expect "six: replace: routine-only, then 37" replace_with "$(keys_text | head -n 7)" "$(newer_six_text)"
+expect "six: replace: 37 lines, then 37 newer" replace_with "$(six_text)" "$(newer_six_text)"
+expect "six: replace: the agent refuses 37 lines, the 19 are back" replace_six_refused_by_the_agent
+NO_SUFFIX='nothing was changed'
+make_keys_bundle "$HARNESS/bundle-older-sixth" < <(six_text "$(recovered_keys_text)" 1700000001 1700000001 1600000000)
+make_keys_bundle "$HARNESS/bundle-three" < <(recovered_keys_text)
+expect "six: replace: 37 lines, then 19 newer are refused" replace_refused 'the bundle holds fewer command keys than the installed ' "$HARNESS/bundle-three" plant_six
+expect "six: replace: only an older shell-1 is refused" replace_refused "the bundle's key shell-1" "$HARNESS/bundle-older-sixth" plant_six
+NO_SUFFIX=''
+expect "six: a running agent, 19 to 37 lines without the option: refused, nothing written" added_keys_refused "$(keys_text)" "$(six_text)"
+expect "six: a running agent, routine-only to 19 lines without the option: refused" added_keys_refused "$(keys_text | head -n 7)" "$(keys_text)"
+expect "six: a running agent, keys: [] to 19 lines without the option: refused" added_keys_refused 'keys: []' "$(keys_text)"
+expect "six: a running agent, no keys file, without the option: refused" no_keys_file_refused
+expect "six: a running agent, 19 to 37 lines after a cut run: refused" added_keys_after_a_cut_run open
+expect "six: a running agent, 19 to 37 lines after a cut run and a lost file: refused" added_keys_after_a_cut_run lost
+expect "six: a running agent, 19 to 37 lines with the option" added_keys_with_the_option "$(keys_text)" "$(six_text)"
+expect "six: a running agent, 19 to 37 lines with the option and a drop-in: refused, nothing written" drop_in_refused "$(keys_text)" "$(six_text)" known
+expect "six: a running agent, 19 to 37 lines with the option and a drop-in on the disk: refused" drop_in_refused "$(keys_text)" "$(six_text)" disk
+expect "six: a running agent, newer 19 lines with the option and a drop-in: refused" drop_in_refused "$(keys_text)" "$(recovered_keys_text)" known
+expect "six: a running agent, newer 19 lines and a drop-in without the option" drop_in_does_not_matter_without_the_option
+expect "six: a running agent, 37 to newer 37 lines without the option" same_number_without_the_option "$(six_text)" "$(newer_six_text)"
+expect "six: a running agent, 19 to newer 19 lines without the option" same_number_without_the_option "$(keys_text)" "$(recovered_keys_text)"
+expect "six: a running agent, the same 19 lines without the option" same_number_without_the_option "$(keys_text)" "$(keys_text)"
+expect "six: a stopped agent gets 37 lines without the option" added_keys_to_a_stopped_unit
+expect "six: a running agent keeps a file that no bundle placed" added_keys_to_a_foreign_file
+expect "started: a new agent takes its keys" started_fresh_takes
+expect "started: a new agent refuses its keys" started_fresh_deaf
+expect "started: a restarted agent takes the new keys" started_says "$AGENT_TOOK" 0 kill 'records 1' --restart-running
+expect "started: the running agent takes the new keys" started_says "$AGENT_TOOK" 0 start 'records 1'
+expect "started: an answer at the last read counts" started_says "$AGENT_TOOK" 9 wait 'if [ "$(grep -c "^answer" "$state/calls")" -eq 9 ]; then records 1; fi'
+expect "started: no answer is no proof" started_says "$NOT_SAID" 9 start ':'
+expect "started: a line that names the file without a refusal" started_says "$NOT_SAID" 9 start "says 111 '$NO_REFUSAL_LINE'"
+expect "started: the refusal of another file" started_says "$NOT_SAID" 9 start "says 111 '$OTHER_REFUSED_LINE'"
+expect "started: a refusal of the program that was replaced" started_says "$NOT_SAID" 9 kill "says 111 '$RUN_REFUSED_LINE'" --restart-running
+expect "started: the running agent refused the old file, then takes the new one" started_says "$AGENT_TOOK" 0 start "says 111 '$RUN_REFUSED_LINE'; records 1"
+expect "started: the program that was replaced took them, the new one says nothing" started_says "$NOT_SAID" 9 start 'records 1' --restart-running
+expect "started: a refusal of before this run" started_old_refusal
+expect "started: a restarted agent refuses the new keys" started_deaf kill "says 222 '$RUN_REFUSED_LINE'" --restart-running
+expect "started: the running agent refuses the new keys" started_deaf start "says 111 '$RELOAD_REFUSED_LINE'"
+expect "started: only the record holds the refusal" started_deaf kill 'records 2' --restart-running
+expect "started: the old program took them, the new one refuses them" started_deaf kill "records 1; says 222 '$RUN_REFUSED_LINE'" --restart-running
+expect "started: a journal over 1 MiB is not read to its end" started_long_silent
+expect "started: a journal of 1 MiB is read to its end" started_journal_of 131072 "$NOT_SAID"
+expect "started: a journal of 1 MiB and 8 bytes is not" started_journal_of 131073 "$NOT_READ"
+expect "started: a refusal at the start of a journal over 1 MiB" started_long_deaf
+expect "started: a journal that cannot be read" started_without_a_journal
+expect "started: no cursor, the running process is asked" started_without_a_cursor
+expect "started: the same file, the running agent took it before" started_same_file "$AGENT_TOOK" 0
+expect "started: the same file, refused before the run by the program that runs" started_same_file_deaf "$AFTER_THE_RECORD" "$RUN_REFUSED_LINE"
+expect "started: the same file, refused before it was taken" started_same_file_taken "$BEFORE_THE_RECORD" "$RUN_REFUSED_LINE"
+expect "started: the same file, refused during the run" started_same_file_deaf "$AFTER_THE_RECORD" "$NO_REFUSAL_LINE" "says 111 '$RUN_REFUSED_LINE'"
+expect "started: the same file, refused during the run by a clock that was set back" started_same_file_deaf "$BEFORE_THE_RECORD" "$NO_REFUSAL_LINE" "says 111 '$RUN_REFUSED_LINE'"
+expect "started: the same file, a journal that cannot be read" started_same_file_unread
+expect "started: the same file, a restarted agent has not said" started_same_file "$NOT_SAID" 9 --restart-running
+expect "started: a new audit file is read from its start" started_audit_replaced
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures check(s) failed" >&2

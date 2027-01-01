@@ -1,6 +1,6 @@
 """Runs a command at a new terminal and types at it: at-terminal.py <directory> <step>... -- <command>...
 
-Steps: wait:<text>, send:<file>, key:<file> (the last private key the screen showed, then the file), run:<program> (given <directory>, and that key on its input), raw (the line mode went off), signal:<name> (to the command), exists:<name> (a file of <directory>), close (the terminal goes away).
+Steps: wait:<text>, send:<file>, answer:<text>|<file> (the file each time the text is asked, until the command ends), key:<file> (the last private key the screen showed, then the file), run:<program> (given <directory>, and that key on its input), raw (the line mode went off), signal:<name> (to the command), exists:<name> (a file of <directory>), close (the terminal goes away).
 The command is the job of a shell (at-terminal.sh) that, once it is over, writes how it left the terminal and what the next reader gets.
 In <directory>: stdout, stderr, pid, status, terminal, next and screen (all the terminal showed). Needs pexpect, in a lab VM only.
 """
@@ -41,6 +41,14 @@ def main():
             elif kind == "send":
                 with open(value, "rb") as file:
                     shell.send(file.read())
+            elif kind == "answer":
+                question, _, file_name = value.partition("|")
+                with open(file_name, "rb") as file:
+                    typed = file.read()
+                for _ in range(POLLS):
+                    if shell.expect_exact([question, pexpect.EOF]) == 1:
+                        break
+                    shell.send(typed)
             elif kind == "key":
                 with open(value, "rb") as file:
                     screen.flush()

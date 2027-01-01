@@ -1,6 +1,6 @@
 # Quickstart: one server, one Linux endpoint, first alert
 
-Take a server with a disk of 60 GB: it holds 90 days of events. Most server and endpoint commands of sections 1 to 6 ran on two cold Ubuntu 24.04 VMs (2 vCPU, 4 GB, a smaller disk): `server` (192.168.102.157 in the run, written `<server-ip>` here, named `<server-name>` in DNS or `/etc/hosts`) and `endpoint` (`<endpoint-ip>`). Replace the names, never the order. The build host preparation, the recovery of a stolen phone (section 1) and the retirement of a machine (section 7) ran on 2026-12-25. Later additions and section 8 come from the scripts and the code.
+Take a server with a disk of 60 GB: it holds 90 days of events. Most server and endpoint commands of sections 1 to 6 ran on two cold Ubuntu 24.04 VMs (2 vCPU, 4 GB, a smaller disk): `server` (written `<server-ip>` here, for example `192.0.2.10`, named `<server-name>` in DNS or `/etc/hosts`) and `endpoint` (`<endpoint-ip>`). Replace the names, never the order. The build host preparation, the recovery of a stolen phone (section 1) and the retirement of a machine (section 7) ran on 2026-12-25. Later additions and section 8 come from the scripts and the code.
 
 ## Requirements
 
@@ -11,7 +11,7 @@ sudo apt-get update
 sudo apt-get install -y docker.io docker-compose-v2 curl git nftables jq age
 ```
 
-- The server takes the published images of the platform: it needs no Rust and no compiler. The agents are still built from source, on the build host below. To build the platform on the server instead, see "Build from source".
+- The server takes the published images of the platform: it needs no Rust and no compiler. The Linux agent comes with them, ready to copy to your machines. To build the platform on the server instead, see "Build from source".
 - Behind a proxy, the Docker daemon needs its own setting to pull images. Do this before the first run:
 
   ```sh
@@ -28,39 +28,15 @@ sudo apt-get install -y docker.io docker-compose-v2 curl git nftables jq age
   ```sh
   sudo git clone https://github.com/sammonsempes/ostyr.git /srv/ostyr
   ```
-- The images belong to one version, so put the new clone on the last release, on the build host too:
+- The images belong to one version, so put the new clone on the last release:
 
   ```sh
   sudo git -C /srv/ostyr checkout -B main "$(sudo git -C /srv/ostyr log -1 --format=%H refs/remotes/origin/main -- deploy/compose/images.digests)"
   ```
 
-  Only on a clone that never installed anything: later, follow "Upgrade" in `deploy/compose/README.md`. This page describes the newest version; the one in your clone is that of your release.
+  Only on a clone that never installed anything. The branch stays `main`: later, one command updates the platform, `sudo ./upgrade.sh`: "Upgrade" in `deploy/compose/README.md`. Version 0.1.0 has no such command yet: "The first update, from version 0.1.0" there. This page describes the newest version; the one in your clone is that of your release.
 
 Endpoint: Ubuntu 24.04 or another systemd Linux with eBPF, root, no other software. No Tetragon.
-
-### Build host
-
-The build host makes the agent stage, which you then copy to each endpoint. Use an Ubuntu 24.04 machine that reaches crates.io and the Rust download servers directly. `deploy/agent-linux/build.sh` refuses any cargo config file, so it cannot run on a server whose `~/.cargo/config.toml` carries the proxy of "Build from source".
-
-```sh
-sudo apt-get update
-sudo apt-get install -y git curl build-essential musl-tools jq python3
-sudo -i
-```
-
-The next commands run in that root shell. They install `rustup`, the Rust version of the tree with its musl target, then the eBPF tools: a pinned nightly with `rust-src`, and `bpf-linker` 0.13.0.
-
-```sh
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
-. "$HOME/.cargo/env"
-git clone https://github.com/sammonsempes/ostyr.git /srv/ostyr
-cd /srv/ostyr
-git checkout -B main "$(git log -1 --format=%H refs/remotes/origin/main -- deploy/compose/images.digests)"
-rustup toolchain install 1.99.1 --profile minimal --component clippy --component rustfmt --component llvm-tools-preview --target x86_64-unknown-linux-musl
-lab/ebpf-toolchain.sh 2026-11-08
-```
-
-`lab/ebpf-toolchain.sh` installs `nightly-2026-11-08` and builds `bpf-linker`, which takes a few minutes. Skip the `git clone` and `git checkout` lines when the checkout is already there.
 
 ### Build from source
 
@@ -93,6 +69,42 @@ Then add `--from-source` to the command of section 1: `sudo ./install.sh <server
   ```sh
   echo 'proxy = "http://<proxy>:3128"' | sudo tee -a /root/.curlrc
   ```
+
+### Build host
+
+Only for the site collector, for an update of an agent ordered from the page, and for a platform built from source or with a commit of your own. Everyone else has the agents on the server already: go to section 1.
+
+The build host makes the agent stage, which you then copy to each endpoint. Use an Ubuntu 24.04 machine that reaches crates.io and the Rust download servers directly. `deploy/agent-linux/build.sh` refuses any cargo config file, so it cannot run on a server whose `~/.cargo/config.toml` carries the proxy of "Build from source".
+
+```sh
+sudo apt-get update
+sudo apt-get install -y git curl build-essential musl-tools jq python3
+sudo -i
+```
+
+The next commands run in that root shell. They install `rustup`, the Rust version of the tree with its musl target, then the eBPF tools: a pinned nightly with `rust-src`, and `bpf-linker` 0.13.0.
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+. "$HOME/.cargo/env"
+git clone https://github.com/sammonsempes/ostyr.git /srv/ostyr
+cd /srv/ostyr
+git checkout -B main "$(git log -1 --format=%H refs/remotes/origin/main -- deploy/compose/images.digests)"
+rustup toolchain install 1.99.1 --profile minimal --component clippy --component rustfmt --component llvm-tools-preview --target x86_64-unknown-linux-musl
+lab/ebpf-toolchain.sh 2026-11-08
+```
+
+`lab/ebpf-toolchain.sh` installs `nightly-2026-11-08` and builds `bpf-linker`, which takes a few minutes. Skip the `git clone` and `git checkout` lines when the checkout is already there.
+
+This builds the Linux agent and copies it to an endpoint, in place of the first block of section 3. For the server itself, type the server's name in place of `<endpoint>`:
+
+```sh
+cd /srv/ostyr &&
+sudo deploy/agent-linux/build.sh /srv/ostyr-stage &&
+tar -C /srv/ostyr-stage -cf - . | ssh <endpoint> 'install -d -m 0700 ostyr-copy && umask 077 && cat > ostyr-copy/stage.tar' &&
+tar -C deploy/agent-linux -cf - install.sh | ssh <endpoint> 'umask 077 && cat > ostyr-copy/agent.tar' &&
+ssh -t <endpoint> 'trap "rm -rf ostyr-copy" EXIT; sudo rm -rf /srv/ostyr-stage && sudo install -d -m 0755 /srv/ostyr-stage /srv/ostyr-agent && sudo tar -C /srv/ostyr-stage -xpf ostyr-copy/stage.tar && sudo tar -C /srv/ostyr-agent -xpf ostyr-copy/agent.tar'
+```
 
 ## 1. Install the server
 
@@ -206,7 +218,7 @@ sudo curl --noproxy '*' --cacert secrets/ca.crt --resolve <server-name>:18443:12
 
 The feeds of known vulnerabilities and threats are fetched each day, also by a timer: there is nothing to run. If you have no key for ThreatFox, follow "First use" under "Threat-intel feeds" in the same file.
 
-Without a Discord webhook no alert leaves the server. Follow steps 1 to 5 of "Discord alerts for page-level alerts" in `deploy/compose/README.md`.
+Without a Discord webhook no alert leaves the server. Follow steps 1 to 5 of "Discord alerts" in `deploy/compose/README.md`.
 
 ## 2. Issue an enrolment bundle
 
@@ -224,19 +236,23 @@ serial: 17eaac1c9ec12dc5f71ddb4ece2c7222
 fingerprint_sha256: ef6860b604ffea4236885be46a994123e45a50efec566582f2b353861fa221c2
 ```
 
-The bundle holds five files, the fifth being `command-keys.yaml` (the three public keys the agent trusts for the platform's orders); the digest covers all five. Keep the `manifest_digest`: the installer checks the bundle against it.
+The bundle holds five files, the fifth being `command-keys.yaml` (the six public keys the agent trusts for the platform's orders); the digest covers all five. Keep the `manifest_digest`: the installer checks the bundle against it.
 
 ## 3. Install the agent
 
-Build the stage once (on the build host, from the clone) and copy it to the endpoint into a root-owned directory, never `/tmp`. The files first go to `ostyr-copy`, a directory of your account on the endpoint that only you can read; `ssh -t` then lets `sudo` ask its password, and `ostyr-copy` is removed whether `sudo` succeeds or not. If a copy fails, paste its lines again, from the first `tar`:
+The installation has put the agent on the server, in `/srv/ostyr-stage`: this directory is called the stage. On the server, copy it to the endpoint into a root-owned directory, never `/tmp`. The files first go to `ostyr-copy`, a directory of your account on the endpoint that only you can read; `ssh -t` then lets `sudo` ask its password, and `ostyr-copy` is removed whether `sudo` succeeds or not. If a copy fails, paste the whole block again:
 
 ```sh
-cd /srv/ostyr
-sudo deploy/agent-linux/build.sh /srv/ostyr-stage
+cd /srv/ostyr &&
+head -n 2 deploy/compose/images.digests | cmp - /srv/ostyr-stage/RELEASE &&
 tar -C /srv/ostyr-stage -cf - . | ssh <endpoint> 'install -d -m 0700 ostyr-copy && umask 077 && cat > ostyr-copy/stage.tar' &&
 tar -C deploy/agent-linux -cf - install.sh | ssh <endpoint> 'umask 077 && cat > ostyr-copy/agent.tar' &&
-ssh -t <endpoint> 'trap "rm -rf ostyr-copy" EXIT; sudo install -d -m 0755 /srv/ostyr-stage /srv/ostyr-agent && sudo tar -C /srv/ostyr-stage -xpf ostyr-copy/stage.tar && sudo tar -C /srv/ostyr-agent -xpf ostyr-copy/agent.tar'
+ssh -t <endpoint> 'trap "rm -rf ostyr-copy" EXIT; sudo rm -rf /srv/ostyr-stage && sudo install -d -m 0755 /srv/ostyr-stage /srv/ostyr-agent && sudo tar -C /srv/ostyr-stage -xpf ostyr-copy/stage.tar && sudo tar -C /srv/ostyr-agent -xpf ostyr-copy/agent.tar'
 ```
+
+The second line compares the stage with the version of your clone. `cmp` prints a line: nothing was copied. Run `sudo ./take-images.sh` in `deploy/compose`, do what its last lines say, then this block again. Where the platform is built from source, or with a commit of your own, there is no such stage: use the last block of "Build host".
+
+What you copy from the server runs as root on your machines: whoever holds the server chooses it. The signature protects only the updates ordered from `/orders`. To keep them apart, build the stage on a machine of your own.
 
 Move the bundle into a root 0700 directory on the endpoint (from the server, any directory). The bundle holds the agent's private key: it goes through `ostyr-copy` as above, and the server's copy is deleted only once root's copy is in place. `sudo true` asks the server's password, if it has one, before the pipe starts:
 
@@ -247,7 +263,7 @@ ssh -t <endpoint> 'trap "rm -rf ostyr-copy" EXIT; sudo install -d -m 0700 /root/
 sudo rm -rf /root/bundle-pc01
 ```
 
-**Updates ordered from the page.** In this version a new installation cannot order one: the page answers `This order is not set up on the platform`. So install the agent now without release keys. An agent without them refuses every update (`release_keys_invalid`): to add them later, follow "Release keys" in [deploy/agent-linux/README.md](../deploy/agent-linux/README.md). It needs a bundle again: issue a new one under the same name (step 2), move it to the endpoint as above, and run `install.sh` with the two release keys options.
+**Updates ordered from the page.** They work on Linux and Windows machines. A Windows PC with the agent of 0.1.0 is first replaced by hand, once. An agent takes them only once it holds your release keys, which you make on your own machine; without them it refuses every update (`release_keys_invalid`). You can install it now without them and add them later: "Updating an agent" in [deploy/compose/README.md](../deploy/compose/README.md) has the whole way. It then needs a bundle again: issue a new one under the same name (step 2), move it to the endpoint as above, and run `install.sh` with the two release keys options.
 
 On the endpoint, install the program that reads the health of the disks (without it no disk health is read, and the Events page shows `disks_not_read`):
 
@@ -273,6 +289,8 @@ sudo rm -rf /root/ostyr-bundle
 
 `install.sh` lists each file it wrote (`/etc/ostyr/agent.yaml`, `/usr/local/bin/ostyr-agent-linux`, `ostyr-agent-linux.service`, ...).
 
+Then it says what the agent answered about its keys. `the agent took its command keys` is the good end. For another line, see "What a full run says of the keys" in `deploy/agent-linux/README.md`.
+
 Its last lines name the decoy files it planted under `/root`:
 
 ```
@@ -285,9 +303,13 @@ How, for tar, rsync, restic and borg: deploy/agent-linux/README.md, "Decoy files
 
 If this endpoint has a backup of `/root`, add the options now, or the next backup sends up to three high alerts. The lines to copy are in the clone, `deploy/agent-linux/README.md`, section "Decoy files".
 
+### A Windows PC
+
+Its agent is on the server too, in `/srv/ostyr-windows`. Follow [deploy/agent-windows/README.md](../deploy/agent-windows/README.md) from section 2: the bundle, a look at Smart App Control, the copy with the `scp` of Windows, and one command in an elevated PowerShell. The agent has no code signature: a PC where Smart App Control is on may refuse it, and the guide says to stop there.
+
 ### What else to watch on this machine
 
-The agent alone watches neither the system files nor the network. Three scripts add this, each on its own; skip what you do not want. Copy them to the endpoint from the build host:
+The agent alone watches neither the system files nor the network. Three scripts add this, each on its own; skip what you do not want. Copy them to the endpoint from the server:
 
 ```sh
 cd /srv/ostyr
@@ -362,18 +384,15 @@ If this endpoint is the only machine with an agent, the alert still names it. Wi
 
 ### Watch the server itself
 
-Once the first machine works, give the server that runs Ostyr an agent too. The stage is the one of step 3, on the server itself. If you built it on another machine, first bring it to the server:
+Once the first machine works, give the server that runs Ostyr an agent too. The stage of step 3 is there already. On the server, with `smartmontools` installed as on the endpoint:
 
 ```sh
-tar -C /srv/ostyr-stage -cf - . | ssh <server> 'install -d -m 0700 ostyr-copy && umask 077 && cat > ostyr-copy/stage.tar' &&
-ssh -t <server> 'trap "rm -rf ostyr-copy" EXIT; sudo install -d -m 0755 /srv/ostyr-stage && sudo tar -C /srv/ostyr-stage -xpf ostyr-copy/stage.tar'
+cd /srv/ostyr/deploy/compose &&
+head -n 2 images.digests | cmp - /srv/ostyr-stage/RELEASE &&
+sudo ./server-agent.sh /srv/ostyr-stage
 ```
 
-Then, on the server, with `smartmontools` installed as on the endpoint:
-
-```sh
-sudo /srv/ostyr/deploy/compose/server-agent.sh /srv/ostyr-stage
-```
+When `cmp` prints a line, nothing was installed: run `sudo ./take-images.sh`, do what its last lines say, then this block again. For a stage that you built yourself from this version ("Build host"), leave the line of `cmp` out.
 
 ```
 server_agent: ostyr
@@ -382,7 +401,7 @@ The agent of this server is connected: https://<server-name>:9443/hosts
 
 The command issues the identity, installs the agent, collects the logs of the containers and waits until the platform holds an event of it, 5 minutes at most. The name is the first label of the server's host name; `--id <name>` gives another one. When it stops, it names the step and says what to do.
 
-Just after an installation, `/hosts` says `not seen in 15 min` for the new machine: its first figures take about two minutes. Reload the page then.
+Just after an installation, `/hosts` may not list the new machine yet, or say `not seen for 24 hours` for it: its first figures take about two minutes. Reload the page later.
 
 What it brings: the programs that run on the server, its processor, memory and disk on `/hosts`, the alerts of the rules of "Raise an alert", and the logs of the containers on `/events`.
 
@@ -499,7 +518,7 @@ Only when `server-agent.sh` was run, and **before** the platform is removed, bec
 
 ```sh
 {
-sudo rm -f /etc/ostyr/agent.key /etc/ostyr/agent.crt /etc/ostyr/platform-ca.pem /etc/ostyr/agent.yaml /etc/ostyr/command-keys.yaml /etc/ostyr/command-keys.issued /etc/ostyr/linux.yaml
+sudo rm -f /etc/ostyr/agent.key /etc/ostyr/agent.crt /etc/ostyr/platform-ca.pem /etc/ostyr/agent.yaml /etc/ostyr/command-keys.yaml /etc/ostyr/command-keys.issued /etc/ostyr/linux.yaml /etc/ostyr/release-keys.yaml
 sudo rm -f /etc/ostyr/policy.yaml /etc/ostyr/policy.yaml.refused /etc/ostyr/policy.yaml.new /etc/ostyr/policy.yaml.prev
 sudo find /etc/ostyr -maxdepth 1 -type f -name 'linux.yaml.before-*' -delete
 sudo rm -rf /usr/lib/ostyr /usr/local/lib/ostyr /usr/local/bin/ostyr-agent-linux /var/lib/ostyr-agent
@@ -571,7 +590,13 @@ sudo rmdir --ignore-fail-on-non-empty /etc/ostyr /etc/systemd/system/docker.serv
 
 The second `rmi` removes the images of Ostyr under their registry names (`ghcr.io/sammonsempes/ostyr-...@sha256:...`), which the first leaves. The images of others that were taken or used by a build (PostgreSQL, ClickHouse, NATS, Zitadel and the base images) and Docker's build cache stay: remove them with `docker image rm` and `docker builder prune` if nothing else on the host uses them.
 
-`secrets/` stays: it holds the CA, the keys, the administrator's user id and `install-done`, so a later `install.sh` on the same checkout reports `already installed` and starts nothing. For a fresh install, remove the stack first (above), then `sudo rm -rf secrets` in `deploy/compose`: the new install creates a new administrator and a new enrolment link. Delete `secrets/` (and the checkout) last. If a bundle is still on the server or on an endpoint (`/root/bundle-pc01`, `/root/ostyr-bundle`), delete it with `sudo rm -rf`.
+`secrets/` stays: it holds the CA, the keys, the administrator's user id and `install-done`, so a later `install.sh` on the same checkout reports `already installed` and starts nothing. For a fresh install, remove the stack first (above), then `sudo rm -rf secrets` in `deploy/compose`: the new install creates a new administrator and a new enrolment link. Delete `secrets/` (and the checkout) last. An update left the old version, with a copy of your secrets, and the backup made before it. If you want to keep that backup, copy it to `/root` first, then:
+
+```sh
+sudo rm -rf /srv/ostyr.before /srv/ostyr.new /var/lib/ostyr-upgrade
+```
+
+If a bundle is still on the server or on an endpoint (`/root/bundle-pc01`, `/root/ostyr-bundle`), delete it with `sudo rm -rf`.
 
 ## 7. Retire one machine
 

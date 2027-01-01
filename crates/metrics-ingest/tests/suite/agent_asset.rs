@@ -1,6 +1,7 @@
 use crate::common::types::TestResult;
-use cmdb::model::{AssetKind, IdentityKey};
-use cmdb::reconcile::check_observation;
+use cmdb::model::{AssetKind, IdentityKey, Observation};
+use cmdb::reconcile::{check_observation, reconcile};
+use cmdb::types::TruthMap;
 use metrics_ingest::agent_asset::{
     admit_write, agent_observation, descriptive_of, last_seen_text, rate_standing, refused_text, release_slot, shorten_slot, take_slot, Admission,
     AgentAssetRefusal, Descriptive, FieldRefusal, RateState, CMDB_WRITE_INTERVAL_SECONDS, HOST_NAME, IDENTITY_REFUSED, LAST_SEEN,
@@ -20,6 +21,12 @@ const STORED_TEXT: &str = "2023-11-14T22:13:20Z";
 
 
 const AGENT: &str = "agent-7";
+
+
+const WINDOWS: &str = r#"{"@timestamp":"2001-01-01T00:00:00Z","host":{"name":"pc-1","os":{"type":"windows"}}}"#;
+
+
+const UNTYPED: &str = r#"{"host":{"name":"pc-1"}}"#;
 
 
 const LONG: usize = 65;
@@ -139,6 +146,53 @@ fn the_observation_is_keyed_by_the_agent_and_passes_the_cmdb_check() -> TestResu
     assert!(!observation.attributes.contains_key("owner"));
     assert_eq!(observation.attributes.len(), ATTRIBUTES);
     Ok(())
+}
+
+
+fn observed(event: &str) -> Result<Observation, AgentAssetRefusal> {
+    agent_observation(AGENT, &descriptive_of(event.as_bytes()), STORED)
+}
+
+
+#[test]
+fn a_windows_type_alone_makes_a_workstation() -> TestResult {
+    assert_eq!(observed(WINDOWS)?.kind, AssetKind::Workstation);
+    let bad_name = observed(r#"{"host":{"name":"<script>","os":{"type":"windows"}}}"#)?;
+    assert_eq!(bad_name.kind, AssetKind::Workstation);
+    assert!(!bad_name.attributes.contains_key(HOST_NAME));
+    assert_eq!(observed(GOOD)?.kind, AssetKind::Server);
+    assert_eq!(observed(UNTYPED)?.kind, AssetKind::Server);
+    assert_eq!(observed("not json")?.kind, AssetKind::Server);
+    let refused = [
+        (r#""Windows""#, "grammar"),
+        (r#""windows ""#, "grammar"),
+        (r#""darwin""#, "grammar"),
+        (r#"["windows"]"#, "not_text"),
+        ("null", "absent"),
+    ];
+    refused.iter().try_for_each(|(value, reason)| -> TestResult {
+        let event = with_os("type", value);
+        assert_eq!(
+            refusal_of(&event, OS_TYPE).map(|found| found.to_string()).as_deref(),
+            Some(*reason),
+            "{value}"
+        );
+        assert_eq!(observed(&event)?.kind, AssetKind::Server, "{value}");
+        Ok(())
+    })
+}
+
+
+#[test]
+fn the_first_observation_decides_the_kind_for_ever() -> TestResult {
+    let orders = [(UNTYPED, WINDOWS, AssetKind::Server), (WINDOWS, GOOD, AssetKind::Workstation)];
+    orders.iter().try_for_each(|(first, then, kept)| -> TestResult {
+        let made = reconcile(&[], &observed(first)?, &TruthMap::new())?;
+        let again = reconcile(&made.inventory, &observed(then)?, &TruthMap::new())?;
+        assert_eq!(again.inventory.len(), 1);
+        assert_eq!(again.inventory.first().map(|asset| asset.kind), Some(*kept));
+        Ok(())
+    })
 }
 
 

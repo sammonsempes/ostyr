@@ -14,7 +14,7 @@ use tokio_postgres::Client;
 use tracing::warn;
 
 
-/// The only seven actions this crate signs: two routine, `Update` (release pair), `ChangePolicy` (policy pair), `OpenDesktop` (desktop pair), `OpenShell` (shell pair), `DeployPackage` (deploy pair).
+/// The only eight actions this crate signs: two routine, `Update` (release pair), `ChangePolicy` (policy pair), `OpenDesktop` (desktop pair), `OpenShell` (shell pair), `DeployPackage` (deploy pair), `AvScan` (scan pair).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssueAction {
     Ping,
@@ -49,6 +49,9 @@ pub enum IssueAction {
         version: String,
         service: Option<String>,
         settle_seconds: u32,
+    },
+    AvScan {
+        path: String,
     },
 }
 
@@ -131,6 +134,7 @@ pub fn action_of(action: &IssueAction) -> Action {
             service: service.clone(),
             settle_seconds: *settle_seconds,
         },
+        IssueAction::AvScan { path } => Action::AvScan { path: path.clone() },
     }
 }
 
@@ -144,6 +148,7 @@ pub fn role_of(action: &IssueAction) -> Role {
         IssueAction::OpenDesktop { .. } => Role::Desktop,
         IssueAction::OpenShell { .. } => Role::Shell,
         IssueAction::DeployPackage { .. } => Role::Deploy,
+        IssueAction::AvScan { .. } => Role::AvScan,
     }
 }
 

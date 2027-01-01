@@ -22,7 +22,7 @@ use waf::apply::{
     stale_stage_names_capped,
 };
 use waf::error::ServeError;
-use waf::model::{ApplySettings, CommandStatus, SignalFeed};
+use waf::model::{ApplySettings, CommandStatus, CrowdsecInstance, SignalFeed};
 use waf::serve::{
     check_audit_directory, check_audit_distinct, check_audit_path, error_line, exit_code, forward, open_sink, parse_args, path_identity,
     reload_on_hangup, same_file, serve_with_program, serve_with_recheck, service_context, signal_batches,
@@ -402,6 +402,9 @@ fn the_audit_path_of_the_running_settings_must_be_the_opened_one() -> Result<(),
         recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
         audit_file: Some(audit.clone()),
         front_directory: None,
+        refused_hosts: Vec::new(),
+        open_hosts: None,
+        crowdsec_instance: CrowdsecInstance::Platform,
     };
     let applied = render_applied(&settings, &fixture.program, 0)?;
     check_audit_path(&applied, &audit)?;
@@ -602,6 +605,9 @@ fn the_audit_file_is_never_the_settings_routes_or_published_file() -> Result<(),
         recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
         audit_file: None,
         front_directory: None,
+        refused_hosts: Vec::new(),
+        open_hosts: None,
+        crowdsec_instance: CrowdsecInstance::Platform,
     };
     fs::write(format!("{dir}/out/caddy.json"), "{}")?;
     fs::hard_link(&fixture.routes, format!("{dir}/linked.log"))?;
@@ -954,6 +960,9 @@ fn settings_for(fixture: &Fixture, audit: &str) -> ApplySettings {
         recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
         audit_file: Some(audit.to_owned()),
         front_directory: None,
+        refused_hosts: Vec::new(),
+        open_hosts: None,
+        crowdsec_instance: CrowdsecInstance::Platform,
     }
 }
 

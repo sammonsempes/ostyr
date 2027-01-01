@@ -130,14 +130,14 @@ const OVER_BODY_LIMIT: usize = 1_025;
 const OVER_LONG_NAME: usize = 65;
 
 
-fn names(body: &Value, field: &str) -> Vec<String> {
+pub fn names(body: &Value, field: &str) -> Vec<String> {
     body.get(field)
         .and_then(Value::as_array)
         .map_or_else(Vec::new, |list| list.iter().filter_map(Value::as_str).map(str::to_owned).collect())
 }
 
 
-fn issues(site: &Site) -> Vec<String> {
+pub fn issues(site: &Site) -> Vec<String> {
     log_of(site).into_iter().filter(|line| line.starts_with("issue ")).collect()
 }
 
@@ -148,7 +148,7 @@ fn sql_free(site: &Site) -> bool {
 
 
 /// Nothing was ordered, the confirmation still stands and the refusal is audited with its reason.
-fn refused_unburnt(site: &Site, id: &str, reason: &str) -> TestResult {
+pub fn refused_unburnt(site: &Site, id: &str, reason: &str) -> TestResult {
     assert!(issues(site).is_empty(), "{:?}", log_of(site));
     assert!(!used(site, id));
     let last = audit_lines(site, "deployment.advance")?.pop().ok_or("no record")?.to_string();
@@ -158,7 +158,7 @@ fn refused_unburnt(site: &Site, id: &str, reason: &str) -> TestResult {
 
 
 /// A file whose first wave holds `count` devices.
-fn wide(count: usize) -> Result<DeploymentFile, TestError> {
+pub fn wide(count: usize) -> Result<DeploymentFile, TestError> {
     let devices: String = (0..count).map(|index| format!("          - dev-{index:03}\n")).collect();
     parsed(&format!(
         "tenant: acme\ndeployments:\n  - name: nginx-security\n    manager: apt\n    package: nginx\n    version: 1.2.3\n    waves:\n      - devices:\n{devices}"
@@ -175,7 +175,7 @@ async fn an_advance_orders_exactly_the_first_wave_each_row_before_its_order_and_
     assert_eq!(
         body,
         json!({
-            "digest": digest, "issued": ["pilot-1", "pilot-2"], "deferred": [], "failed": [], "already_taken": [], "stopped": null, "stopped_by": null,
+            "digest": digest, "issued": ["pilot-1", "pilot-2"], "deferred": [], "absent": [], "failed": [], "already_taken": [], "stopped": null, "stopped_by": null,
             "settled_succeeded": [], "settled_failed": [], "waiting": 0, "unread": 0, "outcome_unreadable": 0, "raced": 0, "closed": 0
         })
     );
@@ -187,6 +187,7 @@ async fn an_advance_orders_exactly_the_first_wave_each_row_before_its_order_and_
             "older",
             "late",
             "run",
+            "presence 2",
             "consume",
             "start pilot-1",
             "issue pilot-1",
@@ -220,12 +221,12 @@ async fn an_advance_orders_exactly_the_first_wave_each_row_before_its_order_and_
 }
 
 
-fn last_record(site: &Site, action: &str) -> Result<Value, TestError> {
+pub fn last_record(site: &Site, action: &str) -> Result<Value, TestError> {
     Ok(audit_lines(site, action)?.pop().ok_or("no record")?)
 }
 
 
-fn field<'held>(record: &'held Value, key: &str) -> Option<&'held str> {
+pub fn field<'held>(record: &'held Value, key: &str) -> Option<&'held str> {
     record.pointer(&format!("/parameters/{key}")).and_then(Value::as_str)
 }
 
@@ -278,6 +279,7 @@ async fn the_record_names_the_install_the_devices_in_order_and_the_request() -> 
             "issued": "2",
             "devices": "pilot-1,pilot-2",
             "deferred": "0",
+            "absent": "",
             "failed": "",
             "already_taken": "0",
             "stopped": "-",

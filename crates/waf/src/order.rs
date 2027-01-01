@@ -1,8 +1,8 @@
-use crate::caddy::CaddyRoute;
+use crate::caddy::{Apps, CaddyConfig, CaddyRoute, Http};
 use crate::error::WafError;
 use crate::limits::{CATCH_ALL_UPSTREAMS, MAX_LISTEN_PORTS, ROUTE_INDENT_BYTES, ROUTE_SEPARATOR_BYTES, SUBJECT_BYTES};
-use crate::model::{Budget, Refusal, Route, Tls};
-use crate::render::{caddy_config, caddy_route, exchange_route, ports_config};
+use crate::model::{Budget, CrowdsecInstance, Refusal, Route, Tls};
+use crate::render::{caddy_config, caddy_route, exchange_route, large_server, ports_config};
 use crate::types::OwnerKey;
 use crate::validate::{prefix_key, SHADOWED};
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,8 +87,47 @@ pub fn cap_listen_ports(placed: Vec<(usize, Route)>) -> (Vec<(usize, Route)>, Ve
 }
 
 
+/// The bytes a server grows by when a `large_transfers` route joins it: the same for every server, whose fields sit at one depth.
+pub fn large_server_bytes() -> Result<usize, WafError> {
+    let plain = ports_config(&BTreeSet::new(), None, None);
+    let before = serde_json::to_vec_pretty(&plain)?.len();
+    let servers = plain
+        .apps
+        .http
+        .servers
+        .into_iter()
+        .map(|(name, server)| (name, large_server(server)))
+        .collect();
+    let large = CaddyConfig {
+        apps: Apps {
+            http: Http { servers },
+            ..plain.apps
+        },
+        ..plain
+    };
+    Ok(serde_json::to_vec_pretty(&large)?.len() - before)
+}
+
+
+/// The bytes each placed route adds through its server's own bounds: those of `large_server` for the first `large_transfers` route of a port, in order.
+pub fn large_extras(placed: &[(usize, Route)]) -> Result<Vec<usize>, WafError> {
+    let grown = large_server_bytes()?;
+    let mut seen: BTreeSet<Option<u16>> = BTreeSet::new();
+    Ok(placed
+        .iter()
+        .map(|(_, route)| {
+            if route.large_transfers && seen.insert(route.listen_port) {
+                grown
+            } else {
+                0
+            }
+        })
+        .collect())
+}
+
+
 /// The bytes each placed route adds through its server: the three fixed routes and the framing of a port not seen before, in order.
-pub fn server_extras(placed: &[(usize, Route)], (tls, crowdsec): (Option<&Tls>, bool)) -> Result<Vec<usize>, WafError> {
+pub fn server_extras(placed: &[(usize, Route)], (tls, crowdsec): (Option<&Tls>, Option<CrowdsecInstance>)) -> Result<Vec<usize>, WafError> {
     let mut seen: BTreeSet<Option<u16>> = BTreeSet::new();
     placed
         .iter()
@@ -181,20 +220,28 @@ pub fn route_sizes(placed: &[(usize, Route)], options: (Option<&Tls>, bool)) -> 
 pub fn cap_rendered(
     placed: Vec<(usize, Route)>,
     budget: &Budget,
-    (tls, crowdsec): (Option<&Tls>, bool),
+    (tls, crowdsec): (Option<&Tls>, Option<CrowdsecInstance>),
 ) -> Result<(Vec<Route>, Vec<Refusal>), WafError> {
     let mut upstreams = CATCH_ALL_UPSTREAMS;
     let mut bytes = serde_json::to_vec_pretty(&caddy_config(Vec::new(), tls, crowdsec))?.len() + 1;
     let mut stopped: Option<&'static str> = None;
     let mut kept = Vec::new();
     let mut refused = Vec::new();
-    let sizes = route_sizes(&placed, (tls, crowdsec))?;
+    let sizes = route_sizes(&placed, (tls, crowdsec.is_some()))?;
     let extras = server_extras(&placed, (tls, crowdsec))?;
-    let exchanges = exchange_extras(&placed, crowdsec)?;
-    placed.into_iter().zip(sizes.into_iter().zip(extras.into_iter().zip(exchanges))).for_each(
-        |((index, route), (size, (extra, (exchange_bytes, exchange_upstreams))))| {
+    let exchanges = exchange_extras(&placed, crowdsec.is_some())?;
+    let bounds = large_extras(&placed)?;
+    let added = sizes
+        .into_iter()
+        .zip(extras)
+        .zip(bounds)
+        .map(|((size, extra), bound)| size + extra + bound);
+    placed
+        .into_iter()
+        .zip(added.zip(exchanges))
+        .for_each(|((index, route), (own_bytes, (exchange_bytes, exchange_upstreams)))| {
             upstreams += route_upstreams(&route) + exchange_upstreams;
-            bytes += size + extra + exchange_bytes;
+            bytes += own_bytes + exchange_bytes;
             stopped = stopped.or_else(|| overflow(upstreams, bytes, budget));
             match stopped {
                 Some(reason) => refused.push(Refusal {
@@ -204,7 +251,6 @@ pub fn cap_rendered(
                 }),
                 None => kept.push(route),
             }
-        },
-    );
+        });
     Ok((kept, refused))
 }

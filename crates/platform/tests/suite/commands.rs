@@ -3,10 +3,12 @@ use crate::commands_site::{
     SECOND_SEQUENCE, STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_CREATED, STATUS_FORBIDDEN, STATUS_TOO_LARGE, STATUS_TOO_MANY, STATUS_UNAUTHORIZED,
     STATUS_UNAVAILABLE,
 };
+use crate::events::{write_settings_timed, PATIENT_TIMEOUT_MS};
 use crate::fixture::{
     body_json, call, config_in, login, module_text, seed_accounts, ANALYST, APPROVER, AUDITOR, COLLECTOR, COMMANDER, PINGER, POLICIER, READER,
     RESPONDER, UPDATER,
 };
+use crate::hearing::{hears, new_hearing, Hearing};
 use crate::nats_stub::{lock as lock_stub, start_stub, Stub};
 use crate::types::{Cells, TestError, TestResult};
 use axum::body::Body;
@@ -27,6 +29,7 @@ use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, int8_cell, Fake, Mode, Reply, INT8_OID, TEXT_OID};
 use platform::commands::{append_record, open_commands, CommandsFiles, CommandsRuntime};
 use platform::deployments_store::{OLDER_SQL, OPEN_SQL};
+use platform::events::{open_events, EventsRuntime};
 use platform::merge::{module_parts, Runtimes, ACTOR};
 use platform::model::Module;
 use platform::remote_desktop::{open_remote_desktop, remote_desktop_files_of, DesktopRuntime};
@@ -35,6 +38,7 @@ use platform::types::{AppendFn, Permits};
 use rcgen::SanType;
 use remote_shell::approval::LIST_SQL;
 use remote_shell::command_request::{CONSUME_COMMAND_SQL, CREATE_COMMAND_SQL, READ_COMMAND_SQL};
+use remote_shell::request::CREATE_SQL;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -86,10 +90,17 @@ const BIG_BODY: usize = 2_048;
 const POOL: usize = 4;
 
 
+/// A port nothing listens on: a read that does not go through the double fails.
+const CLOSED_PORT: u16 = 1;
+
+
 const CREATE_TEXT_PARAMS: usize = 8;
 
 
 const CREATE_INT_PARAMS: usize = 6;
+
+
+const PLAIN_CREATE_TEXT_PARAMS: usize = 6;
 
 
 const VIEW_FIELDS: usize = 4;
@@ -122,6 +133,8 @@ pub struct Script {
     pub rows: Mutex<GateRows>,
     /// The rows of `ROWS_SQL`: agent, class, last, confirmed
     pub sequence_rows: Mutex<Cells>,
+    /// Statements answered first, by a part of their text
+    pub canned: Mutex<Vec<(&'static str, Reply)>>,
 }
 
 
@@ -148,6 +161,10 @@ pub struct Site {
     pub audit_log: PathBuf,
     pub nats: Stub,
     pub fake: Fake,
+    pub hearing: Arc<Hearing>,
+    pub events: EventsRuntime,
+    /// The pool of the events module, whose routes this site does not serve
+    pub reads: Arc<Semaphore>,
 }
 
 
@@ -219,10 +236,40 @@ const OLDER_TEXT_PARAMS: usize = 4;
 const ORDER_COLUMNS: [i32; 8] = [TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, INT8_OID, INT8_OID, INT8_OID, INT8_OID];
 
 
-fn answer(script: &Script, sql: &str) -> Reply {
+/// A script whose gate is open, with no row and no failure.
+pub fn new_script() -> Script {
+    let (entered_tx, entered) = channel();
+    let (gate, release_rx) = channel();
+    Script {
+        gated: AtomicBool::new(false),
+        gate,
+        entered: Mutex::new(entered),
+        entered_tx: Mutex::new(entered_tx),
+        release_rx: Mutex::new(release_rx),
+        row: Mutex::new(None),
+        count: AtomicI64::new(0),
+        counter: AtomicI64::new(0),
+        failing: Mutex::new(None),
+        orders: Mutex::new(Vec::new()),
+        rows: Mutex::new(GateRows {
+            request: Vec::new(),
+            approvals: Vec::new(),
+            consumed: Vec::new(),
+            seen: Vec::new(),
+            on_read: None,
+        }),
+        sequence_rows: Mutex::new(Vec::new()),
+        canned: Mutex::new(Vec::new()),
+    }
+}
+
+
+pub fn answer(script: &Script, sql: &str) -> Reply {
     let failure = *locked(&script.failing);
     if failure.is_some_and(|needle| sql.contains(needle)) {
         Reply::Error(FAIL_CODE)
+    } else if let Some((_part, reply)) = locked(&script.canned).iter().find(|(part, _reply)| sql.contains(part)) {
+        reply.clone()
     } else if sql.contains(CREATE_COMMAND_SQL) {
         if script.gated.load(Ordering::SeqCst) {
             if let Err(error) = locked(&script.entered_tx).send(()) {
@@ -278,6 +325,12 @@ fn answer(script: &Script, sql: &str) -> Reply {
         let confirmed = locked(&script.row).map_or(0, |(_, confirmed)| confirmed);
         *locked(&script.row) = Some((last, confirmed));
         rows_of(1, vec![last], vec![TEXT_OID, TEXT_OID, INT8_OID, TEXT_OID])
+    } else if sql.contains(CREATE_SQL) {
+        Reply::Typed {
+            parameters: [vec![TEXT_OID; PLAIN_CREATE_TEXT_PARAMS], vec![INT8_OID; CREATE_INT_PARAMS]].concat(),
+            columns: vec![TEXT_OID],
+            rows: vec![vec![Some(b"created".to_vec())]],
+        }
     } else {
         Reply::Done
     }
@@ -362,6 +415,21 @@ pub async fn site_with_desktop(limits: Limits, pool: usize, more_lines: &dyn Fn(
 }
 
 
+/// The same, judged by `clock`: request rows, approvals and proofs are as old as the test says.
+pub async fn site_with_desktop_clock(
+    more_lines: &dyn Fn(&Path) -> Result<String, TestError>,
+    clock: fn() -> OffsetDateTime,
+) -> Result<Site, TestError> {
+    let inputs = SiteInputs {
+        append: append_record,
+        more_lines,
+        tweak: &|runtime| runtime,
+        clock,
+    };
+    site_built(Limits::default(), POOL, inputs, SiteKind::Desktop).await
+}
+
+
 /// A site that also serves the shell open route of `remote_shell`: its settings come from `more_lines`.
 pub async fn site_with_shell(
     limits: Limits,
@@ -410,28 +478,7 @@ async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, kind: S
         clock,
     } = inputs;
     anchor();
-    let (entered_tx, entered) = channel();
-    let (gate, release_rx) = channel();
-    let script = Arc::new(Script {
-        gated: AtomicBool::new(false),
-        gate,
-        entered: Mutex::new(entered),
-        entered_tx: Mutex::new(entered_tx),
-        release_rx: Mutex::new(release_rx),
-        row: Mutex::new(None),
-        count: AtomicI64::new(0),
-        counter: AtomicI64::new(0),
-        failing: Mutex::new(None),
-        orders: Mutex::new(Vec::new()),
-        rows: Mutex::new(GateRows {
-            request: Vec::new(),
-            approvals: Vec::new(),
-            consumed: Vec::new(),
-            seen: Vec::new(),
-            on_read: None,
-        }),
-        sequence_rows: Mutex::new(Vec::new()),
-    });
+    let script = Arc::new(new_script());
     let handler_script = Arc::clone(&script);
     let pki = make_pki(SanType::IpAddress(loopback()))?;
     let fake = fake::start(Mode::Tls(pki.server), PG_PASSWORD, Arc::new(move |sql| answer(&handler_script, sql))).await?;
@@ -472,7 +519,16 @@ async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, kind: S
         seed: dir.path().join("routine.seed"),
     };
     let first = open_commands(&files, &module_file, "acme", "platform", &listener)?;
-    let runtime = tweak(CommandsRuntime { limits, append, ..first });
+    let hearing = Arc::new(new_hearing(Arc::clone(&first.seen)));
+    let runtime = tweak(CommandsRuntime {
+        limits,
+        append,
+        seen: hears(&hearing),
+        ..first
+    });
+    let events_file = write_settings_timed(dir.path(), CLOSED_PORT, PATIENT_TIMEOUT_MS)?;
+    let events = open_events(&events_file, "acme", "platform", &listener)?;
+    let reads = Arc::new(Semaphore::new(POOL));
     let engine = Arc::new(opened);
     let desktop_runtime = if desktop {
         let settings = core_config::load::load_module(&module_file)?.settings;
@@ -494,7 +550,7 @@ async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, kind: S
     } else {
         None
     };
-    let mut permits: Permits = vec![(Module::Commands, Arc::new(Semaphore::new(pool)))];
+    let mut permits: Permits = vec![(Module::Commands, Arc::new(Semaphore::new(pool))), (Module::Events, Arc::clone(&reads))];
     let mut mounted = vec![Module::Commands];
     if desktop {
         permits.push((Module::RemoteDesktop, Arc::new(Semaphore::new(pool))));
@@ -510,6 +566,7 @@ async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, kind: S
         &permits,
         Runtimes {
             commands: Some(&runtime),
+            events: Some(&events),
             remote_desktop: desktop_runtime.as_ref(),
             shell_open: shell_runtime.as_ref(),
             ..Runtimes::default()
@@ -542,6 +599,9 @@ async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, kind: S
         audit_log: config.audit_log,
         nats,
         fake,
+        hearing,
+        events,
+        reads,
     })
 }
 

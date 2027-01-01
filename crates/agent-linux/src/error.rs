@@ -328,4 +328,6 @@ pub enum ClamdError {
     Clamd,
     #[error("the clamd reply is not in a known form")]
     Unrecognised,
+    #[error("the date of the signatures cannot be read")]
+    UnreadableDate,
 }

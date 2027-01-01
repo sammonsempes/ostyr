@@ -84,7 +84,7 @@ const BODY_CAP: usize = 65_536;
 const PLACES: usize = 4;
 
 
-fn seen_line(agent: &str, seen_ms: i64, version: &str) -> String {
+pub fn seen_line(agent: &str, seen_ms: i64, version: &str) -> String {
     format!(
         "{}\n",
         serde_json::json!({ "out_agent": agent, "out_seen": seen_ms.to_string(), "out_version": version })

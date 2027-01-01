@@ -1,6 +1,6 @@
 use crate::binary::{
     accepting, edit_then_reload, fake_with, metrics_otlp_lines, post_status, refused_with, run_to_end, serve_then, serve_tls_then_interrupt,
-    write_site, CLOSED_PORT, PROGRAM,
+    traces_lines, write_site, CLOSED_PORT, PROGRAM,
 };
 use crate::types::{TestError, TestResult};
 use phishing_report::isolate::{ChildRequest, CHILD_ARGUMENT, EXIT_FAILED};
@@ -201,27 +201,50 @@ async fn a_live_tenant_change_is_refused_when_only_phishing_is_served() -> TestR
 }
 
 
-#[tokio::test(flavor = "multi_thread")]
-async fn removing_the_tls_settings_is_refused_when_only_phishing_is_served() -> TestResult {
-    let dir = tempdir()?;
-    let (fake, ca_pem) = fake_with(accepting()).await?;
-    let extra = phishing_lines(dir.path(), true, Some(PHISHING_TEXT))?;
-    let module_file = write_site(dir.path(), fake.port, &ca_pem, "phishing", &extra)?;
+/// The module file loses its two TLS lines while the binary serves: the edit is refused and audited.
+fn removing_the_tls_settings_is_refused(module_file: &Path) -> TestResult {
     let edit = || {
-        let text = fs::read_to_string(&module_file)?;
+        let text = fs::read_to_string(module_file)?;
         let kept = text
             .lines()
             .filter(|line| !line.contains("tls_certificate") && !line.contains("tls_key"))
             .collect::<Vec<_>>()
             .join("\n");
-        Ok(fs::write(&module_file, format!("{kept}\n"))?)
+        Ok(fs::write(module_file, format!("{kept}\n"))?)
     };
-    let audit = tokio::task::block_in_place(|| edit_then_reload(&module_file, &edit, "read at start only"))?;
+    let audit = tokio::task::block_in_place(|| edit_then_reload(module_file, &edit, "read at start only"))?;
     assert!(
         audit.contains("config.reload") && audit.contains("denied") && audit.contains("tls_"),
         "{audit}"
     );
     Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_the_tls_settings_is_refused_when_only_phishing_is_served() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = phishing_lines(dir.path(), true, Some(PHISHING_TEXT))?;
+    removing_the_tls_settings_is_refused(&write_site(dir.path(), fake.port, &ca_pem, "phishing", &extra)?)
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_the_tls_settings_is_refused_when_only_traces_is_served() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = traces_lines(dir.path(), true)?;
+    removing_the_tls_settings_is_refused(&write_site(dir.path(), fake.port, &ca_pem, "traces", &extra)?)
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_the_tls_settings_is_refused_when_only_metrics_otlp_is_served() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = metrics_otlp_lines(dir.path(), true, true)?;
+    removing_the_tls_settings_is_refused(&write_site(dir.path(), fake.port, &ca_pem, "metrics_otlp", &extra)?)
 }
 
 

@@ -2,7 +2,7 @@ use crate::commands::MAX_ENVELOPE_FILE_BYTES;
 use crate::error::SinkRefusal;
 use crate::limits::{admit_request, bounded_text, bump, check_claim, count_oversized, digest_text, open_slot, open_stream};
 use crate::model::{
-    Identity, PushSession, SlotKind, Subscription, EVENTS_PATH, HEARTBEAT_PATH, MAX_SUBSCRIBE_ENVELOPES, REPORT_PATH, SUBSCRIBE_PATH,
+    Identity, PushSession, RequestKind, SlotKind, Subscription, EVENTS_PATH, HEARTBEAT_PATH, MAX_SUBSCRIBE_ENVELOPES, REPORT_PATH, SUBSCRIBE_PATH,
     SUBSCRIBE_STREAM_SECONDS,
 };
 use crate::presence::{checked_version, record_beat};
@@ -153,7 +153,7 @@ pub fn identity_of<Message>(request: &tonic::Request<Message>) -> Result<Identit
 /// Answers with the identity taken from the certificate and the heartbeat interval; the request may only repeat that identity.
 pub async fn beat(state: SharedState, request: tonic::Request<BeatRequest>) -> Result<tonic::Response<BeatReply>, Status> {
     let identity = identity_of(&request)?;
-    admit_request(&state, &identity)?;
+    admit_request(&state, &identity, RequestKind::Control)?;
     check_claim(&state, &identity, &request.get_ref().tenant, &request.get_ref().agent_id)?;
     record_beat(&state, &identity, Instant::now());
     if let Some(tell) = &state.beats {
@@ -180,7 +180,7 @@ pub fn open_push(
     inbound: impl Stream<Item = Result<EventBatch, Status>> + Send + 'static,
 ) -> Result<tonic::Response<AckStream>, Status> {
     let verified = identity?;
-    admit_request(&state, &verified)?;
+    admit_request(&state, &verified, RequestKind::Control)?;
     let permit = open_stream(&state, &verified)?;
     let session = Arc::new(PushSession {
         state,
@@ -196,7 +196,7 @@ pub fn open_push(
 pub async fn acknowledge(session: Arc<PushSession>, received: Result<EventBatch, Status>) -> Result<EventAck, Status> {
     let state = &session.state;
     let batch = received.inspect_err(|status| count_oversized(state, status))?;
-    admit_request(state, &session.identity)?;
+    admit_request(state, &session.identity, RequestKind::Events)?;
     check_claim(state, &session.identity, &batch.tenant, &batch.agent_id)?;
     let sequence = batch.sequence;
     (state.events)(session.identity.clone(), batch).await.map_err(sink_failure)?;
@@ -229,7 +229,7 @@ pub fn within_size(state: &SharedState, envelope: &[u8]) -> bool {
 /// Streams the envelope bytes of the injected source, at most `MAX_SUBSCRIBE_ENVELOPES` of at most `MAX_ENVELOPE_FILE_BYTES` and for at most `SUBSCRIBE_STREAM_SECONDS` whatever wait is asked; the agent verifies each one.
 pub async fn subscribe(state: SharedState, request: tonic::Request<SubscribeRequest>) -> Result<tonic::Response<EnvelopeStream>, Status> {
     let identity = identity_of(&request)?;
-    admit_request(&state, &identity)?;
+    admit_request(&state, &identity, RequestKind::Control)?;
     check_claim(&state, &identity, &request.get_ref().tenant, &request.get_ref().agent_id)?;
     let permit = open_stream(&state, &identity)?;
     let counted = Arc::clone(&state);
@@ -249,7 +249,7 @@ pub async fn subscribe(state: SharedState, request: tonic::Request<SubscribeRequ
 /// Records the agent verdict on one envelope: counted and logged with the digest and the reason only.
 pub async fn report(state: SharedState, request: tonic::Request<CommandReport>) -> Result<tonic::Response<ReportReply>, Status> {
     let identity = identity_of(&request)?;
-    admit_request(&state, &identity)?;
+    admit_request(&state, &identity, RequestKind::Control)?;
     let verdict = request.get_ref();
     check_claim(&state, &identity, &verdict.tenant, &verdict.agent_id)?;
     let counter = if verdict.accepted {

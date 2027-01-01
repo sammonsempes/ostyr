@@ -1,47 +1,21 @@
 //! Repairs a log whose last line was cut: the cut end is kept in a file of its own, or the missing line feed is added, and a record says so.
 
 use crate::error::AuditError;
-use crate::log::{
-    log_cleanup_failure, names_file, new_log, open_anchored_below, remove_if_same, seal_checked, sync_file, AuditLog, Opener, LOG_FILE_MODE,
+use crate::log::{log_cleanup_failure, names_file, new_log, open_anchored_below, remove_if_same, sync_file, AuditLog, Opener, LOG_FILE_MODE};
+use crate::model::Record;
+use crate::tail::{
+    begins_like_a_record, completed_record, cut_end, log_cut_back_failure, log_kept_copy, torn_prefix, whole_record, write_whole, CutEnd,
+    MAX_TORN_FILES,
 };
-use crate::model::{Actor, ActorKind, NewEntry, Outcome, Record};
-use crate::tenant::AUDIT_TENANT;
-use crate::types::{Cutter, FileSyncer, FileWriter, Locker, ParameterMap};
-use crate::verify::{check_line, empty_scan, scan, unterminated, Scan, MAX_RECORD_BYTES};
+use crate::types::{Cutter, FileSyncer, FileWriter, Locker};
+use crate::verify::{empty_scan, scan, unterminated, Scan, MAX_RECORD_BYTES};
 use rustix::fs::{flock, linkat, openat, AtFlags, Dir, FlockOperation, Mode, OFlags, CWD};
 use rustix::io::Errno;
-use sha2::{Digest, Sha256};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
-use time::OffsetDateTime;
-
-
-pub const MAX_TORN_FILES: usize = 8;
-
-
-pub const TORN_ACTION: &str = "audit.torn_tail";
-
-
-pub const COMPLETED_ACTION: &str = "audit.tail_completed";
-
-
-pub const REPAIR_ACTOR: &str = "core-audit";
-
-
-pub const REPAIR_REQUEST: &str = "open";
-
-
-/// A completed line was written, but its writer died or was told that the write failed.
-pub const COMPLETED_NOTE: &str = "kept, although its caller was never told that it was written";
-
-
-pub const RECORD_START: &[u8] = b"{\"timestamp\":\"";
-
-
-pub const DIGEST_CHARS_IN_NAME: usize = 16;
 
 
 const LISTED_DIRECTORY: OFlags = OFlags::DIRECTORY.union(OFlags::CLOEXEC);
@@ -76,11 +50,6 @@ pub const SYSTEM_STEPS: RepairSteps = RepairSteps {
 
 pub fn lock_with(file: &File, operation: FlockOperation) -> Result<(), Errno> {
     flock(file, operation)
-}
-
-
-pub fn write_whole(mut file: &File, bytes: &[u8]) -> io::Result<()> {
-    file.write_all(bytes)
 }
 
 
@@ -157,23 +126,6 @@ pub fn repair_rest(place: &Place<'_>, file: &File, base: u64, found: Scan) -> Re
 }
 
 
-/// Without a verified record before it, the rest must begin like a record: any other file is left alone.
-pub fn begins_like_a_record(rest: &[u8]) -> bool {
-    rest.starts_with(RECORD_START) || RECORD_START.starts_with(rest)
-}
-
-
-/// The record the rest holds when only its line feed is missing and the ended line keeps within `max_line`.
-pub fn whole_record(found: &Scan, max_line: usize) -> Option<Record> {
-    let ended = [found.rest.as_slice(), b"\n"].concat();
-    if ended.len() > max_line {
-        None
-    } else {
-        check_line(&ended, &found.head).ok()
-    }
-}
-
-
 /// Returns the head of the repaired chain, which ends with the record of the repair.
 pub fn repair(place: &Place<'_>, file: &File, base: u64, found: &Scan) -> Result<String, AuditError> {
     let offset = base + found.length;
@@ -188,30 +140,9 @@ pub fn repair(place: &Place<'_>, file: &File, base: u64, found: &Scan) -> Result
 }
 
 
-pub fn repair_entry(place: &Place<'_>, action: &str, outcome: Outcome, parameters: ParameterMap) -> NewEntry {
-    NewEntry {
-        timestamp: OffsetDateTime::now_utc(),
-        actor: Actor {
-            kind: ActorKind::System,
-            id: REPAIR_ACTOR.to_owned(),
-        },
-        tenant: AUDIT_TENANT.to_owned(),
-        module: REPAIR_ACTOR.to_owned(),
-        action: action.to_owned(),
-        target: place.leaf.to_string_lossy().into_owned(),
-        outcome,
-        request_id: REPAIR_REQUEST.to_owned(),
-        justification: None,
-        parameters,
-    }
-}
-
-
 /// Adds the missing line feed and the record in one write; `end` is the length the log has now.
 pub fn complete(place: &Place<'_>, file: &File, end: u64, kept: &Record) -> Result<String, AuditError> {
-    let parameters = [("record".to_owned(), kept.hash.clone()), ("note".to_owned(), COMPLETED_NOTE.to_owned())];
-    let entry = repair_entry(place, COMPLETED_ACTION, Outcome::Success, parameters.into());
-    let (record, line) = seal_checked(entry, &kept.hash)?;
+    let (record, line) = completed_record(place.leaf, kept)?;
     write_or_cut_back(place, file, end, &format!("\n{line}")).map(|()| record.hash)
 }
 
@@ -219,15 +150,7 @@ pub fn complete(place: &Place<'_>, file: &File, end: u64, kept: &Record) -> Resu
 /// Copies the rest, syncs the copy and its directory, cuts the log after its last line feed, syncs it, then writes the record.
 pub fn move_aside(place: &Place<'_>, file: &File, offset: u64, found: &Scan) -> Result<String, AuditError> {
     let steps = place.opener.steps;
-    let digest = format!("{:x}", Sha256::digest(&found.rest));
-    let name = copy_name(place.leaf, offset, &digest);
-    let parameters = [
-        ("bytes".to_owned(), found.rest.len().to_string()),
-        ("sha256".to_owned(), digest),
-        ("file".to_owned(), name.to_string_lossy().into_owned()),
-    ];
-    let entry = repair_entry(place, TORN_ACTION, Outcome::Failure, parameters.into());
-    let (record, line) = seal_checked(entry, &found.head)?;
+    let CutEnd { name, record, line } = cut_end(place.leaf, offset, found)?;
     let directory = open_directory(place, found)?;
     let made = keep_copy(place, &directory, &name, &found.rest)?;
     let end = offset + found.rest.len() as u64;
@@ -267,21 +190,6 @@ pub fn still_ends_at(file: &File, end: u64, found: &Scan) -> Result<(), AuditErr
     } else {
         Err(unterminated(found))
     }
-}
-
-
-/// `<log>.torn-<offset>-<16 hex of the digest>`: the same cut end always gets the same name.
-pub fn copy_name(leaf: &OsStr, offset: u64, digest: &str) -> OsString {
-    let mut name = torn_prefix(leaf);
-    name.push(format!("{offset}-{digest:.DIGEST_CHARS_IN_NAME$}"));
-    name
-}
-
-
-pub fn torn_prefix(leaf: &OsStr) -> OsString {
-    let mut prefix = leaf.to_os_string();
-    prefix.push(".torn-");
-    prefix
 }
 
 
@@ -350,13 +258,6 @@ pub fn remove_copy(place: &Place<'_>, name: &OsStr, copy: &File) {
 }
 
 
-/// A cut that answered an error may have taken effect: the copy is then the only one of the cut end.
-pub fn log_kept_copy(error: &AuditError) {
-    let reason = error.to_string();
-    tracing::warn!(reason, "copy kept after a failed cut");
-}
-
-
 /// Writes and syncs the end of the repair; a failure cuts the log back to `end`, so no half record of ours stays.
 pub fn write_or_cut_back(place: &Place<'_>, file: &File, end: u64, text: &str) -> Result<(), AuditError> {
     let steps = place.opener.steps;
@@ -370,10 +271,4 @@ pub fn write_or_cut_back(place: &Place<'_>, file: &File, end: u64, text: &str) -
                 .for_each(log_cut_back_failure);
         })?;
     Ok(())
-}
-
-
-pub fn log_cut_back_failure(error: &io::Error) {
-    let reason = error.to_string();
-    tracing::warn!(reason, "audit repair not undone");
 }

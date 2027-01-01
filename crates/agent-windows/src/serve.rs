@@ -6,6 +6,8 @@ use crate::av_scan::{av_scan_execute_fn, run_scan_worker, scan_permit, scan_queu
 use crate::cursor::{cursor_path, cursor_temporary_path};
 use crate::deploy::deploy_step_fn;
 use crate::deploy_interrupted::settle_interrupted;
+use crate::deploy_pending::registry_reader;
+use crate::deploy_restart::restart_keys;
 use crate::deploy_slot::{deploy_execute_fn, unsupported_body, DeployEnv};
 use crate::deploy_state::held_links;
 use crate::desktop::{desktop_execute_fn, desktop_queue, production_desktop, run_desktop_worker};
@@ -840,6 +842,8 @@ pub fn deploy_env(state_dir: &Path, stop: &Arc<AtomicBool>) -> DeployEnv {
         run: deploy_step_fn(),
         locate: locate_winget,
         service: SERVICE_READ_FN,
+        registry: registry_reader(),
+        restart: restart_keys(),
         protect: PROTECT_FN,
         open: TRUSTED_OPEN,
         links: held_links,

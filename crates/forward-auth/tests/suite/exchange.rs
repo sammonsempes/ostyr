@@ -140,6 +140,7 @@ pub fn entry(host: &str, target: &str) -> CodeEntry {
         target: target.to_owned(),
         source: CLIENT.to_owned(),
         expires: NOW + CODE_SECONDS,
+        session_end: u64::MAX,
     }
 }
 
@@ -655,6 +656,7 @@ async fn a_minted_code_redeems_through_the_whole_exchange_with_the_matching_star
             binding: &digest_text(START),
             target: "/p",
             source: CLIENT,
+            session_end: u64::MAX,
         },
     )?;
     let response = redeem_code(&runtime, req(&code)).await?;

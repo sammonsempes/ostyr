@@ -9,6 +9,7 @@ use agent_linux::docker_logs::{
     follow_counts, handle_trusted, idle_after, is_container_id, judge_dir, log_counts, log_path, newcomers, progress_at, record_new, release_idle,
     run_docker, scan_dir, share_lines, store_cursor, tick_budgets, tick_marked, DockerProgress, DOCKER_CURSOR_SUFFIX, NO_CURSOR,
 };
+use agent_linux::docker_names::read_names;
 use agent_linux::error::SourceError;
 use agent_linux::lanes::DOCKER_LANE;
 use agent_linux::model::{DockerCounts, DockerEnv, DockerFollowed, DockerHeld, DockerLogsSettings, DockerNames, SourceSettings};
@@ -179,6 +180,7 @@ fn rig() -> Result<Rig, Box<dyn std::error::Error>> {
         spawn: spawn_named,
         host: None,
         store: counting_store,
+        read_names,
     };
     Ok(Rig { dir, env, containers })
 }
@@ -471,7 +473,7 @@ fn a_containers_handle_that_cannot_be_listed_is_counted_refused() -> TestResult 
     let file = rig.dir.path().join("plain");
     fs::write(&file, "x")?;
     let handle = std::os::fd::OwnedFd::from(File::open(&file)?);
-    let (found, counts) = agent_linux::docker_logs::scan_open(&handle, &enabled(&rig), 0);
+    let (found, counts) = agent_linux::docker_logs::scan_open(&handle, 0);
     assert!(found.is_empty());
     assert_eq!(counts.dir_refused, 1);
     Ok(())
@@ -479,19 +481,22 @@ fn a_containers_handle_that_cannot_be_listed_is_counted_refused() -> TestResult 
 
 
 #[test]
-fn an_excluded_id_is_never_opened() -> TestResult {
+fn an_excluded_id_is_never_read() -> TestResult {
     let _log = scoped_logging();
     let rig = rig()?;
     let skipped = id_of('a');
     container(&rig, &skipped, &records(1))?;
     container(&rig, &id_of('b'), &records(1))?;
     let settings = DockerLogsSettings {
-        exclude_ids: vec![skipped],
+        exclude_ids: vec![skipped.clone()],
         ..enabled(&rig)
     };
     let (counts, held) = round(&rig, &settings, None)?;
     assert_eq!((counts.spooled, counts.excluded), (1, 1));
     assert_eq!(held.followers.keys().collect::<Vec<_>>(), vec![&id_of('b')]);
+    assert!(spooled(&rig)?
+        .iter()
+        .all(|event| event.pointer("/container/id") != Some(&Value::String(skipped.clone()))));
     Ok(())
 }
 
@@ -954,6 +959,7 @@ fn ones() -> DockerCounts {
         scan_truncated: 1,
         files_over_cap: 1,
         excluded: 1,
+        excluded_unnamed: 1,
         no_log: 1,
         open_refused: 1,
         cursor_invalid: 1,
@@ -993,6 +999,7 @@ fn counts_add_field_by_field() -> TestResult {
         scan_truncated: TWO,
         files_over_cap: TWO,
         excluded: TWO,
+        excluded_unnamed: TWO,
         no_log: TWO,
         open_refused: TWO,
         cursor_invalid: TWO,
@@ -1107,6 +1114,7 @@ fn every_lost_count_alone_is_logged_and_nothing_else_is() -> TestResult {
         |counts| counts.spooled = 1,
         |counts| counts.no_log = 1,
         |counts| counts.excluded = 1,
+        |counts| counts.excluded_unnamed = 1,
         |counts| counts.cursors_dropped = 1,
     ];
     totals.iter().try_for_each(|set| -> TestResult {
@@ -1362,7 +1370,7 @@ fn a_cursor_of_a_container_still_on_disk_is_never_aged_and_a_followed_one_neithe
     let (_counts, held) = round(&rig, &enabled(&rig), None)?;
     let base = cursor_base(&rig.env)?;
     let before: BTreeMap<String, u32> = BTreeMap::from([(id.clone(), GRACE_ROUNDS)]);
-    let on_disk = std::collections::BTreeSet::from([id.as_str()]);
+    let on_disk = std::collections::BTreeSet::from([id.clone()]);
     let (gone, counts) = age_cursors(&rig.env, &base, &on_disk, &BTreeMap::new(), &before)?;
     assert!(gone.is_empty() && counts.cursors_dropped == 0);
     assert_eq!(cursor_files(&rig)?.len(), 1);

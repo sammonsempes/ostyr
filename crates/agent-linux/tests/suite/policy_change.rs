@@ -246,6 +246,40 @@ fn a_good_policy_changes_the_live_value_and_raises_the_version_after_the_confirm
 }
 
 
+/// The order is obeyed for all it says but the probe: the file of `build` does not turn it on, and says so.
+#[test]
+fn a_policy_that_turns_the_probe_on_is_applied_and_the_probe_stays_off() -> TestResult {
+    let rig = build(None, false)?;
+    let text = format!("{GOOD}exec_probe:\n  enabled: true\n");
+    run_policy_order(&rig.env, &order(1), &text);
+    let live = core_config::reload::current_config(&rig.env.engine);
+    assert_eq!((live.exec_probe.enabled, live.probe_kept_off_by_file), (false, true));
+    assert_eq!((live_poll(&rig), live_digest(&rig)), (FIRST_POLL, Some(digest_of(&text))));
+    assert_eq!(stored_version(&rig).as_deref(), Some("1\n"));
+    let lines = spooled(&rig)?;
+    assert_eq!(
+        lines.get(1).and_then(|event| pointer(event, "/agent/policy/state")),
+        Some(&json!("policy_applied"))
+    );
+    Ok(())
+}
+
+
+/// The check of an order starts from the live settings, where the last policy turned the probe off: its result must reach nothing.
+#[test]
+fn an_order_that_turns_the_probe_back_on_is_read_from_the_file() -> TestResult {
+    let rig = build(None, false)?;
+    fs::write(&rig.settings, format!("{PATHS}exec_probe:\n  enabled: true\n"))?;
+    run_policy_order(&rig.env, &order(1), "exec_probe: {enabled: false}\n");
+    assert!(!core_config::reload::current_config(&rig.env.engine).exec_probe.enabled);
+    run_policy_order(&rig.env, &order(SECOND_VERSION), "exec_probe: {enabled: true}\n");
+    let live = core_config::reload::current_config(&rig.env.engine);
+    assert_eq!((live.exec_probe.enabled, live.probe_kept_off_by_file), (true, false));
+    assert_eq!(stored_version(&rig).as_deref(), Some("2\n"));
+    Ok(())
+}
+
+
 #[test]
 fn the_applied_event_is_a_valid_ingest_message() -> TestResult {
     let line = policy_applied_event(SECOND_VERSION, &digest_of(GOOD), "2026-12-13T00:00:00Z");

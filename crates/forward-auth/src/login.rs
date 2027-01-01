@@ -251,12 +251,13 @@ pub fn rd_target(url: &Url, sb: String) -> RdTarget {
 }
 
 
-/// 503 for a table or random failure, 429 for the per-source cap: named and audited, before any cookie.
+/// 503 for a table or random failure, 429 for the per-source cap, 401 for a sign-in that has ended: named and audited, before any cookie.
 pub fn code_refusal(app: &ApiState, who: (&str, &str), failure: CodeRefusal) -> ApiError {
     let error = match failure {
         CodeRefusal::TableFull => ApiError::Busy,
         CodeRefusal::SourceFull => ApiError::TooManyRequests,
         CodeRefusal::Random => ApiError::Internal,
+        CodeRefusal::SessionEnded => ApiError::Unauthorized,
     };
     refusal(app, who.0, who.1, refusal_word(failure), Outcome::Denied, error)
 }
@@ -268,9 +269,9 @@ pub fn issue_code(
     runtime: &Runtime,
     rights: &Rights,
     who: (&str, &str),
-    grant: (&RdTarget, &str, &[String]),
+    grant: (&RdTarget, &str, &[String], u64),
 ) -> Result<String, ApiError> {
-    let (rd, subject, held) = grant;
+    let (rd, subject, held, session_end) = grant;
     let groups = host_groups(rights, &rd.host, held);
     if groups.is_empty() {
         Err(refusal(app, who.0, who.1, WORD_NO_GROUP, Outcome::Denied, ApiError::Forbidden))
@@ -282,6 +283,7 @@ pub fn issue_code(
             binding: &rd.sb,
             target: &rd.target,
             source: who.1,
+            session_end,
         };
         mint_code(&runtime.codes, app.random, (runtime.clock)(), &new)
             .map(|code| exchange_url(&rd.host, &code))
@@ -300,10 +302,10 @@ pub fn code_redirect(location: &str) -> Response {
 }
 
 
-/// A valid auth-host session and a valid `rd` need no passkey: a code for the target host, or a 403 when no group reaches it.
+/// A valid auth-host session and a valid `rd` need no passkey: a code for the target host that carries that session's end, or a 403 when no group reaches it.
 pub fn sso_redirect(app: &SharedState, runtime: &Runtime, gated: &Gated, rd: &RdTarget, claims: &Claims) -> Result<Response, ApiError> {
     let source = rate_key(gated.peer).to_string();
-    let grant = (rd, claims.subject.as_str(), claims.groups.as_slice());
+    let grant = (rd, claims.subject.as_str(), claims.groups.as_slice(), claims.expires_at);
     issue_code(app, runtime, &gated.rights, (&gated.request_id, &source), grant).map(|location| code_redirect(&location))
 }
 

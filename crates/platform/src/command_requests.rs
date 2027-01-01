@@ -3,9 +3,9 @@
 
 
 use crate::commands::{
-    action_text, body_bytes, caller_of, finished, issue_entry, parse_json, policy_digest, policy_text, refusal_response, target_of, update_action,
-    Caller, CommandsState, PolicyBody, Refusal, UpdateBody, BODY_LIMIT, IDENTITY_REFUSED, INTERNAL, INVALID_AGENT, INVALID_TARGET, INVALID_TICKET,
-    POOL_FULL, REQUESTS_FULL, UNAVAILABLE,
+    action_text, body_bytes, caller_of, check_present, finished, issue_entry, parse_json, policy_digest, policy_text, refusal_response, target_of,
+    update_action, Caller, CommandsState, PolicyBody, Refusal, UpdateBody, BODY_LIMIT, IDENTITY_REFUSED, INTERNAL, INVALID_AGENT, INVALID_TARGET,
+    INVALID_TICKET, POOL_FULL, REQUESTS_FULL, UNAVAILABLE,
 };
 use crate::types::{EncodeFn, StoreCommandFn, StoreFuture};
 use agent_command::model::Action;
@@ -29,7 +29,7 @@ use core_config::reload::ReloadEngine;
 use core_pg::scope::{tenant_scope, TenantScope};
 use core_pg::settings::PgSettings;
 use remote_shell::backend::pg_execute;
-use remote_shell::command_request::create_command_request;
+use remote_shell::command_request::{check_new_command, create_command_request};
 use remote_shell::command_request_model::NewCommandRequest;
 use remote_shell::error::{RequestError, StoreError};
 use remote_shell::request::REQUEST_LIFETIME_SECONDS;
@@ -203,6 +203,19 @@ pub fn request_refusal(error: &RequestError) -> Refusal {
 }
 
 
+/// The form the register checks and stores.
+pub fn new_command(stored: &StoredCommand) -> NewCommandRequest<'_> {
+    NewCommandRequest {
+        requester: &stored.requester,
+        asset: &stored.asset,
+        ticket: &stored.ticket,
+        action: &stored.action,
+        digest: &stored.digest,
+        summary: &stored.summary,
+    }
+}
+
+
 /// One connection per request from the module's own pool (a full pool is a 429); the tenant scope is built here from the identity's tenant.
 pub async fn pg_store(
     engine: Arc<ReloadEngine<PgSettings>>,
@@ -214,15 +227,7 @@ pub async fn pg_store(
     let scope = tenant_scope(&tenant).map_err(StoreError::from)?;
     let held = lease(&engine, &permits).await.map_err(StoreError::from)?;
     let mut exec = |bound: &TenantScope, statement: Statement| pg_execute(&held.client, held.deadline, bound.clone(), statement);
-    let new = NewCommandRequest {
-        requester: &stored.requester,
-        asset: &stored.asset,
-        ticket: &stored.ticket,
-        action: &stored.action,
-        digest: &stored.digest,
-        summary: &stored.summary,
-    };
-    create_command_request(&mut exec, &scope, &new, now, os_random).await
+    create_command_request(&mut exec, &scope, &new_command(&stored), now, os_random).await
 }
 
 
@@ -280,20 +285,24 @@ pub fn requested_view(stored: StoredCommand, request_id: String, now: i64) -> Re
 }
 
 
-/// The digest and the summary are the platform's; the row is created for the session user, never a body field.
-pub async fn create_command(caller: &Caller, commands: &CommandsState, spec: CommandSpec) -> Result<RequestedView, Refusal> {
-    let runtime = &commands.runtime;
-    let tenant = &caller.identity.tenant;
-    let digest = command_digest(runtime.encode, tenant, &spec.agent, &action_of(&spec.action))?;
-    let now = now_of(caller);
-    let stored = StoredCommand {
+/// The digest and the summary are the platform's; the row is for the session user, never a body field.
+pub fn stored_command(caller: &Caller, commands: &CommandsState, spec: CommandSpec) -> Result<StoredCommand, Refusal> {
+    let digest = command_digest(commands.runtime.encode, &caller.identity.tenant, &spec.agent, &action_of(&spec.action))?;
+    Ok(StoredCommand {
         requester: caller.user.clone(),
-        asset: spec.agent.clone(),
+        asset: spec.agent,
         ticket: spec.ticket,
         action: action_text(&spec.action).to_owned(),
         digest,
         summary: spec.summary,
-    };
+    })
+}
+
+
+pub async fn create_command(caller: &Caller, commands: &CommandsState, stored: StoredCommand) -> Result<RequestedView, Refusal> {
+    let runtime = &commands.runtime;
+    let tenant = &caller.identity.tenant;
+    let now = now_of(caller);
     let kept = stored.clone();
     let request_id = (runtime.store_request)(Arc::clone(&commands.engine), Arc::clone(&commands.permits), tenant.clone(), stored, now)
         .await
@@ -302,6 +311,7 @@ pub async fn create_command(caller: &Caller, commands: &CommandsState, spec: Com
 }
 
 
+/// The register's own checks of the form come first, so an absent machine never hides a wrong ticket; then the machine is asked for, before any row.
 pub async fn request_update(caller: &Caller, commands: &CommandsState, body: &UpdateRequestBody) -> Result<RequestedView, Refusal> {
     let plain = update_body_of(body);
     let target = target_of(&body.agent);
@@ -314,7 +324,10 @@ pub async fn request_update(caller: &Caller, commands: &CommandsState, body: &Up
         ticket: body.ticket.clone(),
         summary,
     };
-    let view = create_command(caller, commands, spec).await.map_err(deny)?;
+    let stored = stored_command(caller, commands, spec).map_err(deny)?;
+    check_new_command(&new_command(&stored)).map_err(|error| deny(request_refusal(&error)))?;
+    check_present(caller, commands, &body.agent).await.map_err(deny)?;
+    let view = create_command(caller, commands, stored).await.map_err(deny)?;
     request_granted(caller, ACTION_UPDATE, &body.agent, &view);
     Ok(view)
 }
@@ -336,7 +349,8 @@ pub async fn request_policy(caller: &Caller, commands: &CommandsState, body: &Po
         ticket: body.ticket.clone(),
         summary,
     };
-    let view = create_command(caller, commands, spec).await.map_err(deny)?;
+    let stored = stored_command(caller, commands, spec).map_err(deny)?;
+    let view = create_command(caller, commands, stored).await.map_err(deny)?;
     request_granted(caller, ACTION_CHANGE_POLICY, &body.agent, &view);
     Ok(view)
 }
@@ -383,9 +397,18 @@ pub fn request_input<Body: serde::de::DeserializeOwned>(query: Option<String>, b
         (status = 400, description = "Malformed body, unknown field, bad agent id, ticket or payload, or a query string", body = ErrorBody),
         (status = 401, description = "No valid session", body = ErrorBody),
         (status = 403, description = "Permission denied or identity refused", body = ErrorBody),
+        (
+            status = 409,
+            description = "`machine_absent`: not heard from in the last two minutes, off or busy with an installation; no request is made",
+            body = ErrorBody
+        ),
         (status = 413, description = "Body over its limit", body = ErrorBody),
         (status = 429, description = "Too many pending requests or pool full", body = ErrorBody),
-        (status = 503, description = "Not configured or the register is unavailable", body = ErrorBody)
+        (
+            status = 503,
+            description = "`presence_unavailable`: whether the machine is there cannot be read; or not configured, or the register is unavailable",
+            body = ErrorBody
+        )
     )
 )]
 pub async fn update_request_endpoint(

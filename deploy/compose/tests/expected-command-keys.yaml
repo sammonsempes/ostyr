@@ -17,3 +17,21 @@ keys:
     not_before: NOT_BEFORE
     not_after: NOT_AFTER
     actions: [change_policy]
+  - id: scan-1
+    class: sensitive
+    public_key: PUBLIC_KEY
+    not_before: NOT_BEFORE
+    not_after: NOT_AFTER
+    actions: [av_scan]
+  - id: deploy-1
+    class: sensitive
+    public_key: PUBLIC_KEY
+    not_before: NOT_BEFORE
+    not_after: NOT_AFTER
+    actions: [deploy_package]
+  - id: shell-1
+    class: sensitive
+    public_key: PUBLIC_KEY
+    not_before: NOT_BEFORE
+    not_after: NOT_AFTER
+    actions: [open_shell]

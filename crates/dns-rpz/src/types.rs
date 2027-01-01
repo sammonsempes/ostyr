@@ -22,6 +22,10 @@ pub type GroupKillFn = fn(&mut std::process::Child) -> io::Result<()>;
 pub type ClockFn<'a> = dyn Fn() -> OffsetDateTime + 'a;
 
 
+/// The monotonic clock of a round's deadline; production passes `Instant::now`.
+pub type MonotonicFn<'a> = dyn Fn() -> std::time::Instant + 'a;
+
+
 pub type WaitFn<'a> = dyn Fn(Duration) -> bool + 'a;
 
 

@@ -642,6 +642,16 @@ pub fn fetch_staged(env: &StageEnv, runtime: &Handle, order: &UpdateOrder, stage
 }
 
 
+/// Removes what an earlier order left in the stage directory, under the slot of this one; what cannot be removed is logged and `busy`, tried again at the next order.
+pub fn clear_stage(stage: &Path) -> Result<(), &'static str> {
+    let leftovers = entries_if_present(stage).map_err(|error| unreadable(&error))?;
+    leftovers.iter().try_for_each(remove_file).map_err(|error| {
+        error!(kind = ?error.kind(), "a leftover staged update was not removed");
+        WORD_BUSY
+    })
+}
+
+
 /// The whole stage, in order; every refusal is a closed word and leaves no staged file. The two directories stay open for the install.
 pub fn stage_checked(env: &StageEnv, order: &UpdateOrder, runtime: &Handle) -> Result<(ProtectedDir, ProtectedDir), &'static str> {
     check_signature(env, order)?;
@@ -651,10 +661,10 @@ pub fn stage_checked(env: &StageEnv, order: &UpdateOrder, runtime: &Handle) -> R
         Err(WORD_SIZE_MISMATCH)?;
     }
     let pending = entry_exists(&update.path.join(PENDING_FILE)).map_err(|error| unreadable(&error))?;
-    let occupied = !entries_if_present(&stage.path).map_err(|error| unreadable(&error))?.is_empty();
-    if pending || occupied {
+    if pending {
         Err(WORD_BUSY)
     } else {
+        clear_stage(&stage.path)?;
         fetch_staged(env, runtime, order, &stage.path).map(|()| (update, stage))
     }
 }

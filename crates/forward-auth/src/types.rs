@@ -146,6 +146,17 @@ pub struct MintRequest<'a> {
     pub subject: &'a str,
     pub groups: &'a [String],
     pub host: &'a str,
+    /// The end of the sign-in this session comes from; `None` only for the sign-in itself, right after a passkey.
+    pub sign_in_end: Option<u64>,
+}
+
+
+/// A fresh cookie value, the second its session ends and the seconds left until then, all from one reading of the clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Minted {
+    pub value: String,
+    pub ends_at: u64,
+    pub max_age: u64,
 }
 
 
@@ -266,6 +277,7 @@ pub struct CodeEntry {
     pub target: String,
     pub source: String,
     pub expires: u64,
+    pub session_end: u64,
 }
 
 

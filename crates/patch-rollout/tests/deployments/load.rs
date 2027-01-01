@@ -3,10 +3,12 @@ use crate::types::{Recorded, TestResult};
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_audit::model::{NewEntry, Outcome};
+use core_config::error::ConfigError;
 use core_config::reload::{current_config, reload, ReloadContext, ReloadEngine, ReloadOutcome};
+use core_config::trusted_file::TrustedFileError;
 use core_config::types::SharedAuditFn;
 use patch_rollout::deploy_file::{digest_of, file_key, parse_deployments};
-use patch_rollout::deploy_load::{load_deployments, open_deployments_engine};
+use patch_rollout::deploy_load::{load_at_start, load_deployments, open_deployments_engine, read_refusal};
 use patch_rollout::types::LoadedDeployments;
 use std::fs;
 use std::io;
@@ -330,5 +332,94 @@ fn a_name_read_as_a_private_key_never_erases_the_file_digest() -> TestResult {
     let diff = last_parameter(&recorded, "diff")?;
     assert!(diff.starts_with(&format!("--- a/{}\n", file_key(&digest_of(text.as_bytes())))));
     assert!(diff.ends_with("--- a/deployments.a[REDACTED]"));
+    Ok(())
+}
+
+
+#[test]
+fn a_file_absent_at_the_start_is_no_refusal_and_loads_once_it_is_there() -> TestResult {
+    let dir = tempdir()?;
+    let (engine, recorded) = engine_with_audit(&dir.path().join(FILE));
+    assert_eq!(load_at_start(&engine), None);
+    assert_eq!(loaded_digest(&engine), None);
+    assert_eq!(outcomes(&recorded)?, []);
+    write_in(dir.path(), EXAMPLE)?;
+    assert!(matches!(load_at_start(&engine), Some(ReloadOutcome::Applied { .. })));
+    assert_eq!(loaded_digest(&engine), Some(digest_of(EXAMPLE.as_bytes())));
+    assert_eq!(outcomes(&recorded)?, [Outcome::Success]);
+    Ok(())
+}
+
+
+#[test]
+fn a_file_removed_after_a_load_is_refused_at_the_start_and_at_a_reload() -> TestResult {
+    let dir = tempdir()?;
+    let path = write_in(dir.path(), EXAMPLE)?;
+    let (engine, recorded) = engine_with_audit(&path);
+    fs::remove_file(&path)?;
+    assert!(matches!(load_at_start(&engine), Some(ReloadOutcome::Refused { .. })));
+    assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }));
+    assert_eq!(loaded_digest(&engine), Some(digest_of(EXAMPLE.as_bytes())));
+    assert_eq!(outcomes(&recorded)?, [Outcome::Success, Outcome::Denied, Outcome::Denied]);
+    assert!(!last_parameter(&recorded, "reason")?.contains(FILE));
+    Ok(())
+}
+
+
+#[test]
+fn a_reload_after_the_start_still_refuses_a_file_that_never_was() -> TestResult {
+    let dir = tempdir()?;
+    let (engine, recorded) = engine_with_audit(&dir.path().join(FILE));
+    assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }));
+    assert_eq!(outcomes(&recorded)?, [Outcome::Denied]);
+    Ok(())
+}
+
+
+#[test]
+fn everything_but_an_absent_file_is_refused_and_audited_at_the_start() -> TestResult {
+    let dir = tempdir()?;
+    let at = |name: &str| dir.path().join(name);
+    fs::write(at("bad"), "tenant: acme\n")?;
+    fs::write(at("open"), EXAMPLE)?;
+    fs::set_permissions(at("open"), fs::Permissions::from_mode(GROUP_WRITABLE))?;
+    fs::create_dir(at("folder"))?;
+    symlink(at("nowhere"), at("link"))?;
+    for name in ["bad", "open", "folder", "link", "no-parent/deployments.yaml", "bad/deployments.yaml"] {
+        let (engine, recorded) = engine_with_audit(&at(name));
+        assert!(matches!(load_at_start(&engine), Some(ReloadOutcome::Refused { .. })), "{name}");
+        assert_eq!(loaded_digest(&engine), None, "{name}");
+        assert_eq!(outcomes(&recorded)?, [Outcome::Denied, Outcome::Denied], "{name}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_file_that_cannot_be_opened_is_a_refusal_at_the_start_never_an_absent_one() -> TestResult {
+    let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+    let refusal = read_refusal(TrustedFileError::Io(denied()));
+    assert!(
+        matches!(&refusal, ConfigError::WatchedFile { reason, .. } if reason.starts_with("read: io: ")),
+        "{refusal}"
+    );
+    let absent = read_refusal(TrustedFileError::Io(io::Error::from(io::ErrorKind::NotFound)));
+    assert!(
+        matches!(&absent, ConfigError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound),
+        "{absent}"
+    );
+    let dir = tempdir()?;
+    let (opened, recorded) = engine_with_audit(&dir.path().join(FILE));
+    let engine = ReloadEngine {
+        loader: Box::new(move || {
+            Err(ConfigError::Io {
+                file: "deployments".to_owned(),
+                source: denied(),
+            })
+        }),
+        ..opened
+    };
+    assert!(matches!(load_at_start(&engine), Some(ReloadOutcome::Refused { .. })));
+    assert_eq!(outcomes(&recorded)?, [Outcome::Denied]);
     Ok(())
 }

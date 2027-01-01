@@ -7,14 +7,15 @@ use crate::command_outcomes::{command_outcomes_access, command_outcomes_document
 #[cfg(unix)]
 use crate::commands::{
     commands_access, commands_document, commands_mounted, CommandsRuntime, MIGRATIONS as COMMANDS_MIGRATIONS,
-    MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_KEYS_FILE, SETTING_NATS_FILE, SETTING_POLICIES_DIR, SETTING_POLICY_SEED_FILE,
-    SETTING_RELEASE_SEED_FILE,
+    MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_AV_SCAN_SEED_FILE, SETTING_KEYS_FILE, SETTING_NATS_FILE, SETTING_POLICIES_DIR,
+    SETTING_POLICY_SEED_FILE, SETTING_RELEASE_SEED_FILE,
 };
 #[cfg(windows)]
 use crate::commands_unsupported::{
     agents_access, agents_document, command_outcomes_access, command_outcomes_document, command_outcomes_mounted, commands_access, commands_document,
-    commands_mounted, CommandsRuntime, MIGRATIONS as COMMANDS_MIGRATIONS, MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_AGENT_MAP_FILE,
-    SETTING_APPROVAL_POLICY_FILE, SETTING_KEYS_FILE, SETTING_NATS_FILE, SETTING_POLICIES_DIR, SETTING_POLICY_SEED_FILE, SETTING_RELEASE_SEED_FILE,
+    commands_mounted, software_list_access, software_list_document, CommandsRuntime, MIGRATIONS as COMMANDS_MIGRATIONS,
+    MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_AGENT_MAP_FILE, SETTING_APPROVAL_POLICY_FILE, SETTING_AV_SCAN_SEED_FILE, SETTING_KEYS_FILE,
+    SETTING_NATS_FILE, SETTING_POLICIES_DIR, SETTING_POLICY_SEED_FILE, SETTING_RELEASE_SEED_FILE,
 };
 use crate::cost::{cost_mounted, CostRuntime, SETTING_COST_LOADER_FILE, SETTING_COST_READER_FILE};
 use crate::database_health::{database_health, database_health_access, database_health_document, database_health_router, pg_probe};
@@ -63,6 +64,8 @@ use crate::shell_open::{shell_open_access, shell_open_document, shell_open_mount
 use crate::shell_open_unsupported::{shell_open_access, shell_open_document, shell_open_mounted, ShellOpenRuntime};
 use crate::sla::sla_mounted;
 use crate::software::{read_default, software_mounted, SoftwareRuntime, SETTING_ASSIGNMENT_FILE, SETTING_CATALOGUE_FILE, SETTING_INVENTORY_DIR};
+#[cfg(unix)]
+use crate::software_list::{software_list_access, software_list_document};
 use crate::traces::{
     traces_access, traces_document, traces_router, TracesRuntime, SETTING_SENDERS_FILE, SETTING_TRACES_SAMPLING, SETTING_TRACES_SETTINGS,
 };
@@ -147,7 +150,7 @@ pub const SETTING_RELAY_KEYS_FILE: &str = "remote_desktop.relay_keys_file";
 pub const SETTING_MAX_CLAIMS: &str = "remote_desktop.max_claims_in_flight";
 
 
-pub const BASE_START_ONLY: [&str; 46] = [
+pub const BASE_START_ONLY: [&str; 47] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
@@ -194,6 +197,7 @@ pub const BASE_START_ONLY: [&str; 46] = [
     SETTING_SHELL_RECORDINGS_DIR,
     SETTING_DEPLOYMENTS_FILE,
     SETTING_DEPLOY_SEED_FILE,
+    SETTING_AV_SCAN_SEED_FILE,
 ];
 
 
@@ -621,7 +625,7 @@ pub fn module_router(
             .map(|held| events_mounted(held, permits).merge(command_outcomes_mounted(held, permits))),
         Module::Commands => commands
             .ok_or(PlatformError::MissingCommandsRuntime)
-            .map(|held| commands_mounted(held, engine, permits)),
+            .map(|held| commands_mounted(held, engine, permits, events.zip(events_permits))),
         Module::Status => page.ok_or(PlatformError::MissingPageFile).map(|held| {
             status_page::api::status_router(status_page::backend::pg_backend(
                 Arc::clone(engine),
@@ -671,6 +675,7 @@ pub fn module_access(module: Module) -> AccessTable {
             .into_iter()
             .chain(command_outcomes_access())
             .chain(agents_access())
+            .chain(software_list_access())
             .collect(),
         Module::MetricsOtlp => metrics_otlp_access(),
         Module::Metrics => metrics_access(),
@@ -718,6 +723,7 @@ pub fn module_document(module: Module) -> OpenApiDocument {
             let mut document = hunt_packs::events_api::events_document();
             document.merge(command_outcomes_document());
             document.merge(agents_document());
+            document.merge(software_list_document());
             document
         }
         Module::MetricsOtlp => metrics_otlp_document(),

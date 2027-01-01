@@ -1,5 +1,6 @@
 use crate::agent_acks::Acks;
 use crate::common::types::TestResult;
+use cmdb::model::AssetKind;
 use core_config::types::BoxError;
 use metrics_ingest::agent_writer::{start_writer, sync_front, WriteReport};
 use metrics_ingest::cardinality::CardinalityState;
@@ -28,6 +29,14 @@ const AGENTS: usize = 3;
 
 
 const EVENT: &str = r#"{"event":{"kind":"metric","dataset":"ostyr.host_metrics"},"host":{"name":"<script>"},"metrics":{"system.uptime":10}}"#;
+
+
+const WINDOWS_LINE: &str =
+    r#"{"event":{"kind":"metric","dataset":"ostyr.host_metrics"},"host":{"name":"pc-1","os":{"type":"windows"}},"metrics":{"system.uptime":10}}"#;
+
+
+const LINUX_LINE: &str =
+    r#"{"event":{"kind":"metric","dataset":"ostyr.host_metrics"},"host":{"name":"web-1","os":{"type":"linux"}},"metrics":{"system.uptime":10}}"#;
 
 
 fn held<Item>(mutex: &Mutex<Item>) -> MutexGuard<'_, Item> {
@@ -138,5 +147,39 @@ fn a_stalled_cmdb_worker_never_delays_the_store_or_the_acknowledgements() -> Tes
     drop(release);
     drop(front);
     handle.join().map_err(|_| "the writer thread panicked")?;
+    Ok(())
+}
+
+
+#[test]
+fn a_windows_metrics_line_queues_a_workstation_through_the_cycle() -> TestResult {
+    let kinds: Arc<Mutex<Vec<(String, AssetKind)>>> = Arc::default();
+    let log = Arc::clone(&kinds);
+    let write: Box<WriteFn> = Box::new(move |_, _, _, job| {
+        held(&log).push((job.agent.clone(), job.observation.kind));
+        Ok(WriteReport::default())
+    });
+    let cmdb = engine()?;
+    let (mut front, handle) = start_writer(Arc::clone(&cmdb), write, Arc::new(|| 0), AGENTS)?;
+    sync_front(&mut front, &core_config::reload::current_config(&cmdb));
+    let lines = [WINDOWS_LINE, LINUX_LINE];
+    let deliveries = lines.iter().zip(1..).map(|(line, index)| Delivery {
+        payload: line.as_bytes().to_vec(),
+        ..delivery(index)
+    });
+    let (mut wiring, _acks) = bus(deliveries.collect());
+    let ingest = IngestSettings::default();
+    let metrics = metrics_view(&ingest, &Limits::default());
+    let (send, _batches) = recording();
+    run_cycle(
+        &mut wiring,
+        (&ingest, &metrics),
+        (&mut CardinalityState::default(), &mut front),
+        (NOW, &*send),
+    )?;
+    drop(front);
+    handle.join().map_err(|_| "the writer thread panicked")?;
+    let expected = [("agent-1".to_owned(), AssetKind::Workstation), ("agent-2".to_owned(), AssetKind::Server)];
+    assert_eq!(*held(&kinds), expected);
     Ok(())
 }

@@ -3,3 +3,4 @@ nats_tls_first: true
 nats_ca_file: /run/secrets/pg_ca
 nats_user: gateway
 nats_password_file: /run/secrets/nats_gateway_password
+packages_dir: /var/lib/ostyr-packages

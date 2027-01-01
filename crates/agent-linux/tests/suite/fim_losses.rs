@@ -1,11 +1,11 @@
 use crate::support::{
-    append, captured_logs, empty_all, fill_lane, fill_the_others, lines, poll_with, scoped_logging, setup, waiting_text, Setup, EXEC, LEN_TWO,
-    LINE_LIMIT, TINY_LINE_LIMIT,
+    append, captured_logs, empty_all, fill_lane, fill_the_others, lines, nothing_there, poll_with, scoped_logging, setup, waiting_text, Setup, EXEC,
+    LEN_TWO, LINE_LIMIT, TINY_LINE_LIMIT,
 };
 use crate::types::TestResult;
 use agent_linux::cursor::read_cursor;
 use agent_linux::dedup::DedupTable;
-use agent_linux::fim::{event_line, plan_from_bytes, FIM_BLIND_SECONDS, FIM_WEAK_SPOOL_DIVISOR, LOSSES, MAX_WEAK_FIM_PER_PASS};
+use agent_linux::fim::{plan_from_bytes, record_line, verdict_of, FIM_BLIND_SECONDS, FIM_WEAK_SPOOL_DIVISOR, LOSSES, MAX_WEAK_FIM_PER_PASS};
 use agent_linux::follow::{export_share, first_names, kind_unknown, poll_stepped, process_line, stat_named, Pass, PassContext, MAX_EXPORT_ENTRIES};
 use agent_linux::lanes::TETRAGON_LANE;
 use agent_linux::model::{Cursor, FimOrigin, Follower, Paths, Report, SourceSettings, StateDir, Stop};
@@ -569,7 +569,13 @@ fn every_cause_has_an_action_of_its_own_and_a_valid_record() -> TestResult {
         bytes: 0,
     };
     let sets = watched()?.fim.ok_or("no plan")?.sets.clone();
-    let plain: Value = serde_json::from_str(&event_line(&event, &FimOrigin::default(), &sets, "2026-11-30T00:00:00Z", Some(HOST)))?;
+    let plain: Value = serde_json::from_str(&record_line(
+        verdict_of(&event, &FimOrigin::default(), &sets),
+        &event,
+        &FimOrigin::default(),
+        "2026-11-30T00:00:00Z",
+        Some(HOST),
+    ))?;
     assert_eq!(plain.pointer("/event/action"), Some(&json!(UNNAMED)));
     Ok(())
 }
@@ -1052,6 +1058,7 @@ fn each_line_of_a_pass_is_numbered() -> TestResult {
         settings: &settings,
         line_limit: LINE_LIMIT,
         host: None,
+        look: nothing_there,
     };
     let empty = Pass {
         lines: Vec::new(),

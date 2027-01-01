@@ -2,6 +2,7 @@ use super::host_flows::{api_router, doubles_of, full, plain_rules};
 use crate::flows::{capture_logs, logged_text, LogBuffer};
 use crate::harness::{fire_body, post_form, session_value, Reply, API_TIMEOUT};
 use crate::stub::{id_of, start_stub, Mode};
+use crate::terminal_policy::policy_for;
 use crate::types::{TestError, TestResult};
 use arc_swap::ArcSwap;
 use axum::body::Body;
@@ -34,7 +35,7 @@ use web_ui::config::{load_web_config, DEFAULT_LIMITS};
 use web_ui::error::WebError;
 use web_ui::meanings::{load_table, next_table, LoadedMeanings};
 use web_ui::model::{TlsSection, WebConfig, WebState};
-use web_ui::routes::build_router;
+use web_ui::routes::{build_router, CSP};
 use web_ui::server::{
     audit_into, build_engine, monotonic_seconds, new_state, reload_context, reload_subscriber, serve_web, watch_settings, CONNECTION_LIMITS,
     HEADER_READ_TIMEOUT,
@@ -554,7 +555,7 @@ async fn a_served_config_lists_its_workstations_from_the_start() -> TestResult {
     handle.graceful_shutdown(None);
     serving.await??;
     assert!(page.contains("name%3Aagent%3Aaaa") && !page.contains("name%3Aagent%3Asrv"), "{page}");
-    assert!(!page.contains("No listed workstation"), "{page}");
+    assert!(!page.contains("No workstation among"), "{page}");
     Ok(())
 }
 
@@ -956,6 +957,15 @@ fn origin_in(state: &WebState) -> Option<String> {
 }
 
 
+/// The policy that this router, made before the reloads, gives the address of the terminal.
+async fn terminal_policy_of(router: &Router) -> Result<String, TestError> {
+    let request = Request::builder().uri("/terminal/open").body(Body::empty())?;
+    let response = tower::ServiceExt::oneshot(router.clone(), request).await?;
+    let policy = response.headers().get("content-security-policy").ok_or("no policy")?;
+    Ok(policy.to_str()?.to_owned())
+}
+
+
 /// The refusals of the origin's file in the audit of a rig.
 fn origin_refusals(dir: &TempDir) -> Result<usize, TestError> {
     Ok(fs::read_to_string(dir.path().join("audit.log"))?
@@ -973,13 +983,17 @@ async fn a_reload_reads_the_origin_again_and_keeps_the_last_good_one() -> TestRe
     put(&origin, &origin_text("first.example"))?;
     let running = open_running(&settings_with(&dir, "http://127.0.0.1:1/", &named)?)?;
     assert_eq!(terminal_words(&running.state), TERMINAL_OFF);
+    let router = build_router(Arc::clone(&running.state));
+    assert_eq!(terminal_policy_of(&router).await?, CSP);
     assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(terminal_policy_of(&router).await?, policy_for("wss://first.example"));
     assert_eq!(origin_in(&running.state).as_deref(), Some("https://first.example"));
     assert_eq!(terminal_words(&running.state), TERMINAL_ON);
     assert_eq!(reload(&running.engine), ReloadOutcome::Unchanged);
     let _held = reserve(&running.state.handles, os_random, "alice", 0)?;
     put(&origin, &origin_text("second.example"))?;
     assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(terminal_policy_of(&router).await?, policy_for("wss://second.example"));
     assert_eq!(origin_in(&running.state).as_deref(), Some("https://second.example"));
     assert_eq!(running.state.handles.lock().map_err(|_| "poisoned")?.len(), 1);
     assert_eq!(origin_refusals(&dir)?, 0);
@@ -987,6 +1001,7 @@ async fn a_reload_reads_the_origin_again_and_keeps_the_last_good_one() -> TestRe
         put(&origin, broken)?;
         assert_eq!(reload(&running.engine), ReloadOutcome::Unchanged);
         assert_eq!(origin_in(&running.state).as_deref(), Some("https://second.example"));
+        assert_eq!(terminal_policy_of(&router).await?, policy_for("wss://second.example"));
         assert_eq!(origin_refusals(&dir)?, refused + 1);
     }
     put(&origin, &origin_text("third.example"))?;
@@ -995,6 +1010,7 @@ async fn a_reload_reads_the_origin_again_and_keeps_the_last_good_one() -> TestRe
     settings_with(&dir, "http://127.0.0.1:1/", "")?;
     assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
     assert_eq!(origin_in(&running.state), None);
+    assert_eq!(terminal_policy_of(&router).await?, CSP);
     Ok(())
 }
 

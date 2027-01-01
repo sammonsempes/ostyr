@@ -79,7 +79,7 @@ const FULLWIDTH: &str =
 const OVERLONG_DOT: [u8; 2] = [0xC0, 0xAE];
 
 
-const FAILURE_WORDS: [&str; 34] = [
+const FAILURE_WORDS: [&str; 36] = [
     "unsupported",
     "busy",
     "reason_invalid",
@@ -114,6 +114,8 @@ const FAILURE_WORDS: [&str; 34] = [
     "rollback_unsupported",
     "interrupted",
     "protected_package_lost",
+    "repair_after_restart",
+    "installer_aborted",
 ];
 
 

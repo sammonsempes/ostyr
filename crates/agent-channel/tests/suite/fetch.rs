@@ -752,6 +752,18 @@ async fn local_file_failures_are_named_io_errors() -> TestResult {
     };
     let file_sync = failure(run_with(&rig, &null).await?)?;
     assert!(matches!(file_sync, FetchError::Io(_)), "{file_sync:?}");
+    let wrong = failure(
+        bounded(fetch_package(
+            &dial,
+            &null,
+            &letters('a'),
+            size_of(THREE_MIB)?,
+            &rig.stage,
+            Instant::now(),
+        ))
+        .await?,
+    )?;
+    assert!(matches!(wrong, FetchError::DigestMismatch), "{wrong:?}");
     let directory = FetchPlatform {
         open_dir: null_dir,
         create_file: real_temp_file,

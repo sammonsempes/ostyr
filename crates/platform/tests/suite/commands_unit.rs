@@ -37,7 +37,7 @@ const SIGNATURE_LENGTH: usize = 64;
 const DESKTOP_SESSION_LENGTH: usize = 32;
 
 
-const ROUTES: usize = 6;
+const ROUTES: usize = 7;
 
 
 const FAR_NOW: u64 = 1_000;
@@ -267,6 +267,15 @@ fn the_body_is_counted_before_it_is_parsed_and_only_two_actions_exist() -> TestR
             settle_seconds: 0,
         }),
         "deploy_package"
+    );
+    let scan = IssueAction::AvScan {
+        path: "/srv/a.bin".to_owned(),
+    };
+    assert_eq!(action_text(&scan), "av_scan");
+    assert_eq!(platform::commands::action_parameters(&scan), [("path", "/srv/a.bin".to_owned())]);
+    assert_eq!(
+        platform::commands::key_id_setting(command_issue::key::Role::AvScan),
+        "commands.av_scan_key_id"
     );
     assert_eq!(
         platform::commands::key_id_setting(command_issue::key::Role::Deploy),

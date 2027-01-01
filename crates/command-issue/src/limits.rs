@@ -59,6 +59,9 @@ pub const SHELL_ACTIONS: [&str; 1] = ["open_shell"];
 pub const DEPLOY_ACTIONS: [&str; 1] = ["deploy_package"];
 
 
+pub const AV_SCAN_ACTIONS: [&str; 1] = ["av_scan"];
+
+
 /// The caps one issue runs under; tests inject small ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {

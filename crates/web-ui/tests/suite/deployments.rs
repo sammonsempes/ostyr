@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 use tower::ServiceExt;
 use web_ui::api::call_limited;
 use web_ui::deployments::{is_read_path, DEPLOYMENTS_BODY_LIMIT, DEVICE_ROW_BYTES, PLATFORM_FAILURE_WORDS, REPLY_HEAD_BYTES, ROWS_OVER_BOUND_CODE};
-use web_ui::model::{DeploymentCounts, DeploymentDetail, DeploymentDevice, DeploymentSummary, DeploymentWave, Language};
+use web_ui::model::{DeploymentCounts, DeploymentDetail, DeploymentDevice, DeploymentSummary, DeploymentWave, Language, LastSeen};
 use web_ui::pages::{deployment_page, deployments_page};
 use web_ui::routes::failure_class;
 use web_ui::strings::{deployment_stop_key, MISSING_TEXT};
@@ -153,7 +153,8 @@ fn wave(devices: &[Value]) -> Value {
 fn detail(waves: &[Value]) -> Value {
     json!({
         "name": NAME, "digest": DIGEST, "manager": "apt", "package": "nginx-core", "version": "1.26.3-1~deb", "service": "nginx.service",
-        "settle_seconds": SETTLE, "stop_after_failures": 1, "waves": waves, "stopped": null
+        "settle_seconds": SETTLE, "stop_after_failures": 1, "waves": waves, "stopped": null,
+        "presence": "ok", "held_by": []
     })
 }
 
@@ -356,6 +357,16 @@ async fn a_bad_device_is_an_unreadable_row_and_the_others_still_render() -> Test
 }
 
 
+/// The page prints the word itself, and says more about a silent machine.
+fn shown_word(word: &str) -> String {
+    if word == "no_outcome" {
+        "no_outcome: the machine may have been switched off".to_owned()
+    } else {
+        word.to_owned()
+    }
+}
+
+
 #[tokio::test]
 async fn every_failure_word_of_the_agents_and_the_platform_is_shown() -> TestResult {
     let words: Vec<&str> = DEPLOY_FAILURE_WORDS.iter().copied().chain(PLATFORM_FAILURE_WORDS).collect();
@@ -363,7 +374,8 @@ async fn every_failure_word_of_the_agents_and_the_platform_is_shown() -> TestRes
     let page = page_of(PAGE, &detail(&[wave(&rows)])).await?;
     assert!(!page.body.contains("Unreadable row."));
     for word in words {
-        assert!(page.body.contains(&format!("<td>Failed</td><td>{word}</td>")), "{word}");
+        let shown = shown_word(word);
+        assert!(page.body.contains(&format!("<td>Failed</td><td>{shown}</td>")), "{word}");
     }
     Ok(())
 }
@@ -385,9 +397,11 @@ fn hostile_view() -> DeploymentDetail {
                 device: HOSTILE_TEXT.to_owned(),
                 state_key: "deployment_state_failed",
                 reason: Some(HOSTILE_TEXT.to_owned()),
+                last_seen: LastSeen::At(HOSTILE_TEXT.to_owned()),
             })],
         }],
         stop_key: deployment_stop_key("interrupted"),
+        held_by: Some(Vec::new()),
     }
 }
 
@@ -469,14 +483,14 @@ async fn an_api_refusal_is_our_own_page_on_both_routes() -> TestResult {
     let session = sign_in(&rig).await?;
     let padded = format!("{}{}", error_body("rows_over_bound"), " ".repeat(DEPLOYMENTS_BODY_LIMIT));
     let named = "more stored rows than its file can name";
-    let plain = "The service is not available.";
+    let plain = "This part of Ostyr is not answering.";
     for (status, body, expected, text) in [
-        (StatusCode::FORBIDDEN, error_body("forbidden"), StatusCode::FORBIDDEN, "the permission"),
+        (StatusCode::FORBIDDEN, error_body("forbidden"), StatusCode::FORBIDDEN, "has no access"),
         (
             StatusCode::FORBIDDEN,
             error_body("rows_over_bound"),
             StatusCode::FORBIDDEN,
-            "the permission",
+            "has no access",
         ),
         (StatusCode::NOT_FOUND, error_body("deployment_not_found"), StatusCode::NOT_FOUND, ""),
         (StatusCode::TOO_MANY_REQUESTS, error_body("x"), StatusCode::TOO_MANY_REQUESTS, ""),
@@ -694,7 +708,8 @@ async fn each_of_the_twelve_platform_words_is_shown_as_its_own_row() -> TestResu
     for word in words {
         let id = format!("pc-{word}").replace('_', "-");
         assert!(
-            page.body.contains(&format!("<tr><td>{id}</td><td>Failed</td><td>{word}</td></tr>")),
+            page.body
+                .contains(&format!("<tr><td>{id}</td><td>Failed</td><td>{}</td></tr>", shown_word(word))),
             "{word}"
         );
     }
@@ -790,5 +805,212 @@ async fn both_pages_carry_the_session_token_and_forward_the_browser_address() ->
         let forwarded = rig.stub.state.forwarded.lock().map_err(|_| "poisoned")?.clone();
         assert_eq!(forwarded, [Some("for=127.0.0.2".to_owned())], "{path}");
     }
+    Ok(())
+}
+
+
+const REPAIR: &str = "repair_after_restart";
+
+
+const ABORTED: &str = "installer_aborted";
+
+
+const DEADLINE: &str = "install_deadline";
+
+
+const ADVICE_WORDS: [&str; 3] = [REPAIR, ABORTED, DEADLINE];
+
+
+const ALL_WAVES_NOTICES: usize = 24;
+
+
+/// The digit of the wave and its dash, ahead of each long device id.
+const WAVE_PREFIX_BYTES: usize = 2;
+
+
+const ENGLISH_AGAIN: &str = " To order again, add 1 to soak_seconds of a wave in the deployments file, then start from the first wave. \
+                             The guide deploy/agent-windows/README.md, section 6, gives each step.";
+
+
+const FRENCH_AGAIN: &str = " Pour redonner l'ordre, ajoutez 1 à soak_seconds d'une vague dans le fichier des déploiements, puis repartez \
+                            de la première vague. Le guide deploy/agent-windows/README.md, section 6, donne chaque étape.";
+
+
+fn notice_of(language: Language, word: &str) -> String {
+    let body = match (language, word) {
+        (Language::English, REPAIR) => {
+            "Some files of the program wait for a restart. The program may stop working after the next restart. Restart this PC (Restart, \
+             not Shut down), wait 15 minutes, close the program, then order the same version again: Ostyr repairs it. Before the \
+             restart, ordering again repairs nothing."
+        }
+        (Language::English, ABORTED) => {
+            "The installer stopped by itself, most often because the program was open. Some files can be missing. Close the program \
+             on this PC, then order the same version again: the installation repairs it. If that order says that all is well and \
+             the program still does not work, remove it in the settings of Windows, then order it again."
+        }
+        (Language::English, _) => {
+            "The installer did not end within 15 minutes and may have left the program incomplete. Restart this PC (Restart, not \
+             Shut down), wait 15 minutes, close the program, then order the same version again."
+        }
+        (Language::French, REPAIR) => {
+            "Des fichiers du programme attendent un redémarrage. Le programme peut ne plus marcher après le prochain \
+             redémarrage. Redémarrez ce PC (Redémarrer, pas Arrêter), attendez 15 minutes, fermez le programme, puis redonnez \
+             l'ordre avec la même version : Ostyr le répare. Avant le redémarrage, redonner l'ordre ne répare rien."
+        }
+        (Language::French, ABORTED) => {
+            "L'installateur s'est arrêté tout seul, le plus souvent parce que le programme était ouvert. Des fichiers peuvent \
+             manquer. Fermez le programme sur ce PC, puis redonnez l'ordre avec la même version : l'installation le répare. Si cet \
+             ordre répond que tout va bien et que le programme ne marche toujours pas, désinstallez-le dans les paramètres de \
+             Windows, puis redonnez l'ordre."
+        }
+        (Language::French, _) => {
+            "L'installateur n'a pas fini en 15 minutes et a pu laisser le programme incomplet. Redémarrez ce PC (Redémarrer, pas \
+             Arrêter), attendez 15 minutes, fermez le programme, puis redonnez l'ordre avec la même version."
+        }
+    };
+    let again = match language {
+        Language::English => ENGLISH_AGAIN,
+        Language::French => FRENCH_AGAIN,
+    };
+    format!("{body}{again}")
+}
+
+
+fn winget(waves: &[Value]) -> Value {
+    with(&detail(waves), "manager", json!("winget"))
+}
+
+
+fn failed_wave(words: &[&str]) -> Value {
+    let devices: Vec<Value> = words
+        .iter()
+        .enumerate()
+        .map(|(index, word)| device(&format!("pc-{index}"), "failed", Some(word)))
+        .collect();
+    wave(&devices)
+}
+
+
+/// The notices under the table of each wave, never the rest of the page.
+fn notices_by_wave(body: &str) -> Vec<Vec<String>> {
+    body.split("<h2>")
+        .skip(1)
+        .map(|section| {
+            let under = section.split_once("</table>").map_or("", |(_, rest)| rest);
+            under
+                .split("<div class=\"notice\">")
+                .skip(1)
+                .filter_map(|found| found.split_once("</div>").map(|(notice, _)| notice.to_owned()))
+                .collect()
+        })
+        .collect()
+}
+
+
+async fn shown(language: Language, reply: &Value) -> Result<Reply, crate::types::TestError> {
+    let rig = harness(Mode::Normal).await?;
+    let session = sign_in(&rig).await?;
+    plant(&rig, StatusCode::OK, &reply.to_string())?;
+    let tag = match language {
+        Language::English => "en",
+        Language::French => "fr",
+    };
+    let request = Req {
+        language: Some(tag.to_owned()),
+        ..get_with(PAGE, &session)
+    };
+    let page = fire(&rig, request).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    Ok(page)
+}
+
+
+#[tokio::test]
+async fn each_word_gives_its_notice_once_for_a_wave_of_three_failed_machines() -> TestResult {
+    for language in LANGUAGES {
+        for word in ADVICE_WORDS {
+            let page = shown(language, &winget(&[failed_wave(&[word, word, word])])).await?;
+            assert_eq!(notices_by_wave(&page.body), [vec![notice_of(language, word)]], "{word}");
+            let cell = format!("<td>{}</td>", web_ui::deployments::reason_text(language, word));
+            assert_eq!(page.body.matches(&cell).count(), ADVICE_WORDS.len(), "{word}: {}", page.body);
+        }
+    }
+    let raw = shown(Language::English, &winget(&[failed_wave(&[DEADLINE])])).await?;
+    assert!(raw.body.contains("<td>install_deadline</td>"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn any_other_word_gives_no_notice() -> TestResult {
+    let words = [
+        "rolled_back",
+        "no_outcome",
+        "install_failed",
+        "interrupted",
+        "Installer_Aborted",
+        "install_deadline ",
+        "",
+    ];
+    let page = shown(Language::English, &winget(&[failed_wave(&words)])).await?;
+    assert_eq!(notices_by_wave(&page.body), [Vec::<String>::new()]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_notice_stands_under_the_wave_of_its_failure() -> TestResult {
+    let healthy = wave(&[device("pilot-1", "succeeded", None)]);
+    let page = shown(Language::English, &winget(&[healthy.clone(), failed_wave(&[ABORTED]), healthy])).await?;
+    let expected = [Vec::new(), vec![notice_of(Language::English, ABORTED)], Vec::new()];
+    assert_eq!(notices_by_wave(&page.body), expected);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn only_a_winget_deployment_gets_a_notice() -> TestResult {
+    for manager in ["apt", "Winget", "", "winget "] {
+        let reply = with(&detail(&[failed_wave(&ADVICE_WORDS)]), "manager", json!(manager));
+        let page = shown(Language::English, &reply).await?;
+        assert_eq!(notices_by_wave(&page.body), [Vec::<String>::new()], "{manager}");
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_largest_reply_gives_three_notices_under_each_wave() -> TestResult {
+    let waves: Vec<Value> = (0..MAX_WAVES)
+        .map(|number| {
+            let devices: Vec<Value> = (0..MAX_DEPLOYMENT_DEVICES / MAX_WAVES)
+                .zip(ADVICE_WORDS.iter().rev().cycle())
+                .map(|(index, word)| {
+                    let id = format!("{number}-{index:0>width$}", width = MAX_AGENT_ID_BYTES - WAVE_PREFIX_BYTES);
+                    device(&id, "failed", Some(word))
+                })
+                .collect();
+            wave(&devices)
+        })
+        .collect();
+    let page = shown(Language::English, &winget(&waves)).await?;
+    let found = notices_by_wave(&page.body);
+    let expected: Vec<String> = ADVICE_WORDS.iter().map(|word| notice_of(Language::English, word)).collect();
+    assert_eq!(found, vec![expected; MAX_WAVES]);
+    assert_eq!(found.iter().map(Vec::len).sum::<usize>(), ALL_WAVES_NOTICES);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_hostile_package_and_version_stay_out_of_the_notice() -> TestResult {
+    let reply = with(
+        &with(&winget(&[failed_wave(&[REPAIR])]), "package", json!(HOSTILE_TEXT)),
+        "version",
+        json!(HOSTILE_TEXT),
+    );
+    let page = shown(Language::English, &reply).await?;
+    assert_eq!(notices_by_wave(&page.body), [vec![notice_of(Language::English, REPAIR)]]);
+    assert!(page.body.contains("&lt;script&gt;"), "{}", page.body);
     Ok(())
 }

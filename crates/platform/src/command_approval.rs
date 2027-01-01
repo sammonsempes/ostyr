@@ -30,7 +30,7 @@ use remote_shell::open::{
     check_approvals, check_mfa, Access, AccessKind, OpenRefusal, OpenRequest, MAX_CLOCK_SKEW_SECONDS, UNKNOWN_ASSET_CRITICALITY,
 };
 use remote_shell::open_api::mfa_of;
-use remote_shell::policy::{parse_policy, policy_of, ValidatedPolicy};
+use remote_shell::policy::{parse_policy, policy_of, ShellPolicy, ValidatedPolicy};
 use remote_shell::request::{valid_request_id, REQUEST_LIFETIME_SECONDS};
 use remote_shell::request_model::RequestState;
 use remote_shell::store_model::Statement;
@@ -117,6 +117,7 @@ pub fn requires_approval(action: &IssueAction) -> bool {
         IssueAction::Update { .. } => true,
         IssueAction::ChangePolicy { .. } => true,
         IssueAction::DeployPackage { .. } => true,
+        IssueAction::AvScan { .. } => false,
     }
 }
 
@@ -173,12 +174,24 @@ pub fn class_note(class: AssetClass) -> GateNote {
 }
 
 
+/// Every field of the policy, for its three engines: a reload that changes a field this state does not name is read as unchanged and thrown away.
 pub fn policy_state(policy: &ValidatedPolicy) -> ConfigState {
-    [(
-        "approval.dual_approval_from".to_owned(),
-        criticality_token(policy_of(policy).dual_approval_from).to_owned(),
-    )]
+    let ShellPolicy {
+        idle_timeout_seconds,
+        max_duration_seconds,
+        mfa_max_age_seconds,
+        approval_max_age_seconds,
+        dual_approval_from,
+    } = policy_of(policy);
+    [
+        ("approval.dual_approval_from", criticality_token(*dual_approval_from).to_owned()),
+        ("policy.idle_timeout_seconds", idle_timeout_seconds.to_string()),
+        ("policy.max_duration_seconds", max_duration_seconds.to_string()),
+        ("policy.mfa_max_age_seconds", mfa_max_age_seconds.to_string()),
+        ("policy.approval_max_age_seconds", approval_max_age_seconds.to_string()),
+    ]
     .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
     .collect()
 }
 
@@ -321,6 +334,13 @@ pub fn approval_reason(error: &ApprovalError) -> Result<&'static str, Refusal> {
 }
 
 
+/// A store failure of the gate: its category in the log, the fixed 503 for the caller.
+pub fn store_denied(deny: impl Fn(&str, Refusal) -> Refusal, error: &RequestError) -> Refusal {
+    tracing::warn!(%error, "command approval store refused");
+    deny(UNAVAILABLE.code, UNAVAILABLE)
+}
+
+
 pub struct GateInput<'text> {
     pub agent: &'text str,
     pub request_id: Option<&'text str>,
@@ -333,19 +353,46 @@ pub fn request_id_of(text: Option<&str>) -> Result<Option<&str>, Refusal> {
 }
 
 
-/// Checks the request, its binding, the evidence, the passkey, the approvals, then consumes once; the proof is read before the row, so the loser of a race sees a used request.
-pub async fn approved(
+/// What one pass of the gate judges by: the scope of the identity, and one snapshot of the policy and of the class.
+pub struct GateTerms {
+    pub scope: TenantScope,
+    pub policy: Arc<ValidatedPolicy>,
+    pub class: AssetClass,
+}
+
+
+/// The terms of a gated action; the class is read once in the agent map.
+pub fn terms_of(caller: &Caller, commands: &CommandsState, action: &IssueAction, agent: &str) -> Result<GateTerms, Refusal> {
+    let deny = |refusal: Refusal| gate_denied(caller, action, agent, (refusal.code, GateNote::new()), refusal);
+    let approval = commands.runtime.approval.as_ref().ok_or_else(|| deny(NOT_CONFIGURED))?;
+    let tenant = &caller.identity.tenant;
+    check_order_target(tenant, agent).map_err(|_refused| deny(INVALID_AGENT))?;
+    Ok(GateTerms {
+        scope: gate_scope(caller, action, agent)?,
+        policy: current_config(&approval.policy),
+        class: class_of(&current_config(&approval.agents), tenant, agent),
+    })
+}
+
+
+/// A request that passed every check of the gate and is not used yet.
+pub struct Confirmed {
+    pub request_id: String,
+    pub digest: String,
+    pub approvers: Vec<String>,
+}
+
+
+/// Checks the request, its binding, the evidence, the passkey and the approvals, and uses nothing; the proof is read before the row, so the loser of a race sees a used request.
+pub async fn checked(
     (caller, commands, held): (&Caller, &CommandsState, &Lease),
     (action, input): (&IssueAction, &GateInput<'_>),
-    (scope, policy, class): (&TenantScope, &ValidatedPolicy, AssetClass),
-) -> Result<GateNote, Refusal> {
+    GateTerms { scope, policy, class }: &GateTerms,
+) -> Result<Confirmed, Refusal> {
     let tenant = &caller.identity.tenant;
     let now = now_of(caller);
-    let deny = |reason: &str, refusal: Refusal| gate_denied(caller, action, input.agent, (reason, class_note(class)), refusal);
-    let unavailable = |error: &RequestError| {
-        tracing::warn!(%error, "command approval store refused");
-        deny(UNAVAILABLE.code, UNAVAILABLE)
-    };
+    let deny = |reason: &str, refusal: Refusal| gate_denied(caller, action, input.agent, (reason, class_note(*class)), refusal);
+    let unavailable = |error: &RequestError| store_denied(deny, error);
     let id = input.request_id.ok_or_else(|| deny(REASON_NO_REQUEST, APPROVAL_REQUIRED))?;
     let digest = command_digest(commands.runtime.encode, tenant, input.agent, &action_of(action)).map_err(|_error| deny(INTERNAL.code, INTERNAL))?;
     let binding = CommandBinding {
@@ -353,8 +400,7 @@ pub async fn approved(
         action: action_text(action),
         digest: &digest,
     };
-    let confirmer = step_up_caller(caller);
-    let proof = mfa_proof_of(&caller.app, &confirmer, id).map(mfa_of);
+    let proof = mfa_proof_of(&caller.app, &step_up_caller(caller), id).map(mfa_of);
     let mut exec = |bound: &TenantScope, statement: Statement| pg_execute(&held.client, held.deadline, bound.clone(), statement);
     let row = read_command_request(&mut exec, scope, id)
         .await
@@ -381,15 +427,52 @@ pub async fn approved(
     check_mfa(policy, &open, evidence.mfa.as_ref(), now).map_err(|refusal| deny(&refusal.to_string(), STEP_UP_REQUIRED))?;
     let approvers = check_approvals(policy, &access, &open, Some(class.level), &evidence, now)
         .map_err(|refusal| deny(open_refusal_reason(&refusal), APPROVAL_REQUIRED))?;
-    consume_command_request(&mut exec, scope, id, &caller.user, &binding, now)
+    Ok(Confirmed {
+        request_id: id.to_owned(),
+        digest,
+        approvers,
+    })
+}
+
+
+/// Every check, then the one use of the request.
+pub async fn approved(
+    (caller, commands, held): (&Caller, &CommandsState, &Lease),
+    (action, input): (&IssueAction, &GateInput<'_>),
+    terms: &GateTerms,
+) -> Result<GateNote, Refusal> {
+    let Confirmed {
+        request_id,
+        digest,
+        approvers,
+    } = checked((caller, commands, held), (action, input), terms).await?;
+    let deny = |reason: &str, refusal: Refusal| gate_denied(caller, action, input.agent, (reason, class_note(terms.class)), refusal);
+    let binding = CommandBinding {
+        asset: input.agent,
+        action: action_text(action),
+        digest: &digest,
+    };
+    let mut exec = |bound: &TenantScope, statement: Statement| pg_execute(&held.client, held.deadline, bound.clone(), statement);
+    consume_command_request(&mut exec, &terms.scope, &request_id, &caller.user, &binding, now_of(caller))
         .await
         .map_err(|error| match error {
             RequestError::NotAvailable => deny(REASON_REQUEST_USED, APPROVAL_REQUIRED),
-            other => unavailable(&other),
+            other => store_denied(deny, &other),
         })?;
-    remove_proof(&caller.app, &key_of(&confirmer, id));
+    remove_proof(&caller.app, &key_of(&step_up_caller(caller), &request_id));
     let approved_by = (!approvers.is_empty()).then(|| ("approved_by", approvers.join(",")));
-    Ok([("approval_request", id.to_owned())].into_iter().chain(approved_by).collect())
+    Ok([("approval_request", request_id)].into_iter().chain(approved_by).collect())
+}
+
+
+/// Every check of the gate and nothing used, so that a question to another store can follow with no connection held; the class for the audit of its answer.
+pub async fn looked(
+    (caller, commands, held): (&Caller, &CommandsState, &Lease),
+    (action, input): (&IssueAction, &GateInput<'_>),
+) -> Result<GateNote, Refusal> {
+    let terms = terms_of(caller, commands, action, input.agent)?;
+    checked((caller, commands, held), (action, input), &terms).await?;
+    Ok(class_note(terms.class))
 }
 
 
@@ -400,15 +483,9 @@ pub async fn gate(
 ) -> Result<GateNote, Refusal> {
     match requires_approval(action) {
         true => {
-            let deny = |refusal: Refusal| gate_denied(caller, action, input.agent, (refusal.code, GateNote::new()), refusal);
-            let approval = commands.runtime.approval.as_ref().ok_or_else(|| deny(NOT_CONFIGURED))?;
-            let tenant = &caller.identity.tenant;
-            check_order_target(tenant, input.agent).map_err(|_refused| deny(INVALID_AGENT))?;
-            let scope = gate_scope(caller, action, input.agent)?;
-            let policy = current_config(&approval.policy);
-            let class = class_of(&current_config(&approval.agents), tenant, input.agent);
-            let extra = approved((caller, commands, held), (action, input), (&scope, &policy, class)).await?;
-            Ok(class_note(class).into_iter().chain(extra).collect())
+            let terms = terms_of(caller, commands, action, input.agent)?;
+            let extra = approved((caller, commands, held), (action, input), &terms).await?;
+            Ok(class_note(terms.class).into_iter().chain(extra).collect())
         }
         false => Ok(Vec::new()),
     }

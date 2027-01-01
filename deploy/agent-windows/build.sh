@@ -19,6 +19,7 @@ readonly FIXED_PATH_SUFFIX=/usr/bin:/bin
 readonly WORK_REMAP_TARGET=/ostyr-build
 readonly REGISTRY_REMAP_TARGET=/cargo-registry
 readonly STRIP_FLAG=-Cstrip=symbols
+readonly NO_DATE_FLAG=-Clink-arg=-Wl,--no-insert-timestamp
 readonly MAX_EXECUTABLE_BYTES=67108864
 readonly UNIT_SEPARATOR=$'\x1f'
 readonly MODE_UNSAFE_WRITE=022
@@ -198,7 +199,7 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 readonly CARGO_TARGET="$WORK_DIR/cargo-target"
 mkdir "$CARGO_TARGET"
 
-REMAP_FLAGS="--remap-path-prefix=$WORK_DIR=$WORK_REMAP_TARGET$UNIT_SEPARATOR--remap-path-prefix=$CARGO_HOME_DIR/registry/src=$REGISTRY_REMAP_TARGET$UNIT_SEPARATOR$STRIP_FLAG"
+REMAP_FLAGS="--remap-path-prefix=$WORK_DIR=$WORK_REMAP_TARGET$UNIT_SEPARATOR--remap-path-prefix=$CARGO_HOME_DIR/registry/src=$REGISTRY_REMAP_TARGET$UNIT_SEPARATOR$NO_DATE_FLAG$UNIT_SEPARATOR$STRIP_FLAG"
 readonly REMAP_FLAGS
 MESSAGES="$(clean_env CARGO_ENCODED_RUSTFLAGS="$REMAP_FLAGS" "$CARGO_BIN" build --release --locked --target "$WINDOWS_TARGET" --target-dir "$CARGO_TARGET" \
     -p "$PACKAGE" --bin "$BINARY" --message-format=json-render-diagnostics)" || fail "the agent build failed"

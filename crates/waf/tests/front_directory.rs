@@ -26,7 +26,7 @@ use waf::error::ServeError;
 use waf::front::{BAD_KEY, EXPIRED, KEY_MISMATCH, KEY_MODE, KEY_UNTRUSTED, NOT_A_LEAF, TOO_MANY_CERTIFICATES};
 use waf::front_directory::{check_front_apart, front_identity, guarded_directories, ring_engine, run_front_reloads};
 use waf::limits::{CA_FILE_OUTSIDE, CA_ROOT_IN_FRONT, FRONT_HOLDS, FRONT_PAIR_REFUSED, FRONT_UNDER_ROUTES, MAX_CA_ROOT_BYTES, MAX_PATH_STEPS};
-use waf::model::{Applied, ApplySettings, CommandStatus, FrontIdentity, SignalFeed};
+use waf::model::{Applied, ApplySettings, CommandStatus, CrowdsecInstance, FrontIdentity, SignalFeed};
 use waf::recheck::wait_for_tick;
 use waf::serve::{open_sink, path_identity, serve_with_program, serve_with_recheck, service_context};
 use waf::tls::HOST_NOT_COVERED;
@@ -257,6 +257,9 @@ fn settings_of(fixture: &Fixture) -> ApplySettings {
         recheck_seconds: RECHECK_SECONDS,
         audit_file: Some(text_of(&root.join("audit/audit.log"))),
         front_directory: Some(text_of(&fixture.front)),
+        refused_hosts: Vec::new(),
+        open_hosts: None,
+        crowdsec_instance: CrowdsecInstance::Platform,
     }
 }
 

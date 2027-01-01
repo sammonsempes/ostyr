@@ -14,9 +14,10 @@ use crate::model::Module;
 use crate::remote_desktop::{audit_failure, AUDIT_CLOSED, NO_SUBJECT};
 use crate::shell_claim::{open_claim_setup, shell_claim_files_of, ShellClaimFiles, ShellClaimSetup};
 use crate::terminal_bridge::{bridge_request_of, confirm_subscription, open_bridge, settle_bridge, OrderFate};
-use crate::terminal_caps::{new_table, CapLimits, CapTable};
+use crate::terminal_caps::{drain_table, new_table, stop_table, CapLimits, CapTable, SourceTable};
+use crate::terminal_route::{terminal_access, terminal_backend, terminal_document, terminal_router};
 use crate::traces::context_of;
-use crate::types::ConfirmFn;
+use crate::types::{ConfirmFn, MountedFn};
 use agent_command::model::Action;
 use agent_command::types::BoxError;
 use alerts::backend::lease;
@@ -30,7 +31,7 @@ use command_issue::order::{issue_order, OrderIssuer, PublishRefusal, MAX_ORDER_B
 use core_api::types::{AccessTable, SharedListener, SharedState};
 use core_audit::model::Outcome;
 use core_config::reload::{current_config, open_engine, ReloadEngine};
-use core_config::types::{ConfigState, SettingsMap};
+use core_config::types::SettingsMap;
 use core_pg::settings::PgSettings;
 use remote_shell::agent_map::{open_agent_engine, AgentMap};
 use remote_shell::attach_ticket::production_table;
@@ -39,9 +40,9 @@ use remote_shell::backend::pg_store_fn;
 use remote_shell::error::IssueFailure;
 use remote_shell::open_api::{append_open, open_access, open_document, open_router};
 use remote_shell::open_api_model::{Issuer, OpenBackend};
-use remote_shell::policy::{policy_of, ValidatedPolicy};
+use remote_shell::policy::ValidatedPolicy;
 use remote_shell::recorder_model::{RecorderSlots, MAX_RECORDER_THREADS};
-use remote_shell::recording_files::open_recording_dir;
+use remote_shell::recording_files::{open_recording_dir, recordings_mounted};
 use remote_shell::recording_files_model::RecordingDir;
 use remote_shell::sign_model::{OrderRequest, Ordered};
 use std::error::Error;
@@ -62,7 +63,7 @@ pub struct ShellOpenFiles {
 }
 
 
-/// The live engines of the route and the commands runtime that publishes; `shell` is the engine of the shell slot only. `recordings` and `slots` are made once for the process.
+/// The live engines of the route and the commands runtime that publishes; `shell` is the engine of the shell slot only. `recordings`, `slots` and `sources` are made once for the process.
 #[derive(Clone)]
 pub struct ShellOpenRuntime {
     pub agents: Arc<ReloadEngine<AgentMap>>,
@@ -75,7 +76,9 @@ pub struct ShellOpenRuntime {
     pub terminal: Arc<CapTable>,
     pub confirm: ConfirmFn,
     pub recordings: Arc<RecordingDir>,
+    pub mounted: MountedFn,
     pub slots: RecorderSlots,
+    pub sources: Arc<SourceTable>,
 }
 
 
@@ -108,24 +111,6 @@ pub fn shell_open_files_of(settings: &SettingsMap, modules: &[Module]) -> Result
 }
 
 
-/// Every field of the policy: the engine keeps the old policy when its state shows no change, so a field left out would never reload.
-pub fn shell_policy_state(policy: &ValidatedPolicy) -> ConfigState {
-    let fields = policy_of(policy);
-    policy_state(policy)
-        .into_iter()
-        .chain(
-            [
-                ("policy.idle_timeout_seconds", fields.idle_timeout_seconds),
-                ("policy.max_duration_seconds", fields.max_duration_seconds),
-                ("policy.mfa_max_age_seconds", fields.mfa_max_age_seconds),
-                ("policy.approval_max_age_seconds", fields.approval_max_age_seconds),
-            ]
-            .map(|(key, seconds)| (key.to_owned(), seconds.to_string())),
-        )
-        .collect()
-}
-
-
 /// Opens the two live engines and the recordings directory (a bad one refuses the start) and takes the shell slot of the commands runtime.
 pub fn open_shell_open(
     files: &ShellOpenFiles,
@@ -145,7 +130,7 @@ pub fn open_shell_open(
     )?;
     let policy = open_engine(
         policy_loader(files.policy.clone()),
-        shell_policy_state,
+        policy_state,
         Vec::new(),
         module_audit(listener.clone()),
         context_of(tenant, module, &files.policy),
@@ -166,10 +151,12 @@ pub fn open_shell_open(
         terminal: new_table(CapLimits::default()),
         confirm: confirm_subscription,
         recordings: Arc::new(recordings),
+        mounted: recordings_mounted,
         slots: RecorderSlots {
             held: Arc::new(Mutex::new(0)),
             cap: MAX_RECORDER_THREADS,
         },
+        sources: Arc::new(SourceTable::default()),
     })
 }
 
@@ -287,6 +274,7 @@ pub async fn issue_with_pair(path: Arc<ShellPath>, pair: Arc<Pair>, order: Order
         desktop: None,
         shell: Some(&shell),
         deploy: None,
+        av_scan: None,
         limits: commands.limits,
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: held.deadline,
@@ -357,16 +345,43 @@ pub fn shell_open_backend(runtime: &ShellOpenRuntime, engine: &Arc<ReloadEngine<
 }
 
 
+/// Ends every live terminal and refuses the next ones; `cause` is logged with their count by the first call only.
+pub fn stop_terminals(runtime: Option<&ShellOpenRuntime>, cause: &'static str) {
+    if let Some(live) = runtime.and_then(|held| stop_table(&held.terminal)) {
+        tracing::info!(live, terminals_stopped = cause);
+    }
+}
+
+
+/// Waits for the rows, the recordings and the audit records of the terminals; the ones left at the limit are one error.
+pub async fn drain_terminals(runtime: Option<&ShellOpenRuntime>) {
+    if let Some(held) = runtime {
+        let left = drain_table(&held.terminal).await;
+        if left > 0 {
+            tracing::error!(left, "terminal_drain");
+        } else {
+            tracing::info!(left, "terminal_drain");
+        }
+    }
+}
+
+
+/// The open route and the terminal route that joins what it opened.
 pub fn shell_open_mounted(runtime: &ShellOpenRuntime, engine: &Arc<ReloadEngine<PgSettings>>, permits: &Arc<Semaphore>) -> Router<SharedState> {
-    open_router(shell_open_backend(runtime, engine, permits))
+    let path = ShellPath {
+        runtime: runtime.clone(),
+        engine: Arc::clone(engine),
+        permits: Arc::clone(permits),
+    };
+    open_router(shell_open_backend(runtime, engine, permits)).merge(terminal_router(terminal_backend(&path)))
 }
 
 
 pub fn shell_open_access() -> AccessTable {
-    open_access()
+    open_access().into_iter().chain(terminal_access()).collect()
 }
 
 
 pub fn shell_open_document() -> OpenApiDocument {
-    open_document()
+    open_document().merge_from(terminal_document())
 }

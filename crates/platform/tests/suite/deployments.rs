@@ -1,9 +1,10 @@
 use crate::commands_site::{capture, logged};
 use crate::deployments_site::{
-    code_of, digest_now, example_with, held, locked, log_of, parsed, send, set_file, site, ANALYST, DEPLOYER, EXAMPLE, NAME, NOW, READER,
+    advance_body, code_of, confirm, digest_now, example_with, held, locked, log_of, parsed, send, set_file, set_roles, site, used, user_of, ADVANCE,
+    ANALYST, DEPLOYER, EXAMPLE, NAME, NOW, OTHER_DEPLOYER, READER, REFRESH, REQUEST, SECOND_REQUEST,
 };
 use crate::types::TestResult;
-use core_auth::rbac::builtin_catalog;
+use core_auth::rbac::ROLE_ADMINISTRATOR;
 use core_pg::migrate::Migration;
 use core_pg::scope::tenant_scope;
 use patch_rollout::types::{DeviceStatus, FailureReason};
@@ -18,7 +19,6 @@ use platform::deployments_store::{
     OLDER_SQL, OPEN_SQL, OUTCOME_FAILED_SQL, RUN_SQL, START_SQL, SUCCEEDED_SQL, UNCONFIRMED_SQL,
 };
 use remote_shell::error::StoreError;
-use remote_shell::open::{PERMISSION_DEPLOYMENT_READ, PERMISSION_DEPLOYMENT_RUN};
 use remote_shell::store_model::Cell;
 use serde_json::json;
 use time::OffsetDateTime;
@@ -142,14 +142,15 @@ async fn the_detail_gives_every_value_of_the_digest_and_each_device_state() -> T
         json!({
             "name": NAME, "digest": digest, "manager": "apt", "package": "nginx", "version": "1.26.3-3+deb13u1", "service": "nginx.service",
             "settle_seconds": SETTLE_SECONDS, "stop_after_failures": 1, "stopped": "waiting_on_failure", "stopped_by": "pilot-2",
+            "presence": "ok", "held_by": [],
             "waves": [
                 {"soak_seconds": SOAK_SECONDS, "devices": [
-                    {"device": "pilot-1", "state": "succeeded", "reason": null},
-                    {"device": "pilot-2", "state": "failed", "reason": "install_failed"}]},
+                    {"device": "pilot-1", "state": "succeeded", "reason": null, "last_seen": null},
+                    {"device": "pilot-2", "state": "failed", "reason": "install_failed", "last_seen": null}]},
                 {"soak_seconds": 0, "devices": [
-                    {"device": "srv-1", "state": "issuing", "reason": null},
-                    {"device": "srv-2", "state": "issued", "reason": null},
-                    {"device": "srv-3", "state": "not_issued", "reason": null}]},
+                    {"device": "srv-1", "state": "issuing", "reason": null, "last_seen": null},
+                    {"device": "srv-2", "state": "issued", "reason": null, "last_seen": null},
+                    {"device": "srv-3", "state": "not_issued", "reason": null, "last_seen": "2027-01-15T08:00:00Z"}]},
             ],
         })
     );
@@ -241,15 +242,33 @@ async fn a_read_without_a_connection_is_a_429_and_a_tenant_no_scope_takes_is_int
 }
 
 
-#[test]
-fn no_built_in_role_holds_either_permission() -> TestResult {
-    assert_ne!(PERMISSION_DEPLOYMENT_RUN, PERMISSION_DEPLOYMENT_READ);
-    for (role, permissions) in builtin_catalog() {
-        assert!(
-            !permissions.contains(PERMISSION_DEPLOYMENT_RUN) && !permissions.contains(PERMISSION_DEPLOYMENT_READ),
-            "{role}"
-        );
+#[tokio::test]
+async fn the_built_in_administrator_reads_and_orders_only_with_his_own_passkey_and_the_other_roles_do_neither() -> TestResult {
+    let site = site()?;
+    let digest = digest_now(&site, NAME)?;
+    for role in ["reader", "analyst", "responder", "auditor"] {
+        set_roles(&site.state, &site.dir, DEPLOYER, &[role])?;
+        for (method, path) in [("GET", LIST), ("GET", DETAIL), ("POST", ADVANCE), ("POST", REFRESH)] {
+            assert_eq!(send(&site, method, path, Some(DEPLOYER), "").await?.0, STATUS_FORBIDDEN, "{role} {path}");
+        }
     }
+    set_roles(&site.state, &site.dir, DEPLOYER, &[ROLE_ADMINISTRATOR])?;
+    for (method, path) in [("GET", LIST), ("GET", DETAIL), ("POST", REFRESH)] {
+        assert_eq!(send(&site, method, path, Some(DEPLOYER), "").await?.0, STATUS_OK, "{path}");
+    }
+    let (absent, no_request) = send(&site, "POST", ADVANCE, Some(DEPLOYER), &advance_body(&digest, REQUEST)).await?;
+    assert_eq!((absent, code_of(&no_request)), (STATUS_NOT_FOUND, "request_not_available"));
+    confirm(&site, REQUEST, OTHER_DEPLOYER, NAME, &digest)?;
+    locked(&site.world.requests)
+        .iter_mut()
+        .for_each(|cells| cells.requester = user_of(DEPLOYER));
+    let (unproved, no_passkey) = send(&site, "POST", ADVANCE, Some(DEPLOYER), &advance_body(&digest, REQUEST)).await?;
+    assert_eq!((unproved, code_of(&no_passkey)), (STATUS_FORBIDDEN, "mfa_missing"));
+    assert!(locked(&site.world.actions).is_empty() && !used(&site, REQUEST));
+    confirm(&site, SECOND_REQUEST, DEPLOYER, NAME, &digest)?;
+    let (advanced, _body) = send(&site, "POST", ADVANCE, Some(DEPLOYER), &advance_body(&digest, SECOND_REQUEST)).await?;
+    assert_eq!(advanced, STATUS_OK);
+    assert!(!locked(&site.world.actions).is_empty() && used(&site, SECOND_REQUEST));
     Ok(())
 }
 
@@ -424,7 +443,7 @@ fn a_repeated_device_in_the_entry_is_an_internal_refusal_of_the_detail() -> Test
     let entry = file.deployments.first_mut().ok_or("no entry")?;
     let first = entry.waves.first_mut().ok_or("no wave")?;
     first.devices.push("srv-1".to_owned());
-    assert_eq!(detail_of(entry, &[], crate::deployments_site::fixed_clock()).err(), Some(INTERNAL));
+    assert_eq!(detail_of(entry, &[], crate::deployments_site::fixed_clock(), None).err(), Some(INTERNAL));
     assert!(failures_of(&entry.waves, &[]).is_empty());
     assert_eq!(hold_of(entry, &patch_rollout::types::Decision::Waiting { wave: ABSENT_WAVE }, &[]), None);
     assert!(name_of(Ok(axum::extract::Path(String::new()))).is_err());

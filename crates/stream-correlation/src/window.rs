@@ -1,5 +1,5 @@
 use crate::correlation::{Comparison, CorrelationRule, Kind, Threshold};
-use crate::field::{GROUP_SEPARATOR, HOST_FIELD, USER_FIELD};
+use crate::field::{GROUP_SEPARATOR, HOST_FIELD, HOST_IP_FIELD, USER_FIELD};
 use crate::level::Level;
 use crate::types::{GroupMap, HitPick};
 use serde::{Deserialize, Serialize};
@@ -245,12 +245,19 @@ pub fn agreed_value(hits: &[Hit], pick: HitPick) -> Option<&str> {
 }
 
 
-/// Agent-asserted, display only: names the host and the user of the hits when the rule does not group by them and all hits agree.
+/// Whether an alert takes `field` from its hits: not a grouped field, nor the claimed host name when the rule counts by sender address.
+pub fn names_entity(rule: &CorrelationRule, field: &str) -> bool {
+    let grouped = |name: &str| rule.group_by.iter().any(|entry| entry == name);
+    !(grouped(field) || field == HOST_FIELD && grouped(HOST_IP_FIELD))
+}
+
+
+/// Agent-asserted, display only: names the host and the user of the hits when `names_entity` allows it and all hits agree.
 pub fn entity_group(rule: &CorrelationRule, hits: &[Hit]) -> BTreeMap<String, String> {
     let picks: [(&str, HitPick); ENTITY_FIELDS] = [(HOST_FIELD, |hit| hit.host_name.as_deref()), (USER_FIELD, |hit| hit.user_name.as_deref())];
     picks
         .iter()
-        .filter(|(field, _)| !rule.group_by.iter().any(|grouped| grouped == field))
+        .filter(|(field, _)| names_entity(rule, field))
         .filter_map(|(field, pick)| agreed_value(hits, *pick).map(|value| ((*field).to_string(), value.to_string())))
         .collect()
 }

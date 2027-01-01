@@ -412,7 +412,7 @@ async fn one_call_reads_32_devices_and_the_next_ones_go_on_with_the_others() -> 
 
 
 #[tokio::test(start_paused = true)]
-async fn a_spent_budget_leaves_the_rest_unread_and_the_orders_deferred() -> TestResult {
+async fn a_spent_budget_leaves_the_rest_unread_and_refuses_the_advance_before_its_confirmation() -> TestResult {
     assert_eq!(OUTCOME_CALL_BUDGET_SECONDS, CALL_BUDGET);
     for (slow, waiting) in [(CALL_BUDGET, 1), (CALL_BUDGET - 1, PAIR)] {
         let site = reported(0, &format!("!slow {slow}\n"))?;
@@ -428,8 +428,8 @@ async fn a_spent_budget_leaves_the_rest_unread_and_the_orders_deferred() -> Test
     *locked(&site.world.rows) = vec![ordered("pilot-1", SEQUENCE, 0, &digest)];
     plant(&site, "pilot-1", SEQUENCE, "!slow 20\n")?;
     let (status, body) = confirmed_advance(&site, REQUEST).await?;
-    assert_eq!((status, body.get("deferred")), (OK, Some(&json!(["pilot-2"]))), "{body}");
-    assert!(no_order(&site));
+    assert_eq!((status, code_of(&body)), (UNAVAILABLE, "advance_too_slow"), "{body}");
+    assert!(no_order(&site) && !used(&site, REQUEST));
     Ok(())
 }
 

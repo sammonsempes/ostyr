@@ -62,6 +62,14 @@ pub const WORD_STATE_UNWRITABLE: &str = "state_unwritable";
 pub const WORD_INSTALL_FAILED: &str = "install_failed";
 
 
+/// Files of the program wait for the next restart, which can break it, whether the install ended or failed: after that restart the same order repairs it.
+pub const WORD_REPAIR_AFTER_RESTART: &str = "repair_after_restart";
+
+
+/// The installer stopped by itself, most often because the program was open; files can be missing or already new.
+pub const WORD_INSTALLER_ABORTED: &str = "installer_aborted";
+
+
 pub const WORD_NO_APPLICABLE_INSTALLER: &str = "no_applicable_installer";
 
 
@@ -122,8 +130,40 @@ pub const NOTE_FOUND: &str = "found";
 pub const NOTE_CAUSE: &str = "cause";
 
 
+/// In the audit record only: a marked package shows its previous version, which nothing proves whole.
+pub const WORD_STILL_BROKEN: &str = "still_broken";
+
+
+/// In the audit record only: the version was there and marked, so it is installed once more with `--force`.
+pub const WORD_FORCED: &str = "forced";
+
+
+/// In an audit record of its own: the marker of a run that settled could not be deleted.
+pub const NOTE_MARKER_KEPT: &str = "marker=kept";
+
+
+/// In the audit record only: the restart key of the package is there, so nothing was run.
+pub const NOTE_STILL_WAITING: &str = "still_waiting";
+
+
+/// In an audit record of its own: the restart key of a run that settled could not be deleted.
+pub const NOTE_KEY_KEPT: &str = "restart_key=kept";
+
+
+/// The name of a note in the audit record only: how many entries wait for the restart, or `unreadable`.
+pub const NOTE_PENDING: &str = "pending";
+
+
+/// The name of a note in the audit record only: the list of before the install could not be read and counts as empty.
+pub const NOTE_PENDING_BEFORE: &str = "pending_before";
+
+
+/// The value of a note: the machine did not answer whole.
+pub const WORD_UNREADABLE: &str = "unreadable";
+
+
 /// Every failure word an outcome line may hold, checked against the shared list by a test.
-pub const DEPLOY_WORDS: [&str; 23] = [
+pub const DEPLOY_WORDS: [&str; 25] = [
     WORD_UNSUPPORTED,
     WORD_BUSY,
     WORD_APPLY_FAILED,
@@ -147,4 +187,6 @@ pub const DEPLOY_WORDS: [&str; 23] = [
     WORD_ROLLED_BACK,
     WORD_ROLLBACK_FAILED,
     WORD_ROLLBACK_UNAVAILABLE,
+    WORD_REPAIR_AFTER_RESTART,
+    WORD_INSTALLER_ABORTED,
 ];

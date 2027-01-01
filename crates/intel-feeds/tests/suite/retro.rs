@@ -7,7 +7,7 @@ use intel_feeds::limits::{
 use intel_feeds::load::LoadError;
 use intel_feeds::retro::{
     absorb, body_failure, gap_of, parse_scalar, refusal, retro_run, server_settings, settings_clause, statements, time_of, validate_retro,
-    window_epochs, Collected, Direction, Gap, MatchGroup, RetroError, RetroReply, RetroRequest, RetroRun, RetroSettings,
+    window_epochs, Collected, Direction, Gap, MatchGroup, RetroError, RetroReply, RetroRequest, RetroRun, RetroSettings, SYSLOG_DATASET_PREFIX,
 };
 use serde_json::json;
 use siem_ingest::error::InsertClass;
@@ -376,16 +376,16 @@ fn the_statements_are_exact_for(operator: usize, bound: &str) -> TestResult {
     assert_eq!(
         found.not_an_ip,
         format!(
-            "SELECT countIf(`source.ip` != '' AND isNull(toIPv6OrNull(`source.ip`))) + \
+            "SELECT countIf(`source.ip` != '' AND isNull(toIPv6OrNull(`source.ip`)) AND NOT startsWith(`event.dataset`, 'syslog.')) + \
              countIf(`destination.ip` != '' AND isNull(toIPv6OrNull(`destination.ip`))) \
              FROM `ostyr`.`events` WHERE {window}{} FORMAT TabSeparated",
             pins("1")
         )
     );
-    let direction = |name: &str, column: &str| {
+    let direction = |name: &str, column: &str, condition: &str| {
         format!(
             "SELECT '{name}' AS `direction`, assumeNotNull(toIPv6OrNull(`{column}`)) AS `key`, `host.name` AS `event_host`, `@timestamp` AS `ts` \
-             FROM `ostyr`.`events` WHERE {window} AND isNotNull(toIPv6OrNull(`{column}`))"
+             FROM `ostyr`.`events` WHERE {window} AND isNotNull(toIPv6OrNull(`{column}`)){condition}"
         )
     };
     assert_eq!(
@@ -407,8 +407,8 @@ fn the_statements_are_exact_for(operator: usize, bound: &str) -> TestResult {
              row_number() OVER (PARTITION BY `indicator`, `event_day` ORDER BY `foreign` DESC, `matched_ip`, `direction`, `host`, `host_was_cut`), \
              sipHash64({{start:UInt32}}, `indicator`, `event_day`), `indicator`, `event_day`, `matched_ip`, `direction`, `host` \
              LIMIT 20 BY `indicator`, `event_day` LIMIT {{limit:UInt64}}{} FORMAT JSONEachRow",
-            direction("source", "source.ip"),
-            direction("destination", "destination.ip"),
+            direction("source", "source.ip", " AND NOT startsWith(`event.dataset`, 'syslog.')"),
+            direction("destination", "destination.ip", ""),
             pins("4")
         )
     );
@@ -417,8 +417,8 @@ fn the_statements_are_exact_for(operator: usize, bound: &str) -> TestResult {
         ignored,
         format!(
             "SELECT count() FROM ({} UNION ALL {}) WHERE dictHas('ostyr.ioc_trie', `key`) AND {networks}{} FORMAT TabSeparated",
-            direction("source", "source.ip"),
-            direction("destination", "destination.ip"),
+            direction("source", "source.ip", " AND NOT startsWith(`event.dataset`, 'syslog.')"),
+            direction("destination", "destination.ip", ""),
             pins("1")
         )
     );
@@ -430,6 +430,19 @@ fn the_statements_are_exact_for(operator: usize, bound: &str) -> TestResult {
             assert!(!statement.contains("toIPv6(`"));
             assert!(!statement.contains("now()"));
         });
+    Ok(())
+}
+
+
+#[test]
+fn the_prefix_is_the_word_the_agent_enforces_and_the_collector_writes() -> TestResult {
+    let module = SYSLOG_DATASET_PREFIX.strip_suffix('.').ok_or("the prefix has no dot")?;
+    let contract = include_str!("../../../core-export/src/collector_line.rs");
+    let producer = include_str!("../../../site-collector/src/forward_model.rs");
+    let enforced = format!("pub const SYSLOG_DATASET_PREFIX: &str = \"{SYSLOG_DATASET_PREFIX}\";");
+    let written = format!("pub const MODULE: &str = \"{module}\";");
+    assert!(contract.lines().any(|line| line == enforced));
+    assert!(producer.lines().any(|line| line == written));
     Ok(())
 }
 

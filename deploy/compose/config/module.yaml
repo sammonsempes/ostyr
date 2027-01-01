@@ -13,6 +13,13 @@ settings:
   commands.keys_file: /run/secrets/command_keys
   commands.routine_seed_file: /run/secrets/command_routine_seed
   commands.key_id: routine-1
+  commands.release_seed_file: /run/secrets/command_update_seed
+  commands.release_key_id: update-1
+  commands.policy_seed_file: /run/secrets/command_policy_seed
+  commands.policy_key_id: policy-1
+  commands.policies_dir: /etc/ostyr/policies
+  commands.approval_policy_file: /etc/ostyr/command-approval.yaml
+  commands.agent_map_file: /etc/ostyr/command-agents.yaml
   tls_certificate: /run/secrets/api_tls_cert
   tls_key: /run/secrets/api_tls_key
   accounts_store: /var/lib/ostyr/accounts.json

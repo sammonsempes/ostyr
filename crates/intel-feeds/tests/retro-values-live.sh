@@ -53,14 +53,16 @@ ch "GRANT SELECT ON ostyr.events TO retro_reader" >/dev/null
 ch "GRANT SELECT ON ostyr.iocs_v2 TO retro_reader" >/dev/null
 ch "GRANT dictGet ON ostyr.ioc_trie TO retro_reader" >/dev/null
 ch "DROP TABLE IF EXISTS ostyr.events" >/dev/null
-ch "CREATE TABLE ostyr.events (tenant String, \`@timestamp\` DateTime('UTC'), \`source.ip\` String, \`destination.ip\` String, \`host.name\` String) ENGINE = MergeTree ORDER BY (tenant, \`@timestamp\`)" >/dev/null
+ch "CREATE TABLE ostyr.events (tenant String, \`@timestamp\` DateTime('UTC'), \`source.ip\` String, \`destination.ip\` String, \`host.name\` String, \`event.dataset\` LowCardinality(String) MATERIALIZED if(startsWith(\`host.name\`, 'syslog-'), 'syslog.auth', '')) ENGINE = MergeTree ORDER BY (tenant, \`@timestamp\`)" >/dev/null
 ch "INSERT INTO ostyr.events VALUES
  ('tenant-a', now() - 60, '192.0.2.1', '10.0.0.1', 'v4-host'),
  ('tenant-a', now() - 60, '10.0.0.2', '2001:db8::1', 'v6-host'),
  ('tenant-a', now() - 60, '198.51.100.7', '10.0.0.3', 'v4net-host'),
  ('tenant-a', now() - 60, '2001:db8:1::5', '10.0.0.3', 'v6net-host'),
+ ('tenant-a', now() - 60, '192.0.2.1', '10.0.0.1', 'syslog-shared'),
+ ('tenant-a', now() - 60, '192.0.2.7', '10.0.0.1', 'syslog-alone'),
  ('tenant-b', now() - 60, '192.0.2.1', '10.0.0.1', 'tenant-b-host')" >/dev/null
-printf 'value\n192.0.2.1\n2001:db8::1\n198.51.100.0/24\n2001:db8:1::/48\n' >ips.csv
+printf 'value\n192.0.2.1\n192.0.2.7\n2001:db8::1\n198.51.100.0/24\n2001:db8:1::/48\n' >ips.csv
 {
     printf 'feeds:\n  - name: lab\n    format: csv\n    path: %s/ips.csv\n    tlp: amber\n    ttl_seconds: 4000000000\n    mapping:\n      value: value\nclickhouse:\n' "$work"
     clickhouse_block "$CLICKHOUSE_USER" ch.pw
@@ -94,6 +96,7 @@ check "ipv6 cidr" "v6net-host " "$(run_values 2001:db8:1::/48 | hosts_of)"
 check "all four" "v4-host v4net-host v6-host v6net-host " "$(run_values 192.0.2.1,2001:db8::1,198.51.100.0/24,2001:db8:1::/48 | hosts_of)"
 check "mapped form canonicalised" "v4-host " "$(run_values ::ffff:192.0.2.1 | hosts_of)"
 check "a value not in the dictionary matches nothing" "" "$(run_values 192.0.2.99 | hosts_of)"
+check "a listed address that only a syslog line claims matches nothing" "" "$(run_values 192.0.2.7 | hosts_of)"
 check "no tenant-b row" "0" "$(run_values 192.0.2.1,2001:db8::1 | grep -c 'tenant-b' || true)"
 out="$(run_values "a'b,x\\y,],},192.0.2.1,$(printf '1%.0s' $(seq 1 44)),10.0.0.0/4")"
 echo "$out" | head -1

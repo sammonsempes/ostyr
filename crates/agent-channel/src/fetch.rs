@@ -13,7 +13,7 @@ use futures_util::{stream, StreamExt, TryStreamExt};
 use http::uri::PathAndQuery;
 use ring::digest::{Context, SHA256};
 use std::future::Future;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -317,7 +317,7 @@ pub fn take_frame(mut state: Receiving, frame: &PackageFrame, size: u64) -> Resu
 }
 
 
-/// The declared size and the digest of the bytes written decide, never the status of the stream; then the file and the directory are synced.
+/// The declared size and the digest of the bytes written decide, never the status of the stream; then the file and, on Unix, the directory are synced.
 pub fn finish(state: Receiving, sha256: &str, size: u64, staging: &StagingDir) -> Result<(), FetchError> {
     let received = state.received;
     let actual = HEXLOWER.encode(state.hasher.finish().as_ref());
@@ -327,7 +327,21 @@ pub fn finish(state: Receiving, sha256: &str, size: u64, staging: &StagingDir) -
         Err(FetchError::DigestMismatch)
     } else {
         state.file.sync_all()?;
-        staging.handle.sync_all()?;
+        sync_directory(staging)?;
         Ok(())
     }
+}
+
+
+/// Puts the name of the staged file on disk.
+#[cfg(unix)]
+pub fn sync_directory(staging: &StagingDir) -> io::Result<()> {
+    staging.handle.sync_all()
+}
+
+
+/// Windows refuses to flush a directory opened only to read; a name lost in a power cut is a package to fetch again.
+#[cfg(not(unix))]
+pub fn sync_directory(_staging: &StagingDir) -> io::Result<()> {
+    Ok(())
 }

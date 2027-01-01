@@ -10,7 +10,7 @@
 [![gate](https://github.com/sammonsempes/ostyr/actions/workflows/gate.yml/badge.svg)](https://github.com/sammonsempes/ostyr/actions/workflows/gate.yml)
 [![windows](https://github.com/sammonsempes/ostyr/actions/workflows/windows.yml/badge.svg)](https://github.com/sammonsempes/ostyr/actions/workflows/windows.yml)
 ![Rust 1.99.1](https://img.shields.io/badge/rust-1.99.1-orange.svg)
-![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-red.svg)
+![Release: 0.1.0](https://img.shields.io/badge/release-0.1.0-blue.svg)
 
 </div>
 
@@ -18,12 +18,12 @@
 
 Ostyr is an IT platform that you host yourself, not only a security one. From one installation and one interface it monitors the estate, manages its Windows and Linux devices and detects and responds to threats. It covers monitoring, RMM, EDR, SIEM, incident response, identity, a WAF, DNS and DHCP, as modules that install alone or together. It is written in Rust and licensed AGPL-3.0-only, agent included.
 
-**Status: pre-alpha.** The platform is not packaged or released. Parts run end to end on a lab server, parts are libraries not yet wired into a service, parts are planned. The table below says which.
+**Status: 0.1.0 is released** (security and supervision). It is a first version, proved in a lab. You install the platform and the Linux and Windows agents from the published images; the site collector is built from source. Parts run end to end, parts are libraries not yet wired into a service, parts are planned. The table below says which.
 
 ## Why Ostyr
 
 - **No listening port on managed devices.** Every flow from a device is started by the device.
-- **Local, deterministic blocking.** Protection never depends on AI, the server or the network: the agent keeps protecting with its cached policies.
+- **Local, deterministic blocking (goal).** Protection must never depend on AI, the server or the network. In this version the agents detect and alert, and the web firewall records attacks; neither blocks an attack by itself.
 - **Everything as code.** Deployment, settings, rules, policies and playbooks live in files that Git holds, are applied without restart and roll back from Git. There is no no-code editor.
 - **One interface.** The only user interface is Ostyr's own; no third-party console or admin page reaches a user.
 - **AI under guardrails.** Investigation and tuning are assisted by AI, bounded by a deterministic validator, circuit breakers and a full history. The default mode is human approval.
@@ -72,7 +72,7 @@ Garage S3 (artefacts, backups) is specified but not yet in the compose install.
 | Alerts, cases, CMDB, risk score | Platform API and web UI: alert list, cases, asset inventory, risk | works |
 | Response playbooks | Playbook engine fed by alerts | works |
 | Identity | Zitadel as the only login, passkey enrolment, no local accounts | works |
-| WAF | Caddy with CrowdSec AppSec in front of the web UI and API, fail-closed | works |
+| WAF | Caddy with CrowdSec AppSec in front of the web UI and API, fail-closed; the shipped mode detects attacks and does not block them | works |
 | GRC | Frameworks and evidence reports | works |
 | Attack paths, hunting | Exposure paths and threat-hunting packs | works |
 | On-call | Schedules, escalation, notification routing | works |
@@ -96,7 +96,16 @@ Garage S3 (artefacts, backups) is specified but not yet in the compose install.
 
 ## Try it
 
-You install the platform from the published images, or build it from source (`packaging/` only holds an example module). The agents are built from source. [docs/quickstart.md](docs/quickstart.md) takes two Ubuntu 24.04 VMs from nothing to a first alert on one Linux endpoint; most of its server and endpoint commands come from real runs, the rest from the scripts and the code. A lab of throwaway VMs for development lives under `lab/`.
+You install the platform from the published images, or build it from source (`packaging/` only holds an example module). The Linux and Windows agents come with the images; the site collector is built from source. [docs/quickstart.md](docs/quickstart.md) takes two Ubuntu 24.04 VMs from nothing to a first alert on one Linux endpoint; most of its server and endpoint commands come from real runs, the rest from the scripts and the code. A lab of throwaway VMs for development lives under `lab/`.
+
+## Known limits
+
+Of version 0.1.1:
+
+- Attacks seen by the web firewall are recorded by CrowdSec only; the page of alerts does not show them yet. On the server, in `deploy/compose`, `sudo docker compose exec crowdsec cscli alerts list` shows them.
+- A power cut can lose the last 30 seconds or so of events, and on a slow disk it can stop the creation of alerts until [a repair](deploy/compose/README.md#after-a-power-cut-natsinit-ends-with-an-error). With Discord set up, the platform tells you within about 20 minutes.
+- On Windows, a program run by a user of the PC, made for that, can still stop the agent when it restarts (the platform then says within minutes that the PC does not answer), or hold back its security events for as long as it runs (no alert today).
+- A user of a Windows PC can break `C:\ProgramData`, a directory of Windows, with a mark of cloud files: the agent is then silent and the PC may not start again. [The cure](deploy/agent-windows/README.md#restarts-after-a-failure) works while the PC still runs.
 
 ## Quality bar
 
@@ -108,7 +117,7 @@ You install the platform from the published images, or build it from source (`pa
 
 ## Roadmap
 
-The work follows small versions: 0.1 security and supervision, 0.2 family workstations, 0.3 network, 0.4 access from the Internet, 0.8 minor defects, 1.0 a whole homelab on Ostyr. Work on the other modules waits; their code stays in the repository. The full specification is in [docs/spec.md](docs/spec.md).
+The work follows small versions. 0.1, security and supervision, is out. Next come 0.2 family workstations, 0.3 network, 0.4 access from the Internet, 0.8 minor defects, 1.0 a whole homelab on Ostyr. Work on the other modules waits; their code stays in the repository. The full specification is in [docs/spec.md](docs/spec.md).
 
 ## Contributing
 
@@ -120,4 +129,4 @@ Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
 
 ## Licence
 
-AGPL-3.0-only, see [LICENSE](LICENSE).
+AGPL-3.0-only, see [LICENSE](LICENSE). The images carry the licences of the third-party software they hold in `/usr/share/licenses/ostyr`.

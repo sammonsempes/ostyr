@@ -14,46 +14,50 @@ use tokio::time::timeout;
 use web_ui::routes::{CSP, LOGIN_CSP};
 
 
-const NAME: &str = "vlc-family";
+pub const NAME: &str = "vlc-family";
 
 
-const PAGE: &str = "/deployments/vlc-family";
+pub const PAGE: &str = "/deployments/vlc-family";
 
 
 const CONFIRM: &str = "/step-up/deployment";
 
 
-const ADVANCE: &str = "/deployments/vlc-family/advance";
+pub const ADVANCE: &str = "/deployments/vlc-family/advance";
 
 
-const REFRESH: &str = "/deployments/vlc-family/refresh";
+pub const REFRESH: &str = "/deployments/vlc-family/refresh";
 
 
 const REQUESTS: &str = "/access-requests/deployment";
 
 
-const DIGEST: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+pub const DIGEST: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
 
 const OTHER_DIGEST: &str = "ff112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
 
-const HOSTILE: &str = "<script>alert(1)</script>";
+pub const HOSTILE: &str = "<script>alert(1)</script>";
 
 
-const NOTHING: &str = "This request ordered nothing. If this confirmation was already sent, that earlier one may have: open the deployment to see.";
+pub const NOTHING: &str =
+    "This request ordered nothing. If this confirmation was already sent, that earlier one may have: open the deployment to see.";
 
 
-const UNKNOWN: &str = "The order may have been given. Open the deployment to see.";
+pub const UNKNOWN: &str = "The order may have been given. Open the deployment to see.";
 
 
 const PARTIAL: &str = "The register of the platform is full. Some machines may have their order: open the deployment to see.";
 
 
-const REFRESH_NOTHING: &str = "The results were not all read. A refresh orders nothing.";
+const ABSENT_NOTE: &str = "Off, or busy with an installation. The next advance orders it once it is heard again.";
 
 
-const REFRESH_UNKNOWN: &str = "It is not known whether the results were read. A refresh orders nothing. Open the deployment to see.";
+pub const REFRESH_NOTHING: &str = "The results were not all read. A refresh orders nothing.";
+
+
+pub const REFRESH_UNKNOWN: &str = "It is not known whether the results were read. A refresh orders nothing. Open the deployment to see.";
 
 
 const NOT_CONFIRMED: &str = "The request was not confirmed. Nothing was ordered.";
@@ -65,10 +69,10 @@ const API_TIMEOUT: u64 = 5;
 const PAST_THE_REST: u64 = 2;
 
 
-const BODY_MAX: usize = 278_528;
+pub const BODY_MAX: usize = 278_528;
 
 
-const LIST_MAX: usize = 1_024;
+pub const LIST_MAX: usize = 1_024;
 
 
 const WAVES_MAX: usize = 8;
@@ -80,7 +84,7 @@ const ROWS_MAX: usize = 1_056;
 const PAST_CLIENT_SECONDS: u64 = 54;
 
 
-const PAST_CALL_SECONDS: u64 = 56;
+pub const PAST_CALL_SECONDS: u64 = 56;
 
 
 const SETTLE: u64 = 31;
@@ -125,10 +129,10 @@ const REST_SECONDS: u64 = 2;
 const HANG_GUARD: Duration = Duration::from_secs(120);
 
 
-fn detail() -> Value {
+pub fn detail() -> Value {
     json!({
         "name": NAME, "digest": DIGEST, "manager": "winget", "package": "VideoLAN.VLC", "version": "3.0.23", "service": "vlcsvc",
-        "settle_seconds": SETTLE, "stop_after_failures": STOP_AFTER, "stopped": null,
+        "settle_seconds": SETTLE, "stop_after_failures": STOP_AFTER, "stopped": null, "presence": "ok", "held_by": [],
         "waves": [
             {"soak_seconds": FIRST_SOAK, "devices": [{"device": "pc-one", "state": "not_issued", "reason": null}]},
             {"soak_seconds": SECOND_SOAK, "devices": [
@@ -139,7 +143,7 @@ fn detail() -> Value {
 }
 
 
-fn with(base: &Value, key: &str, value: Value) -> Value {
+pub fn with(base: &Value, key: &str, value: Value) -> Value {
     let mut changed = base.clone();
     changed.as_object_mut().into_iter().for_each(|fields| {
         fields.insert(key.to_owned(), value.clone());
@@ -148,7 +152,7 @@ fn with(base: &Value, key: &str, value: Value) -> Value {
 }
 
 
-fn without(base: &Value, key: &str) -> Value {
+pub fn without(base: &Value, key: &str) -> Value {
     let mut changed = base.clone();
     changed.as_object_mut().into_iter().for_each(|fields| {
         fields.remove(key);
@@ -165,11 +169,12 @@ fn settled() -> Value {
 }
 
 
-fn moved() -> Value {
+pub fn moved() -> Value {
     let mut reply = settled();
     reply.as_object_mut().into_iter().for_each(|fields| {
         fields.insert("issued".to_owned(), json!(["pc-one"]));
         fields.insert("deferred".to_owned(), json!(["pc-two"]));
+        fields.insert("absent".to_owned(), json!(["pc-off"]));
         fields.insert("failed".to_owned(), json!([{"device": "pc-three", "reason": "agent_queue_full"}]));
         fields.insert("already_taken".to_owned(), json!(["pc-four"]));
         fields.insert("stopped".to_owned(), json!(null));
@@ -179,7 +184,7 @@ fn moved() -> Value {
 }
 
 
-fn request_reply(id: &str) -> Answer {
+pub fn request_reply(id: &str) -> Answer {
     Answer::Text(
         StatusCode::CREATED,
         format!("{{\"request_id\":\"{id}\",\"created_at\":\"2026-12-27T05:00:00Z\"}}"),
@@ -187,18 +192,18 @@ fn request_reply(id: &str) -> Answer {
 }
 
 
-fn ok(reply: &Value) -> Answer {
+pub fn ok(reply: &Value) -> Answer {
     Answer::Text(StatusCode::OK, reply.to_string())
 }
 
 
-fn refusal(status: StatusCode, code: &str) -> Answer {
+pub fn refusal(status: StatusCode, code: &str) -> Answer {
     Answer::Text(status, format!("{{\"error\":{{\"code\":\"{code}\",\"message\":\"{MARKER}\"}}}}"))
 }
 
 
 /// The platform as step 2 sees it: the detail, then the request.
-fn both(read: Answer, request: Answer) -> Answer {
+pub fn both(read: Answer, request: Answer) -> Answer {
     Answer::Each(vec![(format!("GET {PAGE}"), read), (format!("POST {REQUESTS}"), request)])
 }
 
@@ -211,7 +216,7 @@ fn body_of(csrf: &str, fields: &[(&str, &str)]) -> String {
 }
 
 
-fn french(rig: &Rig, path: &str) -> Shot {
+pub fn french(rig: &Rig, path: &str) -> Shot {
     let mut asked = shot(rig, path);
     asked.cookies.push("__Host-ostyr_lang=fr".to_owned());
     asked
@@ -223,22 +228,22 @@ async fn submit(rig: &Rig, path: &str, fields: &[(&str, &str)]) -> Result<Reply,
 }
 
 
-async fn confirm(rig: &Rig) -> Result<Reply, TestError> {
+pub async fn confirm(rig: &Rig) -> Result<Reply, TestError> {
     submit(rig, CONFIRM, &[("name", NAME), ("digest", DIGEST)]).await
 }
 
 
-async fn advance(rig: &Rig) -> Result<Reply, TestError> {
+pub async fn advance(rig: &Rig) -> Result<Reply, TestError> {
     submit(rig, ADVANCE, &[("digest", DIGEST), ("request_id", ID)]).await
 }
 
 
-async fn refresh(rig: &Rig) -> Result<Reply, TestError> {
+pub async fn refresh(rig: &Rig) -> Result<Reply, TestError> {
     submit(rig, REFRESH, &[]).await
 }
 
 
-async fn page(rig: &Rig, path: &str) -> Result<Reply, TestError> {
+pub async fn page(rig: &Rig, path: &str) -> Result<Reply, TestError> {
     send(rig, "GET", &shot(rig, path), Body::empty()).await
 }
 
@@ -468,11 +473,15 @@ async fn a_refused_request_says_why_and_that_nothing_was_ordered() -> TestResult
             StatusCode::CONFLICT,
             "The platform refused your identity for this request.",
         ),
-        ("forbidden", StatusCode::FORBIDDEN, "You do not have the permission to see this page."),
+        (
+            "forbidden",
+            StatusCode::FORBIDDEN,
+            "Your account has no access to this page. Ask the Ostyr administrator for this right.",
+        ),
         (
             "mfa_enrolment_required",
             StatusCode::FORBIDDEN,
-            "You do not have the permission to see this page.",
+            "Your account has no access to this page. Ask the Ostyr administrator for this right.",
         ),
     ] {
         answer_with(&rig, both(ok(&detail()), refusal(StatusCode::SERVICE_UNAVAILABLE, code)));
@@ -577,6 +586,7 @@ async fn the_advance_is_one_call_and_its_page_keeps_each_group_apart() -> TestRe
         ("Ordered", "1"),
         ("Without a confirmed order", "1"),
         ("Not ordered this time", "1"),
+        ("Not heard from", "1"),
         ("Already had their order", "1"),
         ("Installed, from earlier orders", "1"),
         ("Failed, from earlier orders", "1"),
@@ -596,6 +606,7 @@ async fn the_advance_is_one_call_and_its_page_keeps_each_group_apart() -> TestRe
         group("Ordered", "pc-one", "-"),
         group("Without a confirmed order", "pc-three", "agent_queue_full"),
         group("Not ordered this time", "pc-two", "-"),
+        group("Not heard from", "pc-off", "-").replacen("</h2>", &format!("</h2><div>{ABSENT_NOTE}</div>"), 1),
         group("Already had their order", "pc-four", "-"),
         group("Installed, from earlier orders", "pc-won", "-"),
         group("Failed, from earlier orders", "pc-lost", "rolled_back"),
@@ -673,7 +684,7 @@ async fn each_word_of_a_result_has_its_text_and_an_unknown_one_is_not_printed() 
 #[tokio::test]
 async fn a_bad_machine_is_unreadable_alone_in_every_list() -> TestResult {
     let rig = rig(Answer::Silent).await?;
-    for key in ["issued", "deferred", "already_taken", "settled_succeeded"] {
+    for key in ["issued", "deferred", "absent", "already_taken", "settled_succeeded"] {
         answer_with(&rig, ok(&with(&moved(), key, json!([HOSTILE, "a.b", 1, null, "pc-good"]))));
         let reply = advance(&rig).await?;
         assert_eq!(reply.body.matches("Unreadable row.").count(), BAD_NAMES, "{key}");
@@ -696,7 +707,15 @@ async fn a_bad_machine_is_unreadable_alone_in_every_list() -> TestResult {
 #[tokio::test]
 async fn a_success_of_another_shape_is_unknown() -> TestResult {
     let rig = rig(Answer::Silent).await?;
-    let lists = ["issued", "deferred", "failed", "already_taken", "settled_succeeded", "settled_failed"];
+    let lists = [
+        "issued",
+        "deferred",
+        "absent",
+        "failed",
+        "already_taken",
+        "settled_succeeded",
+        "settled_failed",
+    ];
     let mut shapes: Vec<String> = lists
         .iter()
         .chain(&["digest", "stopped", "waiting", "unread", "outcome_unreadable", "raced", "closed"])
@@ -774,8 +793,14 @@ const NAMED: [(&str, &str); 27] = [
     ("no_machine_present", "No machine of this wave was heard in the last two minutes."),
     ("presence_unavailable", "The platform cannot tell which machines are there now."),
     ("advance_too_slow", "The platform took too long to read the earlier results."),
-    ("forbidden", "You do not have the permission to see this page."),
-    ("mfa_enrolment_required", "You do not have the permission to see this page."),
+    (
+        "forbidden",
+        "Your account has no access to this page. Ask the Ostyr administrator for this right.",
+    ),
+    (
+        "mfa_enrolment_required",
+        "Your account has no access to this page. Ask the Ostyr administrator for this right.",
+    ),
 ];
 
 
@@ -919,7 +944,7 @@ async fn a_connection_lost_once_the_request_was_read_is_unknown() -> TestResult 
 
 
 /// The answer is held until the clock has moved by `seconds`.
-async fn held_for(seconds: u64, path: &str) -> Result<Reply, TestError> {
+pub async fn held_for(seconds: u64, path: &str) -> Result<Reply, TestError> {
     let gate = Arc::new(Gate::default());
     let rig = rig(Answer::Held(gate.clone(), moved().to_string())).await?;
     let fields = [("digest", DIGEST), ("request_id", ID)];
@@ -989,7 +1014,7 @@ async fn a_read_past_the_client_deadline_ends_the_confirmation_without_a_request
     reached?;
     let reply = answered?;
     assert_eq!(reply.status, StatusCode::BAD_GATEWAY, "{}", reply.body);
-    assert!(!reply.body.contains(NOT_CONFIRMED) && reply.body.contains("The service is not available."));
+    assert!(!reply.body.contains(NOT_CONFIRMED) && reply.body.contains("This part of Ostyr is not answering."));
     assert_eq!(calls(&rig), [call("GET", PAGE, "")]);
     Ok(())
 }

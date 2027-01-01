@@ -4,6 +4,7 @@
 # Live proof of CP5P1: the platform serves `commands`, POST /commands/ping answers 201 for the administrator (software passkey, API session through the WAF),
 # the signed order is read back from the stream `orders` as the NATS admin (password through a mounted file, never argv), and the routine seed text is in no
 # docker inspect, container log, saved image or init.sh output (each scan is run with a control needle that must match). Every wait is capped.
+# R0B1B: an update and a policy change on the shipped files, with the administrator's own passkey: the agent must run on `client` (flow step 3), or an update is 409.
 set -euo pipefail
 umask 077
 
@@ -65,7 +66,9 @@ printf '== the platform serves commands\n'
 expect "the platform logged serving with commands selected" server "cd $COMPOSE_DIR && sudo docker compose --profile passkey logs platform 2>&1 | grep -q 'serving'"
 server "cd $COMPOSE_DIR && sudo docker compose --profile passkey logs platform 2>&1 | grep 'serving' | tail -n 2 | cut -c1-300"
 expect "the platform is running and has not restarted" test "$(server "cd $COMPOSE_DIR && sudo docker inspect -f '{{.State.Running}} {{.RestartCount}}' \$(sudo docker compose --profile passkey ps -q platform)")" = "true 0"
-expect "the seed file is 65532:65532 0400 on the host" test "$(server "sudo stat -c %u:%g:%a $COMPOSE_DIR/secrets/command_routine_seed")" = "65532:65532:400"
+for seed in command_routine_seed command_update_seed command_policy_seed; do
+    expect "$seed is 65532:65532 0400 on the host" test "$(server "sudo stat -c %u:%g:%a $COMPOSE_DIR/secrets/$seed")" = "65532:65532:400"
+done
 
 printf '== POST /commands/ping through the WAF as the administrator\n'
 client_stdin "cat >$CLIENT_DIR/commands-client.sh" <<'CLIENT'
@@ -140,8 +143,8 @@ for denied in denied_events denied_deep_orders denied_dead denied_stream_info de
     expect "the platform user is refused: $denied" grep -qE "^$denied: .*(ermissions|timeout|no responders|ERROR|nats:)" <<<"$matrix_output"
 done
 
-printf '== the seed text is in no inspect, log, saved image or init output\n'
-server "sudo install -d -m 0700 /root/cp5-scan && sudo install -m 0400 $COMPOSE_DIR/secrets/command_routine_seed /root/cp5-scan/needle && printf 'ostyr-platform\n' | sudo tee /root/cp5-scan/control-inspect >/dev/null && printf 'serving\n' | sudo tee /root/cp5-scan/control-logs >/dev/null && printf 'secrets ready\n' | sudo tee /root/cp5-scan/control-init >/dev/null"
+printf '== the text of the three mounted seeds is in no inspect, log, saved image or init output\n'
+server "sudo install -d -m 0700 /root/cp5-scan && sudo cat $COMPOSE_DIR/secrets/command_routine_seed $COMPOSE_DIR/secrets/command_update_seed $COMPOSE_DIR/secrets/command_policy_seed | sudo tee /root/cp5-scan/needle >/dev/null && test \$(sudo grep -cxE '[0-9a-f]{64}' /root/cp5-scan/needle) = 3 && printf 'ostyr-platform\n' | sudo tee /root/cp5-scan/control-inspect >/dev/null && printf 'serving\n' | sudo tee /root/cp5-scan/control-logs >/dev/null && printf 'secrets ready\n' | sudo tee /root/cp5-scan/control-init >/dev/null"
 inspect_corpus="sudo docker inspect \$(sudo docker ps -aq)"
 log_corpus="cd $COMPOSE_DIR && sudo docker compose --profile passkey logs --no-color 2>&1"
 init_corpus="cd $COMPOSE_DIR && sudo ./init.sh $HOST 2>&1"
@@ -161,9 +164,124 @@ server "sudo rm -rf /root/cp5-scan /tmp/cp5-stream-get.sh"
 
 printf '== the seed mounts reach platform only\n'
 for service in web gateway nats playbooks siem metrics detection; do
-    expect "$service has no seed or keys file mount" test "$(server "cd $COMPOSE_DIR && sudo docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' \$(sudo docker compose --profile passkey ps -q $service) | grep -c -e command_routine_seed -e command_keys || true")" = 0
+    expect "$service has no seed or keys file mount" test "$(server "cd $COMPOSE_DIR && sudo docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' \$(sudo docker compose --profile passkey ps -q $service) | grep -c command_ || true")" = 0
 done
-expect "platform has both mounts" test "$(server "cd $COMPOSE_DIR && sudo docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' \$(sudo docker compose --profile passkey ps -q platform) | grep -o -e command_routine_seed -e command_keys | sort | tr '\n' ' '")" = "command_keys command_routine_seed "
+expect "platform has the three seeds and the keys file, and no other seed" test "$(server "cd $COMPOSE_DIR && sudo docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' \$(sudo docker compose --profile passkey ps -q platform) | grep -oE 'command_[a-z_]+' | sort | tr '\n' ' '")" = "command_keys command_policy_seed command_routine_seed command_update_seed "
+
+printf '== an update and a policy change on the shipped files, with the passkey of the administrator\n'
+readonly ASSET=proof-pc
+readonly MAP_FILE="$COMPOSE_DIR/config/command-agents.yaml"
+readonly POLICY_FILE="$COMPOSE_DIR/config/policies/proof.yaml"
+client_stdin "cat >$CLIENT_DIR/step-up.py" <<'CLIENT'
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import softauth  # noqa: E402
+
+with open(sys.argv[2], encoding="ascii") as handle:
+    state = json.load(handle)
+answer = softauth.assertion(json.load(sys.stdin)["options"], sys.argv[3], state)
+with open(sys.argv[2], "w", encoding="ascii") as handle:
+    json.dump(state, handle)
+sys.stdout.write(json.dumps(answer, separators=(",", ":")))
+CLIENT
+client_stdin "cat >$CLIENT_DIR/orders-gate.sh" <<'CLIENT'
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+dir="$1" host="$2" server_ip="$3" mode="$4"
+shift 4
+base="https://$host:8443" origin="https://$host:9443"
+api() { curl --noproxy '*' --silent --max-time 30 --cacert "$dir/ca.crt" --resolve "$host:8443:$server_ip" -H 'Content-Type: application/json' "$@"; }
+case "$mode" in
+login)
+    printf '{"username":"admin"}' >"$dir/o-body"
+    api --data-binary "@$dir/o-body" "$base/auth/passkey/start" >"$dir/o-started"
+    python3 -I "$dir/lab-passkey.py" sign "$dir/admin.json" "$origin" <"$dir/o-started" >"$dir/o-finish"
+    api --data-binary "@$dir/o-finish" "$base/auth/passkey/finish" | sed -n 's/.*"token":"\([^"]*\)".*/Authorization: Bearer \1/p' >"$dir/o-auth"
+    grep -c '^Authorization: Bearer .' "$dir/o-auth"
+    ;;
+post)
+    cat >"$dir/o-body"
+    api -H "@$dir/o-auth" --output "$dir/o-reply" --write-out '%{http_code}' --data-binary "@$dir/o-body" "$base$1"
+    printf ' %s %s\n' "$(sed -n 's/.*"code":"\([a-z_]*\)".*/\1/p' "$dir/o-reply")" "$(sed -n 's/.*"request_id":"\([0-9a-f]*\)".*/\1/p' "$dir/o-reply")"
+    ;;
+passkey)
+    : >"$dir/o-body"
+    begun="$(api -H "@$dir/o-auth" --output "$dir/o-begun" --write-out '%{http_code}' --data-binary "@$dir/o-body" "$base/access-requests/command/$1/$2/step-up/begin")"
+    python3 -I "$dir/step-up.py" "$dir" "$dir/admin.json" "$origin" <"$dir/o-begun" >"$dir/o-assertion" || true
+    printf '%s %s\n' "$begun" "$(api -H "@$dir/o-auth" --output "$dir/o-reply" --write-out '%{http_code}' --data-binary "@$dir/o-assertion" "$base/access-requests/command/$1/$2/step-up/complete")"
+    ;;
+esac
+CLIENT
+gate() { client_stdin "bash $CLIENT_DIR/orders-gate.sh $CLIENT_DIR $HOST $server_ip $*"; }
+platform_id() { server "cd $COMPOSE_DIR && sudo docker compose --profile passkey ps -q platform"; }
+class_reloads() { server "sudo docker cp -q $platform:/var/lib/ostyr/audit.log - | tar -xO | grep '\"config.reload\"' | grep -c 'criticality.$ASSET' || true"; }
+orders_held() {
+    server "sudo docker run --rm --network ostyr_default -v $COMPOSE_DIR/secrets/ca.crt:/ca.crt:ro -v $COMPOSE_DIR/secrets/nats_admin_password:/pw:ro -v /tmp/r0b1b-last.sh:/s.sh:ro $NATS_BOX_IMAGE sh /s.sh orders.default.$AGENT"
+}
+# answers <expected> <path> <body>: the status and the code; the id of a new request stays in $request.
+answers() {
+    local got
+    got="$(gate post "$2" <<<"$3")"
+    if [[ "$1" == "201 -" ]]; then request="$(cut -d' ' -f3 <<<"$got")"; fi
+    got="$(awk '{print $1, ($2 ~ /^[a-z_]+$/ && $2 !~ /^[0-9a-f]{32}$/ ? $2 : "-")}' <<<"$got")"
+    expect "POST $2 answers $1 (got $got)" test "$got" = "$1"
+}
+write_map() { printf 'tenant: default\nagents:\n  - agent_id: %s\n    asset: %s\n%s' "$AGENT" "$ASSET" "$1" | server_stdin "sudo tee $MAP_FILE >/dev/null"; }
+body_of() {
+    if [[ "$1" == update ]]; then
+        printf '{"agent":"%s","version":"9.9.%s","sha256":"%064d","size":1000,"release_signature":"%0128d"%s}' "$AGENT" "$2" 0 0 "$3"
+    else
+        printf '{"agent":"%s","version":%s,"policy_name":"proof"%s}' "$AGENT" "$2" "$3"
+    fi
+}
+server_stdin "cat >/tmp/r0b1b-last.sh" <<'SERVER'
+NATS_PASSWORD="$(cat /pw)"
+export NATS_PASSWORD
+nats --server tls://nats:4222 --tlsfirst --tlsca /ca.crt --user admin stream get orders --last-for "$1" 2>/dev/null | sed -n 's/^Item: orders#\([0-9]*\) .*/\1/p'
+SERVER
+platform="$(platform_id)"
+started="$(server "sudo docker inspect -f '{{.State.StartedAt}}' $platform")"
+server "sudo cp $MAP_FILE /tmp/r0b1b-map"
+printf 'settings:\n  poll_millis: 1500\n' | server_stdin "sudo tee $POLICY_FILE >/dev/null && sudo chmod 0644 $POLICY_FILE"
+expect "the administrator signs in with the passkey" test "$(gate login </dev/null)" = 1
+write_map ''
+sleep 5
+for action in update change_policy; do
+    answers "201 -" "/commands/$action/requests" "$(body_of "$action" 1 ',"ticket":"CHG-1"')"
+    expect "$action: the passkey is accepted" test "$(gate passkey "$action" "$request" </dev/null)" = "200 200"
+    answers "403 approval_required" "/commands/$action" "$(body_of "$action" 1 ",\"request_id\":\"$request\"")"
+done
+before="$(class_reloads)"
+write_map $'    criticality: high\n'
+for attempt in $(seq 1 30); do
+    [[ "$(class_reloads)" -gt "$before" ]] && break
+    sleep 1
+done
+expect "the class written by hand is read without a restart (attempt $attempt)" test "$(class_reloads)" -gt "$before"
+for action in update change_policy; do
+    before="$(orders_held)"
+    answers "403 approval_required" "/commands/$action" "$(body_of "$action" 2 '')"
+    answers "201 -" "/commands/$action/requests" "$(body_of "$action" 2 ',"ticket":"CHG-2"')"
+    answers "403 step_up_required" "/commands/$action" "$(body_of "$action" 2 ",\"request_id\":\"$request\"")"
+    expect "$action: nothing left so far (last order ${before:-none})" test "$(orders_held)" = "$before"
+    expect "$action: the passkey is accepted" test "$(gate passkey "$action" "$request" </dev/null)" = "200 200"
+    confirmed="$request"
+    answers "201 -" "/commands/$action" "$(body_of "$action" 2 ",\"request_id\":\"$confirmed\"")"
+    after="$(orders_held)"
+    expect "$action: the order is in the stream (${before:-none}, then $after)" test "$after" -gt "${before:-0}"
+    answers "403 approval_required" "/commands/$action" "$(body_of "$action" 2 ",\"request_id\":\"$confirmed\"")"
+    expect "$action: the second one left nothing" test "$(orders_held)" = "$after"
+done
+answers "400 invalid_policy_name" /commands/change_policy/requests "{\"agent\":\"$AGENT\",\"version\":3,\"policy_name\":\"../secrets/command_update_seed\",\"ticket\":\"CHG-3\"}"
+expect "the platform was not restarted" test "$(server "sudo docker inspect -f '{{.State.StartedAt}}' $(platform_id)")" = "$started"
+server "sudo cp /tmp/r0b1b-map $MAP_FILE && sudo rm -f $POLICY_FILE /tmp/r0b1b-map /tmp/r0b1b-last.sh"
+
+printf '== the package store: the gateway alone, read-only\n'
+expect "the gateway mounts the package store read-only" test "$(server "cd $COMPOSE_DIR && sudo docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/var/lib/ostyr-packages\"}}{{.Source}} {{.RW}}{{end}}{{end}}' \$(sudo docker compose --profile passkey ps -q gateway)")" = "$COMPOSE_DIR/packages false"
+expect "no other service mounts it" test "$(server "sudo docker ps -q | xargs sudo docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' | grep -c $COMPOSE_DIR/packages")" = 1
 
 printf '\n%s failure(s)\n' "$failures"
 [[ "$failures" -eq 0 ]]

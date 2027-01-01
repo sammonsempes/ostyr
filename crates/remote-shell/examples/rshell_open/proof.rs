@@ -327,6 +327,7 @@ async fn issue(held: Arc<Held>, order: OrderRequest) -> Result<Ordered, IssueFai
         desktop: None,
         shell: Some(&held.shell),
         deploy: None,
+        av_scan: None,
         limits: Limits::default(),
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: DEADLINE,

@@ -214,6 +214,8 @@ pub struct Server {
     pub read_header_timeout: &'static str,
     pub read_timeout: &'static str,
     pub write_timeout: &'static str,
+    #[serde(flatten)]
+    pub idle_bounds: Option<IdleBounds>,
     pub idle_timeout: &'static str,
     pub max_header_bytes: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -224,6 +226,16 @@ pub struct Server {
     pub routes: Vec<CaddyRoute>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub errors: Option<ErrorRoutes>,
+}
+
+
+/// The bounds of every route of a server that has none of its own; they only matter when `read_timeout` and `write_timeout` are longer.
+#[derive(Debug, Serialize)]
+pub struct IdleBounds {
+    pub read_idle_timeout: &'static str,
+    pub read_min_rate: u64,
+    pub write_idle_timeout: &'static str,
+    pub write_min_rate: u64,
 }
 
 
@@ -269,6 +281,26 @@ pub enum Handle {
     Resolve(MapHandler),
     Auth(Box<AuthHandler>),
     Judge(Box<AppsecProxy>),
+    Bound(TimeoutsHandler),
+    Limit(RequestBodyHandler),
+}
+
+
+/// Caddy's `timeouts` handler: the idle bounds of one route, in nanoseconds, and the rate its sender must keep.
+#[derive(Debug, Serialize)]
+pub struct TimeoutsHandler {
+    pub handler: &'static str,
+    pub read_timeout: u64,
+    pub read_min_rate: u64,
+    pub write_timeout: u64,
+}
+
+
+/// Caddy's `request_body` handler: a longer body is answered 413.
+#[derive(Debug, Serialize)]
+pub struct RequestBodyHandler {
+    pub handler: &'static str,
+    pub max_size: u64,
 }
 
 

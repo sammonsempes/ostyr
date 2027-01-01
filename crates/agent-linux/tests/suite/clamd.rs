@@ -641,7 +641,7 @@ fn a_version_is_split_into_its_three_texts() -> Result<(), Box<dyn Error>> {
 
 
 #[test]
-fn a_version_outside_the_measured_form_is_unrecognised() -> Result<(), Box<dyn Error>> {
+fn a_version_outside_the_measured_form_is_unrecognised_and_a_date_outside_it_is_unreadable() -> Result<(), Box<dyn Error>> {
     let long_engine = format!("ClamAV {}/28219/Tue Dec 22 06:27:30 2026", "1".repeat("1.5.5".len() * TAIL));
     let hostile = [
         "",
@@ -656,7 +656,13 @@ fn a_version_outside_the_measured_form_is_unrecognised() -> Result<(), Box<dyn E
         "ClamAV 1.5.5//Tue Dec 22 06:27:30 2026",
         "ClamAV 1.5.5/+5/Tue Dec 22 06:27:30 2026",
         "ClamAV 1.5.5/12345678901/Tue Dec 22 06:27:30 2026",
+        "ClamAV 1.5.5/x/never",
+        &long_engine,
+    ];
+    assert!(hostile.iter().all(|reply| version_of(reply) == Err(ClamdError::Unrecognised)));
+    let undated = [
         "ClamAV 1.5.5/28219/",
+        "ClamAV 1.5.5/28219/Mon Dec 22 06:27:30 2026",
         "ClamAV 1.5.5/28219/Tue Dec 22 06:27:30 2026\n",
         "ClamAV 1.5.5/28219/Tue Dec 22 06:27:30 2026/x",
         "ClamAV 1.5.5/28219/Tue Dec 22 06:27:30 +2026",
@@ -664,9 +670,8 @@ fn a_version_outside_the_measured_form_is_unrecognised() -> Result<(), Box<dyn E
         "ClamAV 1.5.5/28219/Tue Dec 22 24:27:30 2026",
         "ClamAV 1.5.5/28219/Tue D\u{e9}c 22 6:27:30 2026",
         "ClamAV 1.5.5/28219/2026-12-22T06:27:30.000Z",
-        &long_engine,
     ];
-    assert!(hostile.iter().all(|reply| version_of(reply) == Err(ClamdError::Unrecognised)));
+    assert!(undated.iter().all(|reply| version_of(reply) == Err(ClamdError::UnreadableDate)));
     Ok(())
 }
 
@@ -718,6 +723,7 @@ fn no_error_and_no_log_holds_text_of_the_peer() -> Result<(), Box<dyn Error>> {
         ClamdError::ReplyCut,
         ClamdError::Clamd,
         ClamdError::Unrecognised,
+        ClamdError::UnreadableDate,
     ];
     texts.extend(errors.iter().map(shown));
     assert_eq!(texts.len(), replies.len() + replies.len() + 1 + errors.len());

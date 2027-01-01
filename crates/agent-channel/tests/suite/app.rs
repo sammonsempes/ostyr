@@ -1339,10 +1339,10 @@ async fn a_backlog_over_the_server_rate_limit_is_all_delivered_and_none_quaranti
         elapsed.fetch_add(RATE_WINDOW, Ordering::SeqCst);
         Box::pin(std::future::ready(()))
     };
-    let first = bounded(deliver_events(&dial, &pause, vec![batch(FIRST)], &EventGate::default())).await??;
-    let second = bounded(deliver_events(&dial, &pause, vec![batch(SECOND)], &EventGate::default())).await??;
-    assert_eq!(first.acknowledged, vec![FIRST]);
-    assert_eq!(second.acknowledged, vec![SECOND]);
+    let first = bounded(deliver_events(&dial, &pause, vec![batch(FIRST), batch(SECOND)], &EventGate::default())).await??;
+    let second = bounded(deliver_events(&dial, &pause, vec![batch(THIRD_SEQUENCE)], &EventGate::default())).await??;
+    assert_eq!(first.acknowledged, vec![FIRST, SECOND]);
+    assert_eq!(second.acknowledged, vec![THIRD_SEQUENCE]);
     assert!(first.rejected.is_empty() && second.rejected.is_empty());
     assert_eq!(dials.load(Ordering::SeqCst), EXPECTED_DIALS);
     assert_eq!(pauses.load(Ordering::SeqCst), 1);

@@ -18,7 +18,7 @@ use dhcp_kea::alerting::{path_digest, RoundKey, ALERTED_SQL, DROPPED_RULE_ID, UN
 use dhcp_kea::cursor::{READ_SQL as CURSOR_READ_SQL, WRITE_SQL as CURSOR_WRITE_SQL};
 use dhcp_kea::error::{KeaError, RoundError, ServeError};
 use dhcp_kea::follow::Limits;
-use dhcp_kea::history::STORE_SQL;
+use dhcp_kea::history::{DEFAULT_RETENTION_DAYS, MAX_RETENTION_DAYS, STORE_SQL};
 use dhcp_kea::ingest::production_link;
 use dhcp_kea::serve::{
     announce, announce_counted, collect, exit_code, known_state, load_known, load_settings, log_round, micros_since_epoch, open_known,
@@ -140,6 +140,12 @@ const TWO: usize = 2;
 
 
 const THREE: usize = 3;
+
+
+const OLD_DAYS: u32 = 90;
+
+
+const NEW_DAYS: u32 = 30;
 
 
 fn replace_whole(path: &Path, text: &str) -> TestResult {
@@ -532,6 +538,7 @@ fn valid_settings(dir: &Path) -> ServiceSettings {
         heartbeat_file: None,
         interval_seconds: MIN_INTERVAL,
         statement_deadline_seconds: DEADLINE,
+        retention_days: DEFAULT_RETENTION_DAYS,
     }
 }
 
@@ -2343,4 +2350,81 @@ async fn both_sources_neither_and_a_bad_allowlist_end_the_start() -> TestResult 
         .ok_or("bad list")?;
     assert!(bad.to_string().contains("sources"), "{bad}");
     Ok(())
+}
+
+
+fn retention_text(dir: &Path, value: &str) -> String {
+    format!("{}retention_days: {value}\n", settings_text(dir, MIN_INTERVAL))
+}
+
+
+#[test]
+fn the_retention_is_optional_bounded_and_refused_by_name() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("dhcp.yaml");
+    fs::write(&file, settings_text(dir.path(), MIN_INTERVAL))?;
+    assert_eq!(load_settings(&file)?.retention_days, DEFAULT_RETENTION_DAYS);
+    for accepted in [1, MAX_RETENTION_DAYS] {
+        fs::write(&file, retention_text(dir.path(), &accepted.to_string()))?;
+        assert_eq!(load_settings(&file)?.retention_days, accepted);
+    }
+    for refused in ["0", "3651", "-1", "\"30\"", "thirty", "30.5", "~", ""] {
+        fs::write(&file, retention_text(dir.path(), refused))?;
+        let error = load_settings(&file).err().ok_or_else(|| format!("accepted {refused:?}"))?;
+        assert!(error.to_string().contains("retention_days"), "{refused:?}: {error}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn an_invalid_retention_at_a_reload_keeps_the_old_one_and_a_valid_one_is_live() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("dhcp.yaml");
+    fs::write(&file, retention_text(dir.path(), "90"))?;
+    let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
+    let engine = open_service_settings_from(&file, load_settings(&file)?, reload_audit(&log, &running()))?;
+    fs::write(&file, retention_text(dir.path(), "0"))?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }));
+    assert_eq!(current_config(&engine).retention_days, OLD_DAYS);
+    fs::write(&file, retention_text(dir.path(), "30"))?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(current_config(&engine).retention_days, NEW_DAYS);
+    assert!(fs::read_to_string(dir.path().join("audit.log"))?.contains("retention_days"));
+    Ok(())
+}
+
+
+/// The retention the next history statement binds: the last but one of its `|` separated parameters.
+async fn next_bound_retention(fake: &mut Fake) -> Result<String, Box<dyn std::error::Error>> {
+    let mut found = None;
+    let mut attempts = 0;
+    while found.is_none() && attempts < MAX_STATEMENTS {
+        let statement = tokio::time::timeout(HANG_GUARD, fake.statements.recv()).await?.ok_or("the fake closed")?;
+        found = statement
+            .strip_prefix("PARAMS ")
+            .filter(|params| params.contains("\"identity\""))
+            .and_then(|params| params.rsplit('|').nth(1))
+            .map(str::to_owned);
+        attempts += 1;
+    }
+    Ok(found.ok_or("no history statement")?)
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binary_binds_the_default_retention_then_a_reloaded_one_at_the_next_round() -> TestResult {
+    let dir = tempdir()?;
+    let (mut fake, ca_pem) = fake_with(answering()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let service = spawn_service(&settings_file)?;
+    tokio::task::block_in_place(|| wait_for_line(&service, SERVING_MARKER))?;
+    assert_eq!(next_bound_retention(&mut fake).await?, DEFAULT_RETENTION_DAYS.to_string());
+    fs::write(&settings_file, retention_text(dir.path(), "30"))?;
+    signal_child(&service, "-HUP")?;
+    tokio::task::block_in_place(|| wait_for_audit(&dir.path().join("audit.log"), "retention_days"))?;
+    fs::write(dir.path().join("leases.csv"), lines(&[HEADER, KNOWN_ROW, UNKNOWN_ROW, THIRD_ROW]))?;
+    assert_eq!(next_bound_retention(&mut fake).await?, NEW_DAYS.to_string());
+    signal_child(&service, "-TERM")?;
+    tokio::task::block_in_place(|| finish(service))
 }

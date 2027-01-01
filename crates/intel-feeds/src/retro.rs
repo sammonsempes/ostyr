@@ -341,6 +341,16 @@ pub fn window_epochs(start: OffsetDateTime, end: OffsetDateTime) -> Result<(u32,
 }
 
 
+/// The first word of a dataset the site collector writes from a syslog line, whose sender is not authenticated.
+pub const SYSLOG_DATASET_PREFIX: &str = "syslog.";
+
+
+/// The end of a condition on `source.ip`: any host can write a syslog line that claims a machine and an address.
+pub fn proven_source() -> String {
+    format!(" AND NOT startsWith(`event.dataset`, '{SYSLOG_DATASET_PREFIX}')")
+}
+
+
 /// The one definition of "is an IP": `toIPv6OrNull` gives NULL for any other text (empty included), never `::` as an `OrDefault` would.
 pub fn ip_or_null(column: &str) -> String {
     format!("toIPv6OrNull(`{column}`)")
@@ -348,17 +358,17 @@ pub fn ip_or_null(column: &str) -> String {
 
 
 /// One direction of the events, keyed as IPv6 (IPv4 becomes `::ffff:a.b.c.d`); a non-IP value is filtered out before the key is used.
-pub fn direction_select(events: &str, direction: &str, column: &str) -> String {
+pub fn direction_select(events: &str, direction: &str, column: &str, condition: &str) -> String {
     format!(
         "SELECT '{direction}' AS `direction`, assumeNotNull({0}) AS `key`, `host.name` AS `event_host`, `@timestamp` AS `ts` \
-         FROM {events} WHERE {WINDOW_FILTER} AND isNotNull({0})",
+         FROM {events} WHERE {WINDOW_FILTER} AND isNotNull({0}){condition}",
         ip_or_null(column)
     )
 }
 
 
-pub fn not_an_ip_count(column: &str) -> String {
-    format!("countIf(`{column}` != '' AND isNull({}))", ip_or_null(column))
+pub fn not_an_ip_count(column: &str, condition: &str) -> String {
+    format!("countIf(`{column}` != '' AND isNull({}){condition})", ip_or_null(column))
 }
 
 
@@ -545,10 +555,11 @@ pub fn statements_with(settings: &RetroSettings, parts: &MatchParts) -> Result<S
     let dictionary = format!("{}.{}", reader.database, reader.dictionary);
     let scalar_pins = settings_clause(settings, SCALAR_RESULT_ROWS);
     let match_pins = settings_clause(settings, settings.max_matches as u64 + 1);
+    let proven = proven_source();
     let listed = format!(
         "FROM ({} UNION ALL {}) WHERE dictHas('{dictionary}', `key`)",
-        direction_select(&events, "source", "source.ip"),
-        direction_select(&events, "destination", "destination.ip")
+        direction_select(&events, "source", "source.ip", &proven),
+        direction_select(&events, "destination", "destination.ip", "")
     );
     let entity = format!("substringUTF8(toValidUTF8(`event_host`), 1, {})", MAX_ENTITY_SOURCE_CHARS + 1);
     Ok(Statements {
@@ -558,8 +569,8 @@ pub fn statements_with(settings: &RetroSettings, parts: &MatchParts) -> Result<S
         ),
         not_an_ip: format!(
             "SELECT {} + {} FROM {events} WHERE {WINDOW_FILTER}{scalar_pins} FORMAT TabSeparated",
-            not_an_ip_count("source.ip"),
-            not_an_ip_count("destination.ip")
+            not_an_ip_count("source.ip", &proven),
+            not_an_ip_count("destination.ip", "")
         ),
         matches: format!(
             "SELECT dictGet('{dictionary}', 'indicator', `key`) AS `indicator`, dictGet('{dictionary}', 'feed', `key`) AS `feed`, \

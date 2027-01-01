@@ -7,8 +7,8 @@ use crate::field::{
 };
 use crate::ruleset::RuleSet;
 use crate::window::{
-    build_alert, holds, observe, sweep_idle, Alert, Counters, DedupeSpec, Hit, RuleState, State, Verdict, LATENESS_MS, MAX_GROUPS_PER_RULE,
-    MAX_LATE_GROUPS_PER_RULE,
+    build_alert, holds, names_entity, observe, sweep_idle, Alert, Counters, DedupeSpec, Hit, RuleState, State, Verdict, LATENESS_MS,
+    MAX_GROUPS_PER_RULE, MAX_LATE_GROUPS_PER_RULE,
 };
 use core_config::reload::{current_config, ReloadEngine};
 use serde_json::Value;
@@ -76,12 +76,12 @@ fn hit_value(rule: &CorrelationRule, event: &Value) -> Option<Option<String>> {
 }
 
 
-/// The entity a hit carries for the alert; none when the rule groups by the field, whose value the key holds.
+/// The entity a hit carries for the alert; none when `names_entity` refuses the field.
 fn hit_entity(rule: &CorrelationRule, event: &Value, field: &str) -> Option<String> {
-    if rule.group_by.iter().any(|grouped| grouped == field) {
-        None
-    } else {
+    if names_entity(rule, field) {
         entity_text(event, field).map(bounded_text)
+    } else {
+        None
     }
 }
 

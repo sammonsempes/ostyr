@@ -10,7 +10,7 @@ use hunt_packs::command_outcome::{OutcomeKey, OutcomePair, OutcomeReadError, Out
 use hunt_packs::events::{FetchSettings, LimitKind};
 use platform::command_outcomes::{
     answer, busy_response, command_outcomes_access, command_outcomes_document, decimal, error_category, failure_response, key_of, pair_view,
-    read_outcome, valid_reason, view_of, OutcomeState, KINDS, OUTCOME_PATH,
+    read_outcome, valid_reason, view_of, OutcomeState, KIND_SPANS, OUTCOME_PATH,
 };
 use platform::permits::SMALL_CAP;
 use std::io::{self, Write};
@@ -23,6 +23,12 @@ use tokio::sync::Semaphore;
 
 
 const PATH: &str = "/commands/ping/agent1/7/1000";
+
+
+const STATUS_PATH: &str = "/commands/collect_status/agent1/7/1000";
+
+
+const SCAN_PATH: &str = "/commands/av_scan/agent1/7/1000";
 
 
 const MARKER_REASON: &str = "zz_marker_reason";
@@ -38,6 +44,18 @@ const FROM_MS: &str = "param_from_ms=400000";
 
 
 const TO_MS: &str = "param_to_ms=2200000";
+
+
+const SCAN_TO_MS: &str = "param_to_ms=5560000";
+
+
+const ROUTINE_END: u64 = 1_300;
+
+
+const SCAN_END: u64 = 4_660;
+
+
+const SCAN_SPAN: u64 = 3_660;
 
 
 const MAX_U64: &str = "18446744073709551615";
@@ -166,6 +184,43 @@ async fn a_reported_failure_is_read_with_the_tenant_agent_and_window_of_the_comm
 
 
 #[tokio::test]
+async fn a_scan_outcome_is_read_over_the_hour_a_scan_may_take_and_its_word_is_passed_on() -> TestResult {
+    let result = served(ok_reply(&line("failure", "scan_ended")), SCAN_PATH).await?;
+    assert_eq!(result.status, StatusCode::OK);
+    assert_eq!(
+        result.json,
+        serde_json::json!({ "state": "failure", "source": "agent_reported", "reason": "scan_ended" })
+    );
+    let statement = result.statement.as_str();
+    for expected in [
+        "param_tenant=acme",
+        "param_agent=agent1",
+        "param_kind=av_scan",
+        "param_sequence=7",
+        "param_issued_at=1000",
+        FROM_MS,
+        SCAN_TO_MS,
+    ] {
+        assert!(statement.contains(expected), "{expected} in {statement}");
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_scan_that_says_both_no_threat_and_a_threat_is_a_conflict() -> TestResult {
+    let both = format!("{}{}", line("failure", "threat_found"), line("success", "ok"));
+    let conflict = served(ok_reply(&both), SCAN_PATH).await?;
+    assert_eq!(conflict.status, StatusCode::OK);
+    assert_eq!(
+        conflict.json,
+        serde_json::json!({ "state": "outcome_conflict", "source": "agent_reported" })
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
 async fn one_read_leaves_one_api_request_record_with_the_route_only_and_no_outcome_text() -> TestResult {
     let result = served(ok_reply(&line("failure", MARKER_REASON)), PATH).await?;
     let audit = std::fs::read_to_string(result.site.dir.path().join("audit.log"))?;
@@ -188,9 +243,10 @@ async fn no_row_is_outcome_unknown_and_two_distinct_rows_are_a_conflict() -> Tes
     assert_eq!((empty.status, state_text(&empty.json)), (StatusCode::OK, Some("outcome_unknown")));
     assert!(empty.json.get("reason").is_none());
     let two = format!("{}{}", line("failure", "bad_one"), line("success", "ok"));
-    let conflict = served(ok_reply(&two), "/commands/collect_status/agent1/7/1000").await?;
+    let conflict = served(ok_reply(&two), STATUS_PATH).await?;
     assert_eq!((conflict.status, state_text(&conflict.json)), (StatusCode::OK, Some("outcome_conflict")));
     assert!(conflict.statement.contains("param_kind=collect_status"));
+    assert!(conflict.statement.contains(TO_MS), "{}", conflict.statement);
     assert!(!conflict.json.to_string().contains("bad_one"));
     Ok(())
 }
@@ -255,9 +311,13 @@ async fn a_refused_path_is_a_400_before_any_connection() -> TestResult {
     let over_sequence = format!("/commands/ping/agent1/{OVER_U64}/1000");
     let over_issued = format!("/commands/ping/agent1/7/{OVER_U64}");
     let max_issued = format!("/commands/ping/agent1/7/{MAX_U64}");
+    let max_scan = format!("/commands/av_scan/agent1/7/{MAX_U64}");
     let paths = [
         "/commands/isolate/agent1/7/1000",
+        "/commands/kill/agent1/7/1000",
         "/commands/PING/agent1/7/1000",
+        "/commands/AV_SCAN/agent1/7/1000",
+        "/commands/av_scan%20/agent1/7/1000",
         "/commands/ping/-x/7/1000",
         "/commands/ping/.hidden/7/1000",
         "/commands/ping/a%2Fb/7/1000",
@@ -271,6 +331,7 @@ async fn a_refused_path_is_a_400_before_any_connection() -> TestResult {
         over_sequence.as_str(),
         over_issued.as_str(),
         max_issued.as_str(),
+        max_scan.as_str(),
     ];
     for path in paths {
         let response = call(&fixed.router, "GET", path, Some(&token), Body::empty()).await?;
@@ -371,7 +432,7 @@ fn decimals_have_no_sign_no_leading_zero_and_fit_u64() -> TestResult {
 
 
 #[test]
-fn the_key_takes_its_expiry_from_the_platform_lifetime_and_refuses_each_bad_part() -> TestResult {
+fn the_key_takes_its_expiry_from_the_span_of_its_kind_and_refuses_each_bad_part() -> TestResult {
     let key = key_of("ping", "agent1", "7", "1000").ok_or("refused")?;
     assert_eq!(
         key,
@@ -383,7 +444,24 @@ fn the_key_takes_its_expiry_from_the_platform_lifetime_and_refuses_each_bad_part
             expires_at: ISSUED_AT + command_issue::limits::LIFETIME_SECONDS,
         }
     );
-    assert!(KINDS.iter().all(|kind| key_of(kind, "agent1", "7", "1000").is_some()));
+    let ends: Vec<(&str, Option<u64>)> = KIND_SPANS
+        .iter()
+        .map(|(kind, _)| (*kind, key_of(kind, "agent1", "7", "1000").map(|found| found.expires_at)))
+        .collect();
+    assert_eq!(
+        ends,
+        [
+            ("ping", Some(ROUTINE_END)),
+            ("collect_status", Some(ROUTINE_END)),
+            ("av_scan", Some(SCAN_END))
+        ]
+    );
+    let last = u64::MAX - SCAN_SPAN;
+    assert_eq!(
+        key_of("av_scan", "agent1", "7", &last.to_string()).map(|found| found.expires_at),
+        Some(u64::MAX)
+    );
+    assert!(key_of("av_scan", "agent1", "7", &(last + 1).to_string()).is_none());
     assert!(key_of("ping", "agent1", "7", MAX_U64).is_none());
     assert!(key_of("kill", "agent1", "7", "1000").is_none());
     assert!(key_of("ping", "-agent", "7", "1000").is_none());
@@ -517,5 +595,37 @@ fn the_access_table_and_document_name_the_route() -> TestResult {
     assert_eq!(access.len(), 1);
     assert!(access.values().all(|rule| rule.sensitive));
     assert!(command_outcomes_document().paths.paths.contains_key(OUTCOME_PATH));
+    Ok(())
+}
+
+
+#[test]
+fn the_document_says_how_each_scan_answer_is_told_to_a_person() -> TestResult {
+    let document = serde_json::to_value(command_outcomes_document())?;
+    let operation = document
+        .get("paths")
+        .and_then(|paths| paths.get(OUTCOME_PATH))
+        .and_then(|path| path.get("get"))
+        .ok_or("no operation")?;
+    let text = |pointer: &str| operation.pointer(pointer).and_then(serde_json::Value::as_str).unwrap_or("");
+    assert_eq!(text("/parameters/0/description"), "ping, collect_status or av_scan");
+    let answers = text("/responses/200/description");
+    let rows: Vec<&str> = answers.lines().filter(|row| row.starts_with("- ")).collect();
+    assert_eq!(
+        rows,
+        [
+            "- `success`, `ok`: \"no threat found in what was scanned\"; never \"clean\" or \"safe\"",
+            "- `failure`, `threat_found`: \"threat found\"",
+            "- `failure`, `spool_full` or `append_failed`: \"threat found, its event was not stored: read the audit log of the machine\"",
+            "- `failure`, `scan_ended`: \"ended, nothing proved: look at the malware events of the machine\"",
+            "- `failure`, any other word: \"no result\", with the word as it is, and \
+             \"a threat may have been found: look at the malware events of the machine\"",
+            "- `outcome_unknown`: \"no answer: running, refused, lost, or the machine is offline\"; a scan takes up to one hour",
+            "- `outcome_conflict`, `reason_invalid`, `outcome_invalid`: \"unreadable answer: look at the malware events of the machine\"",
+        ]
+    );
+    assert!(answers.ends_with("Malware events are matched by path, never by time."), "{answers}");
+    assert!(answers.contains("on Windows every scan is a `failure`"), "{answers}");
+    assert!(text("/responses/503/description").contains("`read_limit`"));
     Ok(())
 }

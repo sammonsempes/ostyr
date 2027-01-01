@@ -17,7 +17,7 @@ use crate::strings::text;
 use crate::types::{Form, OrderCodes, Refused, SharedWeb};
 use agent_command::action::valid_release_version;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use maud::{html, Markup};
@@ -28,6 +28,7 @@ use serde_json::{json, Map, Value};
 use siem_ingest::identity::{is_agent_id, MAX_AGENT_ID_BYTES};
 use std::net::{IpAddr, SocketAddr};
 use tokio::time::Instant;
+use url::form_urlencoded;
 
 
 pub const ORDERS_PATH: &str = "/orders";
@@ -117,6 +118,8 @@ pub static ISSUE_CODES: &OrderCodes = &[
     ("agent_limit", "order_agent_limit"),
     ("agent_queue_full", "order_queue_full"),
     ("orders_unavailable", "order_unpublished"),
+    ("machine_absent", "order_absent"),
+    ("presence_unavailable", "order_presence"),
     ("forbidden", FORBIDDEN_KEY),
     ("mfa_enrolment_required", FORBIDDEN_KEY),
 ];
@@ -133,6 +136,8 @@ pub static REQUEST_CODES: &OrderCodes = &[
     ("policy_unusable", "order_bad_policy"),
     ("identity_refused", "order_identity"),
     ("not_configured", "order_not_configured"),
+    ("machine_absent", "order_absent"),
+    ("presence_unavailable", "order_presence"),
     ("forbidden", FORBIDDEN_KEY),
     ("mfa_enrolment_required", FORBIDDEN_KEY),
 ];
@@ -159,7 +164,7 @@ pub fn valid_policy_name(name: &str) -> bool {
 }
 
 
-const AGENT: FormField = FormField {
+pub const AGENT: FormField = FormField {
     name: "agent",
     label: "order_agent",
     max: MAX_AGENT_ID_BYTES,
@@ -385,7 +390,7 @@ pub fn order_summary(order: &'static OrderKind, form: &Form, requested: Requeste
     StepUpSummary {
         kind: order.word,
         request_id: requested.request_id,
-        digest: requested.digest,
+        digest: Some(requested.digest),
         rows: vec![
             ("order_agent", requested.agent),
             ("order_action", requested.action),
@@ -444,8 +449,14 @@ pub fn issue_refused(state: &WebState, principal: &Principal, language: Language
 }
 
 
-/// Nothing is ordered by a request, whatever its answer: the reason when it has one, then the form as it was filled.
-pub fn request_refused(state: &WebState, principal: &Principal, language: Language, draft: &Draft<'_>, failure: OrderFailure) -> Response {
+/// Nothing is done by a request, whatever its answer: the reason when it has one, `outcome`, then the form as it was filled.
+pub fn request_refused(
+    state: &WebState,
+    principal: &Principal,
+    language: Language,
+    (draft, outcome): (&Draft<'_>, &'static str),
+    failure: OrderFailure,
+) -> Response {
     log_failure("request", failure);
     let named = match failure {
         OrderFailure::Named(key) => Some(key),
@@ -457,7 +468,7 @@ pub fn request_refused(state: &WebState, principal: &Principal, language: Langua
         let body = html! {
             h1 { (text(language, draft.spec.title)) }
             @if let Some(key) = named { div class="notice" { (text(language, key)) } }
-            div class="notice" { (text(language, "order_not_confirmed")) }
+            div class="notice" { (text(language, outcome)) }
             (form_markup(language, &principal.csrf, draft.spec, &draft.action, draft.values))
         };
         refused_body(language, failure_status(failure), draft.spec.title, body)
@@ -489,10 +500,26 @@ pub fn sent_page(language: Language, principal: &Principal, order: &OrderKind, a
 }
 
 
+/// The machine field when the address names one machine, once, by a valid id; anything else fills nothing.
+pub fn named_agent(query: Option<&str>) -> Form {
+    let named: Vec<String> = form_urlencoded::parse(query.unwrap_or("").as_bytes())
+        .filter(|(name, _)| name == AGENT.name)
+        .map(|(_, value)| value.into_owned())
+        .collect();
+    match named.as_slice() {
+        [agent] if is_agent_id(agent, MAX_AGENT_ID_BYTES) => Form::from([(AGENT.name.to_owned(), agent.clone())]),
+        _ => Form::new(),
+    }
+}
+
+
 /// The forms only: no API call and no permission decided here.
-pub async fn show_orders(State(state): State<SharedWeb>, headers: HeaderMap) -> Response {
+pub async fn show_orders(State(state): State<SharedWeb>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
     let language = language_of(&headers);
-    merge(current_principal(&state, &headers).map(|principal| html_response(StatusCode::OK, &orders_page(language, menu_of(&principal)), &[])))
+    let values = named_agent(query.as_deref());
+    merge(
+        current_principal(&state, &headers).map(|principal| html_response(StatusCode::OK, &orders_page(language, menu_of(&principal), &values), &[])),
+    )
 }
 
 
@@ -513,7 +540,7 @@ pub async fn submit_order_request(
         Err(Box::new(refused_form(language, &principal.csrf, &draft, false)))
     }?;
     let client = state.api.load_full();
-    let refused = |failure: OrderFailure| Box::new(request_refused(state, &principal, language, &draft, failure));
+    let refused = |failure: OrderFailure| Box::new(request_refused(state, &principal, language, (&draft, "order_not_confirmed"), failure));
     let bytes = post_order(
         &client,
         source,

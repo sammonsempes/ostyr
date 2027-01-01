@@ -8,6 +8,8 @@ use crate::types::TestResult;
 use agent_command::deploy::{DEPLOY_FAILURE_WORDS, DEPLOY_MAX_RUN_SECONDS, MAX_SETTLE_SECONDS};
 use agent_command::model::PackageManager;
 use agent_windows::deploy::{deploy_body, judge_listed, PackageState};
+use agent_windows::deploy_marker::Marker;
+use agent_windows::deploy_pending::PENDING_READS;
 use agent_windows::deploy_rollback::{way_back, Way};
 use agent_windows::deploy_run::{CaptureMode, StepResult, DRAIN_GRACE_SECONDS};
 use agent_windows::deploy_show::INSTALLER_TYPES;
@@ -38,11 +40,11 @@ use sys_windows::types::{DirAclError, ServiceError, ServiceInfo, ServiceState, S
 
 
 /// The version ordered in every test here.
-const NEW: &str = "2.108.0";
+pub const NEW: &str = "2.108.0";
 
 
 /// The version that was there before.
-const OLD: &str = "2.107.0";
+pub const OLD: &str = "2.107.0";
 
 
 const INSTALLER_START: u32 = 0x8A15_0006;
@@ -63,12 +65,16 @@ const NO_VERSION: u32 = 0x8A15_0017;
 const REFUSED: u32 = 0x8A15_010D;
 
 
+/// The installer was cancelled.
+const ABORTED: u32 = 0x8A15_010C;
+
+
 /// The steps of an upgrade up to the reading that follows its failed health check.
 const UP_TO_FOUND: &str = "show list install list list";
 
 
 /// The same when the install itself failed: no health check.
-const FAILED_UP_TO_FOUND: &str = "show list install list";
+pub const FAILED_UP_TO_FOUND: &str = "show list install list";
 
 
 const WHOLE_WAY: &str = "show list install list list show list install list";
@@ -105,12 +111,12 @@ const SERVICE_UP: &str = "service-up";
 const REFUSE: &str = "refuse";
 
 
-fn text(exit: u32, output: String) -> Reply {
+pub fn text(exit: u32, output: String) -> Reply {
     Box::new(move |_stop| Ok(result(exit, output.as_bytes())))
 }
 
 
-fn shown(version: &str, kind: &str) -> Reply {
+pub fn shown(version: &str, kind: &str) -> Reply {
     let whole = String::from_utf8_lossy(SHOW_WIX)
         .replace(OLD, version)
         .replace("Installer Type: wix", &format!("Installer Type: {kind}"));
@@ -118,17 +124,17 @@ fn shown(version: &str, kind: &str) -> Reply {
 }
 
 
-fn listed(version: &str) -> Reply {
+pub fn listed(version: &str) -> Reply {
     text(0, String::from_utf8_lossy(LIST_NEWER).replace(NEW, version))
 }
 
 
-fn absent() -> Reply {
+pub fn absent() -> Reply {
     says(NO_PACKAGE, LIST_ABSENT)
 }
 
 
-fn exits(exit: u32) -> Reply {
+pub fn exits(exit: u32) -> Reply {
     says(exit, b"")
 }
 
@@ -143,7 +149,7 @@ fn with_tree_running() -> Reply {
 }
 
 
-fn order_of(service: Option<&str>) -> DeployOrder {
+pub fn order_of(service: Option<&str>) -> DeployOrder {
     DeployOrder {
         order: order(AdminKind::DeployPackage, FIRST),
         manager: PackageManager::Winget,
@@ -156,7 +162,7 @@ fn order_of(service: Option<&str>) -> DeployOrder {
 
 
 /// An upgrade from `OLD` to `NEW` with an installer of this type, then these runs.
-fn upgrade(kind: &str, then: Vec<Reply>) -> Vec<Reply> {
+pub fn upgrade(kind: &str, then: Vec<Reply>) -> Vec<Reply> {
     [shown(NEW, kind), listed(OLD)].into_iter().chain(then).collect()
 }
 
@@ -169,7 +175,7 @@ fn sick_until_the_step(then: Vec<Reply>) -> Vec<Reply> {
 
 
 /// How many runs carried `--force`; none may ever uninstall.
-fn forced(asked: &Asked) -> Result<usize, Box<dyn Error>> {
+pub fn forced(asked: &Asked) -> Result<usize, Box<dyn Error>> {
     let list = asked.lock().map_err(|_poisoned| "poisoned")?;
     assert!(list.iter().all(|(arguments, _mode, _deadline)| !arguments.contains("uninstall")));
     Ok(list.iter().filter(|(arguments, _mode, _deadline)| arguments.contains("--force")).count())
@@ -284,7 +290,7 @@ fn run_late(site: Site, asked: Asked, seen: &Arc<Mutex<String>>) -> TestResult {
 
 
 /// A clock only the pauses move; the late service starts at the last look of the second settle wait.
-fn settling(made: &mut Site) -> TestResult {
+pub fn settling(made: &mut Site) -> TestResult {
     let up = made.root.path().join(SERVICE_UP);
     let looks = Arc::new(AtomicU64::new(0));
     let (counted, now) = (Arc::clone(&looks), Arc::clone(&looks));
@@ -302,7 +308,7 @@ fn settling(made: &mut Site) -> TestResult {
 
 
 /// The service of a test is named after its directory, so parallel tests never share one.
-fn own_service(made: &Site) -> Result<String, Box<dyn Error>> {
+pub fn own_service(made: &Site) -> Result<String, Box<dyn Error>> {
     let name = made.root.path().file_name().and_then(|name| name.to_str()).ok_or("no name")?;
     Ok(name.to_owned())
 }
@@ -319,7 +325,7 @@ fn up_if_told(name: &str, _wait: Duration) -> Result<ServiceInfo, SysmonReadErro
 }
 
 
-fn patient(service: Option<&str>) -> DeployOrder {
+pub fn patient(service: Option<&str>) -> DeployOrder {
     DeployOrder {
         settle_seconds: SETTLE_SECONDS,
         ..order_of(service)
@@ -479,7 +485,7 @@ fn a_previous_version_winget_no_longer_offers_with_that_installer_is_unavailable
         exits(NO_VERSION),
         shown(OLD, "inno"),
         shown("2.107", "nullsoft"),
-        fails(DeployRunError::Deadline),
+        fails(DeployRunError::Deadline(0)),
     ]
     .into_iter()
     .try_for_each(|answer| -> TestResult {
@@ -752,6 +758,8 @@ fn without_its_intent_record_nothing_is_put_back() -> TestResult {
         announce: &|_state| true,
         rollback: &|_state, cause| cause != "health_service",
         state_created: Cell::new(false),
+        marker: Cell::new(Marker::Absent),
+        key_made: Cell::new(false),
         notes: RefCell::new(Vec::new()),
     };
     let end = deploy_body(&made.env.deploy, &order_of(Some("stopped")), &trail);
@@ -776,7 +784,7 @@ fn a_step_back_that_is_not_clean_or_not_shown_is_rollback_failed_and_never_repea
             "rollback=0x00000000+tree_running list=0x00000000 found=2.107.0",
         ),
         (
-            fails(DeployRunError::Deadline),
+            fails(DeployRunError::Deadline(0)),
             listed(OLD),
             "rollback=deadline list=0x00000000 found=2.107.0",
         ),
@@ -818,7 +826,7 @@ fn an_install_past_its_deadline_is_never_rolled_back() -> TestResult {
         .into_iter()
         .try_for_each(|(after, service)| -> TestResult {
             let then = vec![
-                fails(DeployRunError::Deadline),
+                fails(DeployRunError::Deadline(0)),
                 after,
                 listed(NEW),
                 shown(OLD, "nullsoft"),
@@ -946,7 +954,7 @@ fn no_byte_winget_prints_on_the_way_back_reaches_a_log_the_audit_or_the_line() -
 
 
 /// Every log line of this thread while `work` runs.
-fn logged(captured: &Captured, work: impl FnOnce()) -> Result<String, Box<dyn Error>> {
+pub fn logged(captured: &Captured, work: impl FnOnce()) -> Result<String, Box<dyn Error>> {
     let writer = captured.clone();
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
@@ -976,7 +984,8 @@ fn the_longest_path_fits_the_time_of_a_deployment() -> TestResult {
         .map(|(_arguments, _mode, deadline)| deadline + DRAIN_GRACE_SECONDS + KILL_AND_REAP_SECONDS)
         .sum();
     let waits = EACH_TWICE * (u64::from(MAX_SETTLE_SECONDS) + READ_DEADLINE_SECONDS);
-    let total = LOCK_WAIT_SECONDS + steps + waits;
+    let looks = EACH_TWICE * u64::try_from(PENDING_READS)? * (READ_DEADLINE_SECONDS + 1);
+    let total = LOCK_WAIT_SECONDS + steps + waits + looks;
     assert!(total <= DEPLOY_MAX_RUN_SECONDS, "{total}");
     Ok(())
 }
@@ -1037,5 +1046,44 @@ fn an_update_is_looked_for_in_its_slot_before_its_marker() -> TestResult {
     assert!(looked(false)?, "the marker is read once the slot is free");
     assert!(!looked(true)?, "a held slot answers before the marker is read");
     assert!(line_for(&made, "deploy_package", FIRST).is_none());
+    Ok(())
+}
+
+
+#[test]
+fn an_installer_that_stops_by_itself_has_its_word_and_the_way_back_of_a_failed_install() -> TestResult {
+    let aborted = |kind: &str, now: Reply| upgrade(kind, vec![exits(ABORTED), now, shown(OLD, "nullsoft"), absent(), exits(0), listed(OLD)]);
+    let kept: Vec<(Reply, &str)> = vec![(listed(OLD), "unchanged"), (listed(NEW), "rollback_unsupported=inno found=2.108.0")];
+    kept.into_iter()
+        .try_for_each(|(now, said)| -> TestResult { nothing_run(aborted("inno", now), None, ("installer_aborted", said, FAILED_UP_TO_FOUND)) })?;
+    let gone = ("rollback_failed", "found=absent cause=installer_aborted", FAILED_UP_TO_FOUND);
+    nothing_run(aborted("inno", absent()), None, gone)?;
+    let (word, notes, _ran, count) = settled(aborted("nullsoft", absent()), None)?;
+    assert_eq!((word.as_str(), count), ("rolled_back", 1));
+    assert!(notes.ends_with(" cause=installer_aborted"), "{notes}");
+    let first = vec![shown(NEW, "inno"), absent(), exits(ABORTED), absent()];
+    nothing_run(first, None, ("installer_aborted", "left_in_place=absent", FAILED_UP_TO_FOUND))
+}
+
+
+#[test]
+fn an_aborted_inno_install_is_asked_once_and_waits_for_nothing() -> TestResult {
+    let (mut made, asked) = scripted(upgrade("inno", vec![exits(ABORTED), listed(OLD)]))?;
+    settling(&mut made)?;
+    let before = (made.env.deploy.clock)();
+    run_on(&made, &patient(None));
+    let (word, notes, _left) = ended(&made)?;
+    assert_eq!((word.as_str(), (made.env.deploy.clock)()), ("installer_aborted", before));
+    assert!(notes.ends_with(" install=0x8A15010C list=0x00000000 unchanged"), "{notes}");
+    let list = asked.lock().map_err(|_poisoned| "poisoned")?;
+    let installs: Vec<&String> = list
+        .iter()
+        .map(|(arguments, _mode, _deadline)| arguments)
+        .filter(|line| line.starts_with("install "))
+        .collect();
+    assert!(
+        installs.len() == 1 && installs.iter().all(|line| line.ends_with(" --custom /SUPPRESSMSGBOXES")),
+        "{installs:?}"
+    );
     Ok(())
 }

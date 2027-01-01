@@ -296,6 +296,7 @@ fn the_rows_left_out_are_counted_in_the_summary() -> TestResult {
     let reloader = Reloader {
         runner: &idle_runner,
         readback: &idle_readback,
+        now: &std::time::Instant::now,
         audit: &*sink,
         context: &zone_context,
     };

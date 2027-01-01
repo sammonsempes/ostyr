@@ -488,11 +488,55 @@ pub struct ServerTlsPaths {
 }
 
 
-/// The server TLS configuration, and when a device CA is set the verifier of the agent CA alone that tells which CA a chain verified under.
+/// The most certificates an agent authority file may hold: the old and the new one of a renewal.
+pub const MAX_AGENT_AUTHORITIES: usize = 2;
+
+
+/// The most `agent seen` lines of one start of the server: a full list says less, never more.
+pub const MAX_SEEN_AGENTS: usize = 10_000;
+
+
+/// One agent authority: the SHA-256 of its certificate in lowercase hexadecimal, and a verifier that trusts it alone.
+#[derive(Debug)]
+pub struct AgentAuthority {
+    pub fingerprint: String,
+    pub verifier: AgentOnlyVerifier,
+}
+
+
+/// What was already told: each authority fingerprint and agent once, and whether the full list was told.
+#[derive(Debug, Default)]
+pub struct SeenAgents {
+    pub told: HashSet<(String, Identity)>,
+    pub full: bool,
+}
+
+
+/// The agent authorities in force and the agents seen under each of them since the start.
+#[derive(Debug)]
+pub struct AgentAuthorities {
+    pub authorities: Vec<AgentAuthority>,
+    pub seen: Mutex<SeenAgents>,
+    pub limit: usize,
+}
+
+
+/// Whether an agent is told under its authority: the first time only, and the full list once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sighting {
+    New,
+    Known,
+    Full,
+    Untold,
+}
+
+
+/// The server TLS configuration, the agent authorities one by one, and when a device CA is set the verifier of the agent authorities alone.
 #[derive(Clone)]
 pub struct ServerTls {
     pub config: SharedServerConfig,
     pub agent_only: Option<AgentOnlyVerifier>,
+    pub agents: Arc<AgentAuthorities>,
 }
 
 
@@ -646,7 +690,7 @@ pub struct Counters {
 }
 
 
-/// What one agent currently holds: connections, streams, requests in flight and the requests of the current rate window.
+/// What one agent currently holds: connections, streams, requests in flight and, in the current rate window, its batches and its other requests.
 #[derive(Clone, Debug)]
 pub struct AgentLoad {
     pub connections: usize,
@@ -654,7 +698,16 @@ pub struct AgentLoad {
     pub inflight: usize,
     pub shells: usize,
     pub window_started: Instant,
-    pub window_count: u32,
+    pub events_count: u32,
+    pub control_count: u32,
+}
+
+
+/// The two counts of an agent's rate window: its event batches, and everything else it asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestKind {
+    Events,
+    Control,
 }
 
 
@@ -742,6 +795,7 @@ pub struct Admission {
     pub capacity: usize,
     pub evicted: oneshot::Receiver<()>,
     pub agent_only: Option<AgentOnlyVerifier>,
+    pub agents: Arc<AgentAuthorities>,
 }
 
 
@@ -816,6 +870,7 @@ pub struct RelayListener {
 pub struct Serving {
     pub acceptor: TlsAcceptor,
     pub agent_only: Option<AgentOnlyVerifier>,
+    pub agents: Arc<AgentAuthorities>,
     pub router: Router,
     pub state: SharedState,
     pub revocations: RevocationWatch,

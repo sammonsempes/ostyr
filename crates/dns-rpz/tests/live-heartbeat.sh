@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: crates/dns-rpz/tests/live-heartbeat.sh <lab-state-dir>
 # Live proof of the ostyr-dns-rpz heartbeat (V5H9) on a datastore-pair lab (LAB_PROFILE=datastore-pair lab/up.sh <task>) with the real ostyr-healthcheck file-age.
-# The lab has no Unbound, so /usr/sbin/unbound-control is a stand-in script: auth_zone_reload succeeds, list_auth_zones prints the serial of the zone file.
+# The lab has no Unbound, so /usr/sbin/unbound-control is a stand-in script: fast_reload succeeds, list_auth_zones prints the serial of the zone file.
 # Build first: cargo build --target x86_64-unknown-linux-musl -p dns-rpz -p healthcheck --bins
 set -euo pipefail
 
@@ -63,7 +63,7 @@ YAML
 sudo tee /usr/sbin/unbound-control >/dev/null <<STUB
 #!/bin/bash
 case "\$1" in
-auth_zone_reload) exit 0 ;;
+fast_reload) exit 0 ;;
 list_auth_zones) serial=\$(awk '/ SOA /{print \$6}' $work/zone.db); printf 'rpz.example.org.\tserial %s\n' "\$serial" ;;
 *) exit 1 ;;
 esac

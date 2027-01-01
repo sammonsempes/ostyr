@@ -93,12 +93,22 @@ pub enum ReloadVerdict {
 }
 
 
-/// What a zone reload needs: the command runner, the audit sink and who is acting.
+/// What a zone reload needs: the command runner, the read-back, the clock of the deadline, the audit sink and who is acting.
 pub struct Reloader<'a> {
     pub runner: &'a crate::types::RunnerFn<'a>,
     pub readback: &'a crate::types::ReadbackFn<'a>,
+    pub now: &'a crate::types::MonotonicFn<'a>,
     pub audit: &'a core_config::types::SharedAuditFn,
     pub context: &'a core_config::reload::ReloadContext,
+}
+
+
+/// One reload command and what Unbound served after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReloadAttempt {
+    pub verdict: ReloadVerdict,
+    pub observed: String,
+    pub command: String,
 }
 
 

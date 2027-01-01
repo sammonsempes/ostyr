@@ -143,6 +143,7 @@ here="$(dirname "$0")"
     env
 } >"$here/curl.log"
 printf 'call:%s\n' "$*" >>"$here/curl-calls.log"
+[ "$(cat "$here/fail" 2>/dev/null || true)" != wafdown ] || exit 22
 STUB
     cat >"$work/nft-stub" <<'STUB'
 #!/bin/bash
@@ -323,7 +324,7 @@ refuses_hostile_hosts() {
     while read -r flags; do
         # shellcheck disable=SC2086
         log="$(run_install "$GOOD_HOST" $flags)" && ok=1
-        grep -qF 'usage: install.sh <public-host> [--new-admin-link | [--from-source] [--small-disk]]' <<<"$log" || { printf 'accepted: %s\n' "$flags" >&2; ok=1; }
+        grep -qF 'usage: install.sh <public-host> [--ready | --new-admin-link | [--from-source] [--small-disk]]' <<<"$log" || { printf 'accepted: %s\n' "$flags" >&2; ok=1; }
     done <<'CASES'
 --from-source --from-source
 --small-disk --small-disk
@@ -332,6 +333,11 @@ refuses_hostile_hosts() {
 --new-admin-link --small-disk
 --small-disk --new-admin-link
 --from-source --small-disk --from-source
+--ready --ready
+--ready --new-admin-link
+--new-admin-link --ready
+--small-disk --ready
+--ready --from-source
 --from-source x
 --from-sourc
 CASES
@@ -892,6 +898,37 @@ new_admin_link_issues_a_fresh_link() {
     [[ "$ok" -eq 0 ]]
 }
 
+# --ready: one reading, exit 0 or the first name that is not ready alone on standard output, and nothing but that reading.
+ready_reads_once_and_names_the_service() {
+    local ok=0 log before case_name name
+    log="$(run_install "$GOOD_HOST" --ready)" && ok=1
+    grep -qF 'needs an installed stack' <<<"$log" || ok=1
+    nothing_ran || ok=1
+    run_install "$GOOD_HOST" >/dev/null || return 1
+    before="$(find "$work/compose" "$work/etc-ostyr" "$work/dropin-dir" -printf '%p %m %s %C@\n' | sort)"
+    while read -r case_name name; do
+        echo "$case_name" >"$work/fail"
+        rm -f "$work/calls.log" "$work/nft-calls.log" "$work/order.log" "$work/polls"
+        if log="$("$install" "$GOOD_HOST" --ready 2>"$work/ready.err")"; then
+            [[ "$name" == - && -z "$log" ]] || { printf 'ready: %s\n' "$case_name" >&2; ok=1; }
+        else
+            [[ "$log" == "$name" && ! -s "$work/ready.err" ]] || { printf 'named for %s: %s\n' "$case_name" "$log" >&2; ok=1; }
+        fi
+        [[ "$(grep -v '^docker compose version ' "$work/calls.log" | wc -l)" -eq 1 && "$(grep -c ' ps -a ' "$work/calls.log")" -eq 1 && ! -e "$work/nft-calls.log" && ! -e "$work/order.log" ]] || { printf 'more than one reading: %s\n' "$case_name" >&2; ok=1; }
+    done <<'CASES'
+none -
+wait siem
+crowdsecunhealthy crowdsec
+vulnstopped vuln
+crowdsecinitfail crowdsecinit
+passkeywait passkeyenrol
+wafdown waf
+CASES
+    [[ "$(find "$work/compose" "$work/etc-ostyr" "$work/dropin-dir" -printf '%p %m %s %C@\n' | sort)" == "$before" ]] || ok=1
+    log="$(run_install other.example --ready)" && ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
 new_admin_link_refusals() {
     local ok=0 log variant
     log="$(run_install "$GOOD_HOST" --new-admin-link)" && ok=1
@@ -1386,6 +1423,9 @@ run_checks() {
     expect "a rerun on an installed stack changes nothing, says so, and another host is refused" rerun_changes_nothing
     rm -rf "$work"
     setup
+    expect "--ready reads the platform once, names the first service that is not ready and changes nothing" ready_reads_once_and_names_the_service
+    rm -rf "$work"
+    setup
     expect "--new-admin-link issues one fresh link, runs nothing else and leaves every file unchanged" new_admin_link_issues_a_fresh_link
     rm -rf "$work"
     setup
@@ -1567,6 +1607,22 @@ readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln)'
         'rp_file_check_removed@@a missing or linked relying party file@@if [ ! -f "$PASSKEY_RP_FILE" ] || [ -L "$PASSKEY_RP_FILE" ]; then@@if false; then'
         'rp_link_followed@@a missing or linked relying party file@@if [ ! -f "$PASSKEY_RP_FILE" ] || [ -L "$PASSKEY_RP_FILE" ]; then@@if [ ! -e "$PASSKEY_RP_FILE" ]; then'
         'stale_admin_user_overwritten@@an admin-user file without install-done@@if [ -e "$ADMIN_USER_FILE" ] || [ -L "$ADMIN_USER_FILE" ]; then@@if false; then'
+        'ready_without_done@@--ready reads the platform once@@[ "$ready_only" -eq 0 ] || [ "$installed" -eq 1 ] || fail@@true || fail'
+        'ready_with_another_flag@@a hostile public host@@[ "$ready_only" -eq 0 ] || [ $# -eq 2 ] || fail "$USAGE"@@'
+        'ready_always@@--ready reads the platform once@@if [ "$ready_only" -eq 1 ]; then
+    all_ready ||@@if [ "$ready_only" -eq 1 ]; then
+    true ||'
+        'ready_name_dropped@@--ready reads the platform once@@        echo "$unready"
+@@'
+        'ready_reads_twice@@--ready reads the platform once@@if [ "$ready_only" -eq 1 ]; then
+    all_ready ||@@if [ "$ready_only" -eq 1 ]; then
+    { all_ready && all_ready; } ||'
+        'ready_waf_unnamed@@--ready reads the platform once@@    unready=waf
+@@'
+        'ready_goes_on@@--ready reads the platform once@@        exit 1
+    }
+    exit 0@@        exit 1
+    }'
         'new_link_without_done@@--new-admin-link is refused by name@@[ "$installed" -eq 1 ] || fail "$NEW_LINK_FLAG needs@@true || fail "$NEW_LINK_FLAG needs'
         'admin_user_absent_allowed@@--new-admin-link is refused by name@@[ -f "$ADMIN_USER_FILE" ] && [ ! -L "$ADMIN_USER_FILE" ] || fail "$ADMIN_USER_FILE is absent@@true || fail "$ADMIN_USER_FILE is absent'
         'admin_user_regex_loose@@--new-admin-link is refused by name@@user_id: [0-9]{1,32}\n$'"'"'@@user_id: .*$'"'"

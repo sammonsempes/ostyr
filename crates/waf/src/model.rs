@@ -1,7 +1,8 @@
 use crate::caddy::CaddyConfig;
+use crate::limits::{BAD_CROWDSEC_INSTANCE, OWN_INSTANCE, PLATFORM_INSTANCE};
 use crate::types::StopAction;
 use secrecy::SecretString;
-use serde::de::IgnoredAny;
+use serde::de::{Error as _, IgnoredAny};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -128,6 +129,8 @@ pub struct RawRoute {
     pub upstream_tls: Option<RawUpstreamTls>,
     #[serde(default)]
     pub forward_auth: bool,
+    #[serde(default)]
+    pub large_transfers: bool,
 }
 
 
@@ -174,6 +177,7 @@ pub struct Route {
     pub upstream_tls: Option<UpstreamTls>,
     pub protected: bool,
     pub auth: Option<Arc<ForwardAuth>>,
+    pub large_transfers: bool,
 }
 
 
@@ -208,6 +212,32 @@ pub struct Budget {
 pub struct Placement<'a> {
     pub routes: Option<&'a Path>,
     pub front: Option<&'a Path>,
+}
+
+
+/// Which CrowdSec judges the requests: a closed choice of the settings file, never an address.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CrowdsecInstance {
+    #[default]
+    Platform,
+    Own,
+}
+
+
+/// Where one CrowdSec answers: its local API and its AppSec, always taken together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrowdsecAddresses {
+    pub lapi_url: &'static str,
+    pub appsec_dial: &'static str,
+}
+
+
+/// What the settings decide for a render: names no route may use, the only names served without sign-in when given (both lowercased), and the CrowdSec asked.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HostRules<'a> {
+    pub refused: &'a [String],
+    pub open: Option<&'a [String]>,
+    pub crowdsec: CrowdsecInstance,
 }
 
 
@@ -247,6 +277,29 @@ pub struct ApplySettings {
     pub audit_file: Option<String>,
     #[serde(default)]
     pub front_directory: Option<String>,
+    #[serde(default)]
+    pub refused_hosts: Vec<String>,
+    #[serde(default, deserialize_with = "present_names")]
+    pub open_hosts: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "written_instance")]
+    pub crowdsec_instance: CrowdsecInstance,
+}
+
+
+/// A written `crowdsec_instance` is one of its two texts; anything else, a `null` included, is one fixed refusal.
+pub fn written_instance<'de, Input: Deserializer<'de>>(deserializer: Input) -> Result<CrowdsecInstance, Input::Error> {
+    let written = String::deserialize(deserializer).map_err(|_| Input::Error::custom(BAD_CROWDSEC_INSTANCE))?;
+    match written.as_str() {
+        PLATFORM_INSTANCE => Ok(CrowdsecInstance::Platform),
+        OWN_INSTANCE => Ok(CrowdsecInstance::Own),
+        _ => Err(Input::Error::custom(BAD_CROWDSEC_INSTANCE)),
+    }
+}
+
+
+/// A written key is a list whatever its value: with no value it is empty, never absent.
+pub fn present_names<'de, Input: Deserializer<'de>>(deserializer: Input) -> Result<Option<Vec<String>>, Input::Error> {
+    Option::<Vec<String>>::deserialize(deserializer).map(|names| names.or_else(|| Some(Vec::new())))
 }
 
 

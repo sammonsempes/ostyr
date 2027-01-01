@@ -5,6 +5,7 @@ use crate::container_names::{name_containers, ContainerNames};
 use crate::exec_path::{paths_of, ExecPaths, PathEnv};
 use crate::file_canary::CanaryState;
 use crate::file_decoy::{DecoyBook, DecoyOwed};
+use crate::file_document::{send_documents, DocumentWindows};
 use crate::file_events::{file_pending, final_counts, final_file_status, state_name, FileDelivery, FileHealth, OwnProcess};
 use crate::file_group::FileGroups;
 use crate::file_program::StartTable;
@@ -475,7 +476,7 @@ pub fn deliver_or_stop_with(
 }
 
 
-/// The delivery state of a probe thread; when the thread ends (disable, spool failure, panic) the drop writes the pending counts as one last status.
+/// The delivery state of a probe thread; when the thread ends (disable, spool failure, panic) the drop writes the lines about documents that wait, then the pending counts as one last status.
 #[derive(Debug)]
 pub struct ThreadDelivery {
     pub sink: ExecSink,
@@ -485,12 +486,15 @@ pub struct ThreadDelivery {
     pub decoy: DecoyBook,
     pub decoy_owed: DecoyOwed,
     pub groups: FileGroups,
+    pub documents: DocumentWindows,
     pub starts: StartTable,
 }
 
 
 impl Drop for ThreadDelivery {
     fn drop(&mut self) {
+        let ended = (self.sink.monotonic)();
+        log_final_status(send_documents(&self.sink, &mut self.documents, ended, true), true, "documents");
         log_final_status(
             final_status(&self.sink, &self.state.health, &self.state.losses),
             self.state.losses != Losses::default(),

@@ -7,9 +7,10 @@ set -euo pipefail
 COMPOSE_DIR="${1:?usage: waf-files-proof.sh <compose-dir>}"
 readonly COMPOSE_DIR
 readonly IMAGE=ostyr-waf:local
-readonly PINNED_BINARY=29c2ac25630999dd7c802356eb0f2c071afe6e3c74ba5388ddd5bdd2b94bc4c9
+readonly PINNED_BINARY=589d2136f03cfbbe6d6df897a7855b0ebc80f1e472da545cd2abbfd118d362c5
 readonly NAME_PREFIX=waf-proof
 readonly APPLY_WAIT_ATTEMPTS=30
+readonly PROOF_MOUNTS=(--tmpfs /var/log/caddy:uid=61183,mode=0700 -v "$COMPOSE_DIR/config/waf-key-stand-in:/etc/ostyr-waf/crowdsec/bouncer.key:ro")
 scratch="$(mktemp -d)"
 readonly scratch
 cleanup() {
@@ -38,10 +39,10 @@ docker rm -f "$NAME_PREFIX-copy" >/dev/null
 
 docker volume create "$NAME_PREFIX-admin" >/dev/null
 docker volume create "$NAME_PREFIX-state" >/dev/null
-docker run -d --name "$NAME_PREFIX-caddy" --entrypoint /usr/bin/caddy -v "$NAME_PREFIX-admin:/var/lib/ostyr-waf-admin" "$IMAGE" \
+docker run -d --name "$NAME_PREFIX-caddy" --entrypoint /usr/bin/caddy -v "$NAME_PREFIX-admin:/var/lib/ostyr-waf-admin" "${PROOF_MOUNTS[@]}" "$IMAGE" \
     run --config /etc/ostyr-waf/bootstrap.json --resume=false >/dev/null
 docker run -d --name "$NAME_PREFIX-waf" --entrypoint /usr/local/bin/ostyr-waf -v "$NAME_PREFIX-admin:/var/lib/ostyr-waf-admin" -v "$NAME_PREFIX-state:/var/lib/ostyr-waf" \
-    -v "$COMPOSE_DIR/secrets/waf:/etc/ostyr-waf/routes:ro" "$IMAGE" /etc/ostyr-waf/routes/settings.yaml >/dev/null
+    -v "$COMPOSE_DIR/secrets/waf:/etc/ostyr-waf/routes:ro" "${PROOF_MOUNTS[@]}" "$IMAGE" /etc/ostyr-waf/routes/settings.yaml >/dev/null
 applied=0
 for _ in $(seq "$APPLY_WAIT_ATTEMPTS"); do
     if docker logs "$NAME_PREFIX-waf" 2>&1 | grep -q 'ostyr-waf running'; then

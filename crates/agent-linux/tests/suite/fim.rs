@@ -1,9 +1,9 @@
-use crate::support::{append, lines, poll_with, scoped_logging, setup, EXEC, LEN_THREE, LINE_LIMIT, THREE, TWO};
+use crate::support::{append, lines, nothing_there, poll_with, scoped_logging, setup, EXEC, LEN_THREE, LINE_LIMIT, THREE, TWO};
 use crate::types::TestResult;
 use agent_channel::app::{reload_context, shared_log_audit};
 use agent_linux::error::{FimError, SourceError};
 use agent_linux::fim::{
-    declared_side, event_line, fim_line, is_elsewhere, load_plan, load_with_plan, origin_of, plan_from_bytes, refusal, share_used, verdict_of,
+    declared_side, fim_line, is_elsewhere, load_plan, load_with_plan, origin_of, plan_from_bytes, record_line, refusal, share_used, verdict_of,
     MAX_REASON_CHARS,
 };
 use agent_linux::model::{FimFile, FimNamespace, FimNamespaces, FimOrigin, FimPlan, Report, SourceSettings, MAX_PLANTED_BYTES};
@@ -342,7 +342,7 @@ fn a_line_that_is_not_utf8_is_left_to_the_ecs_path() -> TestResult {
         .write_all(b"\xff\xfe\n")?;
     let report = poll_with(&mut fixture, &settings_with(plan()?), LINE_LIMIT)?;
     assert_eq!((report.malformed, report.fim), (1, 0));
-    assert!(fim_line(b"\xff", LINE_LIMIT as u64, &plan()?, None).is_none());
+    assert!(fim_line(b"\xff", LINE_LIMIT as u64, &plan()?, None, nothing_there).is_none());
     Ok(())
 }
 
@@ -356,7 +356,7 @@ fn a_line_with_too_many_arguments_is_an_oversized_record() -> TestResult {
         .ok_or("no args")?;
     let first = args.first().cloned().ok_or("no first arg")?;
     args.resize(KPROBE_ARGS_OVER, first);
-    let line = fim_line(value.to_string().as_bytes(), LINE_LIMIT as u64, &plan()?, Some(HOST))
+    let line = fim_line(value.to_string().as_bytes(), LINE_LIMIT as u64, &plan()?, Some(HOST), nothing_there)
         .ok_or("not classified")?
         .line;
     assert!(line.contains("\"type\":\"oversized\"") && line.contains("ostyr-fim-server"));
@@ -430,13 +430,21 @@ fn every_event_kind_has_its_record() -> TestResult {
     ];
     let (nobody, sets) = (FimOrigin::default(), plan()?.sets);
     events.iter().try_for_each(|(event, expected)| -> TestResult {
-        let value: Value = serde_json::from_str(&event_line(event, &nobody, &sets, STAMP, Some(HOST)))?;
+        let value: Value = serde_json::from_str(&record_line(verdict_of(event, &nobody, &sets), event, &nobody, STAMP, Some(HOST)))?;
         assert_eq!(value.pointer("/event/kind").and_then(|kind| kind.as_str()), Some("agent.fim"));
-        assert!(siem_ingest::parse::check_message(event_line(event, &nobody, &sets, STAMP, Some(HOST)).as_bytes(), ENVELOPE_LIMIT).is_ok());
-        assert!(siem_ingest::parse::check_message(event_line(event, &nobody, &sets, "", None).as_bytes(), ENVELOPE_LIMIT).is_err());
+        assert!(siem_ingest::parse::check_message(
+            record_line(verdict_of(event, &nobody, &sets), event, &nobody, STAMP, Some(HOST)).as_bytes(),
+            ENVELOPE_LIMIT
+        )
+        .is_ok());
+        assert!(siem_ingest::parse::check_message(
+            record_line(verdict_of(event, &nobody, &sets), event, &nobody, "", None).as_bytes(),
+            ENVELOPE_LIMIT
+        )
+        .is_err());
         assert_eq!(value.pointer("/host/name"), Some(&Value::from(HOST)));
         assert_eq!(value.pointer("/host/hostname"), Some(&Value::from(HOST)));
-        let bare: Value = serde_json::from_str(&event_line(event, &nobody, &sets, STAMP, None))?;
+        let bare: Value = serde_json::from_str(&record_line(verdict_of(event, &nobody, &sets), event, &nobody, STAMP, None))?;
         assert!(bare.get("host").is_none());
         assert_eq!(value.pointer("/agent/fim/type").and_then(|kind| kind.as_str()), Some(*expected));
         Ok(())
@@ -710,7 +718,9 @@ fn with_process(change: impl Fn(&mut serde_json::Map<String, Value>)) -> Result<
 
 fn record_of(line: &str) -> Result<Value, Box<dyn std::error::Error>> {
     Ok(serde_json::from_str(
-        &fim_line(line.as_bytes(), WIDE_LIMIT, &plan()?, None).ok_or("not classified")?.line,
+        &fim_line(line.as_bytes(), WIDE_LIMIT, &plan()?, None, nothing_there)
+            .ok_or("not classified")?
+            .line,
     )?)
 }
 
@@ -796,7 +806,7 @@ fn every_event_kind_is_written_whole() -> TestResult {
         ),
     ];
     cases.iter().try_for_each(|(found, origin, expected)| -> TestResult {
-        let line = event_line(found, origin, &sets, STAMP, Some(HOST));
+        let line = record_line(verdict_of(found, origin, &sets), found, origin, STAMP, Some(HOST));
         assert_eq!(&serde_json::from_str::<Value>(&line)?, expected);
         assert!(siem_ingest::parse::check_message(line.as_bytes(), ENVELOPE_LIMIT).is_ok());
         Ok(())
@@ -1119,11 +1129,11 @@ fn an_origin_that_is_not_there_is_absent() -> TestResult {
         "{\"process_kprobe\":{\"process\":{\"ns\":\"x\",\"uid\":5}}}",
     ]
     .iter()
-    .for_each(|text| assert_eq!(origin_of(text), FimOrigin::default(), "{text}"));
+    .for_each(|text| assert_eq!(origin_of(text).process_kprobe.process, FimOrigin::default(), "{text}"));
     let read = origin_of("{\"process_kprobe\":{\"process\":{\"uid\":7,\"docker\":\"d\",\"ns\":{\"mnt\":{\"inum\":7,\"is_host\":true}}}}}");
     let seven = Some(u32::try_from(SEVEN)?);
     assert_eq!(
-        read,
+        read.process_kprobe.process,
         FimOrigin {
             uid: seven,
             docker: Some("d".to_owned()),
@@ -1185,7 +1195,7 @@ fn real_lines_get_their_word_and_their_path() -> TestResult {
         .lines()
         .zip(expected)
         .try_for_each(|(line, (word, path, user, container))| -> TestResult {
-            let kept = fim_line(line.as_bytes(), WIDE_LIMIT, &lab, Some(HOST)).ok_or("not classified")?;
+            let kept = fim_line(line.as_bytes(), WIDE_LIMIT, &lab, Some(HOST), nothing_there).ok_or("not classified")?;
             assert_eq!(kept.action, word);
             let written = kept.line;
             assert!(siem_ingest::parse::check_message(written.as_bytes(), ENVELOPE_LIMIT).is_ok());

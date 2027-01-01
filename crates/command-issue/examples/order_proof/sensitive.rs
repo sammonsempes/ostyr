@@ -1,5 +1,6 @@
 use crate::deploy::{forged_orders, report_refusals};
 use crate::proof::{deploy_action, fresh_pair, key_of, now_seconds};
+use crate::scan::{forged_scans, report_scan_refusals, scan_action};
 use agent_command::keys::class_name;
 use agent_command::model::{KeyClass, TrustedKeys, RELEASE_SIGNATURE_BYTES};
 use agent_command::verify::action_name;
@@ -28,7 +29,7 @@ pub const TENANT: &str = "lab";
 
 
 /// The first actions of the run, one per role other than deploy, in the order of `OTHER_ROLES`.
-const OTHER_ACTIONS: usize = 5;
+const OTHER_ACTIONS: usize = 6;
 
 
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -137,6 +138,7 @@ pub async fn issue_sensitive(settings: &Path, agent: &str, out_dir: &Path) -> Re
     let desktop = fresh_pair("desktop-lab")?;
     let shell = fresh_pair("shell-lab")?;
     let deploy = fresh_pair("deploy-lab")?;
+    let scan = fresh_pair("scan-lab")?;
     let routine_as_desktop = renamed(&routine, "desktop-lab");
     let routine_as_shell = ArcSwap::from_pointee(renamed(&routine, "shell-lab"));
     let keys = TrustedKeys {
@@ -147,6 +149,7 @@ pub async fn issue_sensitive(settings: &Path, agent: &str, out_dir: &Path) -> Re
             (desktop.key_id.clone(), key_of(&desktop, KeyClass::Sensitive, &["open_desktop"])),
             (shell.key_id.clone(), key_of(&shell, KeyClass::Sensitive, &["open_shell"])),
             (deploy.key_id.clone(), key_of(&deploy, KeyClass::Sensitive, &["deploy_package"])),
+            (scan.key_id.clone(), key_of(&scan, KeyClass::Sensitive, &["av_scan"])),
         ]),
     };
     let routine_slot = ArcSwap::from_pointee(routine);
@@ -155,6 +158,7 @@ pub async fn issue_sensitive(settings: &Path, agent: &str, out_dir: &Path) -> Re
     let desktop_slot = ArcSwap::from_pointee(desktop);
     let shell_slot = ArcSwap::from_pointee(shell);
     let deploy_slot = ArcSwap::from_pointee(deploy);
+    let scan_slot = ArcSwap::from_pointee(scan);
     let swapped_slot = ArcSwap::from_pointee(routine_as_desktop);
     let sent: Arc<Mutex<Vec<Order>>> = Arc::new(Mutex::new(Vec::new()));
     let refusals = AtomicU64::new(0);
@@ -170,6 +174,7 @@ pub async fn issue_sensitive(settings: &Path, agent: &str, out_dir: &Path) -> Re
         desktop: Some(&desktop_slot),
         shell: Some(&shell_slot),
         deploy: Some(&deploy_slot),
+        av_scan: Some(&scan_slot),
         limits: Limits::default(),
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: DEADLINE,
@@ -196,6 +201,7 @@ pub async fn issue_sensitive(settings: &Path, agent: &str, out_dir: &Path) -> Re
             max_seconds: DESKTOP_SECONDS,
         },
         shell_action("alice", SHELL_SECONDS),
+        scan_action("/srv/a.bin"),
         deploy_action("nginx"),
         IssueAction::Ping,
     ];
@@ -256,7 +262,8 @@ pub async fn issue_sensitive(settings: &Path, agent: &str, out_dir: &Path) -> Re
     writeln!(report, "sensitive last before={after} after={after_shell}")?;
     let others = actions.get(..OTHER_ACTIONS).ok_or("too few actions")?;
     report_refusals(&invalid, agent, others, &mut report).await?;
-    let forged = forged_orders(&invalid, agent, others)?;
+    report_scan_refusals(&invalid, agent, &actions, &mut report).await?;
+    let forged = [forged_orders(&invalid, agent, others)?, forged_scans(&invalid, agent, &actions)?].concat();
     fs::write(out_dir.join("forged.hex"), forged.join("\n") + "\n")?;
     let lines: Vec<String> = sent
         .lock()

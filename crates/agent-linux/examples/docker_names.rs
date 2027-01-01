@@ -6,6 +6,8 @@ use agent_linux::cursor::open_state_dir;
 #[cfg(unix)]
 use agent_linux::docker_logs::{docker_round, store_cursor};
 #[cfg(unix)]
+use agent_linux::docker_names::read_names;
+#[cfg(unix)]
 use agent_linux::model::{DockerEnv, DockerLogsSettings};
 #[cfg(unix)]
 use std::error::Error;
@@ -47,6 +49,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         spawn: spawn_named,
         host: None,
         store: store_cursor,
+        read_names,
     };
     let round = docker_round(&env, &settings, SPOOL_CAP, None)?;
     writeln!(stdout(), "{}", fs::read_to_string(&env.spool)?)?;

@@ -1013,7 +1013,7 @@ const NO_CONNECTION_SECONDS: u64 = 1;
 
 
 pub struct Held {
-    child: Child,
+    pub child: Child,
     disarm: Sender<()>,
     _guard: JoinHandle<()>,
 }

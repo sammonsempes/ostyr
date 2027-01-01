@@ -15,6 +15,7 @@ use agent_linux::exec_probe::{
 };
 use agent_linux::file_canary::{spawn_touch, CanaryEnv, CanaryState, CanaryTarget, FILE_CANARY_DRAINS};
 use agent_linux::file_decoy::{DecoyBook, DecoyEnv, DecoyOwed, DECOY_REFRESH_SECONDS};
+use agent_linux::file_document::DocumentWindows;
 use agent_linux::file_events::{FileDelivery, FileHealth, OwnProcess};
 use agent_linux::file_group::FileGroups;
 use agent_linux::file_program::StartTable;
@@ -2556,6 +2557,7 @@ fn the_canary_record_is_counted_never_written() -> TestResult {
         decoy: DecoyBook::default(),
         decoy_owed: DecoyOwed::default(),
         groups: FileGroups::default(),
+        documents: DocumentWindows::default(),
         starts: StartTable::default(),
     };
     file_step(&step, &mut thread, &report, &mut file_poll_of(Vec::new()));
@@ -2817,6 +2819,7 @@ fn a_decoy_whose_records_never_arrived_is_a_named_event_and_a_status_count_after
         decoy: DecoyBook::default(),
         decoy_owed: DecoyOwed::default(),
         groups: FileGroups::default(),
+        documents: DocumentWindows::default(),
         starts: StartTable::default(),
     };
     let seen: Vec<FileRecord> = (0..DECOY_SEEN).map(|_| decoy_record()).collect();
@@ -2878,6 +2881,7 @@ fn a_decoy_read_that_was_delivered_is_never_reported_lost() -> TestResult {
         decoy: DecoyBook::default(),
         decoy_owed: DecoyOwed::default(),
         groups: FileGroups::default(),
+        documents: DocumentWindows::default(),
         starts: StartTable::default(),
     };
     [(&first, 1), (&second, 1), (&third, 1)].into_iter().for_each(|(env, hits)| {
@@ -2922,6 +2926,7 @@ fn thread_for(env: &ProbeEnv) -> ThreadDelivery {
         decoy: DecoyBook::default(),
         decoy_owed: DecoyOwed::default(),
         groups: FileGroups::default(),
+        documents: DocumentWindows::default(),
         starts: StartTable::default(),
     }
 }
@@ -2946,6 +2951,84 @@ fn one_step(env: &ProbeEnv, thread: &mut ThreadDelivery, stop: &AtomicBool, drai
     };
     file_step(&step, thread, &attached_report(), drains);
     failures
+}
+
+
+const HALF_THE_DOCUMENTS: u32 = 150;
+
+
+/// One line of the first thread, one more of the second.
+const LINES_AFTER_EACH_START: [usize; 2] = [1, 2];
+
+
+fn documents_from(first: u32) -> Vec<FileRecord> {
+    (first..first + HALF_THE_DOCUMENTS)
+        .map(|number| FileRecord {
+            path: format!("/srv/photos/{number}.jpg.locked"),
+            ..file_record()
+        })
+        .collect()
+}
+
+
+fn lines_about_documents(env: &ProbeEnv) -> Result<usize, Box<dyn std::error::Error>> {
+    let action = |event: &serde_json::Value| event.pointer("/event/action") == Some(&"documents_rewritten".into());
+    Ok(spooled_datasets(env)?.iter().filter(|event| action(event)).count())
+}
+
+
+/// The counts belong to the thread: half of the documents in one drain and half in the next make the line.
+#[test]
+fn the_probe_thread_keeps_its_count_of_the_documents_from_one_drain_to_the_next() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let env = decoy_step_env(directory.path(), fixed_clock);
+    let mut thread = thread_for(&env);
+    let stop = AtomicBool::new(false);
+    one_step(&env, &mut thread, &stop, &mut file_poll_of(documents_from(0)));
+    assert_eq!(lines_about_documents(&env)?, 0);
+    one_step(&env, &mut thread, &stop, &mut file_poll_of(documents_from(HALF_THE_DOCUMENTS)));
+    assert_eq!(lines_about_documents(&env)?, 1);
+    Ok(())
+}
+
+
+/// 300 documents that make a line, then 150 that wait for the others.
+fn probe_documents(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    let elsewhere = documents_from(0).into_iter().map(|record| FileRecord {
+        path: record.path.replace("photos", "other"),
+        ..record
+    });
+    attached(&[], false);
+    deliver(file_poll_of(documents_from(0)));
+    deliver(file_poll_of(documents_from(HALF_THE_DOCUMENTS)));
+    deliver(file_poll_of(elsewhere.collect()));
+    spin_until_stop(stop);
+    Ok(1)
+}
+
+
+/// A restart of the thread starts from empty counts: the line of before is not told twice, and what waited is forgotten.
+#[test]
+fn a_restart_of_the_thread_empties_the_counts_of_the_documents() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let directory = tempdir()?;
+    let env = fresh_environment(probe_documents, directory.path());
+    LINES_AFTER_EACH_START.into_iter().try_for_each(|lines| -> TestResult {
+        let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+        let stopping = tick(started, false, 1, &env, sink.audit.as_ref());
+        wait_until(|| finished(&stopping))?;
+        assert_eq!(lines_about_documents(&env)?, lines);
+        Ok(())
+    })
 }
 
 

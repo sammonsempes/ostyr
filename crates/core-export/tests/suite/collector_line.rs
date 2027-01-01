@@ -195,7 +195,7 @@ fn agent_owned_shapes_are_refused() -> TestResult {
         with_field(&[], "process", json!({"pid": 1}))?,
         with_field(&[], "ostyr", json!({"agent": {}}))?,
         with_field(&[], "agent", json!({"id": "x"}))?,
-        with_field(&[], "user", json!({"name": "root"}))?,
+        with_field(&[], "user", json!({"name": "root", "id": "0"}))?,
         with_field(&[], "rule", json!({"id": "r"}))?,
         with_field(&[], "sysmon", json!({"a": "b"}))?,
     ];

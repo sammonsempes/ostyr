@@ -378,19 +378,33 @@ pub fn watch_refused(error: io::Error) -> Fault {
 }
 
 
-/// Streams the file once, digesting what is sent, under the total deadline that counts from `started`.
-pub fn stream_file(env: &AvScanEnv, stream: UnixStream, mut file: File, size: u64, started: u64, deadline: u64) -> Result<Scanned, Fault> {
+/// Runs one exchange on the connection under the total deadline that counts from `started`: what it gave, and why it was cut if it was.
+pub fn under_watch<Output>(
+    env: &AvScanEnv,
+    stream: UnixStream,
+    started: u64,
+    deadline: u64,
+    exchange: impl FnOnce(UnixStream) -> Output,
+) -> Result<(Output, Option<&'static str>), Fault> {
     let socket = stream.try_clone()?;
     let (running, done) = channel::<()>();
-    let mut digest = Sha256::new();
-    let exchange = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let watcher = std::thread::Builder::new()
             .name(AV_WATCH_THREAD.to_owned())
             .spawn_scoped(scope, move || cut_connection(&socket, watch(env, started, deadline, &done)))
             .map_err(watch_refused)?;
-        let verdict = scan_stream_noted(stream, &mut file, size, &mut |piece| digest.update(piece));
+        let given = exchange(stream);
         drop(running);
-        Ok::<_, Fault>((verdict, watcher.join().unwrap_or(Some(WORD_FAILED))))
+        Ok((given, watcher.join().unwrap_or(Some(WORD_FAILED))))
+    })
+}
+
+
+/// Streams the file once, digesting what is sent, under the total deadline that counts from `started`.
+pub fn stream_file(env: &AvScanEnv, stream: UnixStream, mut file: File, size: u64, started: u64, deadline: u64) -> Result<Scanned, Fault> {
+    let mut digest = Sha256::new();
+    let exchange = under_watch(env, stream, started, deadline, |connection| {
+        scan_stream_noted(connection, &mut file, size, &mut |piece| digest.update(piece))
     });
     let (verdict, cut) = exchange?;
     Ok(Scanned {
@@ -426,7 +440,7 @@ pub fn error_word(error: ClamdError) -> &'static str {
         ClamdError::SizeChanged => WORD_CHANGED,
         ClamdError::Source(_) => WORD_IO,
         ClamdError::Write(kind) | ClamdError::Read(kind) => exchange_word(kind),
-        ClamdError::ReplyTooLong | ClamdError::ReplyCut | ClamdError::Clamd | ClamdError::Unrecognised => WORD_FAILED,
+        ClamdError::ReplyTooLong | ClamdError::ReplyCut | ClamdError::Clamd | ClamdError::Unrecognised | ClamdError::UnreadableDate => WORD_FAILED,
     }
 }
 

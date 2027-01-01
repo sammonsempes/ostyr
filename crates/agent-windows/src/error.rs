@@ -26,8 +26,9 @@ pub enum DeployRunError {
     Job(#[from] sys_windows::types::ConsoleError),
     #[error("the step printed more than {0} bytes")]
     TooLarge(usize),
+    /// With how many times the machine slept during the step.
     #[error("the step was still running at its deadline")]
-    Deadline,
+    Deadline(u32),
     #[error("the service stopped during the step")]
     Stopped,
 }

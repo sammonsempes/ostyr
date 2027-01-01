@@ -60,12 +60,22 @@ mutate program_walk_dropped "s/    \\\$programPresent = Assert-TrustedTree \\\$P
 mutate tree_walk_unbounded 's/if \(\$seen -gt \$MAX_TREE_ENTRIES\) \{/if (\$false) {/' 'install.ps1 the tree walk is bounded'
 mutate stop_cap_lowered 's/\$STOP_ATTEMPTS = 300/\$STOP_ATTEMPTS = 100/' 'install.ps1 the stop poll covers MAX_STOP_PENDING_MILLIS of the agent'
 mutate stop_poll_uncapped 's/ -and \$attempt -lt \$STOP_ATTEMPTS\) \{/) {/' 'install.ps1 the stop poll is capped'
-mutate rerun_check_dropped 's/    Assert-NotInstalled\n    Read-Stage/    Read-Stage/' 'install.ps1 refuses a rerun before it reads anything'
+mutate rerun_check_dropped 's/    Assert-NotInstalled\n    Assert-Data/    Assert-Data/' 'install.ps1 refuses a rerun before it reads anything'
 mutate rerun_ignores_directories 's/ -or \(Test-PathTaken \$PROGRAM_DIRECTORY\) -or \(Test-PathTaken \$DATA_DIRECTORY\)\) \{\n        \$programRecovery/) {\n        \$programRecovery/' \
     'install.ps1 the rerun check covers the program directory'
 mutate remove_item_used 's/\[System.IO.Directory\]::Delete\(\$Root, \$true\)/Microsoft.PowerShell.Management\\Remove-Item -LiteralPath \$Root -Recurse -Force/' \
     'install.ps1 removes a tree with the .NET call, never Remove-Item'
-mutate ancestor_reparse_dropped "s/        Assert-NotReparsePoint \\\$ancestor 'an ancestor of the script directory'\n//" 'install.ps1 refuses a reparse point at every ancestor'
+mutate ancestor_reparse_dropped "s/        Assert-AncestorNotLink \\\$ancestor 'an ancestor of the script directory'\n//" 'install.ps1 refuses a link at every ancestor'
+readonly LINK_CHECK='install.ps1 an ancestor that is a link is refused, a mark is not, as pinned'
+mutate ancestor_mark_refused 's/        Assert-AncestorNotLink \$ancestor/        Assert-NotReparsePoint \$ancestor/g' 'install.ps1 refuses a link at every ancestor'
+mutate ancestor_link_accepted 's/ -band \$LINK_TAG_BIT\) -ne 0\)/ -band \$LINK_TAG_BIT) -lt 0)/' "$LINK_CHECK"
+mutate ancestor_unread_accepted 's/if \(-not \(\$text -cmatch \$TAG_RE\)\) \{/if (\$false) {/' "$LINK_CHECK"
+mutate ancestor_name_bit 's/\$LINK_TAG_BIT = 0x20000000/\$LINK_TAG_BIT = 0x40000000/' 'install.ps1 an ancestor is a link by the name bit of its mark'
+mutate ancestor_tag_anywhere "s/\\\$TAG_RE = '[^\\n]*'/\\\$TAG_RE = '0x([0-9a-fA-F]{8})'/" 'install.ps1 the mark is read in the first line of the answer'
+mutate fsutil_path_relative "s/\\\$FSUTIL_PATH = '[^']*'/\\\$FSUTIL_PATH = 'fsutil.exe'/" 'install.ps1 fsutil.exe is an absolute constant'
+mutate encrypted_unasked 's/    Assert-DataParentNotEncrypted\n    Read-Stage/    Read-Stage/' 'install.ps1 runs the steps of the install in the pinned order'
+mutate encrypted_accepted 's/FileAttributes\]::Encrypted\) -ne 0\)/FileAttributes]::Encrypted) -lt 0)/' \
+    'install.ps1 an encrypted parent of the data directory is refused with its cure, as pinned'
 mutate script_reparse_dropped "s/    Assert-NotReparsePoint \\\$PSCommandPath 'the script file'\n//" 'install.ps1 refuses a reparse point in its own location, file included'
 mutate directory_reparse_dropped "s/    Assert-NotReparsePoint \\\$directory 'the script directory'\n//" 'install.ps1 refuses a reparse point in the script directory'
 mutate service_state_from_sc_text 's/\$state = \[string\]\$found\[0\]\.Status/\$state = (sc.exe query OstyrAgent) -join "x"/' 'install.ps1 service state comes from the enum, not sc text'
@@ -80,7 +90,7 @@ mutate trust_extra_form 's/\$text -ceq \$DIRECTORY_READBACK -or/\$text -cmatch "
     "install.ps1 a directory is trusted only with the installer's descriptor or the inherited one"
 mutate ancestors_dropped 's/    Assert-RootAncestors \$Root \$Name\n    \$present/    \$present/' 'install.ps1 the ancestors of a root are judged before the root is recorded'
 mutate ancestor_write_dropped 's/        Assert-WritableByTrustedOnly \$ancestor \$true \$ANCESTOR_WRITE_MASK "an ancestor of the \$Name"\n//' \
-    'install.ps1 every ancestor of a root is no reparse point and trusted-writable only'
+    'install.ps1 every ancestor of a root is no link and trusted-writable only'
 mutate absent_root_removed 's/if \(\$WasPresent\) \{/if (\$true) {/' 'install.ps1 removes a tree only when the walk found it present'
 mutate appeared_root_ignored 's/\} elseif \(Test-PathTaken \$Root\) \{/} elseif (\$false) {/' 'install.ps1 refuses a root that appeared after the walk'
 mutate present_flag_not_passed 's/\$dataPresent \$dataRecovery\n/\$true \$dataRecovery\n/' 'install.ps1 -Uninstall passes what the walk found to the removal'

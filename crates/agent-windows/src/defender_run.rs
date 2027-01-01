@@ -45,6 +45,18 @@ pub const FOLDER_ACCESS_WORD: &str = "controlled_folder_access_name";
 pub const NAMED_FIELDS: [&str; 5] = ["controlled_folder_access", FOLDER_ACCESS_WORD, "asr_rules", "unknown", "findings"];
 
 
+/// The parser's flags that, read as off, say that this PC is not protected.
+pub const PROTECTION_FLAGS: [&str; 3] = ["am_service_enabled", "antivirus_enabled", "real_time_protection_enabled"];
+
+
+/// One reading: its line, and whether it says that the protection is off (never for a refused reading).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefenderReading {
+    pub line: String,
+    pub off: bool,
+}
+
+
 pub fn flag_word(value: Option<&Value>) -> &'static str {
     match value {
         Some(Value::Bool(true)) => "on",
@@ -147,16 +159,32 @@ pub fn defender_refused_line(reason: &str, host: Option<&str>, stamp: OffsetDate
 }
 
 
-pub fn parsed_line(output: &[u8], host: Option<&str>, stamp: OffsetDateTime) -> String {
+pub fn is_off(fields: &Map<String, Value>) -> bool {
+    PROTECTION_FLAGS.iter().any(|name| fields.get(*name) == Some(&Value::Bool(false)))
+}
+
+
+pub fn refused_reading(reason: &str, host: Option<&str>, stamp: OffsetDateTime) -> DefenderReading {
+    DefenderReading {
+        line: defender_refused_line(reason, host, stamp),
+        off: false,
+    }
+}
+
+
+pub fn parsed_reading(output: &[u8], host: Option<&str>, stamp: OffsetDateTime) -> DefenderReading {
     parse_defender(output).map_or_else(
-        |refusal| defender_refused_line(refusal_reason(refusal), host, stamp),
-        |fields| defender_line(&fields, host, stamp),
+        |refusal| refused_reading(refusal_reason(refusal), host, stamp),
+        |fields| DefenderReading {
+            line: defender_line(&fields, host, stamp),
+            off: is_off(&fields),
+        },
     )
 }
 
 
-/// One run as one line; the clock is read once the run ended.
-pub fn defender_once(runner: Runner<'_>, host: Option<&str>, now: fn() -> OffsetDateTime) -> String {
+/// One run as one reading; the clock is read once the run ended.
+pub fn defender_once(runner: Runner<'_>, host: Option<&str>, now: fn() -> OffsetDateTime) -> DefenderReading {
     let args = defender_args();
     let request = RunRequest {
         program: POWERSHELL_PATH,
@@ -170,15 +198,15 @@ pub fn defender_once(runner: Runner<'_>, host: Option<&str>, now: fn() -> Offset
     let ended = runner(&request, &mut |chunk| output.extend_from_slice(chunk));
     let stamp = now();
     match ended {
-        Ok(RunEnd::Done) => parsed_line(&output, host, stamp),
-        Ok(RunEnd::Capped) => defender_refused_line("oversized", host, stamp),
-        Ok(RunEnd::Deadline) => defender_refused_line("timeout", host, stamp),
-        Ok(RunEnd::Failed(None)) => defender_refused_line("no_exit_code", host, stamp),
-        Ok(RunEnd::Failed(Some(_))) => defender_refused_line("exit_nonzero", host, stamp),
+        Ok(RunEnd::Done) => parsed_reading(&output, host, stamp),
+        Ok(RunEnd::Capped) => refused_reading("oversized", host, stamp),
+        Ok(RunEnd::Deadline) => refused_reading("timeout", host, stamp),
+        Ok(RunEnd::Failed(None)) => refused_reading("no_exit_code", host, stamp),
+        Ok(RunEnd::Failed(Some(_))) => refused_reading("exit_nonzero", host, stamp),
         Err(error) => {
             let text = error.to_string();
             warn!(error = %text, "defender run failed");
-            defender_refused_line("run_failed", host, stamp)
+            refused_reading("run_failed", host, stamp)
         }
     }
 }
@@ -198,7 +226,7 @@ pub fn run_defender_rounds(
     } else {
         (0..max_runs)
             .try_for_each(|index| {
-                sink(&defender_once(&mut *runner, host, now)).map_err(DefenderError::Sink)?;
+                sink(&defender_once(&mut *runner, host, now).line).map_err(DefenderError::Sink)?;
                 if index + 1 < max_runs {
                     pause(interval_seconds);
                 }

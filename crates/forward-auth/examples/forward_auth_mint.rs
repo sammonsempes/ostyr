@@ -31,6 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         subject,
         groups: &member_of,
         host,
+        sign_in_end: None,
     };
     let now = unix_now();
     let cookie = mint_cookie(
@@ -42,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &move || now,
         os_random,
     )?;
-    writeln!(std::io::stdout(), "{cookie}")?;
+    writeln!(std::io::stdout(), "{}", cookie.value)?;
     Ok(())
 }
 

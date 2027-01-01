@@ -295,8 +295,9 @@ fn a_key_replaced_in_place_with_the_old_size_and_mtime_is_still_applied() -> Tes
         subject: "user-1",
         groups: &[],
         host: "app.example.org",
+        sign_in_end: None,
     };
-    let old_cookie = mint_cookie(&current_config(&engine), &settings, &request, &|| NOW, os_random)?;
+    let old_cookie = mint_cookie(&current_config(&engine), &settings, &request, &|| NOW, os_random)?.value;
     let old_mtime = fs::metadata(&current)?.modified()?;
     fs::write(&current, [SECOND_FILL; KEY_LEN])?;
     fs::OpenOptions::new().write(true).open(&current)?.set_modified(old_mtime)?;
@@ -308,7 +309,7 @@ fn a_key_replaced_in_place_with_the_old_size_and_mtime_is_still_applied() -> Tes
         verify_cookie(&keys, &settings, "app.example.org", &old_cookie, &|| NOW),
         Err(SessionError::BadSignature)
     );
-    let new_cookie = mint_cookie(&keys, &settings, &request, &|| NOW, os_random)?;
+    let new_cookie = mint_cookie(&keys, &settings, &request, &|| NOW, os_random)?.value;
     assert!(verify_cookie(&keys, &settings, "app.example.org", &new_cookie, &|| NOW).is_ok());
     Ok(())
 }

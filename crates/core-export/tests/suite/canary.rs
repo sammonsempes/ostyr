@@ -167,17 +167,13 @@ fn every_forbidden_field_alone_is_refused_on_a_hit_and_on_a_summary() -> TestRes
             insert(base.clone(), &[], "host", json!({}))?,
             insert(base.clone(), &["event"], "severity", json!(NUMBER))?,
             insert(base.clone(), &["event"], "code", json!("1"))?,
+            insert(base.clone(), &["event"], "outcome", json!("failure"))?,
             insert(base.clone(), &["event"], "start", json!("2026-12-22T10:00:00Z"))?,
             insert(base.clone(), &["event"], "end", json!("2026-12-22T10:00:00Z"))?,
             insert(base.clone(), &["destination"], "bytes", json!(NUMBER))?,
             insert(base.clone(), &["destination"], "packets", json!(NUMBER))?,
             insert(base.clone(), &["destination"], "mac", json!("aa:bb:cc:dd:ee:ff"))?,
         ]);
-        let outcome = insert(base.clone(), &["event"], "outcome", json!("failure"))?;
-        assert!(matches!(
-            check(CollectorKind::Canary, &outcome),
-            Err(CollectorLineError::Shape { category: "data", .. })
-        ));
         Ok(())
     })?;
     assert_field_refused(&[

@@ -331,6 +331,21 @@ pub type DeployExitFn<'a> = dyn FnMut(std::time::Duration) -> Result<Option<u32>
 pub type LinksFn = fn(&std::fs::File) -> std::io::Result<u64>;
 
 
+/// Reads one key of the machine's registry within a deadline, or a test double.
+pub type RegistryFn = std::sync::Arc<
+    dyn Fn(&str, std::time::Duration) -> Result<sys_windows::types::RegistrySnapshot, sys_windows::types::SysmonReadError> + Send + Sync,
+>;
+
+
+/// One call on the restart key of a digest within a deadline, or a test double.
+pub type RestartKeyFn<Answer> =
+    std::sync::Arc<dyn Fn(&str, std::time::Duration) -> Result<Answer, sys_windows::types::SysmonReadError> + Send + Sync>;
+
+
+/// The paths of the lists of files pending at restart, in UTF-16 units: no text is refused.
+pub type PendingTexts = Vec<Vec<u16>>;
+
+
 /// Held by whoever runs winget: the round, which never waits for it, or the deploy thread.
 pub type WingetLock = std::sync::Arc<std::sync::Mutex<()>>;
 

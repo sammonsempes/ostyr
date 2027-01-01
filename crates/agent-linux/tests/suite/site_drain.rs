@@ -5,6 +5,7 @@ use agent_channel::types::{PauseFn, PauseFuture};
 use agent_linux::cursor::{open_state_dir, write_cursor};
 use agent_linux::error::SourceError;
 use agent_linux::exec_events::{deliver, exec_cap, Delivery, ExecSink};
+use agent_linux::file_document::DocumentWindows;
 use agent_linux::file_events::{deliver_file, FileDelivery, OwnProcess};
 use agent_linux::file_group::FileGroups;
 use agent_linux::lanes::collector_lane;
@@ -955,6 +956,7 @@ fn collector_lines_never_take_the_spool_room_of_the_agents_own_exec_and_file_pro
         &sink,
         FileDelivery::default(),
         &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
         &Drained {
             records: file_records,
             report: report_of_drain(),

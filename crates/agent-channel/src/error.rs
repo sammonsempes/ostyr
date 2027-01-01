@@ -150,8 +150,16 @@ pub enum ChannelError {
     },
     #[error("{path}: no certificate found")]
     NoCertificate { path: PathBuf },
-    #[error("{path}: the agent CA bundle holds {count} certificates, exactly one is accepted so a revoked serial names one issuer")]
-    MultipleAgentCa { path: PathBuf, count: usize },
+    #[error("{path}: the authority file holds {count} certificates, at most {max} accepted")]
+    MultipleAgentCa { path: PathBuf, count: usize, max: usize },
+    #[error("{path}: the authority file holds the same certificate twice")]
+    RepeatedAgentCa { path: PathBuf },
+    #[error("{path}: an authority certificate cannot be read: {source}")]
+    UnreadableAgentCa {
+        path: PathBuf,
+        #[source]
+        source: x509_parser::nom::Err<X509Error>,
+    },
     #[error("TLS configuration refused: {0}")]
     Tls(#[from] rustls::Error),
     #[error("client certificate verifier refused: {0}")]

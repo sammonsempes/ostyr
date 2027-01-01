@@ -105,6 +105,9 @@ if [[ "${1:-}" == crowdsec ]]; then
     exit 0
 fi
 
+# Cargo waits without a limit for the locks of its files here, which everyone could open, and so hold: closed, and new files, because who holds one keeps it.
+mkdir -p target/release
+[[ "$(stat -c %a target/release)" == 700 ]] || { chmod 0700 target/release && rm -f target/release/.cargo*lock; }
 cargo build --release --locked -p platform --bin ostyr-platform -p web-ui --bin ostyr-web-ui -p response-playbooks --bin ostyr-playbooks \
     -p event-gateway --bin ostyr-event-gateway -p relay --bin ostyr-relay -p siem-ingest --bin ostyr-siem-ingest -p metrics-ingest --bin ostyr-metrics-ingest \
     -p metric-alerts --bin ostyr-metric-alerts -p detection --bin ostyr-detect -p cert-inventory --bin ostyr-certs -p grc --bin ostyr-grc -p attack-paths --bin ostyr-attack-paths -p hunt-packs --bin ostyr-hunt -p oncall --bin ostyr-oncall --bin ostyr-stack-watch -p passkey-enrol --bin ostyr-passkey-enrol -p healthcheck --bin ostyr-healthcheck \
@@ -174,3 +177,4 @@ else
     printf 'docker is not installed here: build the image from %s\n' "$OUT_DIR" >&2
 fi
 printf '%s\n' "$OUT_DIR"
+printf 'The Linux agent is not in this build: deploy/agent-linux/build.sh makes it, see "Build host" in docs/quickstart.md.\n' >&2

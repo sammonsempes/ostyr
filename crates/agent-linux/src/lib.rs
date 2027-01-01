@@ -12,6 +12,8 @@ pub mod capabilities;
 pub mod cgroup;
 #[cfg(target_os = "linux")]
 pub mod cgroup_walk;
+#[cfg(target_os = "linux")]
+pub mod clamav_state;
 #[cfg(unix)]
 pub mod clamd;
 #[cfg(unix)]
@@ -61,6 +63,8 @@ pub mod disks;
 #[cfg(target_os = "linux")]
 pub mod dispatch;
 #[cfg(unix)]
+pub mod docker_left_out;
+#[cfg(unix)]
 pub mod docker_logs;
 #[cfg(unix)]
 pub mod docker_names;
@@ -76,6 +80,8 @@ pub mod exec_probe;
 pub mod file_canary;
 #[cfg(target_os = "linux")]
 pub mod file_decoy;
+#[cfg(target_os = "linux")]
+pub mod file_document;
 #[cfg(target_os = "linux")]
 pub mod file_events;
 #[cfg(target_os = "linux")]

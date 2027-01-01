@@ -54,7 +54,8 @@ untouched() {
 
 first_run_writes_section() {
     make_root
-    run_script && [ "$(cat "$AGENT_CONF")" = "${AGENT_BASE}${SECTION%$'\n'}" ] && grep -q 'message of every container' "$HARNESS/last.out"
+    run_script && [ "$(cat "$AGENT_CONF")" = "${AGENT_BASE}${SECTION%$'\n'}" ] && grep -q 'message of every container' "$HARNESS/last.out" &&
+        [ "$(tail -n 1 "$HARNESS/last.out")" = "docker-logs: to leave one service out, set docker_logs.exclude_names: [<Compose service>] in $AGENT_CONF (applied by live reload)" ]
 }
 
 no_directory_refused() {
@@ -310,6 +311,7 @@ if [ "${1:-}" = mutants ]; then
     expect "mutant: the dot-dot refusal dropped is caught" mutant_is_caught dotdot ' \&\& ! \[\[ "\$1" =~ \$DOTDOT_RE \]\]' ''
     expect "mutant: the leading dash refusal dropped is caught" mutant_is_caught dash ' \&\& \[\[ "\$1" != \*"/-"\* \]\]' ''
     expect "mutant: a restart on a no-op rerun is caught" mutant_is_caught restart '^echo "docker-logs: the message' '"$DEST/usr/bin/systemctl" restart x; echo "docker-logs: the message'
+    expect "mutant: the way to leave a service out not printed is caught" mutant_is_caught no-exclude '^echo "docker-logs: to leave .*$' ':'
     expect "mutant: the lock dropped is caught" mutant_is_caught no-lock '^"\$FLOCK_PROGRAM" -n 9 ||' ': ||'
     expect "mutant: the linux.yaml chmod dropped is caught" mutant_is_caught no-chmod 'chmod "\$agent_mode" "\$new_agent_conf"' ':'
     expect "mutant: the root check dropped is caught" mutant_is_caught no-root '^\[ "\$(id -u)" -eq 0 \] ||' ': ||'

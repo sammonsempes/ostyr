@@ -3,6 +3,7 @@ use crate::types::TestResult;
 use agent_channel::agent_app::AgentFile;
 use agent_channel::spool::line_limit;
 use agent_linux::exec_events::{status_due, timestamp_text, ExecSink, Losses, STATUS_INTERVAL_SECONDS};
+use agent_linux::file_document::DocumentWindows;
 use agent_linux::file_events::{
     action_of, add_file_report, add_own_kernel, decoy_lost_line, deliver_decoy_ring, deliver_file, deliver_file_or_stop, empty_file_drain, file_cap,
     file_hits, file_line, file_lines, file_own_skipped, file_pending, file_status_line, final_file_status, kernel_own_tgid, own_file_loss_text,
@@ -457,7 +458,13 @@ fn outside_the_initial_pid_namespace_every_record_is_counted_pid_namespace_and_n
         own: FOREIGN_NAMESPACE,
         ..fixture.sink.clone()
     };
-    deliver_file(&sink, FileDelivery::default(), &mut FileGroups::default(), &drained(records))?;
+    deliver_file(
+        &sink,
+        FileDelivery::default(),
+        &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
+        &drained(records),
+    )?;
     assert!(datasets(&sink.spool, DATASET_FILE)?.is_empty());
     let status = datasets(&sink.spool, DATASET_FILE_STATUS)?;
     assert_eq!(
@@ -516,6 +523,7 @@ fn own_agent_is_written_on_every_status_and_the_final_one() -> TestResult {
         &fixture.sink,
         FileDelivery::default(),
         &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
         &drained(vec![record(OWN_PID, "/own")]),
     )?;
     assert_eq!((own_only.own_agent, own_only.last_status), (1, Some(0)));
@@ -527,6 +535,7 @@ fn own_agent_is_written_on_every_status_and_the_final_one() -> TestResult {
         &fixture.sink,
         own_only,
         &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
         &Drained {
             records: vec![record(OWN_PID, "/own")],
             report: report(1),
@@ -638,7 +647,13 @@ fn the_kernel_skip_count_accumulates_and_an_unreadable_or_lower_counter_is_never
 fn the_kernel_skip_count_is_written_apart_from_the_losses_survives_a_delivery_and_makes_the_final_status() -> TestResult {
     let fixture = make_fixture(clock_zero, ENVELOPE_LIMIT)?;
     let skipped = add_own_kernel(FileDelivery::default(), Some(KernelDropped::Counted(SOME_DROPPED)));
-    let kept = deliver_file(&fixture.sink, skipped, &mut FileGroups::default(), &drained(vec![record(SOME_PID, "/a")]))?;
+    let kept = deliver_file(
+        &fixture.sink,
+        skipped,
+        &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
+        &drained(vec![record(SOME_PID, "/a")]),
+    )?;
     assert_eq!(kept.own_kernel.skipped, SOME_DROPPED);
     assert_eq!(kept.losses, FileLosses::default());
     assert!(final_file_status(&fixture.sink, &kept)?);
@@ -716,7 +731,7 @@ fn a_file_flood_stops_at_the_share_of_its_own_lane_and_counts_each_refused_recor
                 ..record(index, &format!("/tmp/{drain}-{index}/flood"))
             })
             .collect();
-        deliver_file(&fixture.sink, state, &mut groups, &drained(records))
+        deliver_file(&fixture.sink, state, &mut groups, &mut DocumentWindows::default(), &drained(records))
     })?;
     let share = file_cap(WIDE_SPOOL);
     let listing = listing_of(&mut fixture.sink.lock.lock(), &fixture.sink.spool, &FILE_LANE, WIDE_SPOOL)?;
@@ -759,6 +774,7 @@ fn a_spool_bound_below_the_divisor_refuses_and_counts_every_file_batch() -> Test
         &tiny,
         FileDelivery::default(),
         &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
         &drained(vec![record(SOME_PID, "/a"), record(SECOND_PROBE_PID, "/b")]),
     )?;
     assert_eq!(state.losses.base.spool_full, TWO_RECORDS);
@@ -774,6 +790,7 @@ fn an_oversized_and_a_bad_time_line_are_counted_and_never_written() -> TestResul
         &small.sink,
         FileDelivery::default(),
         &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
         &drained(vec![record(SOME_PID, "/a")]),
     )?;
     assert_eq!(state.losses, FileLosses::default());
@@ -794,6 +811,7 @@ fn an_oversized_and_a_bad_time_line_are_counted_and_never_written() -> TestResul
         &far,
         FileDelivery::default(),
         &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
         &drained(vec![record(SOME_PID, "/a")]),
     )?;
     assert_eq!(timed.losses.base.bad_time, 1);
@@ -891,13 +909,25 @@ fn every_state_has_its_own_word_and_the_default_is_unconfirmed() -> TestResult {
 #[test]
 fn an_attached_probe_reads_unconfirmed_and_a_state_change_writes_a_status_line_inside_the_interval() -> TestResult {
     let fixture = make_fixture(clock_zero, ENVELOPE_LIMIT)?;
-    let first = deliver_file(&fixture.sink, FileDelivery::default(), &mut FileGroups::default(), &drained(vec![]))?;
+    let first = deliver_file(
+        &fixture.sink,
+        FileDelivery::default(),
+        &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
+        &drained(vec![]),
+    )?;
     assert_eq!(first.written, Some(FileHealth::default()));
     let changed = FileDelivery {
         health: health(FileState::Unavailable, Some(SOME_REASON)),
         ..first.clone()
     };
-    let second = deliver_file(&fixture.sink, changed, &mut FileGroups::default(), &drained(vec![]))?;
+    let second = deliver_file(
+        &fixture.sink,
+        changed,
+        &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
+        &drained(vec![]),
+    )?;
     let states: Vec<Value> = datasets(&fixture.sink.spool, DATASET_FILE_STATUS)?;
     assert_eq!(states.len(), LEN_TWO);
     assert_eq!(
@@ -908,7 +938,13 @@ fn an_attached_probe_reads_unconfirmed_and_a_state_change_writes_a_status_line_i
         states.last().map(|event| at(event, "/ostyr/file_probe/reason")),
         Some(&SOME_REASON.into())
     );
-    let quiet = deliver_file(&fixture.sink, second, &mut FileGroups::default(), &drained(vec![]))?;
+    let quiet = deliver_file(
+        &fixture.sink,
+        second,
+        &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
+        &drained(vec![]),
+    )?;
     assert_eq!(datasets(&fixture.sink.spool, DATASET_FILE_STATUS)?.len(), LEN_TWO);
     assert_eq!(quiet.written, Some(health(FileState::Unavailable, Some(SOME_REASON))));
     Ok(())
@@ -934,12 +970,19 @@ fn the_status_is_held_to_the_whole_bound_and_a_refused_one_stays_pending() -> Te
         &fixture.sink,
         FileDelivery::default(),
         &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
         &drained(vec![record(SOME_PID, "/a")]),
     )?;
     assert_eq!(state.losses.base.spool_full, 1);
     assert_eq!(state.last_status, None);
     fs::write(&fixture.sink.sending, "")?;
-    let recovered = deliver_file(&fixture.sink, state, &mut FileGroups::default(), &drained(vec![]))?;
+    let recovered = deliver_file(
+        &fixture.sink,
+        state,
+        &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
+        &drained(vec![]),
+    )?;
     let status = datasets(&fixture.sink.spool, DATASET_FILE_STATUS)?;
     assert_eq!(status.first().map(|event| at(event, "/ostyr/file_probe/spool_full")), Some(&1.into()));
     assert_eq!(recovered.losses, FileLosses::default());
@@ -953,6 +996,7 @@ fn the_status_is_held_to_the_whole_bound_and_a_refused_one_stays_pending() -> Te
             ..FileDelivery::default()
         },
         &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
         &Drained {
             records: Vec::new(),
             report: report(1),
@@ -1011,17 +1055,40 @@ fn a_failing_write_stops_the_probe_and_keeps_the_report_counts() -> TestResult {
         report: report(SOME_LIMITED),
         ..drained(vec![record(SOME_PID, "/a")])
     };
-    assert!(deliver_file(&broken, FileDelivery::default(), &mut FileGroups::default(), &batch).is_err());
+    assert!(deliver_file(
+        &broken,
+        FileDelivery::default(),
+        &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
+        &batch
+    )
+    .is_err());
     let stop = AtomicBool::new(false);
     let (sender, receiver) = channel();
-    let after = deliver_file_or_stop(&broken, FileDelivery::default(), &mut FileGroups::default(), &batch, &stop, &sender);
+    let after = deliver_file_or_stop(
+        &broken,
+        FileDelivery::default(),
+        &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
+        &batch,
+        &stop,
+        &sender,
+    );
     assert_eq!(after.losses.base.limited, SOME_LIMITED);
     assert!(stop.load(Ordering::Relaxed));
     assert_eq!(receiver.try_iter().count(), 1);
     drop(receiver);
     let orphan = AtomicBool::new(false);
     assert_eq!(
-        deliver_file_or_stop(&broken, FileDelivery::default(), &mut FileGroups::default(), &batch, &orphan, &sender),
+        deliver_file_or_stop(
+            &broken,
+            FileDelivery::default(),
+            &mut FileGroups::default(),
+            &mut DocumentWindows::default(),
+            &batch,
+            &orphan,
+            &sender
+        ),
         after
     );
     assert!(orphan.load(Ordering::Relaxed));
@@ -1088,6 +1155,7 @@ fn a_failure_after_the_stop_is_still_sent_once() -> TestResult {
         &broken,
         FileDelivery::default(),
         &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
         &drained(vec![record(SOME_PID, "/a")]),
         &stop,
         &sender,
@@ -1245,6 +1313,7 @@ fn every_file_event_carries_the_host_name_and_none_is_absent_without_one() -> Te
         &sink,
         FileDelivery::default(),
         &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
         &drained(vec![record(SOME_PID, "/etc/passwd")]),
     )?;
     assert!(final_file_status(&sink, &FileDelivery { own_agent: 1, ..lossy })?);
@@ -1452,7 +1521,13 @@ fn a_drain_uses_the_live_list_and_the_release_and_each_status_line_names_what_th
         }],
         ..empty_file_drain()
     };
-    deliver_file(&sink, FileDelivery::default(), &mut FileGroups::default(), &drained)?;
+    deliver_file(
+        &sink,
+        FileDelivery::default(),
+        &mut FileGroups::default(),
+        &mut DocumentWindows::default(),
+        &drained,
+    )?;
     deliver_decoy_ring(&sink, &drained, &StartTable::default(), 1)?;
     assert!(write_health_status(&sink, &FileHealth::default(), 1)?);
     let pending = FileDelivery {

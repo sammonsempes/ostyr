@@ -1,10 +1,12 @@
 #[cfg(unix)]
 use crate::agents::agents_mounted;
 #[cfg(windows)]
-use crate::commands_unsupported::agents_mounted;
+use crate::commands_unsupported::{agents_mounted, software_list_mounted};
 use crate::error::PlatformError;
 use crate::metrics::secrets_usable;
 use crate::model::Module;
+#[cfg(unix)]
+use crate::software_list::software_list_mounted;
 use crate::traces::context_of;
 use alerts::settings::module_audit;
 use axum::Router;
@@ -132,9 +134,11 @@ pub fn permitted_backend(permits: Arc<Semaphore>, settings: SettingsFn) -> Event
 }
 
 
-/// `GET /events/search` and `GET /agents`, on the same places and settings.
+/// `GET /events/search`, `GET /agents` and `GET /agents/{agent}/software`, on the same places and settings.
 pub fn events_mounted(runtime: &EventsRuntime, permits: &Arc<Semaphore>) -> Router<SharedState> {
     let engine = Arc::clone(&runtime.settings);
     let settings: SettingsFn = Arc::new(move || FetchSettings::clone(&current_config(&engine)));
-    events_router(permitted_backend(Arc::clone(permits), settings), Arc::clone(&runtime.now_ms)).merge(agents_mounted(runtime, permits))
+    events_router(permitted_backend(Arc::clone(permits), settings), Arc::clone(&runtime.now_ms))
+        .merge(agents_mounted(runtime, permits))
+        .merge(software_list_mounted(runtime, permits))
 }

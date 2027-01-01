@@ -77,7 +77,7 @@ services:
         condition: service_healthy
       zitadelinit:
         condition: service_completed_successfully
-    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, clickhouse_metricsread_password, zitadel_login_token, nats_platform_password, command_routine_seed, command_keys]
+    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, clickhouse_metricsread_password, zitadel_login_token, nats_platform_password, command_update_seed, command_policy_seed, command_routine_seed, command_keys]
     sysctls:
       - net.ipv4.ip_forward=0
     networks:
@@ -443,6 +443,7 @@ services:
     volumes:
       - ./config:/etc/ostyr:ro
       - gatewaystate:/var/lib/ostyr-gateway
+      - ./packages:/var/lib/ostyr-packages:ro
     networks:
       default:
         ipv4_address: 172.29.63.11
@@ -1365,6 +1366,10 @@ secrets:
     file: ./secrets/nats_gateway_password
   nats_platform_password:
     file: ./secrets/nats_platform_password
+  command_update_seed:
+    file: ./secrets/command_update_seed
+  command_policy_seed:
+    file: ./secrets/command_policy_seed
   command_routine_seed:
     file: ./secrets/command_routine_seed
   command_keys:

@@ -149,7 +149,7 @@ fn an_executable_is_installed_once_with_the_program_dacl() -> TestResult {
     let descriptor = descriptor_of(&installed)?;
     assert_eq!(descriptor.owner, SID_ADMINISTRATORS);
     let sids = descriptor.dacl.ok_or("NULL DACL")?.iter().map(|ace| ace.sid.clone()).collect::<Vec<_>>();
-    assert_eq!(sids, [SID_SYSTEM, SID_ADMINISTRATORS, SID_USERS]);
+    assert_eq!(sids, [SID_SYSTEM, SID_ADMINISTRATORS]);
     let second = install_executable(&std::env::current_exe()?, &directory)?;
     assert_eq!(second, Installed::Reused(installed));
     Ok(())

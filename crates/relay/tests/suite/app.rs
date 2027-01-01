@@ -273,7 +273,9 @@ async fn the_relay_forwards_audits_start_and_stop_and_reloads_on_file_change() -
 #[tokio::test]
 async fn run_from_args_binds_serves_and_stops() -> TestResult {
     let echo = echo_server().await?;
-    let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let probe = tokio::net::TcpSocket::new_v4()?;
+    probe.set_reuseaddr(true)?;
+    probe.bind("127.0.0.2:0".parse()?)?;
     let relay_address = probe.local_addr()?;
     drop(probe);
     let dir = tempfile::tempdir()?;

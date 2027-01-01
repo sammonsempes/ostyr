@@ -97,6 +97,9 @@ pub const HANG_GUARD: Duration = Duration::from_secs(120);
 const COMMAND_BYTES: usize = 10;
 
 
+const PING_COMMAND: &[u8] = b"zPING\0";
+
+
 const LENGTH_BYTES: usize = 4;
 
 
@@ -232,6 +235,7 @@ pub fn scan_env(root: &Path, sink: OutcomeSink, audit: Arc<SharedAuditFn>) -> Re
         socket: root.join("run/clamd.ctl"),
         max_scan_bytes: CAP,
         deadline_seconds: DEADLINE_SECONDS,
+        ..ClamavSettings::default()
     };
     Ok(AvScanEnv {
         settings: Arc::new(ArcSwap::from_pointee(settings)),
@@ -297,12 +301,18 @@ pub fn listen(path: &Path) -> std::io::Result<UnixListener> {
 }
 
 
-/// Reads the command and every chunk up to the empty one; what was streamed.
+/// Reads the command and every chunk up to the empty one; what was streamed. The `PING` of the state round is refused at once.
 pub fn read_stream(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
-    let mut command = [0; COMMAND_BYTES];
-    stream.read_exact(&mut command)?;
+    let mut command = Vec::new();
+    Read::by_ref(stream).take(PING_COMMAND.len() as u64).read_to_end(&mut command)?;
+    if command == PING_COMMAND {
+        Err(ErrorKind::Unsupported)?;
+    }
+    Read::by_ref(stream)
+        .take((COMMAND_BYTES - command.len()) as u64)
+        .read_to_end(&mut command)?;
     let mut body = Vec::new();
-    let mut open = command == *b"zINSTREAM\0";
+    let mut open = command == b"zINSTREAM\0";
     let mut frames = 0;
     while open && frames < MAX_FRAMES {
         frames += 1;
@@ -1265,6 +1275,7 @@ fn every_failure_of_the_exchange_has_its_word() -> TestResult {
         (ClamdError::ReplyCut, "failed"),
         (ClamdError::Clamd, "failed"),
         (ClamdError::Unrecognised, "failed"),
+        (ClamdError::UnreadableDate, "failed"),
     ];
     assert!(words.iter().all(|(error, word)| error_word(*error) == *word));
     assert!(words.iter().all(|(_, word)| agent_channel::outcome::valid_reason(word)));

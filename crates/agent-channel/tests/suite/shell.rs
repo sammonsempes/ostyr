@@ -7,7 +7,7 @@ use crate::shell_rig::{
 use crate::types::TestResult;
 use agent_channel::limits::{admit_request, open_slot, open_stream};
 use agent_channel::model::{
-    AgentCloseReason, AgentFrame, GateError, Identity, ShellEnd, ShellInput, ShellSinkEvent, SlotKind, MAX_SHELL_BYTES_PER_SESSION,
+    AgentCloseReason, AgentFrame, GateError, Identity, RequestKind, ShellEnd, ShellInput, ShellSinkEvent, SlotKind, MAX_SHELL_BYTES_PER_SESSION,
     MAX_SHELL_FRAMES_PER_SECOND, MAX_SHELL_FRAMES_PER_SESSION, MAX_SHELL_FRAME_BYTES, MAX_SHELL_MESSAGE_BYTES, MAX_SHELL_SESSIONS,
     MAX_SHELL_SESSIONS_PER_TENANT, SHELL_OPEN_SECONDS,
 };
@@ -461,8 +461,8 @@ async fn a_keepalive_flood_ends_the_session_and_leaves_the_window_of_other_calls
     assert_eq!(counter(&rig.state.counters.shell_budget), 1);
     let status = expect_status(drained(attached.response).await?.into_iter().next().ok_or("no item")?)?;
     assert_eq!(status.code(), Code::ResourceExhausted);
-    assert!(admit_request(&rig.state, &agent_identity()).is_ok());
-    assert!(admit_request(&rig.state, &agent_identity()).is_ok());
+    assert!(admit_request(&rig.state, &agent_identity(), RequestKind::Control).is_ok());
+    assert!(admit_request(&rig.state, &agent_identity(), RequestKind::Control).is_ok());
     assert_eq!(counter(&rig.state.counters.rate_limited), 0);
     Ok(())
 }

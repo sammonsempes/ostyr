@@ -2,7 +2,9 @@
 
 use crate::api::{call_limited, call_window, valid_id, CallWindow, ErrorEnvelope};
 use crate::error::ApiFailure;
-use crate::model::{ApiClient, DeploymentCounts, DeploymentDetail, DeploymentDevice, DeploymentSummary, DeploymentWave, Language, WebState};
+use crate::model::{
+    ApiClient, DeploymentCounts, DeploymentDetail, DeploymentDevice, DeploymentSummary, DeploymentWave, Language, LastSeen, WebState,
+};
 use crate::pages::{deployment_page, deployments_page};
 use crate::routes::{api_failure, current_principal, html_response, language_of, merge};
 use crate::session::menu_of;
@@ -13,11 +15,11 @@ use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use patch_rollout::deploy_file::valid_device;
-use patch_rollout::limits::{MAX_DEPLOYMENTS, MAX_DEPLOYMENT_DEVICES, MAX_WAVES};
+use patch_rollout::limits::{MAX_DEPLOYMENTS, MAX_DEPLOYMENT_DEVICES, MAX_WAVES, MAX_WAVE_DEVICES};
 use patch_rollout::valid_deployment_name;
 use reqwest::Method;
 use secrecy::SecretString;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use std::net::{IpAddr, SocketAddr};
 use tokio::time::Instant;
@@ -49,6 +51,26 @@ pub const ROWS_OVER_BOUND_CODE: &str = "rows_over_bound";
 
 
 pub const STATE_FAILED: &str = "failed";
+
+
+/// The word of an order that no machine answered.
+pub const NO_OUTCOME: &str = "no_outcome";
+
+
+/// The one manager whose failure words have an advice: the Linux agent says `install_deadline` too.
+pub const ADVISED_MANAGER: &str = "winget";
+
+
+/// The endings whose word is not enough, each with the key of its sentence.
+pub const REASON_ADVICE: [(&str, &str); 3] = [
+    ("repair_after_restart", "deployment_advice_repair"),
+    ("installer_aborted", "deployment_advice_aborted"),
+    ("install_deadline", "deployment_advice_deadline"),
+];
+
+
+/// The platform's word for heartbeats that were read; any other one says nothing of the machines.
+pub const PRESENCE_READ: &str = "ok";
 
 
 /// The failure words the platform stores itself (`issue_failure`, `INTERRUPTED_ISSUE`, the outcome settling), beside the agent's: change both together.
@@ -101,6 +123,10 @@ pub struct DetailScan<'a> {
     pub waves: Vec<&'a RawValue>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub stopped: Option<String>,
+    #[serde(borrow)]
+    pub presence: Option<&'a RawValue>,
+    #[serde(borrow)]
+    pub held_by: Option<&'a RawValue>,
 }
 
 
@@ -113,10 +139,18 @@ pub struct WaveScan<'a> {
 
 
 #[derive(Deserialize)]
-pub struct DeviceWire {
+pub struct DeviceWire<'a> {
     pub device: String,
     pub state: String,
     pub reason: Option<String>,
+    #[serde(borrow, default, deserialize_with = "raw_even_null")]
+    pub last_seen: Option<&'a RawValue>,
+}
+
+
+/// A null stays a value: only a missing key is `None`.
+pub fn raw_even_null<'de: 'a, 'a, Reader: Deserializer<'de>>(deserializer: Reader) -> Result<Option<&'a RawValue>, Reader::Error> {
+    <&RawValue>::deserialize(deserializer).map(Some)
 }
 
 
@@ -144,11 +178,23 @@ pub fn known_reason(word: &str) -> bool {
 
 /// The word when the platform or an agent writes it, else "unknown reason": never the text of the reply.
 pub fn reason_text(language: Language, word: &str) -> &str {
-    if known_reason(word) {
+    if word == NO_OUTCOME {
+        text(language, "deployment_no_outcome")
+    } else if known_reason(word) {
         word
     } else {
         text(language, STOP_UNKNOWN_KEY)
     }
+}
+
+
+/// The sentences of a wave, one for each word one of its machines failed with, whatever their number.
+pub fn wave_advice(manager: &str, wave: &DeploymentWave) -> Vec<&'static str> {
+    REASON_ADVICE
+        .iter()
+        .filter(|(word, _)| manager == ADVISED_MANAGER && wave.devices.iter().flatten().any(|found| found.reason.as_deref() == Some(*word)))
+        .map(|(_, key)| *key)
+        .collect()
 }
 
 
@@ -183,6 +229,27 @@ pub fn read_summary(raw: &RawValue) -> Option<DeploymentSummary> {
 }
 
 
+/// A date that is no text is unread and costs the machine nothing: the page still shows it.
+pub fn read_last_seen(raw: Option<&RawValue>) -> LastSeen {
+    raw.and_then(|value| serde_json::from_str::<Option<String>>(value.get()).ok())
+        .map_or(LastSeen::Unread, |seen| seen.map_or(LastSeen::Never, LastSeen::At))
+}
+
+
+/// Whom the next wave waits for, each name alone; `None` when the platform could not read it, or for anything that is not its reply.
+pub fn read_held(presence: Option<&RawValue>, held_by: Option<&RawValue>) -> Option<Vec<Option<String>>> {
+    let word: String = serde_json::from_str(presence?.get()).ok()?;
+    let names: Vec<&RawValue> = serde_json::from_str(held_by?.get()).ok()?;
+    let readable = word == PRESENCE_READ && names.len() <= MAX_WAVE_DEVICES;
+    readable.then(|| {
+        names
+            .into_iter()
+            .map(|name| serde_json::from_str::<String>(name.get()).ok().filter(|device| valid_device(device)))
+            .collect()
+    })
+}
+
+
 /// One device, or `None`: its id by the file's own grammar, a known state, and a reason exactly when it failed (`reason_text` says which).
 pub fn read_device(raw: &RawValue) -> Option<DeploymentDevice> {
     let wire: DeviceWire = serde_json::from_str(raw.get()).ok()?;
@@ -192,6 +259,7 @@ pub fn read_device(raw: &RawValue) -> Option<DeploymentDevice> {
         device: wire.device,
         state_key,
         reason: wire.reason,
+        last_seen: read_last_seen(wire.last_seen),
     })
 }
 
@@ -245,6 +313,7 @@ pub fn read_detail(bytes: &[u8], asked: &str) -> Result<DeploymentDetail, ApiFai
             stop_after_failures: scan.stop_after_failures,
             waves: read_waves(&scan.waves)?,
             stop_key: scan.stopped.as_deref().map(|word| deployment_stop_key(word).unwrap_or(STOP_UNKNOWN_KEY)),
+            held_by: read_held(scan.presence, scan.held_by),
         })
     } else {
         Err(ApiFailure::Malformed("deployment name differs"))

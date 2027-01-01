@@ -8,7 +8,9 @@ use crate::heartbeat::{
     conclude_round, initial_beat, next_pause, next_source, note_connect, pause_beating, prepare_heartbeat, recording, reset_round, source_class,
     SourceHealth,
 };
-use crate::history::{store_history, stored_leases, HistoryCounts, HistorySettings, LOCAL_SOURCE};
+use crate::history::{
+    retained, store_history, stored_leases, HistoryCounts, HistorySettings, DEFAULT_RETENTION_DAYS, LOCAL_SOURCE, MAX_RETENTION_DAYS,
+};
 use crate::ingest::{check_nats, nats_round, open_run, production_link, BusGuard, NatsRun, NatsSettings};
 use crate::row::{normalise_mac, Converted};
 use crate::signals::{production_spawn, signal_stoppers, stop_sources, watch_stopper, EarlyReloads, Reloaders};
@@ -29,7 +31,9 @@ use core_pg::migrate::migrate;
 use core_pg::scope::{tenant_scope, TenantScope};
 use core_pg::settings::{load_settings as load_pg_settings, PgSettings};
 use ecs_normalise::suricata::clean;
-use serde::Deserialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
+use serde_json::Number;
 use siem_ingest::logging::build_subscriber;
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -95,7 +99,7 @@ const LAST_PRINTABLE: u8 = 0x7E;
 const LINE_FEED: u8 = b'\n';
 
 
-/// Start-only: `tenant` and every path. Live: the interval and the statement deadline.
+/// Start-only: `tenant` and every path. Live: the interval, the statement deadline and the retention.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
@@ -111,6 +115,23 @@ pub struct ServiceSettings {
     pub heartbeat_file: Option<PathBuf>,
     pub interval_seconds: u64,
     pub statement_deadline_seconds: u64,
+    #[serde(default = "default_retention_days", deserialize_with = "plain_days")]
+    pub retention_days: u32,
+}
+
+
+pub fn default_retention_days() -> u32 {
+    DEFAULT_RETENTION_DAYS
+}
+
+
+/// A plain whole number: a quoted one is text and refused, which `u32` alone would read as a number.
+pub fn plain_days<'de, Source: Deserializer<'de>>(source: Source) -> Result<u32, Source::Error> {
+    let number = Number::deserialize(source)?;
+    number
+        .as_u64()
+        .and_then(|days| u32::try_from(days).ok())
+        .ok_or_else(|| Source::Error::custom("must be a whole number of days"))
 }
 
 
@@ -132,6 +153,7 @@ pub struct Follower {
     pub key: RoundKey,
     pub source: SourceHealth,
     pub behind: bool,
+    pub history: HistorySettings,
 }
 
 
@@ -167,6 +189,7 @@ pub fn validate_settings(settings: &ServiceSettings) -> Result<(), ConfigError> 
     tenant_scope(&settings.tenant).map_err(|_refused| setting_error("tenant", "is not a valid tenant name"))?;
     within("interval_seconds", settings.interval_seconds, MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS)?;
     within("statement_deadline_seconds", settings.statement_deadline_seconds, 1, MAX_DEADLINE_SECONDS)?;
+    within("retention_days", u64::from(settings.retention_days), 1, u64::from(MAX_RETENTION_DAYS))?;
     match (&settings.lease_file, &settings.nats) {
         (Some(_file), None) => Ok(()),
         (None, Some(nats)) => check_nats(settings, nats),
@@ -175,11 +198,12 @@ pub fn validate_settings(settings: &ServiceSettings) -> Result<(), ConfigError> 
 }
 
 
-/// Everything except the two live values must equal the start-up snapshot.
+/// Everything except the three live values must equal the start-up snapshot.
 pub fn start_only_changed(baseline: &ServiceSettings, current: &ServiceSettings) -> bool {
     let same_live = ServiceSettings {
         interval_seconds: baseline.interval_seconds,
         statement_deadline_seconds: baseline.statement_deadline_seconds,
+        retention_days: baseline.retention_days,
         nats: current.nats.as_ref().map(|found| NatsSettings {
             fetch_deadline_ms: baseline.nats.as_ref().map_or(found.fetch_deadline_ms, |first| first.fetch_deadline_ms),
             ..found.clone()
@@ -217,6 +241,7 @@ pub fn settings_state(settings: &ServiceSettings) -> ConfigState {
         ),
         ("interval_seconds", settings.interval_seconds.to_string()),
         ("statement_deadline_seconds", settings.statement_deadline_seconds.to_string()),
+        ("retention_days", settings.retention_days.to_string()),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
@@ -420,7 +445,7 @@ pub async fn run_round(
         Ok(RoundReport::default())
     } else {
         let to_store = if retrying { &follower.unstored } else { &follower.pending };
-        let history = store_history(exec, scope, LOCAL_SOURCE, &HistorySettings::default(), now, to_store).await;
+        let history = store_history(exec, scope, LOCAL_SOURCE, &follower.history, now, to_store).await;
         let alerted = alert_step(exec, scope, known, follower, now).await;
         let leases = follower.pending.len();
         match (history, alerted) {
@@ -961,6 +986,7 @@ pub async fn one_round(
     let recorded = recording(&exec, record);
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let path = settings.lease_file.as_deref().unwrap_or(Path::new(""));
+    follower.history = retained(settings.retention_days);
     run_round(&recorded, scope, known, follower, (path, limits, now)).await
 }
 

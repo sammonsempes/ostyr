@@ -1,7 +1,7 @@
 use crate::error::{KeyRefusal, PairError};
 use crate::limits::{
-    DEPLOY_ACTIONS, DESKTOP_ACTIONS, ISSUE_LIFETIME_SECONDS, LIFETIME_SECONDS, POLICY_ACTIONS, RELEASE_ACTIONS, ROUTINE_ACTIONS, SEED_BYTES,
-    SEED_HEX_BYTES, SEED_READ_CAPACITY, SEED_READ_LIMIT, SHELL_ACTIONS,
+    AV_SCAN_ACTIONS, DEPLOY_ACTIONS, DESKTOP_ACTIONS, ISSUE_LIFETIME_SECONDS, LIFETIME_SECONDS, POLICY_ACTIONS, RELEASE_ACTIONS, ROUTINE_ACTIONS,
+    SEED_BYTES, SEED_HEX_BYTES, SEED_READ_CAPACITY, SEED_READ_LIMIT, SHELL_ACTIONS,
 };
 use agent_command::model::{KeyClass, TrustedKeys};
 use arc_swap::ArcSwap;
@@ -42,7 +42,7 @@ pub struct LoadedPair {
 }
 
 
-/// The slot a pair fills: the routine pair signs ping and collect_status, the release pair update, the policy pair change_policy, the desktop pair open_desktop, the shell pair open_shell, the deploy pair deploy_package.
+/// The slot a pair fills: the routine pair signs ping and collect_status, the release pair update, the policy pair change_policy, the desktop pair open_desktop, the shell pair open_shell, the deploy pair deploy_package, the scan pair av_scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Routine,
@@ -51,6 +51,7 @@ pub enum Role {
     Desktop,
     Shell,
     Deploy,
+    AvScan,
 }
 
 
@@ -64,6 +65,7 @@ impl fmt::Display for Role {
             Role::Desktop => "commands.desktop_seed_file",
             Role::Shell => "commands.shell_seed_file",
             Role::Deploy => "commands.deploy_seed_file",
+            Role::AvScan => "commands.av_scan_seed_file",
         })
     }
 }
@@ -72,7 +74,7 @@ impl fmt::Display for Role {
 pub fn class_of(role: Role) -> KeyClass {
     match role {
         Role::Routine => KeyClass::Routine,
-        Role::Release | Role::Policy | Role::Desktop | Role::Shell | Role::Deploy => KeyClass::Sensitive,
+        Role::Release | Role::Policy | Role::Desktop | Role::Shell | Role::Deploy | Role::AvScan => KeyClass::Sensitive,
     }
 }
 
@@ -80,7 +82,7 @@ pub fn class_of(role: Role) -> KeyClass {
 pub fn lifetime_of(role: Role) -> u64 {
     match role {
         Role::Routine => LIFETIME_SECONDS,
-        Role::Release | Role::Policy | Role::Desktop | Role::Shell | Role::Deploy => ISSUE_LIFETIME_SECONDS,
+        Role::Release | Role::Policy | Role::Desktop | Role::Shell | Role::Deploy | Role::AvScan => ISSUE_LIFETIME_SECONDS,
     }
 }
 
@@ -93,6 +95,7 @@ pub fn scope_of(role: Role) -> BTreeSet<String> {
         Role::Desktop => &DESKTOP_ACTIONS,
         Role::Shell => &SHELL_ACTIONS,
         Role::Deploy => &DEPLOY_ACTIONS,
+        Role::AvScan => &AV_SCAN_ACTIONS,
     };
     names.iter().map(|name| (*name).to_owned()).collect()
 }

@@ -66,6 +66,9 @@ pub const COMMANDER: &str = "commander";
 pub const APPROVER: &str = "approver";
 
 
+pub const ADMINISTRATOR: &str = "administrator";
+
+
 const OWNER_ONLY: u32 = 0o600;
 
 
@@ -146,7 +149,17 @@ pub fn config_in(dir: &TempDir) -> Result<ApiConfig, TestError> {
 
 pub fn seed_accounts(config: &ApiConfig) -> Result<(), TestError> {
     [
-        READER, ANALYST, AUDITOR, RESPONDER, PINGER, COLLECTOR, UPDATER, POLICIER, COMMANDER, APPROVER,
+        READER,
+        ANALYST,
+        AUDITOR,
+        RESPONDER,
+        PINGER,
+        COLLECTOR,
+        UPDATER,
+        POLICIER,
+        COMMANDER,
+        APPROVER,
+        ADMINISTRATOR,
     ]
     .into_iter()
     .try_for_each(|name| -> Result<(), TestError> {

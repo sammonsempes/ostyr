@@ -27,7 +27,7 @@ use waf::front::{
     TOO_MANY_CERTIFICATES,
 };
 use waf::limits::{FRONT_KEY_PLACEHOLDER, MAX_KEY_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS};
-use waf::model::{ApplySettings, Budget, CommandStatus, Issuer as ModelIssuer, RawIssuer, RawTls, Rendered};
+use waf::model::{ApplySettings, Budget, CommandStatus, CrowdsecInstance, Issuer as ModelIssuer, RawIssuer, RawTls, Rendered};
 use waf::render::render_text_at;
 use waf::tls::{check_tls, check_tls_at, FILE_FIELDS, FILE_FIELDS_MISSING, HOST_NOT_COVERED, NOT_FILE_ISSUER};
 
@@ -815,6 +815,9 @@ fn settings_of(started: &Running) -> ApplySettings {
         recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
         audit_file: None,
         front_directory: None,
+        refused_hosts: Vec::new(),
+        open_hosts: None,
+        crowdsec_instance: CrowdsecInstance::Platform,
     }
 }
 

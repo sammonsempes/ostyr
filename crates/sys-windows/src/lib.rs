@@ -33,6 +33,8 @@ pub mod random;
 pub mod range_workers;
 pub mod relay_native;
 pub mod relay_table;
+pub mod restart_key_name;
+pub mod restart_key_native;
 pub mod secret_file;
 pub mod service_native;
 pub mod service_plan;

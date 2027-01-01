@@ -1,4 +1,4 @@
-use crate::api::{call_window, valid_desktop_id, CallWindow};
+use crate::api::{call_window, valid_desktop_id, valid_id, CallWindow};
 use crate::error::ApiFailure;
 use crate::model::{Principal, WebState};
 use crate::passkey::{json_refusal, key_shaped, parse_body, read_bounded, require_json, KeyView, OptionsView, ASSERTION_BODY_MAX, CSRF_HEADER};
@@ -28,11 +28,43 @@ pub const UPDATE_KIND: &str = "update";
 pub const POLICY_KIND: &str = "change_policy";
 
 
-/// The kinds a browser may name and the API path of each; a new kind adds its row with its consumer.
-pub const STEP_UP_KINDS: [(&str, &str); 3] = [
-    (DEPLOYMENT_KIND, "access-requests/deployment"),
-    (UPDATE_KIND, "access-requests/command/update"),
-    (POLICY_KIND, "access-requests/command/change_policy"),
+pub const SHELL_KIND: &str = "shell";
+
+
+pub const SHELL_REQUEST_PATH: &str = "access-requests/shell";
+
+
+/// One kind of request: its word, its API path, and whether the platform gives a digest of what is confirmed.
+#[derive(Debug, Clone, Copy)]
+pub struct StepUpKind {
+    pub word: &'static str,
+    pub path: &'static str,
+    pub digest: bool,
+}
+
+
+/// The kinds a browser may name; a new kind adds its row with its consumer.
+pub const STEP_UP_KINDS: [StepUpKind; 4] = [
+    StepUpKind {
+        word: DEPLOYMENT_KIND,
+        path: "access-requests/deployment",
+        digest: true,
+    },
+    StepUpKind {
+        word: UPDATE_KIND,
+        path: "access-requests/command/update",
+        digest: true,
+    },
+    StepUpKind {
+        word: POLICY_KIND,
+        path: "access-requests/command/change_policy",
+        digest: true,
+    },
+    StepUpKind {
+        word: SHELL_KIND,
+        path: SHELL_REQUEST_PATH,
+        digest: false,
+    },
 ];
 
 
@@ -56,13 +88,14 @@ pub enum StepUpPart {
 }
 
 
-/// What the confirmation page shows and posts: every value comes from one API reply, never from the form or the URL.
+/// What the confirmation page shows and posts: every value comes from one API reply, except the machine and the ticket of a shell, which the API does not send back.
 #[derive(Debug, Clone)]
 pub struct StepUpSummary {
     /// A word of `STEP_UP_KINDS`: the proxies the script calls.
     pub kind: &'static str,
     pub request_id: String,
-    pub digest: String,
+    /// `None` exactly for a kind of `STEP_UP_KINDS` without a digest.
+    pub digest: Option<String>,
     pub rows: Vec<(&'static str, String)>,
     pub action: String,
     pub fields: Vec<(&'static str, String)>,
@@ -97,8 +130,19 @@ pub struct StepUpCall {
 }
 
 
-pub fn step_up_base(kind: &str) -> Option<&'static str> {
-    STEP_UP_KINDS.iter().find(|(name, _)| *name == kind).map(|(_, base)| *base)
+pub fn step_up_kind(word: &str) -> Option<StepUpKind> {
+    STEP_UP_KINDS.into_iter().find(|kind| kind.word == word)
+}
+
+
+pub fn step_up_base(word: &str) -> Option<&'static str> {
+    step_up_kind(word).map(|kind| kind.path)
+}
+
+
+/// A digest is there, and well formed, exactly when the kind has one.
+pub fn digest_fits(kind: &StepUpKind, digest: Option<&str>) -> bool {
+    digest.map_or(!kind.digest, |shown| kind.digest && valid_id(shown))
 }
 
 

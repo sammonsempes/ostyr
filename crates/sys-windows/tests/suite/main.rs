@@ -51,6 +51,9 @@ mod ranges;
 #[cfg(windows)]
 mod relay_native;
 mod relay_table;
+mod restart_key_name;
+#[cfg(windows)]
+mod restart_key_native;
 #[cfg(windows)]
 mod secret_file;
 #[cfg(windows)]

@@ -12,6 +12,7 @@
 # The W13C2 checks install a release keys file made by the recipe of deploy/agent-linux/README.md, with target/debug/examples/command_tool
 # (cargo build --locked -p agent-command --example command_tool; COMMAND_TOOL names another): without it this script stops. FILE_INSTALL points the checks at a mutated copy of install.ps1, which must fail named checks.
 # The R02K1A and R02K2AW checks (ONLY='-ReplaceKeys' runs them alone) run each case of keys-cases.ps1 against the installed agent, which has no server.
+# The test directory is made under C:\Program Files as the guide does. keys-cases.ps1 writes its paths unquoted, so its cases run on a subst drive of that directory.
 set -euo pipefail
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,7 +33,8 @@ readonly KEYS_FAILURE='command-keys.yaml'
 readonly KEYS_TAKEN='the agent took its command keys (this does not say that the PC is connected)'
 mapfile -t BUNDLE_FILES < <(sed -n 's/^readonly BUNDLE_FILES=(\(.*\))$/\1/p' "$COMPOSE_DIR/issue-agent.sh" | tr ' ' '\n')
 readonly BUNDLE_FILES
-readonly REMOTE_ROOT='C:\ostyr-install'
+readonly REMOTE_ROOT='C:\Program Files\ostyr-install'
+readonly KEYS_DRIVE='K:'
 readonly REMOTE_TEST="$REMOTE_ROOT\\bt$$"
 readonly REMOTE_UNSAFE='C:\Windows\Temp\ostyr-bt'"$$"
 readonly REMOTE_TARGET='C:\Windows\Temp\ostyr-target'"$$"
@@ -65,6 +67,7 @@ scan-1 sensitive [av_scan]
 deploy-1 sensitive [deploy_package]
 shell-1 sensitive [open_shell]'
 failures=0
+root_made=''
 
 expect() {
     local description="$1"
@@ -104,6 +107,7 @@ cleanup_remote() {
     vm "if (Test-Path '$REMOTE_TEST\\install.ps1') { & '$POWERSHELL_EXE' -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '$REMOTE_TEST\\install.ps1' -Uninstall | Out-Null }; \
 Remove-Item -Recurse -Force '$REMOTE_TEST', '$REMOTE_UNSAFE', '$REMOTE_TARGET', 'C:\\victim', 'C:\\ProgramData\\Ostyr.leftover', 'C:\\ProgramData\\Ostyr.moved', 'C:\\ProgramData\\Ostyr.leftover2', 'C:\\Program Files\\Ostyr.leftover' -ErrorAction SilentlyContinue; \
 Unregister-ScheduledTask -TaskName ostyrbt -Confirm:\$false -ErrorAction SilentlyContinue; Remove-LocalUser -Name ostyrtest -ErrorAction SilentlyContinue" >/dev/null 2>&1 || true
+    if [ -n "$root_made" ]; then vm "Remove-Item -Recurse -Force '$REMOTE_ROOT' -ErrorAction SilentlyContinue" >/dev/null 2>&1 || true; fi
 }
 trap 'cleanup_remote; rm -rf "$HARNESS"' EXIT
 
@@ -145,6 +149,11 @@ fourth_key() {
 with_bom() {
     printf '\357\273\277'
     cat
+}
+
+# Three keys only: six keys in UTF-16 are over the 2048 bytes of the file, and that limit would answer before the byte check.
+utf16_of_three_keys() {
+    head -n 19 | iconv -f UTF-8 -t UTF-16LE
 }
 
 command_keys_text() {
@@ -356,7 +365,7 @@ make_keys_bundle keys_policy_scope sed 's/\[change_policy\]/[update]/'
 make_keys_bundle keys_class sed '9s/sensitive/routine/'
 make_keys_bundle keys_bom with_bom
 make_keys_bundle keys_crlf sed 's/$/\r/'
-make_keys_bundle keys_utf16 iconv -f UTF-8 -t UTF-16LE
+make_keys_bundle keys_utf16 utf16_of_three_keys
 make_keys_bundle keys_nul sed '1s/$/\x00/'
 make_keys_bundle keys_comment sed '1s/$/ #/'
 make_keys_bundle keys_no_final_lf head -c -1
@@ -394,9 +403,11 @@ cat >"$HARNESS/tree/defender.man" <<'EOF'
 </provider></events></instrumentation></instrumentationManifest>
 EOF
 
-vm "New-Item -ItemType Directory -Force '$REMOTE_ROOT' | Out-Null; \
+root_made="$(vm "mkdir '$REMOTE_ROOT' -ErrorAction Stop | Out-Null; \
+icacls.exe '$REMOTE_ROOT' /setowner '*S-1-5-32-544' | Out-Null; \
 icacls.exe '$REMOTE_ROOT' /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' /grant '*S-1-5-32-544:(OI)(CI)F' | Out-Null; \
-Remove-Item -Recurse -Force '$REMOTE_TEST' -ErrorAction SilentlyContinue" >/dev/null
+'made=' + @(Get-ChildItem -Force '$REMOTE_ROOT').Count")"
+[ "$root_made" = made=0 ] || { root_made=''; echo "bundle-test.sh: $REMOTE_ROOT was not made new and empty on the VM, nothing was copied" >&2; exit 1; }
 scp -q -r "${SSH_OPTIONS[@]}" "$HARNESS/tree" "$WS_USER@$WS_ADDRESS:${REMOTE_TEST//\\//}"
 
 GOOD_STAGE_DIGEST="$(sums_digest "$HARNESS/tree/stages/good")"
@@ -406,7 +417,7 @@ readonly GOOD_STAGE_DIGEST GOOD_BUNDLE_DIGEST
 run_script() {
     local script="$1"
     shift
-    vm "$POWERSHELL -File $script $*; \"exit=\$LASTEXITCODE\"" >"$HARNESS/last.out" 2>&1 || true
+    vm "$POWERSHELL -File '$script' $*; \"exit=\$LASTEXITCODE\"" >"$HARNESS/last.out" 2>&1 || true
 }
 
 nothing_installed() {
@@ -529,7 +540,7 @@ expect "a -Stage path with a trailing dot is refused" refuses 'not in its normal
 expect "an -Enrol path naming an alternate data stream is refused" refuses 'the -Enrol argument is missing or malformed' \
     "-Stage '$REMOTE_TEST\\stages\\good' -Enrol '$REMOTE_TEST\\bundles\\good::\$DATA' -StageDigest '$GOOD_STAGE_DIGEST' -BundleDigest '$GOOD_BUNDLE_DIGEST'"
 expect "a -Stage path on a UNC share is refused" refuses 'the -Stage argument is missing or malformed' \
-    "-Stage '\\\\localhost\\c\$\\ostyr-install' -Enrol '$REMOTE_TEST\\bundles\\good' -StageDigest '$GOOD_STAGE_DIGEST' -BundleDigest '$GOOD_BUNDLE_DIGEST'"
+    "-Stage '\\\\localhost\\c\$\\Program Files\\ostyr-install' -Enrol '$REMOTE_TEST\\bundles\\good' -StageDigest '$GOOD_STAGE_DIGEST' -BundleDigest '$GOOD_BUNDLE_DIGEST'"
 
 vm_ps() {
     local text="\$t = '$REMOTE_TEST'; \$u = '$REMOTE_UNSAFE'; \$x = '$REMOTE_TARGET'; \$ErrorActionPreference = 'Continue'; \$ProgressPreference = 'SilentlyContinue'; $1"
@@ -938,7 +949,7 @@ keys_agent_installed() {
 
 keys_case() {
     keys_agent_installed || return 1
-    run_ps "$REMOTE_TEST\\keys-cases.ps1" -Root "'$REMOTE_TEST'" -Script install.ps1 -Case "$1"
+    vm_ps "subst.exe $KEYS_DRIVE \$t; & '$POWERSHELL_EXE' -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '$KEYS_DRIVE\\keys-cases.ps1' -Root '$KEYS_DRIVE' -Script install.ps1 -Case '$1' 2>&1 | ForEach-Object { [string]\$_ }; subst.exe $KEYS_DRIVE /d" >"$HARNESS/last.out" 2>&1
     grep -Fxq "case $1: ok" "$HARNESS/last.out"
 }
 
@@ -1135,7 +1146,7 @@ absent_log_is_named() {
 
 plant_stand_in() {
     log_ps "Copy-Item \$w \"\$t\\real.exe\" -Force; \$plain = (& \$w gl \$ch /f:xml) -join '|'; [System.IO.File]::WriteAllText(\"\$t\\stub.cmd\", \"@echo off\`r\`n$1\`r\`n\"); \
-New-Item -Force \$k | Out-Null; Set-ItemProperty \$k Debugger \"C:\\Windows\\System32\\cmd.exe /c \$t\\stub.cmd\"; 'same=' + (((& \$w gl \$ch /f:xml) -join '|') -ceq \$plain)"
+\$short = (New-Object -ComObject Scripting.FileSystemObject).GetFile(\"\$t\\stub.cmd\").ShortPath; New-Item -Force \$k | Out-Null; Set-ItemProperty \$k Debugger \"C:\\Windows\\System32\\cmd.exe /c \$short\"; 'same=' + (((& \$w gl \$ch /f:xml) -join '|') -ceq \$plain)"
 }
 
 stand_in_case() {
@@ -1211,14 +1222,14 @@ expect "a release keys path with a trailing dot is refused" release_file_refused
 expect "the NUL device as the release keys file is refused" release_file_refused 'the -ReleaseKeys path is not in its normal absolute form' release/NUL
 expect "a release keys path naming an alternate data stream is refused" release_file_refused 'the -ReleaseKeys argument is missing or malformed' release/keys.yaml:s
 expect "a release keys path on a UNC share is refused" release_option_refused 'the -ReleaseKeys argument is missing or malformed' \
-    "-ReleaseKeys '\\\\localhost\\c\$\\ostyr-install\\keys.yaml' -ReleaseKeysDigest '$ZERO_DIGEST'"
+    "-ReleaseKeys '\\\\localhost\\c\$\\Program Files\\ostyr-install\\keys.yaml' -ReleaseKeysDigest '$ZERO_DIGEST'"
 expect "a release keys path that tries to add an argument of the exe is refused" release_file_refused 'the release keys file is not a regular file' 'release/keys.yaml --release-keys x'
 expect "a release keys path with a double quote is refused" release_option_refused 'the -ReleaseKeys argument is missing or malformed' \
     "-ReleaseKeys '$REMOTE_TEST\\release\\keys.yaml\\\"--x' -ReleaseKeysDigest '$ZERO_DIGEST'"
 expect "a release keys file that is a symbolic link is refused" planted_release_refused 'the release keys file is a reparse point (a link or junction' release/link.yaml \
     'cmd.exe /c mklink "$t\release\link.yaml" "$t\release\keys.yaml"'
 expect "a release keys file in a junction is refused" planted_release_refused 'the release keys directory is a reparse point' reljn/keys.yaml 'cmd.exe /c mklink /J "$t\reljn" "$t\release"'
-expect "a release keys file below a junction is refused" planted_release_refused 'an ancestor of the release keys directory is a reparse point' treejn/release/keys.yaml 'cmd.exe /c mklink /J "$t\treejn" "$t"'
+expect "a release keys file below a junction is refused" planted_release_refused 'an ancestor of the release keys directory is a link, a junction or a mounted volume' treejn/release/keys.yaml 'cmd.exe /c mklink /J "$t\treejn" "$t"'
 expect "a release keys file in a directory users can write is refused" planted_release_refused 'the release keys directory grants write access' relopen/keys.yaml \
     'Copy-Item -Recurse "$t\release" "$t\relopen"; icacls.exe "$t\relopen" /grant "*S-1-5-32-545:(OI)(CI)M"'
 expect "a release keys file whose directory lets users add files is refused" planted_release_refused 'the release keys directory grants write access' reladd/keys.yaml \

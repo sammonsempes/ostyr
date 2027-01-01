@@ -322,9 +322,14 @@ pub fn parse_seen(bytes: &[u8], window: SeenWindow) -> Result<Vec<SeenRow>, Even
 }
 
 
-/// The reply read through one byte more than its longest form; a longer body is `Malformed`.
 pub fn read_seen_body(reader: &mut dyn Read, rows: usize) -> Result<Vec<u8>, EventsError> {
-    let most = (rows * MAX_SEEN_LINE_BYTES) as u64;
+    read_within(reader, rows * MAX_SEEN_LINE_BYTES)
+}
+
+
+/// The reply read through one byte more than its longest form; a longer body is `Malformed`.
+pub fn read_within(reader: &mut dyn Read, longest: usize) -> Result<Vec<u8>, EventsError> {
+    let most = longest as u64;
     let mut bytes = Vec::new();
     reader
         .take(most + 1)
@@ -417,7 +422,7 @@ pub async fn heard_agents(source: &AgentsSource, scope: TenantScope, now_ms: i64
 }
 
 
-fn time_text(millis: i64) -> Result<String, EventsError> {
+pub fn time_text(millis: i64) -> Result<String, EventsError> {
     format_unix(millis.div_euclid(MILLIS_PER_SECOND)).map_err(|_source| EventsError::Clock)
 }
 
@@ -503,21 +508,21 @@ pub async fn agents_flow(identity: &ApiIdentity, state: &AgentsState, query: Opt
 }
 
 
-/// The answer to a failed list, with the statuses and codes of the event search; only the class of the error is logged.
+/// The answer to a failed list; only the class of the error is logged.
 pub fn agents_failure(error: &EventsError) -> Response {
     let category = error_category(error);
     tracing::warn!(category, "list of machines not read");
+    refusal_of(error, LIST_LIMIT_TEXT)
+}
+
+
+/// The statuses and codes of the event search, with the words of the read that passed its limit.
+pub fn refusal_of(error: &EventsError, limit_text: &'static str) -> Response {
     let refused = |status, code, message| fixed(status, code, message, None, false);
     match error {
         EventsError::BadRequest => error_response(&ApiError::BadRequest),
         EventsError::Tenant | EventsError::Clock | EventsError::Setup | EventsError::Join => error_response(&ApiError::Internal),
-        EventsError::ReadLimit(kind) => fixed(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "read_limit",
-            LIST_LIMIT_TEXT,
-            Some(kind_text(*kind)),
-            false,
-        ),
+        EventsError::ReadLimit(kind) => fixed(StatusCode::UNPROCESSABLE_ENTITY, "read_limit", limit_text, Some(kind_text(*kind)), false),
         EventsError::Malformed => refused(StatusCode::BAD_GATEWAY, "malformed_reply", "the event store gave an unusable reply"),
         EventsError::Refused => refused(StatusCode::BAD_GATEWAY, "reader_refused", "the event store refused the read"),
         EventsError::ProfileChanged(_) => refused(

@@ -9,7 +9,8 @@ use core_audit::log::{
     AuditLog, Opener, SYSTEM_OPENER,
 };
 use core_audit::model::{ActorKind, Outcome, Record};
-use core_audit::torn::{copy_name, repair, whole_record, write_whole, Place, RepairSteps, COMPLETED_NOTE, MAX_TORN_FILES};
+use core_audit::tail::{copy_name, whole_record, write_whole, COMPLETED_NOTE, MAX_TORN_FILES};
+use core_audit::torn::{repair, Place, RepairSteps};
 use core_audit::types::Walked;
 use core_audit::verify::{empty_scan, verify, Scan, VerifyReport, MAX_RECORD_BYTES};
 use rustix::fs::{flock, mknodat, FileType, FlockOperation, Mode, CWD};

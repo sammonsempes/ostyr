@@ -218,9 +218,17 @@
       "file": "secrets/command-keys.yaml",
       "name": "ostyr_command_keys"
     },
+    "command_policy_seed": {
+      "file": "secrets/command_policy_seed",
+      "name": "ostyr_command_policy_seed"
+    },
     "command_routine_seed": {
       "file": "secrets/command_routine_seed",
       "name": "ostyr_command_routine_seed"
+    },
+    "command_update_seed": {
+      "file": "secrets/command_update_seed",
+      "name": "ostyr_command_update_seed"
     },
     "detection_pg_password": {
       "file": "secrets/detection_pg_password",
@@ -1065,6 +1073,15 @@
           "target": "/var/lib/ostyr-gateway",
           "type": "volume",
           "volume": {}
+        },
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "packages",
+          "target": "/var/lib/ostyr-packages",
+          "type": "bind"
         }
       ]
     },
@@ -1926,6 +1943,14 @@
         {
           "source": "nats_platform_password",
           "target": "/run/secrets/nats_platform_password"
+        },
+        {
+          "source": "command_update_seed",
+          "target": "/run/secrets/command_update_seed"
+        },
+        {
+          "source": "command_policy_seed",
+          "target": "/run/secrets/command_policy_seed"
         },
         {
           "source": "command_routine_seed",

@@ -859,41 +859,111 @@ expect "mutant: an endpoint --option call added is caught" rd_mutant_is_caught o
 expect "mutant: an endpoint --password call added is caught" rd_mutant_is_caught password-call add_endpoint_password_call
 expect "mutant: a quoted --config endpoint call added is caught" rd_mutant_is_caught config-call add_endpoint_quoted_call
 
-keys_pins_hold() {
-    local install="$1" issue="$2" init="$3" file
-    for file in "$install" "$issue"; do
-        grep -qxF 'readonly MAX_KEYS_BYTES=1024' "$file" && grep -qxF 'readonly KEY_IDS=(routine-1 update-1 policy-1)' "$file" &&
-            grep -qxF 'readonly KEY_CLASSES=(routine sensitive sensitive)' "$file" &&
-            grep -qxF "readonly KEY_ACTIONS=('[ping, collect_status]' '[update]' '[change_policy]')" "$file" &&
-            grep -qxF 'readonly KEY_COUNT=3' "$file" && grep -qxF 'readonly KEYS_LINE_COUNT=19' "$file" && grep -qxF 'readonly LEGACY_KEYS_LINE_COUNT=7' "$file" || return 1
+readonly MODEL_SOURCE="$REPO_DIR/crates/agent-command/src/model.rs"
+readonly AGENT_RUN_SOURCE="$REPO_DIR/crates/agent-linux/src/app.rs"
+readonly RELOAD_SOURCE="$REPO_DIR/crates/core-config/src/reload.rs"
+
+# The list <name> of a script, one element a line; init.sh names the scope of its first row through another variable.
+key_list() {
+    (eval "$(grep -E "^readonly (ROUTINE_ACTIONS|$2)=" "$1")" && declare -n value="$2" && printf '%s\n' "${value[@]}")
+}
+
+# <script> <prefix of the lists> <name of the line count>: three or six rows, the first ones of install.sh, with their own count and line count.
+keys_table_starts_like() {
+    local script="$1" prefix="$2" lines_name="$3" install="$4" count name
+    count="$(key_list "$script" "${prefix}COUNT")"
+    [[ $count =~ ^[36]$ ]] && [ "$(key_list "$script" "$lines_name")" = $((1 + count * 6)) ] || return 1
+    for name in IDS CLASSES ACTIONS; do
+        [ "$(key_list "$script" "$prefix$name")" = "$(key_list "$install" "KEY_$name" | head -n "$count")" ] || return 1
     done
-    grep -qxF 'readonly COMMAND_KEY_IDS=(routine-1 update-1 policy-1)' "$init" && grep -qxF 'readonly COMMAND_KEY_CLASSES=(routine sensitive sensitive)' "$init" &&
-        grep -qxF "readonly COMMAND_KEY_ACTIONS=(\"\$ROUTINE_ACTIONS\" '[update]' '[change_policy]')" "$init" &&
-        grep -qxF "readonly ROUTINE_ACTIONS='[ping, collect_status]'" "$init" && grep -qxF 'readonly COMMAND_KEY_COUNT=3' "$init" &&
-        grep -qxF 'readonly COMMAND_KEY_LINES=19' "$init"
+}
+
+# The words of ACTION_NAMES, one a line.
+agent_actions() {
+    sed -n '/^pub const ACTION_NAMES: &\[&str\] = &\[$/,/^\];$/s/^    "\(.*\)",$/\1/p' "$1"
+}
+
+keys_pins_hold() {
+    local install="$1" issue="$2" init="$3" model="$4" issue_cap
+    issue_cap="$(key_list "$issue" MAX_KEYS_BYTES)"
+    grep -qxF 'readonly MAX_KEYS_BYTES=2048' "$install" && grep -qxF 'readonly KEY_IDS=(routine-1 update-1 policy-1 scan-1 deploy-1 shell-1)' "$install" &&
+        grep -qxF 'readonly KEY_CLASSES=(routine sensitive sensitive sensitive sensitive sensitive)' "$install" &&
+        grep -qxF "readonly KEY_ACTIONS=('[ping, collect_status]' '[update]' '[change_policy]' '[av_scan]' '[deploy_package]' '[open_shell]')" "$install" &&
+        grep -qxF 'readonly KEY_COUNT=6' "$install" && grep -qxF 'readonly KEYS_LINE_COUNT=37' "$install" && grep -qxF 'readonly FIRST_KEY_COUNT=3' "$install" &&
+        grep -qxF 'readonly FIRST_KEYS_LINE_COUNT=19' "$install" && grep -qxF 'readonly LEGACY_KEYS_LINE_COUNT=7' "$install" && grep -qxF 'readonly LEGACY_KEYS_LINE_COUNT=7' "$issue" &&
+        [ "$issue_cap" -ge $((33 * $(key_list "$issue" KEYS_LINE_COUNT))) ] && [ "$issue_cap" -le 2048 ] &&
+        keys_table_starts_like "$issue" KEY_ KEYS_LINE_COUNT "$install" && keys_table_starts_like "$init" COMMAND_KEY_ COMMAND_KEY_LINES "$install" &&
+        [ -z "$(key_list "$install" KEY_ACTIONS | tr -d '[] ' | tr , '\n' | grep -vxFf <(agent_actions "$model"))" ]
 }
 
 keys_mutant_is_caught() {
     local name="$1" file="$2" expression="$3" mutated
     mutated="$HARNESS/keys-mutant-$name.sh"
-    sed "$expression" "$REPO_DIR/deploy/$file" >"$mutated"
-    ! cmp -s "$mutated" "$REPO_DIR/deploy/$file" || return 1
+    sed "$expression" "$REPO_DIR/$file" >"$mutated"
+    ! cmp -s "$mutated" "$REPO_DIR/$file" || return 1
     case "$file" in
-    agent-linux/install.sh) ! keys_pins_hold "$mutated" "$FILE_ISSUE" "$FILE_INIT" ;;
-    compose/issue-agent.sh) ! keys_pins_hold "$FILE_INSTALL" "$mutated" "$FILE_INIT" ;;
-    *) ! keys_pins_hold "$FILE_INSTALL" "$FILE_ISSUE" "$mutated" ;;
+    deploy/agent-linux/install.sh) ! keys_pins_hold "$mutated" "$FILE_ISSUE" "$FILE_INIT" "$MODEL_SOURCE" ;;
+    deploy/compose/issue-agent.sh) ! keys_pins_hold "$FILE_INSTALL" "$mutated" "$FILE_INIT" "$MODEL_SOURCE" ;;
+    deploy/compose/init.sh) ! keys_pins_hold "$FILE_INSTALL" "$FILE_ISSUE" "$mutated" "$MODEL_SOURCE" ;;
+    *) ! keys_pins_hold "$FILE_INSTALL" "$FILE_ISSUE" "$FILE_INIT" "$mutated" ;;
     esac
 }
 
-expect "the three-key table and the 1024 cap are the same in install.sh, issue-agent.sh and init.sh" keys_pins_hold "$FILE_INSTALL" "$FILE_ISSUE" "$FILE_INIT"
-expect "mutant: the cap raised in install.sh only is caught" keys_mutant_is_caught cap-install agent-linux/install.sh 's/^readonly MAX_KEYS_BYTES=1024$/readonly MAX_KEYS_BYTES=2048/'
-expect "mutant: the cap raised in issue-agent.sh only is caught" keys_mutant_is_caught cap-issue compose/issue-agent.sh 's/^readonly MAX_KEYS_BYTES=1024$/readonly MAX_KEYS_BYTES=2048/'
-expect "mutant: the routine scope widened in install.sh is caught" keys_mutant_is_caught routine-wide agent-linux/install.sh "s/^readonly KEY_ACTIONS=('\[ping, collect_status\]'/readonly KEY_ACTIONS=('[ping, collect_status, update]'/"
-expect "mutant: the routine scope widened in init.sh is caught" keys_mutant_is_caught routine-wide-init compose/init.sh "s/^readonly ROUTINE_ACTIONS='\[ping, collect_status\]'/readonly ROUTINE_ACTIONS='[ping, collect_status, update]'/"
-expect "mutant: the update scope widened in issue-agent.sh is caught" keys_mutant_is_caught update-wide compose/issue-agent.sh "s/'\[update\]' '\[change_policy\]')/'[update, change_policy]' '[change_policy]')/"
-expect "mutant: a fourth key added to install.sh is caught" keys_mutant_is_caught fourth agent-linux/install.sh 's/^readonly KEY_COUNT=3$/readonly KEY_COUNT=4/'
-expect "mutant: update-1 class changed in init.sh is caught" keys_mutant_is_caught class-init compose/init.sh 's/^readonly COMMAND_KEY_CLASSES=(routine sensitive sensitive)$/readonly COMMAND_KEY_CLASSES=(routine routine sensitive)/'
-expect "mutant: two keys swapped in install.sh is caught" keys_mutant_is_caught swapped agent-linux/install.sh 's/^readonly KEY_IDS=(routine-1 update-1 policy-1)$/readonly KEY_IDS=(routine-1 policy-1 update-1)/'
+# An issue-agent.sh and an init.sh that hold the six rows of install.sh.
+six_rows_hold() {
+    local issue="$HARNESS/keys-six-issue.sh" init="$HARNESS/keys-six-init.sh"
+    sed -E "s/^readonly MAX_KEYS_BYTES=.*/readonly MAX_KEYS_BYTES=2048/; s/^readonly KEY_COUNT=.*/readonly KEY_COUNT=6/; s/^readonly KEYS_LINE_COUNT=.*/readonly KEYS_LINE_COUNT=37/" "$FILE_ISSUE" | grep -vE '^readonly KEY_(IDS|CLASSES|ACTIONS)=' >"$issue"
+    grep -E '^readonly KEY_(IDS|CLASSES|ACTIONS)=' "$FILE_INSTALL" >>"$issue"
+    sed -E 's/^readonly COMMAND_KEY_COUNT=.*/readonly COMMAND_KEY_COUNT=6/; s/^readonly COMMAND_KEY_LINES=.*/readonly COMMAND_KEY_LINES=37/' "$FILE_INIT" | grep -vE '^readonly COMMAND_KEY_(IDS|CLASSES|ACTIONS)=' >"$init"
+    grep -E '^readonly KEY_(IDS|CLASSES|ACTIONS)=' "$FILE_INSTALL" | sed 's/^readonly KEY_/readonly COMMAND_KEY_/' >>"$init"
+    keys_pins_hold "$FILE_INSTALL" "$issue" "$init" "$MODEL_SOURCE"
+}
+
+keys_refusal_words_are_the_agents() {
+    local install="$1" run="$2" reload="$3"
+    grep -Fq 'tracing::warn!(%error, "agent run failed")' "$run" && grep -Fq 'error!(%reason, "configuration reload refused, ' "$reload" &&
+        grep -Fxq "readonly KEYS_REFUSED_RE='(agent run failed|configuration reload refused).*command-keys\\.yaml'" "$install"
+}
+
+refusal_word_mutant_is_caught() {
+    local file="$1" expression="$2" mutated="$HARNESS/refusal-mutant"
+    sed "$expression" "$file" >"$mutated"
+    ! cmp -s "$mutated" "$file" || return 1
+    case "$file" in
+    "$FILE_INSTALL") ! keys_refusal_words_are_the_agents "$mutated" "$AGENT_RUN_SOURCE" "$RELOAD_SOURCE" ;;
+    "$AGENT_RUN_SOURCE") ! keys_refusal_words_are_the_agents "$FILE_INSTALL" "$mutated" "$RELOAD_SOURCE" ;;
+    *) ! keys_refusal_words_are_the_agents "$FILE_INSTALL" "$AGENT_RUN_SOURCE" "$mutated" ;;
+    esac
+}
+
+expect "install.sh holds the six keys, issue-agent.sh and init.sh its first three or all six, their cap is not above its own" keys_pins_hold "$FILE_INSTALL" "$FILE_ISSUE" "$FILE_INIT" "$MODEL_SOURCE"
+expect "an issue-agent.sh and an init.sh with the six rows hold" six_rows_hold
+expect "the words of a refused keys file are the ones the agent writes" keys_refusal_words_are_the_agents "$FILE_INSTALL" "$AGENT_RUN_SOURCE" "$RELOAD_SOURCE"
+readonly KEYS_INSTALL=deploy/agent-linux/install.sh KEYS_ISSUE=deploy/compose/issue-agent.sh KEYS_INIT=deploy/compose/init.sh
+expect "mutant: the cap of install.sh below the one of issue-agent.sh is caught" keys_mutant_is_caught cap-install $KEYS_INSTALL '/^readonly MAX_KEYS_BYTES=/s/=.*/=1023/'
+expect "mutant: the cap of issue-agent.sh above the one of install.sh is caught" keys_mutant_is_caught cap-issue $KEYS_ISSUE '/^readonly MAX_KEYS_BYTES=/s/=.*/=2049/'
+expect "mutant: a cap of issue-agent.sh below its own file is caught" keys_mutant_is_caught cap-small $KEYS_ISSUE '/^readonly MAX_KEYS_BYTES=/s/=.*/=600/'
+expect "mutant: the routine scope widened in install.sh is caught" keys_mutant_is_caught routine-wide $KEYS_INSTALL "/^readonly KEY_ACTIONS=/s/collect_status\]/collect_status, update]/"
+expect "mutant: the routine scope widened in init.sh is caught" keys_mutant_is_caught routine-wide-init $KEYS_INIT "/^readonly ROUTINE_ACTIONS=/s/collect_status\]/collect_status, update]/"
+expect "mutant: the update scope widened in issue-agent.sh is caught" keys_mutant_is_caught update-wide $KEYS_ISSUE "/^readonly KEY_ACTIONS=/s/\[update\]/[update, change_policy]/"
+expect "mutant: the shell scope widened in install.sh is caught" keys_mutant_is_caught shell-wide $KEYS_INSTALL "/^readonly KEY_ACTIONS=/s/\[open_shell\]/[open_shell, update]/"
+expect "mutant: another number of keys in install.sh is caught" keys_mutant_is_caught count $KEYS_INSTALL '/^readonly KEY_COUNT=/s/6/7/'
+expect "mutant: a file of 25 lines in install.sh is caught" keys_mutant_is_caught lines $KEYS_INSTALL '/^readonly FIRST_KEYS_LINE_COUNT=/s/19/25/'
+expect "mutant: KEY_COUNT of issue-agent.sh lowered to 1 is caught" keys_mutant_is_caught count-one $KEYS_ISSUE '/^readonly KEY_COUNT=/s/=.*/=1/'
+expect "mutant: COMMAND_KEY_COUNT of init.sh lowered to 1 is caught" keys_mutant_is_caught count-one-init $KEYS_INIT '/^readonly COMMAND_KEY_COUNT=/s/=.*/=1/'
+expect "mutant: another line count in issue-agent.sh is caught" keys_mutant_is_caught lines-issue $KEYS_ISSUE '/^readonly KEYS_LINE_COUNT=/s/=.*/=25/'
+expect "mutant: another line count in init.sh is caught" keys_mutant_is_caught lines-init $KEYS_INIT '/^readonly COMMAND_KEY_LINES=/s/=.*/=25/'
+expect "mutant: one more id alone in issue-agent.sh is caught" keys_mutant_is_caught row-issue $KEYS_ISSUE '/^readonly KEY_IDS=/s/)/ extra-1)/'
+expect "mutant: one more id alone in init.sh is caught" keys_mutant_is_caught row-init $KEYS_INIT '/^readonly COMMAND_KEY_IDS=/s/)/ extra-1)/'
+expect "mutant: another id in issue-agent.sh is caught" keys_mutant_is_caught id-issue $KEYS_ISSUE '/^readonly KEY_IDS=/s/policy-1/policy-2/'
+expect "mutant: another class of update-1 in init.sh is caught" keys_mutant_is_caught class-init $KEYS_INIT '/^readonly COMMAND_KEY_CLASSES=/s/routine sensitive/routine routine/'
+expect "mutant: another class of shell-1 in install.sh is caught" keys_mutant_is_caught class $KEYS_INSTALL '/^readonly KEY_CLASSES=/s/sensitive)/routine)/'
+expect "mutant: two keys swapped in install.sh is caught" keys_mutant_is_caught swapped $KEYS_INSTALL '/^readonly KEY_IDS=/s/scan-1 deploy-1/deploy-1 scan-1/'
+expect "mutant: two keys swapped in issue-agent.sh is caught" keys_mutant_is_caught swapped-issue $KEYS_ISSUE '/^readonly KEY_IDS=/s/update-1 policy-1/policy-1 update-1/'
+expect "mutant: an action the agent does not know is caught" keys_mutant_is_caught action crates/agent-command/src/model.rs 's/^    "av_scan",$/    "scan_av",/'
+expect "mutant: other words of a refused run in the agent are caught" refusal_word_mutant_is_caught "$AGENT_RUN_SOURCE" 's/"agent run failed"/"agent run ended"/'
+expect "mutant: other words of a refused reload in the agent are caught" refusal_word_mutant_is_caught "$RELOAD_SOURCE" 's/"configuration reload refused, /"configuration refused, /'
+expect "mutant: other words of a refusal in install.sh are caught" refusal_word_mutant_is_caught "$FILE_INSTALL" '/^readonly KEYS_REFUSED_RE=/s/agent run failed/agent failed/'
 
 readonly RELEASE_SOURCE="$REPO_DIR/crates/agent-command/src/release.rs"
 readonly STAGE_SOURCE="$REPO_DIR/crates/agent-linux/src/update_stage.rs"

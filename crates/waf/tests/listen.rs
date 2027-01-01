@@ -149,6 +149,7 @@ fn route_with_port(port: Option<u16>) -> Route {
         upstream_tls: None,
         protected: false,
         auth: None,
+        large_transfers: false,
     }
 }
 

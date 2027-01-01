@@ -20,6 +20,10 @@ mod commands;
 #[cfg(unix)]
 mod commands_orders;
 #[cfg(unix)]
+mod commands_presence;
+#[cfg(unix)]
+mod commands_scan;
+#[cfg(unix)]
 mod commands_sensitive;
 #[cfg(unix)]
 mod commands_site;
@@ -38,6 +42,8 @@ mod deployments_advance;
 #[cfg(unix)]
 mod deployments_outcome;
 #[cfg(unix)]
+mod deployments_presence;
+#[cfg(unix)]
 mod deployments_site;
 #[cfg(unix)]
 mod deployments_stop;
@@ -49,6 +55,8 @@ mod desktop_claim;
 mod events;
 mod fifo;
 mod fixture;
+#[cfg(unix)]
+mod hearing;
 #[cfg(unix)]
 mod intel;
 #[cfg(unix)]
@@ -73,6 +81,8 @@ mod phishing;
 #[cfg(unix)]
 mod phishing_binary;
 #[cfg(unix)]
+mod policy_reload;
+#[cfg(unix)]
 mod remote_desktop;
 mod runtime;
 mod serving;
@@ -86,17 +96,27 @@ mod single_read;
 mod sla;
 #[cfg(unix)]
 mod software;
+#[cfg(unix)]
+mod software_list;
 mod status;
+#[cfg(unix)]
+mod terminal;
 #[cfg(unix)]
 mod terminal_bridge;
 #[cfg(unix)]
 mod terminal_caps;
 #[cfg(unix)]
+mod terminal_recheck;
+#[cfg(unix)]
 mod terminal_record;
 #[cfg(unix)]
 mod terminal_register;
 #[cfg(unix)]
+mod terminal_route;
+#[cfg(unix)]
 mod terminal_socket;
+#[cfg(unix)]
+mod terminal_sweeps;
 #[cfg(unix)]
 mod terminal_wire;
 #[cfg(unix)]

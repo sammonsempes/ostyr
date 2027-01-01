@@ -50,6 +50,10 @@ pub const RELAYS_PER_SOURCE: usize = 8;
 pub const RELAYS_PER_SESSION: usize = 2;
 
 
+/// The page that asks for a terminal, an address of `NAV`.
+pub const TERMINAL_PATH: &str = "/terminal";
+
+
 pub const TERMINAL_ON: &str = "the terminal is on";
 
 
@@ -164,8 +168,13 @@ pub fn next_origin(path: Option<&Path>, before: Option<&LoadedOrigin>, audit: &S
 }
 
 
+pub fn terminal_on(state: &WebState) -> bool {
+    state.public_origin.load().is_some()
+}
+
+
 pub fn terminal_words(state: &WebState) -> &'static str {
-    if state.public_origin.load().is_some() {
+    if terminal_on(state) {
         TERMINAL_ON
     } else {
         TERMINAL_OFF

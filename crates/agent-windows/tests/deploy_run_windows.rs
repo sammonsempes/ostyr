@@ -66,16 +66,8 @@ const RELEASE_POLL: Duration = Duration::from_millis(5);
 const LOOKS_BEFORE: u32 = 3;
 
 
-/// Past the deadline of these steps, before the one of an install.
-const FAR: u64 = 100_000;
-
-
-/// Past every deadline: ends a run that missed its own.
-const TOO_FAR: u64 = 100_000_000;
-
-
-/// Looks a run gets to end at `FAR`.
-const LOOKS_AT_FAR: u32 = 12;
+/// Looks at the clock a run of `GENEROUS` seconds gets when each one lasts `TICK`; an install would get more than 40.
+const LOOKS_AT_THE_DEADLINE: u32 = 6;
 
 
 const LATE_IN_THE_SERVICE: u64 = 10_000_000_000;
@@ -182,17 +174,11 @@ fn a_silent_child_ends_at_the_deadline_of_the_injected_clock() -> TestResult {
     let looks = Cell::new(0);
     let clock = || {
         looks.set(looks.get() + 1);
-        if looks.get() <= LOOKS_BEFORE {
-            LATE_IN_THE_SERVICE
-        } else if looks.get() <= LOOKS_AT_FAR {
-            LATE_IN_THE_SERVICE + FAR
-        } else {
-            LATE_IN_THE_SERVICE + TOO_FAR
-        }
+        LATE_IN_THE_SERVICE + u64::from(looks.get()) * TICK
     };
     let ended = run_with(CMD, SILENT, CaptureMode::Mutating(CAP), &AtomicBool::new(false), Some(&clock));
-    assert!(matches!(ended, Err(DeployRunError::Deadline)), "{ended:?}");
-    assert!(looks.get() <= LOOKS_AT_FAR, "the deadline is not the one of the step");
+    assert!(matches!(ended, Err(DeployRunError::Deadline(0))), "{ended:?}");
+    assert!(looks.get() <= LOOKS_AT_THE_DEADLINE, "the deadline is not the one of the step");
     Ok(())
 }
 
@@ -243,9 +229,13 @@ fn a_deadline_ends_the_whole_tree() -> TestResult {
     let directory = tempfile::tempdir()?;
     let held = directory.path().join("held");
     let line = format!("{CMD} /c {SILENT} > {}", held.display());
-    let clock = || LATE_IN_THE_SERVICE + if held.exists() { TOO_FAR } else { 0 };
+    let now = Cell::new(LATE_IN_THE_SERVICE);
+    let clock = || {
+        now.set(now.get() + if held.exists() { TICK } else { 0 });
+        now.get()
+    };
     let ended = run_with(CMD, &line, CaptureMode::Mutating(CAP), &AtomicBool::new(false), Some(&clock));
-    assert!(matches!(ended, Err(DeployRunError::Deadline)), "{ended:?}");
+    assert!(matches!(ended, Err(DeployRunError::Deadline(0))), "{ended:?}");
     assert!(released(&held), "hang guard: the child of the child still holds its file");
     Ok(())
 }

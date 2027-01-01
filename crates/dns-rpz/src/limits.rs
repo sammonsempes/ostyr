@@ -55,7 +55,10 @@ pub const DEFAULT_UNBOUND_COMMAND: &str = "unbound-control";
 pub const DEFAULT_ZONEFILE: &str = "/var/lib/unbound/rpz.zone";
 
 
-pub const RELOAD_SUBCOMMAND: &str = "auth_zone_reload";
+pub const FAST_RELOAD_SUBCOMMAND: &str = "fast_reload";
+
+
+pub const ZONE_RELOAD_SUBCOMMAND: &str = "auth_zone_reload";
 
 
 pub const RELOAD_AUDIT_ACTION: &str = "dns-rpz.zone_reload";

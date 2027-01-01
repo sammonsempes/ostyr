@@ -70,6 +70,12 @@ pub const DISK_HEALTH_SITE: &str = "disk_health";
 pub const DISK_HEALTH_THREAD: &str = "disk-health";
 
 
+pub const CLAMAV_STATE_SITE: &str = "clamav_state";
+
+
+pub const CLAMAV_STATE_THREAD: &str = "clamav-state";
+
+
 pub const RULES_SITE: &str = "suricata_rules";
 
 

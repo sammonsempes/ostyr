@@ -1,7 +1,6 @@
 use crate::isolation_common as isolation;
 use crate::rig::{digest_of, order_for, pe_with, put, staged_of, DIGEST_CHARS, FAR, NEWER, SEED, SEQUENCE};
-use crate::types::Behaviour;
-use crate::types::TestResult;
+use crate::types::{Behaviour, Prepare, TestResult};
 use agent_channel::blocking::spawn_named;
 use agent_channel::error::FetchError;
 use agent_channel::model::ExecuteRefusal;
@@ -13,10 +12,12 @@ use agent_windows::isolation::{REASON_AUDIT_UNAVAILABLE, REASON_WORKER_UNAVAILAB
 use agent_windows::outcome::OutcomeSink;
 use agent_windows::policy::WORD_STATE_UNREADABLE;
 use agent_windows::policy_change::WORD_BUSY;
+use agent_windows::update_install::{rename_in, UPDATE_TEMP_FILE, WORD_IMAGE_UNREADABLE, WORD_STATE_UNWRITABLE, WORD_UNEXPECTED_LOCATION};
 use agent_windows::update_stage::{
-    keep_order, take_order, update_execute_fn, StageEnv, UpdateOrder, STAGE_DIR, UPDATE_DIR, UPDATE_THREAD, WORD_NOT_NEWER,
+    keep_order, take_order, update_execute_fn, StageEnv, UpdateOrder, STAGE_DIR, UPDATE_DIR, UPDATE_THREAD, WORD_DIGEST_MISMATCH, WORD_NOT_NEWER,
+    WORD_NO_SPACE,
 };
-use agent_windows::update_swap::WORD_SPOOL_UNAVAILABLE;
+use agent_windows::update_swap::{WORD_INSTALL_FAILED, WORD_PROGRAM_REFUSED, WORD_SPOOL_UNAVAILABLE};
 use core_audit::log::genesis_log;
 use core_config::reload::ReloadContext;
 use serde_json::json;
@@ -27,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use sys_windows::types::{ProtectedDir, UpdateFileError};
 use tempfile::{tempdir, TempDir};
 use time::OffsetDateTime;
 
@@ -638,5 +640,159 @@ async fn a_broken_install_is_one_state_line_and_an_outcome_and_never_ends_the_se
     assert!(read_or_empty(&site.spool).contains("\"state\":\"install_broken\""));
     assert!(!ended(&site, NOT_WAITED_SECONDS).await, "a broken install must not end the service");
     assert!(site.root.path().join(UPDATE_DIR).join("pending").is_file());
+    slot_freed(&site).await?;
+    assert_eq!(stage_count(&site)?, 0);
+    hold(&site, &order, OTHER_SEQUENCE)?;
+    drain(&site, vec![update_order(OTHER_SEQUENCE)]).await?;
+    assert_eq!(reason_of(&site, "update", OTHER_SEQUENCE).await?, WORD_NOT_NEWER);
+    assert_eq!(site.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+
+const REFUSED_INSTALLS: usize = 12;
+
+
+const TWO_FETCHES: usize = 2;
+
+
+fn denied() -> io::Error {
+    io::Error::from(io::ErrorKind::PermissionDenied)
+}
+
+
+fn rename_unless(blocked: &str, held: &ProtectedDir, names: (&str, &str)) -> io::Result<()> {
+    let (from, to) = names;
+    if from == blocked {
+        Err(denied())
+    } else {
+        rename_in(held, from, to)
+    }
+}
+
+
+fn refused_create(_directory: &ProtectedDir, _name: &str) -> Result<File, UpdateFileError> {
+    Err(UpdateFileError::DirectoryRefused { reason: "a test" })
+}
+
+
+fn length_as_identity(file: &File) -> io::Result<(u64, u64)> {
+    Ok((file.metadata()?.len(), 0))
+}
+
+
+fn null_file(_path: &Path) -> io::Result<File> {
+    File::open("/dev/null")
+}
+
+
+fn directory_file(_path: &Path) -> io::Result<File> {
+    File::open("/")
+}
+
+
+/// Each refusal after the stage that a fault of the program directory or of the state directory gives, with its word.
+const INSTALL_REFUSALS: [(Prepare, &str); REFUSED_INSTALLS] = [
+    (|env| env.swap.free_bytes = |_path| Ok(0), WORD_NO_SPACE),
+    (|env| env.swap.free_bytes = |_path| Err(denied()), WORD_INSTALL_FAILED),
+    (
+        |env| env.swap.judge = |_path| Err(UpdateFileError::DirectoryRefused { reason: "a test" }),
+        WORD_PROGRAM_REFUSED,
+    ),
+    (
+        |env| {
+            env.swap.identity = length_as_identity;
+            env.swap.reopen_program = null_file;
+        },
+        WORD_UNEXPECTED_LOCATION,
+    ),
+    (|env| env.swap.create = refused_create, WORD_INSTALL_FAILED),
+    (|env| env.swap.reopen_temp = |_path| Err(denied()), WORD_INSTALL_FAILED),
+    (|env| env.swap.reopen_temp = null_file, WORD_DIGEST_MISMATCH),
+    (|env| env.swap.reopen_temp = directory_file, WORD_IMAGE_UNREADABLE),
+    (
+        |env| env.swap.rename = |held, from, to| rename_unless("pending.update", held, (from, to)),
+        WORD_STATE_UNWRITABLE,
+    ),
+    (
+        |env| env.swap.rename = |held, from, to| rename_unless("highest.update", held, (from, to)),
+        WORD_STATE_UNWRITABLE,
+    ),
+    (
+        |env| env.swap.rename = |held, from, to| rename_unless(isolation::PROGRAM_FILE_NAME, held, (from, to)),
+        WORD_INSTALL_FAILED,
+    ),
+    (
+        |env| env.swap.rename = |held, from, to| rename_unless(UPDATE_TEMP_FILE, held, (from, to)),
+        WORD_INSTALL_FAILED,
+    ),
+];
+
+
+fn stage_count(site: &Site) -> Result<usize, Box<dyn std::error::Error>> {
+    Ok(fs::read_dir(site.root.path().join(UPDATE_DIR).join(STAGE_DIR))?.count())
+}
+
+
+async fn refused_twice(prepare: Prepare, word: &str) -> TestResult {
+    let (content, order) = good_order()?;
+    let mut site = site_with(good_behaviour(content), None, None)?;
+    prepare(Arc::get_mut(&mut site.env.update).ok_or("the update environment is shared")?);
+    hold(&site, &order, SEQUENCE)?;
+    drain(&site, vec![update_order(SEQUENCE)]).await?;
+    assert_eq!(reason_of(&site, "update", SEQUENCE).await?, word);
+    slot_freed(&site).await?;
+    assert_eq!(stage_count(&site)?, 0, "{word}");
+    hold(&site, &order, OTHER_SEQUENCE)?;
+    drain(&site, vec![update_order(OTHER_SEQUENCE)]).await?;
+    assert_eq!(reason_of(&site, "update", OTHER_SEQUENCE).await?, word);
+    assert_eq!(site.calls.load(Ordering::SeqCst), TWO_FETCHES, "{word}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn each_refusal_after_the_stage_removes_the_staged_file_and_the_next_order_is_not_busy() -> TestResult {
+    for (prepare, word) in INSTALL_REFUSALS {
+        refused_twice(prepare, word).await?;
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_intent_that_is_not_spooled_removes_the_staged_file() -> TestResult {
+    let (content, order) = good_order()?;
+    let made = site_with(good_behaviour(content), None, None)?;
+    let broken = AdminEnv {
+        outcomes: isolation::sink_at(&made.root.path().join("missing").join("spool")),
+        ..made.env
+    };
+    let site = Site { env: broken, ..made };
+    hold(&site, &order, SEQUENCE)?;
+    drain(&site, vec![update_order(SEQUENCE)]).await?;
+    slot_freed(&site).await?;
+    assert_eq!(site.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(stage_count(&site)?, 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_order_after_a_failed_install_is_installed_once_its_cause_is_gone_without_a_restart() -> TestResult {
+    let (content, order) = good_order()?;
+    let site = site_with(good_behaviour(content.clone()), None, None)?;
+    let program = site.root.path().join("program");
+    let cause = program.join(UPDATE_TEMP_FILE);
+    fs::write(&cause, "left by an administrator")?;
+    hold(&site, &order, SEQUENCE)?;
+    drain(&site, vec![update_order(SEQUENCE)]).await?;
+    assert_eq!(reason_of(&site, "update", SEQUENCE).await?, WORD_INSTALL_FAILED);
+    slot_freed(&site).await?;
+    fs::remove_file(&cause)?;
+    hold(&site, &order, OTHER_SEQUENCE)?;
+    drain(&site, vec![update_order(OTHER_SEQUENCE)]).await?;
+    assert_eq!(reason_of(&site, "update", OTHER_SEQUENCE).await?, "ok");
+    assert_eq!(fs::read(program.join(isolation::PROGRAM_FILE_NAME))?, content);
     Ok(())
 }

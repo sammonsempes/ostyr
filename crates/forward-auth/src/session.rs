@@ -4,7 +4,7 @@ use crate::key::valid_key_id;
 use crate::limits::{FIRST_GRAPHIC, LAST_GRAPHIC, MAX_CLOCK_SKEW_SECONDS, MAX_COOKIE_BYTES, MAX_HEADER_BYTES, MAX_SESSION_GROUPS, MAX_SUBJECT_BYTES};
 use crate::rights::valid_group;
 use crate::session_error::SessionError;
-use crate::types::{Claims, CookieParts, MintRequest, Payload, SessionKey, SessionKeys, SessionSettings, WallFn};
+use crate::types::{Claims, CookieParts, MintRequest, Minted, Payload, SessionKey, SessionKeys, SessionSettings, WallFn};
 use chacha20poly1305::aead::{Aead, Payload as AeadPayload};
 use chacha20poly1305::Nonce;
 use core_auth::random::random_array;
@@ -71,28 +71,34 @@ pub fn seal_payload(key: &SessionKey, payload: &Payload, random: RandomFn) -> Re
 }
 
 
-/// A new cookie always uses `current`; the lifetime is the setting, from the injected clock.
+/// A new cookie always uses `current`; it ends at the earlier of the sign-in's end and now plus the setting, from the injected clock.
 pub fn mint_cookie(
     keys: &SessionKeys,
     settings: &SessionSettings,
     request: &MintRequest<'_>,
     clock: &WallFn,
     random: RandomFn,
-) -> Result<String, SessionError> {
+) -> Result<Minted, SessionError> {
     let host = normal_host(request.host)?;
     check_groups(request.groups)?;
     if !valid_subject(request.subject) {
         Err(SessionError::BadSubject)?;
     }
     let issued_at = clock();
+    let longest = issued_at.saturating_add(settings.session_seconds);
+    let ends_at = request.sign_in_end.map_or(longest, |end| end.min(longest));
     let payload = Payload {
         sub: request.subject.to_owned(),
         groups: request.groups.to_vec(),
         iat: issued_at,
-        exp: issued_at.saturating_add(settings.session_seconds),
+        exp: ends_at,
         host,
     };
-    seal_payload(&keys.current, &payload, random)
+    Ok(Minted {
+        value: seal_payload(&keys.current, &payload, random)?,
+        ends_at,
+        max_age: ends_at.saturating_sub(issued_at),
+    })
 }
 
 
@@ -147,11 +153,17 @@ pub fn check_payload(payload: &Payload, host: &str) -> Result<(), SessionError> 
 }
 
 
+/// The second a session ends under the current setting: its own end, or its making plus `session_seconds` if that is earlier.
+pub fn session_end(payload: &Payload, settings: &SessionSettings) -> u64 {
+    payload.exp.min(payload.iat.saturating_add(settings.session_seconds))
+}
+
+
 /// Valid while `iat <= now + skew`, `now < exp` and `now < iat + session_seconds` (the current setting).
 pub fn check_times(payload: &Payload, settings: &SessionSettings, now: u64) -> Result<(), SessionError> {
     if payload.iat > now.saturating_add(MAX_CLOCK_SKEW_SECONDS) {
         Err(SessionError::NotYetValid)
-    } else if now >= payload.exp || now >= payload.iat.saturating_add(settings.session_seconds) {
+    } else if now >= session_end(payload, settings) {
         Err(SessionError::Expired)
     } else {
         Ok(())
@@ -167,10 +179,10 @@ pub fn verify_cookie(keys: &SessionKeys, settings: &SessionSettings, host: &str,
     check_payload(&payload, &host_name)?;
     check_times(&payload, settings, clock())?;
     Ok(Claims {
+        expires_at: session_end(&payload, settings),
         subject: payload.sub,
         groups: payload.groups,
         issued_at: payload.iat,
-        expires_at: payload.exp,
         key_id: key.id.clone(),
     })
 }
@@ -202,11 +214,11 @@ pub fn cookie_from_header(header: &str) -> Result<&str, SessionError> {
 }
 
 
-/// No `Domain`, `Path=/`, `Secure`, `HttpOnly`, `SameSite=Lax`.
-pub fn set_cookie_text(value: &str, settings: &SessionSettings) -> String {
+/// No `Domain`, `Path=/`, `Secure`, `HttpOnly`, `SameSite=Lax`; `Max-Age` is what is left of the session.
+pub fn set_cookie_text(minted: &Minted) -> String {
     format!(
-        "{COOKIE_NAME}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={}",
-        settings.session_seconds
+        "{COOKIE_NAME}={}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={}",
+        minted.value, minted.max_age
     )
 }
 

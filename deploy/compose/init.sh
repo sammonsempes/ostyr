@@ -30,6 +30,7 @@ readonly VULN_UID=61178
 readonly INTEL_UID=61170
 readonly FEEDS_DIR="$COMPOSE_DIR/feeds"
 readonly INTEL_DIR="$COMPOSE_DIR/intel-feeds"
+readonly PACKAGES_DIR="$COMPOSE_DIR/packages"
 readonly SYNTHETIC_UID=61181
 readonly STATUSPAGE_UID=61180
 readonly WAF_UID=61183
@@ -38,16 +39,19 @@ readonly ROUTINE_KEY_DAYS=825
 readonly SECONDS_PER_DAY=86400
 readonly ROUTINE_SEED_NAME=command_routine_seed
 readonly ROUTINE_KEYS_NAME=command-keys.yaml
-readonly ROUTINE_KEY_ID=routine-1
 readonly ROUTINE_ACTIONS='[ping, collect_status]'
 readonly ROUTINE_SEED_SIZE=65
-readonly COMMAND_KEY_IDS=(routine-1 update-1 policy-1)
-readonly COMMAND_KEY_CLASSES=(routine sensitive sensitive)
-readonly COMMAND_KEY_ACTIONS=("$ROUTINE_ACTIONS" '[update]' '[change_policy]')
-readonly COMMAND_SEED_NAMES=("$ROUTINE_SEED_NAME" command_update_seed command_policy_seed)
-readonly COMMAND_KEY_COUNT=3
-readonly COMMAND_KEY_LINES=19
+readonly COMMAND_KEY_IDS=(routine-1 update-1 policy-1 scan-1 deploy-1 shell-1)
+readonly COMMAND_KEY_CLASSES=(routine sensitive sensitive sensitive sensitive sensitive)
+readonly COMMAND_KEY_ACTIONS=("$ROUTINE_ACTIONS" '[update]' '[change_policy]' '[av_scan]' '[deploy_package]' '[open_shell]')
+readonly COMMAND_SEED_NAMES=("$ROUTINE_SEED_NAME" command_update_seed command_policy_seed command_av_scan_seed command_deploy_seed command_shell_seed)
+readonly COMMAND_KEY_COUNT=6
+readonly COMMAND_KEY_LINES=37
+readonly FIRST_KEY_COUNT=3
+readonly FIRST_KEY_LINES=19
+readonly LEGACY_KEY_COUNT=1
 readonly LEGACY_KEY_LINES=7
+readonly MAX_COMMAND_KEYS_BYTES=2048
 readonly COMMAND_KEY_LINE_COUNT=6
 readonly OPENSSL_BINARY=/usr/bin/openssl
 readonly ED25519_PKCS8_PREFIX=302e020100300506032b657004220420
@@ -55,7 +59,6 @@ readonly PUBLIC_KEY_BYTES=32
 readonly HEX_KEY_PATTERN='^[0123456789abcdef]{64}$'
 readonly ROUTINE_SEED_PATTERN=$'^[0123456789abcdef]{64}\n$'
 readonly ROUTINE_TIME_PATTERN='[123456789][0123456789]{0,11}'
-readonly ROUTINE_KEYS_PATTERN=$'\n    not_before: ('"$ROUTINE_TIME_PATTERN"$')\n    not_after: ('"$ROUTINE_TIME_PATTERN"$')\n'
 readonly KEY_BYTES=32
 readonly ALNUM='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 readonly LABEL_PATTERN="[$ALNUM]([$ALNUM-]{0,61}[$ALNUM])?"
@@ -223,6 +226,11 @@ if [[ -L "$INTEL_DIR" || (-e "$INTEL_DIR" && ! -d "$INTEL_DIR") ]]; then
     exit 1
 fi
 install -d -m 0755 -o 0 -g 0 "$INTEL_DIR"
+if [[ -L "$PACKAGES_DIR" || (-e "$PACKAGES_DIR" && ! -d "$PACKAGES_DIR") ]]; then
+    printf 'error: %s must be a directory, not a symlink or a file\n' "$PACKAGES_DIR" >&2
+    exit 1
+fi
+install -d -m 0755 -o 0 -g 0 "$PACKAGES_DIR"
 exec 9>>"$LOCK_FILE"
 if ! flock -w "$LOCK_WAIT_SECONDS" "$LOCK_FD"; then
     printf 'error: another init.sh holds the lock on %s, wait for it and rerun\n' "$SECRETS_DIR" >&2
@@ -235,7 +243,7 @@ is_present() {
 
 expected_owner() {
     case "$1" in
-    api_tls.key | pg_service_password | store.key | enrol_store.key | nats_platform_password | command_update_seed | command_policy_seed | command_routine_seed) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
+    api_tls.key | pg_service_password | store.key | enrol_store.key | nats_platform_password | command_update_seed | command_policy_seed | command_routine_seed | command_av_scan_seed | command_deploy_seed | command_shell_seed) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     clickhouse_events_password | clickhouse_metricsread_password) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     gateway_tls.key | nats_gateway_password) printf '%s:%s' "$GATEWAY_UID" "$GATEWAY_UID" ;;
     playbooks_pg_password) printf '%s:%s' "$PLAYBOOKS_UID" "$PLAYBOOKS_UID" ;;
@@ -266,7 +274,7 @@ expected_mode() {
     case "$1" in
     *.crt | waf/routes.yaml | waf/settings.yaml | command-keys.yaml) printf '644' ;;
     playbooks_pg_password | metrics_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password | oncall_discord_webhook | synthetic_pg_password | statuspage_pg_password | sla_pg_password | sla_clickhouse_password | vuln_pg_password | vuln_clickhouse_password) printf '400' ;;
-    clickhouse_events_password | clickhouse_metricsread_password | enrol_store.key | command_update_seed | command_policy_seed | command_routine_seed) printf '400' ;;
+    clickhouse_events_password | clickhouse_metricsread_password | enrol_store.key | command_update_seed | command_policy_seed | command_routine_seed | command_av_scan_seed | command_deploy_seed | command_shell_seed) printf '400' ;;
     intel_pg_password | clickhouse_intelload_password | clickhouse_intelread_password) printf '400' ;;
     *) printf '600' ;;
     esac
@@ -293,8 +301,8 @@ check_present() {
 }
 
 declare -A secret_text=()
-declare -a command_seeds=() command_seed_temporaries=() command_not_before=() command_not_after=()
-command_keys_upgraded=0
+declare -a command_seeds=() command_seed_temporaries=() command_not_before=() command_not_after=() command_seed_kept=()
+command_keys_held=0
 
 check_base64_text() {
     local name="$1" content
@@ -708,40 +716,54 @@ derive_public_key() {
     derived="$({ printf '%s' "$ED25519_PKCS8_PREFIX"; printf '%s' "$seed"; } | tr abcdef ABCDEF | basenc --base16 -d \
         | "$OPENSSL_BINARY" pkey -inform DER -pubout -outform DER | tail -c "$PUBLIC_KEY_BYTES" | od -An -v -tx1 | tr -d ' \n')"
     if [[ ! "$derived" =~ $HEX_KEY_PATTERN ]]; then
-        printf 'error: the routine public key could not be derived from the seed\n' >&2
+        printf 'error: a command public key could not be derived from its seed\n' >&2
         exit 1
     fi
     printf '%s' "$derived"
 }
 
-render_routine_keys() {
-    printf 'keys:\n  - id: %s\n    class: routine\n    public_key: %s\n    not_before: %s\n    not_after: %s\n    actions: %s\n' \
-        "$ROUTINE_KEY_ID" "$1" "$2" "$3" "$ROUTINE_ACTIONS"
-}
-
 render_command_keys() {
-    local j
+    local count="$1" j
     local -a derived_keys=()
-    for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
+    for ((j = 0; j < count; j++)); do
         derived_keys[j]="$(derive_public_key "${command_seeds[j]}")"
     done
     printf 'keys:\n'
-    for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
+    for ((j = 0; j < count; j++)); do
         printf '  - id: %s\n    class: %s\n    public_key: %s\n    not_before: %s\n    not_after: %s\n    actions: %s\n' \
             "${COMMAND_KEY_IDS[j]}" "${COMMAND_KEY_CLASSES[j]}" "${derived_keys[j]}" "${command_not_before[j]}" "${command_not_after[j]}" "${COMMAND_KEY_ACTIONS[j]}"
     done
 }
 
+# The backup comes first: a seed that is drawn again is refused by every machine that holds the old key.
+refuse_command_files() {
+    printf 'error: %s: restore secrets/ from the backup ("A lost or damaged command key" in deploy/compose/README.md). Only without a backup, or after a leak of a key: in deploy/compose run rm -f%s, run init.sh again, then run docker compose --profile passkey up -d --force-recreate platform (until then the platform keeps the old keys), then issue and install every agent bundle again (until then an agent accepts the old keys and refuses every new order, and so does an agent whose installer warns that it kept its keys file)\n' \
+        "$1" "$(printf ' secrets/%s' "${COMMAND_SEED_NAMES[@]}" "$ROUTINE_KEYS_NAME")" >&2
+    exit 1
+}
+
+# A wrong owner or mode names the commands that mend it; everything else sends to the backup.
+check_command_file() {
+    local name="$1" size="${2:-}" path="$SECRETS_DIR/$1" owner mode
+    owner="$(expected_owner "$name")"
+    mode="$(expected_mode "$name")"
+    if [[ -L "$path" || ! -f "$path" ]]; then refuse_command_files "secrets/$name is not a regular file"; fi
+    if [[ "$(stat -c %h "$path")" != 1 ]]; then refuse_command_files "secrets/$name has more than one hard link"; fi
+    if [[ "$(stat -c %u:%g:%a "$path")" != "$owner:$mode" ]]; then
+        printf 'error: secrets/%s must belong to %s with mode %s: in deploy/compose run chown %s secrets/%s && chmod 0%s secrets/%s and then init.sh again, nothing was changed\n' \
+            "$name" "$owner" "$mode" "$owner" "$name" "$mode" "$name" >&2
+        exit 1
+    fi
+    if [[ -n "$size" && "$(stat -c %s "$path")" != "$size" ]]; then refuse_command_files "secrets/$name is not $size bytes long"; fi
+}
+
 check_command_seed() {
     local index="$1" name content
     name="${COMMAND_SEED_NAMES[index]}"
-    check_present "$name" "$ROUTINE_SEED_SIZE"
+    check_command_file "$name" "$ROUTINE_SEED_SIZE"
     content="$(cat "$SECRETS_DIR/$name"; printf x)"
     content="${content%x}"
-    if [[ ! "$content" =~ $ROUTINE_SEED_PATTERN ]]; then
-        printf 'error: %s is not the 64 lowercase hex characters and one newline init.sh writes, remove it and rerun\n' "$SECRETS_DIR/$name" >&2
-        exit 1
-    fi
+    if [[ ! "$content" =~ $ROUTINE_SEED_PATTERN ]]; then refuse_command_files "secrets/$name is not the 64 lowercase hex characters and one newline init.sh writes"; fi
     command_seeds[index]="${content%$'\n'}"
 }
 
@@ -749,66 +771,32 @@ check_distinct_seeds() {
     local i j
     for ((i = 0; i < COMMAND_KEY_COUNT; i++)); do
         for ((j = i + 1; j < COMMAND_KEY_COUNT; j++)); do
-            if [[ "${command_seeds[i]}" == "${command_seeds[j]}" ]]; then
-                printf 'error: %s and %s hold the same seed, remove the one init.sh made last and rerun\n' "${COMMAND_SEED_NAMES[i]}" "${COMMAND_SEED_NAMES[j]}" >&2
-                exit 1
+            if [[ -n "${command_seeds[i]:-}" && "${command_seeds[i]}" == "${command_seeds[j]:-}" ]]; then
+                refuse_command_files "secrets/${COMMAND_SEED_NAMES[i]} and secrets/${COMMAND_SEED_NAMES[j]} hold the same seed"
             fi
         done
     done
 }
 
-check_legacy_keys() {
-    local content="$1" not_before not_after expected
-    if [[ ! "$content" =~ $ROUTINE_KEYS_PATTERN ]]; then
-        printf 'error: %s is not the keys file init.sh writes, remove it and the seed and rerun\n' "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >&2
-        exit 1
-    fi
-    not_before="${BASH_REMATCH[1]}"
-    not_after="${BASH_REMATCH[2]}"
-    expected="$(render_routine_keys "$(derive_public_key "${command_seeds[0]}")" "$not_before" "$not_after"; printf x)"
-    if [[ "${content}x" != "$expected" || "$not_after" -ne $((not_before + ROUTINE_KEY_DAYS * SECONDS_PER_DAY)) ]]; then
-        printf 'error: %s is not the keys file init.sh writes for the seed, remove it and the seed and rerun\n' "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >&2
-        exit 1
-    fi
-    command_not_before[0]="$not_before"
-    command_not_after[0]="$not_after"
-}
-
-check_three_keys() {
-    local content="$1" j base expected
+# The file is compared whole with what init.sh writes for the seeds of its own rows: 1, 3 or 6.
+check_held_keys() {
+    local keys_file="$SECRETS_DIR/$ROUTINE_KEYS_NAME" j base rendered cause
     local -a lines
-    mapfile -t lines < <(printf '%s' "$content")
-    for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
+    cause="secrets/$ROUTINE_KEYS_NAME is not the file init.sh writes for the seeds of its keys"
+    mapfile -t lines <"$keys_file"
+    for ((j = 0; j < command_keys_held; j++)); do
         base=$((1 + j * COMMAND_KEY_LINE_COUNT))
-        if [[ ! "${lines[base + 3]:-}" =~ ^'    not_before: '($ROUTINE_TIME_PATTERN)$ ]]; then
-            printf 'error: %s is not the keys file init.sh writes for the three seeds, remove it and the seeds and rerun\n' "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >&2
-            exit 1
-        fi
+        if [[ ! "${lines[base + 3]:-}" =~ ^'    not_before: '($ROUTINE_TIME_PATTERN)$ ]]; then refuse_command_files "$cause"; fi
         command_not_before[j]="${BASH_REMATCH[1]}"
-        if [[ ! "${lines[base + 4]:-}" =~ ^'    not_after: '($ROUTINE_TIME_PATTERN)$ ]]; then
-            printf 'error: %s is not the keys file init.sh writes for the three seeds, remove it and the seeds and rerun\n' "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >&2
-            exit 1
-        fi
+        if [[ ! "${lines[base + 4]:-}" =~ ^'    not_after: '($ROUTINE_TIME_PATTERN)$ ]]; then refuse_command_files "$cause"; fi
         command_not_after[j]="${BASH_REMATCH[1]}"
-    done
-    expected="$(render_command_keys; printf x)"
-    if [[ "${content}x" != "$expected" ]]; then
-        printf 'error: %s is not the keys file init.sh writes for the three seeds, remove it and the seeds and rerun\n' "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >&2
-        exit 1
-    fi
-    for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
         if [[ "${command_not_after[j]}" -ne $((command_not_before[j] + ROUTINE_KEY_DAYS * SECONDS_PER_DAY)) ]]; then
-            printf 'error: %s is not the keys file init.sh writes for the three seeds: key %s has a window that is not %s days, remove it and the seeds and rerun\n' "$SECRETS_DIR/$ROUTINE_KEYS_NAME" \
-                "${COMMAND_KEY_IDS[j]}" "$ROUTINE_KEY_DAYS" >&2
-            exit 1
+            refuse_command_files "$cause (${COMMAND_KEY_IDS[j]} does not last $ROUTINE_KEY_DAYS days)"
         fi
     done
-}
-
-refuse_command_files() {
-    printf 'error: %s: remove %s %s %s %s and rerun, then in deploy/compose run docker compose up -d --force-recreate platform (until then the platform keeps the old keys), then issue and install every agent bundle again (until then an agent accepts the old keys and refuses every new order, and so does an agent whose installer warns that it kept its keys file)\n' "$1" \
-        "$SECRETS_DIR/${COMMAND_SEED_NAMES[0]}" "$SECRETS_DIR/${COMMAND_SEED_NAMES[1]}" "$SECRETS_DIR/${COMMAND_SEED_NAMES[2]}" "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >&2
-    exit 1
+    rendered="$(mktemp "$scratch/$ROUTINE_KEYS_NAME.XXXXXX")"
+    render_command_keys "$command_keys_held" >"$rendered"
+    if ! cmp -s "$keys_file" "$rendered"; then refuse_command_files "$cause"; fi
 }
 
 make_command_seed_temporary() {
@@ -822,79 +810,96 @@ make_command_seed_temporary() {
     command_seeds[index]="$(head -c "$((ROUTINE_SEED_SIZE - 1))" "$temporary")"
 }
 
+# Sets command_keys_held (0 without any of the seven files, else 1, 3 or 6 keys) and refuses a set with a hole.
 check_command_keys_state() {
-    local keys_file="$SECRETS_DIR/$ROUTINE_KEYS_NAME" content lf_only j missing=0
-    local -a seed_present=()
+    local keys_file="$SECRETS_DIR/$ROUTINE_KEYS_NAME" j line_count=0
+    local -a present=() lost=()
     for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
-        seed_present[j]=0
-        if is_present "$SECRETS_DIR/${COMMAND_SEED_NAMES[j]}"; then seed_present[j]=1; fi
+        if is_present "$SECRETS_DIR/${COMMAND_SEED_NAMES[j]}"; then present+=("secrets/${COMMAND_SEED_NAMES[j]}"); fi
     done
-    check_present "$ROUTINE_KEYS_NAME"
-    check_command_seed 0
-    for ((j = 1; j < COMMAND_KEY_COUNT; j++)); do
-        if [[ "${seed_present[j]}" -eq 1 ]]; then check_command_seed "$j"; else missing=1; fi
+    if is_present "$keys_file"; then
+        check_command_file "$ROUTINE_KEYS_NAME"
+        if [[ "$(stat -c %s "$keys_file")" -le "$MAX_COMMAND_KEYS_BYTES" ]]; then line_count="$(wc -l <"$keys_file")"; fi
+        case "$line_count" in
+        "$LEGACY_KEY_LINES") command_keys_held="$LEGACY_KEY_COUNT" ;;
+        "$FIRST_KEY_LINES") command_keys_held="$FIRST_KEY_COUNT" ;;
+        "$COMMAND_KEY_LINES") command_keys_held="$COMMAND_KEY_COUNT" ;;
+        *) refuse_command_files "secrets/$ROUTINE_KEYS_NAME is not a file init.sh writes ($LEGACY_KEY_LINES, $FIRST_KEY_LINES or $COMMAND_KEY_LINES lines, $MAX_COMMAND_KEYS_BYTES bytes at most)" ;;
+        esac
+        for ((j = 0; j < command_keys_held; j++)); do
+            if ! is_present "$SECRETS_DIR/${COMMAND_SEED_NAMES[j]}"; then lost+=("secrets/${COMMAND_SEED_NAMES[j]}"); fi
+        done
+        if [[ "${#lost[@]}" -gt 0 ]]; then
+            refuse_command_files "secrets/$ROUTINE_KEYS_NAME names a key of each seed, and these are missing: ${lost[*]} (a lost seed is never drawn again by itself)"
+        fi
+    elif [[ "${#present[@]}" -gt 0 ]]; then
+        refuse_command_files "secrets/$ROUTINE_KEYS_NAME is missing, and these are there: ${present[*]} (a first installation that was cut leaves this: then no machine has a key and there is no backup)"
+    fi
+}
+
+list_with_commas() {
+    local text
+    text="$(printf ', %s' "$@")"
+    printf '%s' "${text#, }"
+}
+
+say_added_keys() {
+    local j
+    local -a made=()
+    for ((j = command_keys_held; j < COMMAND_KEY_COUNT; j++)); do
+        if [[ "${command_seed_kept[j]}" -eq 1 ]]; then
+            printf 'command key %s: secrets/%s was made by an earlier run that was cut, it is kept\n' "${COMMAND_KEY_IDS[j]}" "${COMMAND_SEED_NAMES[j]}"
+        else
+            made+=("${COMMAND_KEY_IDS[j]}")
+        fi
     done
-    content="$(cat "$keys_file"; printf x)"
-    content="${content%x}"
-    lf_only="${content//[!$'\n']/}"
-    if [[ "${#lf_only}" -eq "$LEGACY_KEY_LINES" ]]; then
-        check_legacy_keys "$content"
-        command_keys_upgraded=1
-    elif [[ "${#lf_only}" -eq "$COMMAND_KEY_LINES" && "$missing" -eq 1 ]]; then
-        refuse_command_files "$ROUTINE_KEYS_NAME holds three keys but ${COMMAND_SEED_NAMES[1]} or ${COMMAND_SEED_NAMES[2]} is missing (a missing seed is never redrawn)"
-    elif [[ "${#lf_only}" -eq "$COMMAND_KEY_LINES" ]]; then
-        check_three_keys "$content"
+    if [[ "${#made[@]}" -gt 0 ]]; then
+        printf 'new command keys: %s\n' "$(list_with_commas "${made[@]}")"
+        printf 'a machine that already holds another key under one of these ids refuses its orders: give every machine a new bundle\n'
+    fi
+    printf 'a machine needs an agent of this release first, then the new bundle\n'
+    if [[ "$command_keys_held" -gt 0 ]]; then
+        printf 'the older keys go on working meanwhile: %s\n' "$(list_with_commas "${COMMAND_KEY_IDS[@]:0:command_keys_held}")"
+        printf 'command keys upgraded: run docker compose --profile passkey up -d --force-recreate platform (a plain up -d keeps the old file; the block of "Upgrade" in README.md does it), then issue a new bundle for every machine\n'
     else
-        printf 'error: %s is not the keys file init.sh writes for the three seeds, remove it and the seeds and rerun\n' "$keys_file" >&2
-        exit 1
+        printf 'if a platform runs here already: run docker compose --profile passkey up -d --force-recreate platform (a first installation needs nothing more)\n'
     fi
 }
 
 make_command_keys() {
-    local keys_file="$SECRETS_DIR/$ROUTINE_KEYS_NAME" keys_temporary not_before j any_seed=0
-    local -a seed_missing=()
+    local keys_file="$SECRETS_DIR/$ROUTINE_KEYS_NAME" keys_temporary not_before j
+    check_command_keys_state
     for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
-        if is_present "$SECRETS_DIR/${COMMAND_SEED_NAMES[j]}"; then any_seed=1; fi
-    done
-    if is_present "$keys_file" && is_present "$SECRETS_DIR/${COMMAND_SEED_NAMES[0]}"; then
-        check_command_keys_state
-    elif is_present "$keys_file" || [[ "$any_seed" -eq 1 ]]; then
-        refuse_command_files "the command files are incomplete, ${COMMAND_SEED_NAMES[0]} or $ROUTINE_KEYS_NAME is missing"
-    fi
-    not_before="$(date +%s)"
-    for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
-        seed_missing[j]=0
-        if [[ -z "${command_seeds[j]:-}" ]]; then
-            seed_missing[j]=1
-            make_command_seed_temporary "$j"
-        fi
-        if [[ "${seed_missing[j]}" -eq 1 || ! -v 'command_not_before[j]' ]]; then
-            command_not_before[j]="$not_before"
-            command_not_after[j]="$((not_before + ROUTINE_KEY_DAYS * SECONDS_PER_DAY))"
+        command_seed_kept[j]=0
+        if is_present "$SECRETS_DIR/${COMMAND_SEED_NAMES[j]}"; then
+            check_command_seed "$j"
+            command_seed_kept[j]=1
         fi
     done
     check_distinct_seeds
-    if [[ "$command_keys_upgraded" -eq 1 || "${seed_missing[0]}" -eq 1 ]]; then
+    if [[ "$command_keys_held" -gt 0 ]]; then check_held_keys; fi
+    if [[ "$command_keys_held" -lt "$COMMAND_KEY_COUNT" ]]; then
+        not_before="$(date +%s)"
+        for ((j = command_keys_held; j < COMMAND_KEY_COUNT; j++)); do
+            if [[ "${command_seed_kept[j]}" -eq 0 ]]; then make_command_seed_temporary "$j"; fi
+            command_not_before[j]="$not_before"
+            command_not_after[j]="$((not_before + ROUTINE_KEY_DAYS * SECONDS_PER_DAY))"
+        done
+        check_distinct_seeds
         keys_temporary="$(mktemp "$scratch/$ROUTINE_KEYS_NAME.XXXXXX")"
-        render_command_keys >"$keys_temporary"
+        render_command_keys "$COMMAND_KEY_COUNT" >"$keys_temporary"
         chown -h "$(expected_owner "$ROUTINE_KEYS_NAME")" "$keys_temporary"
         chmod "$(expected_mode "$ROUTINE_KEYS_NAME")" "$keys_temporary"
-        for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
-            if [[ "${seed_missing[j]}" -eq 1 ]]; then ln "${command_seed_temporaries[j]}" "$SECRETS_DIR/${COMMAND_SEED_NAMES[j]}"; fi
+        for ((j = command_keys_held; j < COMMAND_KEY_COUNT; j++)); do
+            if [[ "${command_seed_kept[j]}" -eq 0 ]]; then ln "${command_seed_temporaries[j]}" "$SECRETS_DIR/${COMMAND_SEED_NAMES[j]}"; fi
         done
-        if [[ "$command_keys_upgraded" -eq 1 ]]; then
-            mv -fT "$keys_temporary" "$keys_file"
-        else
-            ln "$keys_temporary" "$keys_file"
-        fi
+        mv -fT "$keys_temporary" "$keys_file"
     fi
     for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
         printf 'command key %s expires on %s: after that the platform refuses every order signed by it\n' "${COMMAND_KEY_IDS[j]}" \
             "$(date -u -d "@${command_not_after[j]}" +%Y-%m-%d)"
     done
-    if [[ "$command_keys_upgraded" -eq 1 ]]; then
-        printf 'command keys upgraded to three keys: run docker compose up -d --force-recreate platform (a plain up -d keeps the old file bind mount), then reissue every agent bundle\n'
-    fi
+    if [[ "$command_keys_held" -lt "$COMMAND_KEY_COUNT" ]]; then say_added_keys; fi
 }
 
 make_masterkey() {

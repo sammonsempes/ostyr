@@ -3,6 +3,7 @@ use crate::support::{fill_lane, hold_spool, no_cgroup, no_cgroup_env, no_paths, 
 use crate::types::{Failure, TestResult};
 use agent_channel::spool::REJECTED_SUFFIX;
 use agent_linux::exec_events::{Delivery, ExecSink, ThreadDelivery};
+use agent_linux::file_document::DocumentWindows;
 use agent_linux::file_events::{
     deliver_file, file_cap, file_line, file_pending, file_status_line, watched_cap, FileDelivery, FileFacts, FileHealth, FileLosses, OwnKernel,
     OwnProcess, DATASET_FILE_STATUS, FMODE_NOACCOUNT, MAX_FILE_LINE_BYTES, OTHERS_WATCHED_DIVISOR,
@@ -36,16 +37,16 @@ const FAR_FUTURE_NANOS: i128 = 400_000_000_000_000_000_000;
 const ENVELOPE_LIMIT: usize = 1_048_576;
 
 
-const USER: u32 = 1_000;
+pub const USER: u32 = 1_000;
 
 
-const OTHER_USER: u32 = 1_001;
+pub const OTHER_USER: u32 = 1_001;
 
 
 const HOST_NAMESPACE: u32 = 4_026_531_841;
 
 
-const CONTAINER_NAMESPACE: u32 = 4_026_532_303;
+pub const CONTAINER_NAMESPACE: u32 = 4_026_532_303;
 
 
 const OTHER_CONTAINER: u32 = 4_026_532_404;
@@ -66,23 +67,24 @@ const COUNTED_OF_THOUSAND: u64 = 990;
 const ONE_OVER: u32 = 11;
 
 
-const TEN: usize = 10;
+pub const TEN: usize = 10;
 
 
 const WINDOW: u64 = 600;
 
 
-const SMALL_BOUND: u64 = 4_194_304;
+pub const SMALL_BOUND: u64 = 4_194_304;
 
 
 const NOTHING: Value = Value::Null;
 
 
-struct Rig {
+pub struct Rig {
     _directory: TempDir,
-    sink: ExecSink,
-    groups: FileGroups,
-    state: FileDelivery,
+    pub sink: ExecSink,
+    pub groups: FileGroups,
+    pub documents: DocumentWindows,
+    pub state: FileDelivery,
 }
 
 
@@ -136,7 +138,7 @@ fn second_1200() -> u64 {
 }
 
 
-fn rig_of(max_spool_bytes: u64) -> Result<Rig, Failure> {
+pub fn rig_of(max_spool_bytes: u64) -> Result<Rig, Failure> {
     let directory = tempdir()?;
     let sink = ExecSink {
         read_cgroup: no_cgroup,
@@ -168,12 +170,13 @@ fn rig_of(max_spool_bytes: u64) -> Result<Rig, Failure> {
         _directory: directory,
         sink,
         groups: FileGroups::default(),
+        documents: DocumentWindows::default(),
         state: FileDelivery::default(),
     })
 }
 
 
-fn rig() -> Result<Rig, Failure> {
+pub fn rig() -> Result<Rig, Failure> {
     rig_of(SourceSettings::default().max_spool_bytes)
 }
 
@@ -195,17 +198,23 @@ fn drained(records: Vec<FileRecord>) -> Drained<FileRecord> {
 
 
 /// One drain at a second of the clock, through the production function; no status is due, so the losses add up in the state.
-fn deliver_at(rig: &mut Rig, clock: fn() -> u64, records: Vec<FileRecord>) -> TestResult {
+pub fn deliver_at(rig: &mut Rig, clock: fn() -> u64, records: Vec<FileRecord>) -> TestResult {
     rig.sink.monotonic = clock;
     rig.state.written = Some(rig.state.health);
     rig.state.last_status = Some(clock());
-    rig.state = deliver_file(&rig.sink, std::mem::take(&mut rig.state), &mut rig.groups, &drained(records))?;
+    rig.state = deliver_file(
+        &rig.sink,
+        std::mem::take(&mut rig.state),
+        &mut rig.groups,
+        &mut rig.documents,
+        &drained(records),
+    )?;
     Ok(())
 }
 
 
 /// An open by the root of the host.
-fn opened(path: &str) -> FileRecord {
+pub fn opened(path: &str) -> FileRecord {
     FileRecord {
         uid: 0,
         mount_namespace: HOST_NAMESPACE,
@@ -214,13 +223,13 @@ fn opened(path: &str) -> FileRecord {
 }
 
 
-fn opened_by(uid: u32, path: &str) -> FileRecord {
+pub fn opened_by(uid: u32, path: &str) -> FileRecord {
     FileRecord { uid, ..opened(path) }
 }
 
 
 /// An open by the uid 0 of a container.
-fn in_container(path: &str) -> FileRecord {
+pub fn in_container(path: &str) -> FileRecord {
     FileRecord {
         mount_namespace: CONTAINER_NAMESPACE,
         ..opened(path)
@@ -228,7 +237,7 @@ fn in_container(path: &str) -> FileRecord {
 }
 
 
-fn many(count: u32, of: impl Fn(u32) -> FileRecord) -> Vec<FileRecord> {
+pub fn many(count: u32, of: impl Fn(u32) -> FileRecord) -> Vec<FileRecord> {
     (0..count).map(of).collect()
 }
 
@@ -239,7 +248,7 @@ fn events(text: &str) -> Result<Vec<Value>, Failure> {
 
 
 /// The file lines that wait anywhere, status lines left out.
-fn files_of(rig: &Rig) -> Result<Vec<Value>, Failure> {
+pub fn files_of(rig: &Rig) -> Result<Vec<Value>, Failure> {
     Ok(events(&waiting_text(&rig.sink.spool)?)?
         .into_iter()
         .filter(|event| at(event, "/event/dataset") != DATASET_FILE_STATUS)
@@ -247,7 +256,7 @@ fn files_of(rig: &Rig) -> Result<Vec<Value>, Failure> {
 }
 
 
-fn at<'event>(event: &'event Value, pointer: &str) -> &'event Value {
+pub fn at<'event>(event: &'event Value, pointer: &str) -> &'event Value {
     event.pointer(pointer).unwrap_or(&NOTHING)
 }
 
@@ -257,7 +266,7 @@ fn is_count(event: &&Value) -> bool {
 }
 
 
-fn counts_of(rig: &Rig) -> Result<Vec<(Value, u64)>, Failure> {
+pub fn counts_of(rig: &Rig) -> Result<Vec<(Value, u64)>, Failure> {
     Ok(files_of(rig)?
         .iter()
         .filter(is_count)
@@ -266,7 +275,7 @@ fn counts_of(rig: &Rig) -> Result<Vec<(Value, u64)>, Failure> {
 }
 
 
-fn paths_of(rig: &Rig) -> Result<Vec<String>, Failure> {
+pub fn paths_of(rig: &Rig) -> Result<Vec<String>, Failure> {
     Ok(files_of(rig)?
         .iter()
         .filter(|event| !is_count(event))
@@ -290,14 +299,14 @@ fn lane_text(rig: &Rig, lane: &Lane) -> Result<String, Failure> {
 }
 
 
-fn empty_everything(rig: &Rig) -> TestResult {
+pub fn empty_everything(rig: &Rig) -> TestResult {
     crate::support::empty_all(&rig.sink.spool)?;
     fs::write(&rig.sink.sending, "")?;
     Ok(())
 }
 
 
-fn part(path: &str, name: u32) -> String {
+pub fn part(path: &str, name: u32) -> String {
     format!("{path}/a{name}/part.bin")
 }
 
@@ -1098,7 +1107,7 @@ fn a_record_that_cannot_be_written_takes_no_line_of_its_key() -> TestResult {
 }
 
 
-fn thread_of(rig: Rig) -> (TempDir, ThreadDelivery) {
+pub fn thread_of(rig: Rig) -> (TempDir, ThreadDelivery) {
     let thread = ThreadDelivery {
         sink: rig.sink,
         state: Delivery::default(),
@@ -1107,6 +1116,7 @@ fn thread_of(rig: Rig) -> (TempDir, ThreadDelivery) {
         decoy: Default::default(),
         decoy_owed: Default::default(),
         groups: rig.groups,
+        documents: rig.documents,
         starts: Default::default(),
     };
     (rig._directory, thread)

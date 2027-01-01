@@ -316,11 +316,62 @@ pub enum HostCell {
 }
 
 
-/// The last-seen cell: the start of the newest non-empty bucket, no bucket in the window, nothing to show, or a failed read.
+/// One machine of `GET /agents`: its last heartbeat and the version it says it runs.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AgentSeenView {
+    pub agent: String,
+    pub last_seen: String,
+    pub version: String,
+}
+
+
+/// The machines heard in the last 24 hours and the platform's clock at the read.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AgentsReplyView {
+    pub agents: Vec<AgentSeenView>,
+    pub now: String,
+}
+
+
+/// The two cells of a machine that was heard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeardAgent {
+    pub seen: HostSeen,
+    pub version: String,
+}
+
+
+/// The one read of the heartbeats: the machines heard by agent id, or the word of the failed read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Heartbeats {
+    Read(BTreeMap<String, HeardAgent>),
+    Failed(&'static str),
+}
+
+
+/// The date of the last metric in the inventory (Unix seconds), none that can be read, or the word of the failed asset read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastMetric {
+    At(u64),
+    Absent,
+    Failed(&'static str),
+}
+
+
+/// The last-seen cell: the age of the last heartbeat in seconds, no heartbeat in 24 hours, nothing to show, or a failed read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostSeen {
-    At(u64),
-    Silent,
+    Ago(u64),
+    NotHeard(LastMetric),
+    Missing,
+    Failed(&'static str),
+}
+
+
+/// The agent version cell: what the agent says, nothing to show, or a failed read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostVersion {
+    Known(String),
     Missing,
     Failed(&'static str),
 }
@@ -330,6 +381,7 @@ pub enum HostSeen {
 pub struct HostRow {
     pub id: String,
     pub seen: HostSeen,
+    pub version: HostVersion,
     pub cpu: HostCell,
     pub memory: HostCell,
     pub disk: HostCell,
@@ -487,6 +539,25 @@ pub struct WorkstationRow {
     pub os: HostOs,
     pub system: SystemCell,
     pub vulns: VulnCell,
+}
+
+
+/// The hosts page: `more` when assets were not read, `silent` when no machine at all was heard although the page has some.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostsView {
+    pub rows: Vec<HostRow>,
+    pub more: bool,
+    pub silent: bool,
+}
+
+
+/// The workstations page: the notices of `HostsView`, and how many workstations found are not shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkstationsView {
+    pub rows: Vec<WorkstationRow>,
+    pub more: bool,
+    pub silent: bool,
+    pub left_out: usize,
 }
 
 
@@ -1493,6 +1564,16 @@ pub struct DeploymentDevice {
     pub device: String,
     pub state_key: &'static str,
     pub reason: Option<String>,
+    pub last_seen: LastSeen,
+}
+
+
+/// The last heartbeat of a machine as the reply gives it; `Never` is its null: not heard in 24 hours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LastSeen {
+    At(String),
+    Never,
+    Unread,
 }
 
 
@@ -1517,6 +1598,94 @@ pub struct DeploymentDetail {
     pub stop_after_failures: u32,
     pub waves: Vec<DeploymentWave>,
     pub stop_key: Option<&'static str>,
+    /// The machines the next wave waits for, a bad name `None`; no list at all when the presence cannot be read.
+    pub held_by: Option<Vec<Option<String>>>,
+}
+
+
+/// The reply of `GET /agents/{agent}/software` with its two lists still raw; one without either key is refused, never read as null.
+#[derive(Debug, Deserialize)]
+pub struct SoftwareReplyScan<'a> {
+    pub agent: String,
+    #[serde(borrow)]
+    pub programs: &'a RawValue,
+    #[serde(borrow)]
+    pub updates: &'a RawValue,
+}
+
+
+/// A list with its lines still raw, or a refusal, which has no `items`: `refused` is a number in the first and a word in the second.
+#[derive(Debug, Deserialize)]
+pub struct SoftwareScan<'a> {
+    #[serde(borrow)]
+    pub refused: &'a RawValue,
+    pub count: Option<u64>,
+    pub run_at: Option<String>,
+    pub newest_failed: Option<String>,
+    pub newest_failed_at: Option<String>,
+    pub lists_age_seconds: Option<u64>,
+    pub skipped: Option<u64>,
+    pub truncated: Option<u64>,
+    pub missing: Option<u64>,
+    #[serde(borrow)]
+    pub items: Option<Vec<&'a RawValue>>,
+}
+
+
+/// A program, or an update when it has a `candidate`; `security` is null when the package manager does not say.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SoftwareItemView {
+    pub name: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub version: Option<String>,
+    pub candidate: Option<String>,
+    pub security: Option<bool>,
+    pub refused_by_deploy: bool,
+}
+
+
+/// The lines of the last complete run, an unreadable one `None`, and what is not among them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoftwareLines {
+    pub run_at: String,
+    pub lists_age_seconds: Option<u64>,
+    pub skipped: u64,
+    pub truncated: u64,
+    pub missing: u64,
+    pub refused: u64,
+    pub rows: Vec<Option<SoftwareItemView>>,
+}
+
+
+/// No run, no list and why, or a list: three things a page never mixes up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SoftwareState {
+    NotSent,
+    Refused { word: String, count: Option<u64> },
+    Listed(SoftwareLines),
+}
+
+
+/// A run newer than the one shown: the platform's word and its date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoftwareFailure {
+    pub word: String,
+    pub at: Option<String>,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoftwareKind {
+    pub state: SoftwareState,
+    pub failure: Option<SoftwareFailure>,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoftwareView {
+    pub agent: String,
+    pub programs: SoftwareKind,
+    pub updates: SoftwareKind,
 }
 
 

@@ -23,14 +23,16 @@ use agent_windows::release::{
 };
 use agent_windows::serve::{dispatch, keep_stage, parse_mode, start_site, start_with_isolation, Mode, ServeError, StartError, Started, NO_HOOKS};
 use agent_windows::session::SessionConfig;
-use core_audit::log::genesis_log;
+use core_audit::log::{genesis_log, new_log};
+use core_audit::model::GENESIS_HASH;
 use isolation::{agent_with, isolation_env, listed_isolated, ranged};
 use session_support::Boxed;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use sys_windows::isolation_types::{
     Finding, IsolationError, IsolationPlan, IsolationStatus, Layer, ListedStatus, MismatchReason, PortRanges, RangeCheck, ReleaseOutcome, Verdict,
@@ -64,6 +66,27 @@ const THREE_RECORDS: usize = 3;
 
 
 pub const MANY_CYCLES: u64 = 1_000_000;
+
+
+const OUTCOME_ACTION: &str = "\"isolation.release\"";
+
+
+const STARTED_ACTION: &str = "\"isolation.release.started\"";
+
+
+const STARTED_PARAMETERS: &str = "\"parameters\":{\"result\":\"started\"}";
+
+
+const REQUEST_ID: &str = "\"request_id\":\"isolation-release\"";
+
+
+static UNAUDITED_RELEASE: OnceLock<()> = OnceLock::new();
+
+
+static RELEASE_BEFORE_A_LOST_OUTCOME: OnceLock<()> = OnceLock::new();
+
+
+static RELEASE_ON_A_DAMAGED_LOG: OnceLock<()> = OnceLock::new();
 
 
 struct Broken;
@@ -135,6 +158,37 @@ fn status_of(verdict: Verdict, findings: Vec<Finding>) -> IsolationStatus {
 
 fn release_done() -> Result<ReleaseOutcome, IsolationError> {
     Ok(ReleaseOutcome::Released)
+}
+
+
+fn release_unaudited() -> Result<ReleaseOutcome, IsolationError> {
+    UNAUDITED_RELEASE.get_or_init(|| ());
+    release_done()
+}
+
+
+fn release_before_a_lost_outcome() -> Result<ReleaseOutcome, IsolationError> {
+    RELEASE_BEFORE_A_LOST_OUTCOME.get_or_init(|| ());
+    release_done()
+}
+
+
+fn release_on_a_damaged_log() -> Result<ReleaseOutcome, IsolationError> {
+    RELEASE_ON_A_DAMAGED_LOG.get_or_init(|| ());
+    release_done()
+}
+
+
+/// A sync that fails once the outcome record is in the file, so the `.started` record alone is accepted.
+fn sync_refusing_the_outcome(file: &mut fs::File) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    if text.contains(OUTCOME_ACTION) {
+        Err(std::io::Error::other("disk"))
+    } else {
+        Ok(())
+    }
 }
 
 
@@ -275,13 +329,17 @@ fn a_release_is_audited_once_with_its_filters_and_a_second_one_is_absent() -> Te
     assert!(first.is_ok(), "{first:?}");
     assert_eq!(written, "isolation release ok\n");
     let audit = audit_text(&made)?;
-    assert_eq!(audit.matches("isolation.release").count(), 1, "{audit}");
+    assert_eq!(audit.matches(OUTCOME_ACTION).count(), 1, "{audit}");
+    assert_eq!(audit.matches(STARTED_ACTION).count(), 1, "{audit}");
+    let started = audit.lines().find(|line| line.contains(STARTED_ACTION)).ok_or("no started record")?;
+    assert!(started.contains(STARTED_PARAMETERS) && started.contains(REQUEST_ID), "{started}");
+    assert!(audit.find(STARTED_ACTION) < audit.find(OUTCOME_ACTION), "{audit}");
     assert!(audit.contains("filters_absent"), "{audit}");
     let (second, again) = run_command(IsolationAction::Release, &made, &ops_with(release_nothing, listing_absent));
     assert!(second.is_ok(), "{second:?}");
     assert_eq!(again, "isolation release absent\n");
     let both = audit_text(&made)?;
-    assert_eq!(both.matches("isolation.release").count(), TWO_RECORDS, "{both}");
+    assert_eq!(both.matches(OUTCOME_ACTION).count(), TWO_RECORDS, "{both}");
     assert!(both.matches("absent").count() > TWO_RECORDS, "{both}");
     Ok(())
 }
@@ -295,7 +353,7 @@ fn a_release_that_fails_is_audited_failed_with_its_reason_and_the_filters_word_a
     assert!(matches!(result, Err(ServeError::ReleaseFailed(REASON_WFP_UNAVAILABLE))), "{result:?}");
     assert!(out.is_empty());
     let audit = audit_text(&made)?;
-    assert!(audit.contains("isolation.release"), "{audit}");
+    assert!(audit.contains(OUTCOME_ACTION), "{audit}");
     assert!(
         audit.contains(REASON_WFP_UNAVAILABLE) && audit.contains(FILTERS_UNKNOWN) && audit.contains("failed"),
         "{audit}"
@@ -334,7 +392,7 @@ fn a_release_whose_read_back_still_shows_filters_is_a_failed_mismatch_in_the_aud
     assert!(matches!(result, Err(ServeError::ReleaseFailed(REASON_MISMATCH))), "{result:?}");
     let audit = audit_text(&made)?;
     assert!(
-        audit.contains("isolation.release") && audit.contains(REASON_MISMATCH) && audit.contains(FILTERS_UNKNOWN),
+        audit.contains(OUTCOME_ACTION) && audit.contains(REASON_MISMATCH) && audit.contains(FILTERS_UNKNOWN),
         "{audit}"
     );
     Ok(())
@@ -351,8 +409,9 @@ fn a_release_that_cannot_be_audited_is_an_error_and_a_failed_output_is_a_report_
         audit: Arc::new(genesis_log(read_only)),
         ..started
     };
-    let result = release_audited(&broken, &ops_with(release_done, listing_absent));
+    let result = release_audited(&broken, &ops_with(release_unaudited, listing_absent));
     assert!(matches!(result, Err(ServeError::ReleaseAudit(_))), "{result:?}");
+    assert!(UNAUDITED_RELEASE.get().is_none(), "the filters were lifted without a record");
     drop(broken);
     let mut out = Broken;
     let written = run_isolation_with(
@@ -369,6 +428,52 @@ fn a_release_that_cannot_be_audited_is_an_error_and_a_failed_output_is_a_report_
         &mut out,
     );
     assert!(matches!(shown, Err(ServeError::Report(_))), "{shown:?}");
+    Ok(())
+}
+
+
+#[test]
+fn a_release_whose_outcome_record_fails_leaves_its_started_record() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    let started = start_site(&made.state, &made.spool, accept_any_entries)?;
+    let file = fs::OpenOptions::new().read(true).append(true).open(made.state.join("audit-log"))?;
+    let failing = Started {
+        audit: Arc::new(new_log(file, GENESIS_HASH, sync_refusing_the_outcome)),
+        ..started
+    };
+    let result = release_audited(&failing, &ops_with(release_before_a_lost_outcome, listing_absent));
+    assert!(matches!(result, Err(ServeError::ReleaseAudit(_))), "{result:?}");
+    assert!(RELEASE_BEFORE_A_LOST_OUTCOME.get().is_some(), "the release never ran");
+    assert_eq!(audit_text(&made)?.matches(STARTED_ACTION).count(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_release_on_a_log_damaged_in_the_middle_is_refused_and_touches_nothing() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    let (first, _out) = run_command(IsolationAction::Release, &made, &ops_with(release_done, listing_absent));
+    assert!(first.is_ok(), "{first:?}");
+    let damaged = audit_text(&made)?.replacen("\"started\"", "\"stopped\"", 1);
+    fs::write(made.state.join("audit-log"), &damaged)?;
+    let names = listing_of(&made.state)?;
+    let (result, out) = run_command(IsolationAction::Release, &made, &ops_with(release_on_a_damaged_log, listing_absent));
+    assert!(
+        matches!(
+            result,
+            Err(ServeError::Start(StartError::Audit(core_audit::error::AuditError::Broken { .. })))
+        ),
+        "{result:?}"
+    );
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        RELEASE_ON_A_DAMAGED_LOG.get().is_none(),
+        "the filters were lifted on a log that does not verify"
+    );
+    assert_eq!(audit_text(&made)?, damaged);
+    assert_eq!(listing_of(&made.state)?, names);
     Ok(())
 }
 
@@ -431,7 +536,7 @@ fn the_production_commands_run_through_dispatch_and_say_the_engine_is_missing() 
     assert!(dispatch(&words("status")).is_ok());
     let released = dispatch(&words("release"));
     assert!(matches!(released, Err(ServeError::ReleaseFailed(REASON_WFP_UNAVAILABLE))), "{released:?}");
-    assert!(audit_text(&made)?.contains("isolation.release"));
+    assert!(audit_text(&made)?.contains(OUTCOME_ACTION));
     Ok(())
 }
 

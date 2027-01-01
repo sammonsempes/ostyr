@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Usage: crates/platform/tests/live-approval-passkey.sh <task-id>   (host side, after `LAB_PROFILE=v0-pair lab/up.sh <task-id>` and
+# Usage: crates/platform/tests/live-approval-passkey.sh <task-id> [absent]   (host side, after `LAB_PROFILE=v0-pair lab/up.sh <task-id>` and
 # `V0_FLOW_ONLY='^(prep_|1 |4 register)' lab/tests/v0-flow.sh <task-id>`: the shipped stack on `server`, one administrator with one passkey on `client`)
 # Live proof of AC2G5: an update and a policy change are judged by the class written in the operator agent map, and each needs a fresh passkey of its requester.
 # The passkey is the administrator's own (software authenticator), the answers come through the WAF, the orders are read back from the stream as the NATS admin.
+# `absent` runs live-update-absent.sh instead (R02G7B), with the real agent of `client` (flow steps 2 and 3 too).
 # The gate settings are written on the VM only, in /srv/ostyr-gate, through a compose override. Every wait is capped.
-# The run leaves five requests pending (8 at most per requester, 900 s): run it again after 15 minutes.
+# The run leaves five requests pending (8 at most per requester, 900 s): run it again after 15 minutes. The stream drops an order after 330 s: start it with none left, or its counts fall short.
 set -euo pipefail
 umask 077
 
@@ -26,7 +27,9 @@ readonly WINDOW_SECONDS=65
 readonly WINDOW_CALLS=27
 readonly NATS_BOX_IMAGE="natsio/nats-box:0.19.7@sha256:ffce8bd103383f179f8c7f11cf645726acf5d17280706c530c3b342dbe16334c"
 
-task_id="${1:?usage: live-approval-passkey.sh <task-id>}"
+task_id="${1:?usage: live-approval-passkey.sh <task-id> [absent]}"
+scenario="${2:-gate}"
+[[ "$scenario" == gate || "$scenario" == absent ]] || { echo "live-approval-passkey: unknown scenario" >&2; exit 1; }
 lab_state="$REPO_DIR/lab/state/$task_id"
 server_ip="$(awk '$1 == "server" { print $3 }' "$lab_state/vms.txt")"
 client_ip="$(awk '$1 == "client" { print $3 }' "$lab_state/vms.txt")"
@@ -43,6 +46,11 @@ client() { timeout "$SSH_TIMEOUT" ssh -n "${ssh_options[@]}" "ubuntu@$client_ip"
 client_stdin() { timeout "$SSH_TIMEOUT" ssh "${ssh_options[@]}" "ubuntu@$client_ip" "$@"; }
 check() { if [[ "$2" == "$3" ]]; then echo "ok   $1: $3"; else echo "FAIL $1: expected [$2] got [$3]"; failures=$((failures + 1)); fi; }
 
+# beat <agent> [tenant]: a heartbeat dated now, stored as the user that stores the events (R02G7B): these agents need not run, and an update leaves only for a machine heard from.
+beat() {
+    printf "INSERT INTO events (tenant, \`@timestamp\`, \`event.dataset\`, \`package.name\`, \`package.version\`, \`agent.id\`) VALUES ('%s', now64(3), 'ostyr.agent.beat', 'ostyr-agent', '1.0.0', '%s')" "${2:-default}" "$1" |
+        server_stdin "sudo bash $GATE_DIR/beat.sh ingest"
+}
 sql() { server_stdin "cd $COMPOSE_DIR && $COMPOSE exec -T postgres psql -U postgres -d ${2:-ostyr} -At -v ON_ERROR_STOP=1" <<<"$1"; }
 row_state() { sql "SELECT state FROM remote_shell_requests WHERE request_id = '$1'"; }
 audit() { server "cd $COMPOSE_DIR && sudo docker cp -q \$($COMPOSE ps -q platform):/var/lib/ostyr/audit.log - | tar -xO"; }
@@ -71,6 +79,7 @@ spend() {
 # api <path> [body]: prints "<status> <error code or ->"; the reply body stays in $work/reply.
 api() {
     spend 1
+    [[ "$scenario" == absent || "$1" != /commands/update* ]] || beat "$(jq -r .agent <<<"$2")"
     printf '%s' "${2:-}" | client_stdin "bash $CLIENT_DIR/gate-client.sh post $1" >"$work/answer"
     head -n 1 "$work/answer" >"$work/status"
     tail -n +2 "$work/answer" >"$work/reply"
@@ -137,7 +146,25 @@ NATS_PASSWORD="$(cat /pw)"
 export NATS_PASSWORD
 nats --server tls://nats:4222 --tlsfirst --tlsca /ca.crt --user admin stream info orders --json | sed -n 's/^ *"messages": \([0-9]*\).*/\1/p' | head -n 1
 SERVER
-server "sudo cp $COMPOSE_DIR/config/module.yaml $GATE_DIR/files/module.yaml"
+server_stdin "sudo tee $GATE_DIR/beat.sh >/dev/null" <<SERVER
+set -euo pipefail
+cd $COMPOSE_DIR
+address="\$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "\$(docker compose ps -q clickhouse)" | cut -d' ' -f1)"
+curl --fail-with-body -sS --noproxy '*' --max-time 60 --cacert secrets/ca.crt --resolve "clickhouse:8443:\$address" \\
+    -K <(printf 'user = "%s:%s"\n' "\$1" "\$(cat "secrets/clickhouse_\$1_password")") --data-binary @- 'https://clickhouse:8443/?database=ostyr'
+SERVER
+server_stdin "sudo tee $GATE_DIR/shipped >/dev/null" <<'SERVER'
+  commands.release_seed_file: /run/secrets/command_update_seed
+  commands.release_key_id: update-1
+  commands.policy_seed_file: /run/secrets/command_policy_seed
+  commands.policy_key_id: policy-1
+  commands.policies_dir: /etc/ostyr/policies
+  commands.approval_policy_file: /etc/ostyr/command-approval.yaml
+  commands.agent_map_file: /etc/ostyr/command-agents.yaml
+SERVER
+shipped="$(server "sudo grep -cxFf $GATE_DIR/shipped $COMPOSE_DIR/config/module.yaml || true")"
+[[ "$shipped" == 7 ]] || { echo "live-approval-passkey: module.yaml holds $shipped of the seven shipped gate settings" >&2; exit 1; }
+server "sudo grep -vxFf $GATE_DIR/shipped $COMPOSE_DIR/config/module.yaml | sudo tee $GATE_DIR/files/module.yaml >/dev/null"
 server_stdin "sudo tee -a $GATE_DIR/files/module.yaml >/dev/null" <<'SERVER'
   commands.release_seed_file: /run/secrets/command_update_seed
   commands.release_key_id: update-1
@@ -151,14 +178,8 @@ server_stdin "sudo tee $GATE_DIR/override.yaml >/dev/null" <<SERVER
 services:
   platform:
     command: ["/usr/local/bin/ostyr-platform", "/etc/ostyr-gate/module.yaml"]
-    secrets: [command_update_seed, command_policy_seed]
     volumes:
       - $GATE_DIR/files:/etc/ostyr-gate:ro
-secrets:
-  command_update_seed:
-    file: $COMPOSE_DIR/secrets/command_update_seed
-  command_policy_seed:
-    file: $COMPOSE_DIR/secrets/command_policy_seed
 SERVER
 put approval-policy.yaml 'dual_approval_from: critical'
 put agents.yaml "$(map_of '')"
@@ -218,17 +239,27 @@ passkey)
     ;;
 parallel)
     cat >"\$dir/g-body"
-    for i in \$(seq 1 $PARALLEL); do
+    for i in \$(seq 1 "\${3:-$PARALLEL}"); do
         api -H "@\$dir/g-auth" --output "\$dir/g-reply-\$i" --write-out '%{http_code}\n' --data-binary "@\$dir/g-body" "\$base\$2" >"\$dir/g-status-\$i" &
     done
     wait
-    for i in \$(seq 1 $PARALLEL); do printf '%s %s\n' "\$(cat "\$dir/g-status-\$i")" "\$(sed -n 's/.*"code":"\([a-z_]*\)".*/\1/p' "\$dir/g-reply-\$i")"; done | sort | tr '\n' ';'
+    for i in \$(seq 1 "\${3:-$PARALLEL}"); do printf '%s %s\n' "\$(cat "\$dir/g-status-\$i")" "\$(sed -n 's/.*"code":"\([a-z_]*\)".*/\1/p' "\$dir/g-reply-\$i")"; done | sort | tr '\n' ';'
+    ;;
+beside)
+    api -H "@\$dir/g-auth" --output /dev/null --write-out '%{http_code}\n' --data-binary @- "\$base\$2"
     ;;
 esac
 CLIENT
 check "the administrator signs in with the passkey" 1 "$(client "bash $CLIENT_DIR/gate-client.sh login")"
 sent="$(stream_count)"
 echo "     orders in the stream at the start: $sent"
+
+if [[ "$scenario" == absent ]]; then
+    # shellcheck source=crates/platform/tests/live-update-absent.sh
+    . "$SCRIPT_DIR/live-update-absent.sh"
+    echo "failures: $failures"
+    exit "$((failures > 0))"
+fi
 
 echo "== 1. $ASSET has no class: request and passkey are not enough"
 request update "$(update_body 1.0.0 "$TICKET")"
@@ -277,6 +308,7 @@ echo "== attack 8. $PARALLEL parallel orders on one confirmed request"
 request update "$(update_body 2.2.0 "$TICKET")"
 passkey update "$request"
 spend "$PARALLEL"
+beat "$AGENT"
 check "one winner" "201 ;403 approval_required;403 approval_required;403 approval_required;" "$(update_body 2.2.0 "$(with_id "$request")" | client_stdin "bash $CLIENT_DIR/gate-client.sh parallel /commands/update")"
 sent=$((sent + 1))
 check "  orders in the stream" "$sent" "$(stream_count)"
@@ -299,8 +331,8 @@ done
 request update "$(update_body 4.0.0 "$TICKET")"
 passkey update "$request"
 leaves update "$(update_body 4.0.0 "$(with_id "$request")")" high map
-check "refused values in the audit" 0 "$(audit_count 7731)"
-check "refused values in the log" 0 "$(server "cd $COMPOSE_DIR && $COMPOSE logs platform 2>&1 | grep -c 7731 || true")"
+check "refused values in the audit" 0 "$(audit_count critical-7731)"
+check "refused values in the log" 0 "$(server "cd $COMPOSE_DIR && $COMPOSE logs platform 2>&1 | grep -c critical-7731 || true")"
 
 echo "== 4. a confirmation left for $PASSKEY_AGE_SECONDS s"
 request update "$(update_body 5.0.0 "$TICKET")"

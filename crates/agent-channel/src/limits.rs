@@ -1,6 +1,6 @@
 use crate::model::{
-    AgentLoad, ChannelSettings, Counters, Identity, Presence, ServerState, SlotKind, SlotPermit, MAX_LOGGED_DIGEST_BYTES, MAX_LOGGED_TEXT_CHARS,
-    MAX_SHELL_STREAMS_PER_AGENT, TRUNCATION_MARKER,
+    AgentLoad, ChannelSettings, Counters, Identity, Presence, RequestKind, ServerState, SlotKind, SlotPermit, MAX_LOGGED_DIGEST_BYTES,
+    MAX_LOGGED_TEXT_CHARS, MAX_SHELL_STREAMS_PER_AGENT, TRUNCATION_MARKER,
 };
 use crate::settings::settings_of;
 use crate::types::SharedState;
@@ -40,37 +40,48 @@ pub fn fresh_load(now: Instant) -> AgentLoad {
         inflight: 0,
         shells: 0,
         window_started: now,
-        window_count: 0,
+        events_count: 0,
+        control_count: 0,
     }
 }
 
 
-/// Counts one request in the current window, opening a new window once `window` has elapsed; false when `maximum` is exceeded.
-pub fn count_request(load: &mut AgentLoad, now: Instant, window: Duration, maximum: u32) -> bool {
+pub fn request_count(load: &mut AgentLoad, kind: RequestKind) -> &mut u32 {
+    match kind {
+        RequestKind::Events => &mut load.events_count,
+        RequestKind::Control => &mut load.control_count,
+    }
+}
+
+
+/// Counts one request of `kind` in the current window, opening a new window for both kinds once `window` has elapsed; false when `maximum` is exceeded.
+pub fn count_request(load: &mut AgentLoad, kind: RequestKind, now: Instant, window: Duration, maximum: u32) -> bool {
     if now.saturating_duration_since(load.window_started) >= window {
         load.window_started = now;
-        load.window_count = 0;
+        load.events_count = 0;
+        load.control_count = 0;
     }
-    load.window_count = load.window_count.saturating_add(1);
-    load.window_count <= maximum
+    let count = request_count(load, kind);
+    *count = count.saturating_add(1);
+    *count <= maximum
 }
 
 
-/// Refuses with `ResourceExhausted`, counted and logged, an agent above its request rate.
-pub fn admit_request(state: &ServerState, identity: &Identity) -> Result<(), Status> {
+/// Refuses with `ResourceExhausted`, counted and logged, an agent above its request rate for `kind`: batches never use up the requests of the rest.
+pub fn admit_request(state: &ServerState, identity: &Identity, kind: RequestKind) -> Result<(), Status> {
     let now = (state.now)();
     let settings = settings_of(state);
     let window = Duration::from_secs(settings.rate_window_seconds);
     let admitted = {
         let mut loads = lock_load(state);
         let load = loads.entry(identity.clone()).or_insert_with(|| fresh_load(now));
-        count_request(load, now, window, settings.max_requests_per_window)
+        count_request(load, kind, now, window, settings.max_requests_per_window)
     };
     if admitted {
         Ok(())
     } else {
         bump(&state.counters.rate_limited);
-        tracing::warn!(tenant = %identity.tenant, agent = %identity.agent_id, "agent request rate exceeded, request refused");
+        tracing::warn!(tenant = %identity.tenant, agent = %identity.agent_id, ?kind, "agent request rate exceeded, request refused");
         Err(Status::resource_exhausted("request rate exceeded"))
     }
 }

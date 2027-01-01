@@ -24,20 +24,40 @@ env:
   REGISTRY: ghcr.io
   REGISTRY_URL: https://ghcr.io
   REGISTRY_OWNER: sammonsempes
+  HOST_FILES: |-
+    -rw-r--r-- 0/0 ostyr/agent-linux/.ostyr-agent-linux-stage
+    -rw-r--r-- 0/0 ostyr/agent-linux/RELEASE
+    -rw-r--r-- 0/0 ostyr/agent-linux/SHA256SUMS
+    -rw-r--r-- 0/0 ostyr/agent-linux/usr/lib/ostyr/ebpf/LICENSE-exec.o
+    -rw-r--r-- 0/0 ostyr/agent-windows/.ostyr-agent-windows-stage
+    -rw-r--r-- 0/0 ostyr/agent-windows/RELEASE
+    -rw-r--r-- 0/0 ostyr/agent-windows/stage/SHA256SUMS
+    -rw-r--r-- 0/0 ostyr/agent-windows/stage/ostyr-agent-windows.exe
+    -rwxr-xr-x 0/0 ostyr/agent-linux/usr/local/bin/ostyr-agent-linux
+    -rwxr-xr-x 0/0 ostyr/ostyr-stack-watch
+    drwxr-xr-x 0/0 ostyr/
+    drwxr-xr-x 0/0 ostyr/agent-linux/
+    drwxr-xr-x 0/0 ostyr/agent-linux/usr/
+    drwxr-xr-x 0/0 ostyr/agent-linux/usr/lib/
+    drwxr-xr-x 0/0 ostyr/agent-linux/usr/lib/ostyr/
+    drwxr-xr-x 0/0 ostyr/agent-linux/usr/lib/ostyr/ebpf/
+    drwxr-xr-x 0/0 ostyr/agent-linux/usr/local/
+    drwxr-xr-x 0/0 ostyr/agent-linux/usr/local/bin/
+    drwxr-xr-x 0/0 ostyr/agent-windows/
+    drwxr-xr-x 0/0 ostyr/agent-windows/stage/
 
 jobs:
-  build:
+  stage:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 90
     permissions:
       contents: read
     outputs:
       commit: ${{ steps.tag.outputs.commit }}
-    env:
-      BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
-      CARGO_TERM_COLOR: never
+      sums: ${{ steps.sums.outputs.sums }}
     steps:
-      - name: Refuse another ref than main and a malformed version
+      - &refuse_ref
+        name: Refuse another ref than main and a malformed version
         env:
           LC_ALL: C
         run: |
@@ -49,11 +69,13 @@ jobs:
             echo "::error::the version is not MAJOR.MINOR.PATCH in digits"
             exit 1
           fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check out the commit of the tag
+      - &tag
+        name: Check out the commit of the tag
         id: tag
         run: |
           if ! commit="$(git rev-parse --verify --quiet "refs/tags/v$VERSION^{commit}")"; then
@@ -66,6 +88,164 @@ jobs:
           fi
           git checkout --quiet --detach "$commit"
           echo "commit=$commit" >>"$GITHUB_OUTPUT"
+      - &refuse_version
+        name: Refuse a tag whose Cargo.toml says another version
+        run: |
+          python3 -I -c 'import os, sys, tomllib
+          sys.exit(tomllib.load(sys.stdin.buffer)["workspace"]["package"]["version"] != os.environ["VERSION"])' <Cargo.toml \
+            || { echo "::error::the version of Cargo.toml is not $VERSION"; exit 1; }
+      - name: Install the packages of the build host
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes git curl build-essential musl-tools jq python3
+      - &tree
+        name: Put the tree of the tag in /srv/ostyr, owned by root, both directories being new
+        run: |
+          umask 022
+          sudo mkdir --mode 0755 /srv/ostyr /srv/ostyr-stage
+          git -c tar.umask=022 archive HEAD | sudo tar --extract --directory /srv/ostyr
+      - name: Install the toolchains the tag names
+        env: &rustup
+          LC_ALL: C
+          RUSTUP_URL: https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
+          RUSTUP_SHA256: b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+        run: |
+          umask 022
+          pin() {
+            local value
+            value="$(sed --quiet "s/^$2//p" "/srv/ostyr/$1")"
+            [[ "$value" =~ ^$3$ ]] || { echo "::error::$1 does not say '$2' once, in the expected form" >&2; exit 1; }
+            echo "${BASH_REMATCH[1]}"
+          }
+          as_root() {
+            sudo env -i --chdir=/srv/ostyr HOME=/root PATH=/root/.cargo/bin:/usr/bin:/bin "$@"
+          }
+          channel="$(pin rust-toolchain.toml 'channel = ' '"([0-9]+\.[0-9]+\.[0-9]+)"')"
+          target="$(pin deploy/agent-linux/build.sh 'readonly MUSL_TARGET=' '([a-z0-9_]+(-[a-z0-9_]+){3})')"
+          date="$(pin deploy/agent-linux/build.sh 'readonly PINNED_NIGHTLY=nightly-' '([0-9]{4}-[0-9]{2}-[0-9]{2})')"
+          curl --proto '=https' --fail --silent --show-error --max-time 300 --output "$RUNNER_TEMP/rustup-init" "$RUSTUP_URL"
+          echo "$RUSTUP_SHA256  $RUNNER_TEMP/rustup-init" | sha256sum --check --strict
+          chmod 0755 "$RUNNER_TEMP/rustup-init"
+          as_root "$RUNNER_TEMP/rustup-init" -y --no-modify-path --profile minimal --default-toolchain none
+          as_root rustup toolchain install "$channel" --profile minimal --no-self-update \
+            --component clippy --component rustfmt --component llvm-tools-preview --target "$target"
+          as_root lab/ebpf-toolchain.sh "$date"
+      - name: Build the stage of the Linux agent
+        run: sudo env -i HOME=/root PATH=/usr/bin:/bin /srv/ostyr/deploy/agent-linux/build.sh /srv/ostyr-stage
+      - name: Name the release in the stage and print its digests
+        id: sums
+        env:
+          COMMIT: ${{ steps.tag.outputs.commit }}
+        run: |
+          printf 'version %s\ncommit %s\n' "$VERSION" "$COMMIT" >"$RUNNER_TEMP/RELEASE"
+          sudo install --mode 0644 "$RUNNER_TEMP/RELEASE" /srv/ostyr-stage/RELEASE
+          cat /srv/ostyr-stage/SHA256SUMS
+          sums="$(sha256sum </srv/ostyr-stage/SHA256SUMS)"
+          echo "sums=${sums%% *}" >>"$GITHUB_OUTPUT"
+          df -h /
+      - name: Pack the stage with the notices of what is linked in it
+        run: |
+          out="$RUNNER_TEMP/out"
+          toolchains="$(sudo ls /root/.rustup/toolchains)"
+          sudo install -D --mode 0644 /usr/share/doc/musl-dev/copyright "$out/notices/musl"
+          for toolchain in $toolchains; do
+            sudo install --mode 0644 "/root/.rustup/toolchains/$toolchain/share/doc/rust/COPYRIGHT-library.html" "$out/notices/standard-library-$toolchain.html"
+          done
+          sudo tar --create --numeric-owner --transform 's,^ostyr-stage,stage,' --file "$RUNNER_TEMP/stage.tar" --directory /srv ostyr-stage --directory "$out" notices
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stage
+          path: ${{ runner.temp }}/stage.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+      sums: ${{ steps.sums.outputs.sums }}
+    steps:
+      - *refuse_ref
+      - *checkout
+      - *tag
+      - *refuse_version
+      - name: Install the packages of the build host of the Windows agent
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes git curl build-essential gcc-mingw-w64-x86-64 jq python3
+      - *tree
+      - name: Install the toolchain the tag names, with the Windows target
+        env: *rustup
+        run: |
+          umask 022
+          pin() {
+            local value
+            value="$(sed --quiet "s/^$2//p" "/srv/ostyr/$1")"
+            [[ "$value" =~ ^$3$ ]] || { echo "::error::$1 does not say '$2' once, in the expected form" >&2; exit 1; }
+            echo "${BASH_REMATCH[1]}"
+          }
+          as_root() {
+            sudo env -i --chdir=/srv/ostyr HOME=/root PATH=/root/.cargo/bin:/usr/bin:/bin "$@"
+          }
+          channel="$(pin rust-toolchain.toml 'channel = ' '"([0-9]+\.[0-9]+\.[0-9]+)"')"
+          target="$(pin deploy/agent-windows/build.sh 'readonly WINDOWS_TARGET=' '([a-z0-9_]+(-[a-z0-9_]+){3})')"
+          curl --proto '=https' --fail --silent --show-error --max-time 300 --output "$RUNNER_TEMP/rustup-init" "$RUSTUP_URL"
+          echo "$RUSTUP_SHA256  $RUNNER_TEMP/rustup-init" | sha256sum --check --strict
+          chmod 0755 "$RUNNER_TEMP/rustup-init"
+          as_root "$RUNNER_TEMP/rustup-init" -y --no-modify-path --profile minimal --default-toolchain none
+          as_root rustup toolchain install "$channel" --profile minimal --no-self-update \
+            --component clippy --component rustfmt --component llvm-tools-preview --target "$target"
+      - name: Build the stage of the Windows agent
+        run: sudo env -i HOME=/root PATH=/usr/bin:/bin /srv/ostyr/deploy/agent-windows/build.sh /srv/ostyr-win-stage
+      - name: Name the release beside the Windows stage and print its digests
+        id: sums
+        env:
+          COMMIT: ${{ steps.tag.outputs.commit }}
+        run: |
+          agent="$RUNNER_TEMP/out/agent-windows"
+          printf 'version %s\ncommit %s\n' "$VERSION" "$COMMIT" >"$RUNNER_TEMP/RELEASE"
+          sudo install --directory --mode 0755 "$agent" "$agent/stage"
+          sudo install --mode 0644 /dev/null "$agent/.ostyr-agent-windows-stage"
+          sudo install --mode 0644 "$RUNNER_TEMP/RELEASE" "$agent/RELEASE"
+          sudo install --mode 0644 /srv/ostyr-win-stage/ostyr-agent-windows.exe /srv/ostyr-win-stage/SHA256SUMS "$agent/stage"
+          cat "$agent/stage/SHA256SUMS"
+          sums="$(sha256sum <"$agent/stage/SHA256SUMS")"
+          echo "StageDigest ${sums%% *}"
+          echo "sums=${sums%% *}" >>"$GITHUB_OUTPUT"
+          df -h /
+      - name: Pack the Windows stage with the notices of what is linked in it
+        run: |
+          out="$RUNNER_TEMP/out"
+          toolchain="$(sudo ls /root/.rustup/toolchains)"
+          sudo install -D --mode 0644 "/root/.rustup/toolchains/$toolchain/share/doc/rust/COPYRIGHT-library.html" "$out/notices/standard-library-$toolchain.html"
+          sudo install --mode 0644 /usr/share/doc/mingw-w64-common/copyright "$out/notices/mingw-w64"
+          sudo install --mode 0644 /usr/share/doc/gcc-mingw-w64-base/copyright "$out/notices/libgcc"
+          sudo tar --create --numeric-owner --file "$RUNNER_TEMP/windows.tar" --directory "$out" agent-windows notices
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows
+          path: ${{ runner.temp }}/windows.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    needs: [stage, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+    env:
+      BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+      CARGO_TERM_COLOR: never
+    steps:
+      - *refuse_ref
+      - *checkout
+      - *tag
       - name: Refuse an image the runner already holds under one of the four names
         run: |
           for name in $IMAGES; do
@@ -83,10 +263,26 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Build the four images
         run: deploy/compose/build.sh
-      - name: Collect the licence texts of what each image holds, and the program of the host
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: stage
+          path: ${{ runner.temp }}/stage-artifact
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: windows
+          path: ${{ runner.temp }}/windows-artifact
+      - name: Collect the licence texts of what each image holds, and the files of the host
         run: |
           out="$RUNNER_TEMP/added" context=target/deploy-compose/image host=target/deploy-compose/host/ostyr-stack-watch
           platform="$out/ostyr-platform/licenses/ostyr" waf="$out/ostyr-waf/licenses/ostyr"
+          linked() {
+            cargo tree --locked --edges normal --prefix none --format '{p}' "${@:2}" >"$RUNNER_TEMP/tree"
+            jq --raw-output --rawfile tree "$RUNNER_TEMP/tree" '($tree | split("\n") | map(split(" ")[:2] | join(" ")) | unique - [""]) as $linked
+              | ($linked - [.packages[] | "\(.name) v\(.version)"]) as $unknown
+              | if $unknown == [] then .packages[] else error("cargo metadata does not know \($unknown)") end
+              | select(.source != null and IN("\(.name) v\(.version)"; $linked[]))
+              | [.name, .version, .license // "see its text", (.manifest_path | rtrimstr("/Cargo.toml"))] | @tsv' "$1"
+          }
           copy_texts() {
             while IFS=$'\t' read -r name version licence directory; do
               mkdir -p "$1/$name-$version"
@@ -103,13 +299,24 @@ jobs:
           jq --raw-output '.packages[] | select(any(.targets[]; .kind == ["bin"] and IN(.name; $ARGS.positional[]))) | "--package=\(.name)"' \
             "$RUNNER_TEMP/metadata.json" --args "${programs[@]##*/}" >"$RUNNER_TEMP/packages"
           mapfile -t packages <"$RUNNER_TEMP/packages"
-          cargo tree --locked --edges normal --target x86_64-unknown-linux-gnu --prefix none --format '{p}' "${packages[@]}" >"$RUNNER_TEMP/tree"
-          jq --raw-output --rawfile tree "$RUNNER_TEMP/tree" '($tree | split("\n") | map(split(" ")[:2] | join(" "))) as $linked
-            | .packages[] | select(.source != null and IN("\(.name) v\(.version)"; $linked[]))
-            | [.name, .version, .license // "see its text", (.manifest_path | rtrimstr("/Cargo.toml"))] | @tsv' "$RUNNER_TEMP/metadata.json" >"$RUNNER_TEMP/linked"
+          linked "$RUNNER_TEMP/metadata.json" --target x86_64-unknown-linux-gnu "${packages[@]}" >"$RUNNER_TEMP/linked"
           install -D "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$platform/rust/standard-library.html"
           copy_texts "$platform/rust"
           cp --recursive "$platform/rust" "$waf/"
+          mkdir "$RUNNER_TEMP/stage"
+          tar --extract --preserve-permissions --file "$RUNNER_TEMP/stage-artifact/stage.tar" --directory "$RUNNER_TEMP/stage"
+          kernel=crates/ebpf-probes/ebpf/Cargo.toml
+          cargo metadata --locked --format-version 1 --manifest-path "$kernel" >"$RUNNER_TEMP/kernel.json"
+          linked "$RUNNER_TEMP/metadata.json" --target x86_64-unknown-linux-musl --package agent-linux --features ebpf-embedded >"$RUNNER_TEMP/linked"
+          linked "$RUNNER_TEMP/kernel.json" --target bpfel-unknown-none --manifest-path "$kernel" >>"$RUNNER_TEMP/linked"
+          sort --unique --output "$RUNNER_TEMP/linked" "$RUNNER_TEMP/linked"
+          copy_texts "$platform/agent-linux"
+          cp --recursive "$RUNNER_TEMP/stage/notices" "$platform/agent-linux/"
+          mkdir "$RUNNER_TEMP/windows"
+          tar --extract --preserve-permissions --file "$RUNNER_TEMP/windows-artifact/windows.tar" --directory "$RUNNER_TEMP/windows"
+          linked "$RUNNER_TEMP/metadata.json" --target x86_64-pc-windows-gnu --package agent-windows >"$RUNNER_TEMP/linked"
+          copy_texts "$platform/agent-windows"
+          cp --recursive "$RUNNER_TEMP/windows/notices" "$platform/agent-windows/"
           docker build --target caddy-build --tag caddy-build:local "$context/waf"
           container="$(docker create caddy-build:local)"
           mkdir "$waf/go"
@@ -122,7 +329,9 @@ jobs:
           cp deploy/compose/config/crowdsec/LICENSES/* "$out/ostyr-crowdsec/licenses/ostyr/"
           find "$out" -type d -exec chmod 0755 {} + -o -exec chmod 0644 {} +
           install -D --mode 0755 "$host" "$out/ostyr-platform/ostyr/ostyr-stack-watch"
-      - name: Add the licence texts, the program of the host and the labels, and no other change
+          cp --recursive --preserve=mode "$RUNNER_TEMP/stage/stage" "$out/ostyr-platform/ostyr/agent-linux"
+          cp --recursive --preserve=mode "$RUNNER_TEMP/windows/agent-windows" "$out/ostyr-platform/ostyr/agent-windows"
+      - name: Add the licence texts, the files of the host and the labels, and no other change
         env:
           COMMIT: ${{ steps.tag.outputs.commit }}
           LC_ALL: C
@@ -130,7 +339,7 @@ jobs:
           finish() {
             local layers layer outside expected="" image="$RUNNER_TEMP/$1" program=usr/share/ostyr/ostyr-stack-watch
             if [[ "$1" == ostyr-platform ]]; then
-              expected="$(printf 'drwxr-xr-x 0/0 %s/\n-rwxr-xr-x 0/0 %s' "${program%/*}" "$program")"
+              expected="$HOST_FILES"
             fi
             layers="$(docker image inspect --format '{{json .RootFS.Layers}}' "$1:local")"
             printf 'FROM %s:local\nCOPY --chown=0:0 . /usr/share/\n' "$1" | docker build --file - --tag "$1:local" \
@@ -143,10 +352,10 @@ jobs:
             layer="$image/$(jq --raw-output '.[0].Layers[-1]' "$image/manifest.json")"
             tar --list --verbose --numeric-owner --file "$layer" >"$image/list"
             outside="$(sed --regexp-extended '\,^(-rw-r--r-- 0/0 +[0-9]+ [0-9-]+ [0-9:]+ usr/share/licenses/ostyr/.+|drwxr-xr-x 0/0 +0 [0-9-]+ [0-9:]+ usr/(share/(licenses/(ostyr/.*)?)?)?)$,d
-              s/^([^ ]+ [^ ]+) +[0-9]+ [^ ]+ [^ ]+ /\1 /' "$image/list")"
+              s,^([^ ]+ [^ ]+) +[0-9]+ [^ ]+ [^ ]+ usr/share/,\1 ,' "$image/list" | sort)"
             if [[ "$(docker image inspect --format '{{json .RootFS.Layers}}' "$1:local" | jq --compact-output '.[:-1]')" != "$layers" || "$outside" != "$expected" ]]; then
               printf '%s\n' "$outside"
-              echo "::error::$1 is not the layers of before, then one with the licence texts and, for ostyr-platform only, ostyr-stack-watch"
+              echo "::error::$1 is not the layers of before, then one with the licence texts and, for ostyr-platform only, HOST_FILES"
               exit 1
             fi
             if [[ -n "$expected" ]] \
@@ -156,7 +365,7 @@ jobs:
             fi
             rm -rf "$image"
           }
-          finish ostyr-platform "AGPL-3.0-only"
+          finish ostyr-platform "AGPL-3.0-only AND MIT"
           finish ostyr-waf "AGPL-3.0-only AND Apache-2.0"
           finish ostyr-zitadel-init "PostgreSQL AND curl AND MIT AND Apache-2.0"
           finish ostyr-crowdsec "MIT AND Apache-2.0 AND AGPL-3.0-only"
@@ -172,7 +381,7 @@ jobs:
           if-no-files-found: error
 
   push:
-    needs: build
+    needs: [stage, windows, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -185,10 +394,14 @@ jobs:
       - name: Load the images and refuse anything but the four names
         env:
           COMMIT: ${{ needs.build.outputs.commit }}
+          STAGE_COMMIT: ${{ needs.stage.outputs.commit }}
+          WINDOWS_COMMIT: ${{ needs.windows.outputs.commit }}
+          SUMS: ${{ needs.stage.outputs.sums }}
+          WINDOWS_SUMS: ${{ needs.windows.outputs.sums }}
           LC_ALL: C
         run: |
-          if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::the commit of the build job is not a commit id"
+          if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ || "$STAGE_COMMIT" != "$COMMIT" || "$WINDOWS_COMMIT" != "$COMMIT" || ! "$SUMS" =~ ^[0-9a-f]{64}$ || ! "$WINDOWS_SUMS" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::the three jobs did not give the same commit id, or the job of an agent gave no digest"
             exit 1
           fi
           list() {
@@ -204,12 +417,44 @@ jobs:
             exit 1
           fi
           for name in $IMAGES; do
+            kind="$(docker image inspect --format '{{json .Descriptor}}' "$name:local" | jq --raw-output '.mediaType // "one image"')"
+            if [[ "$kind" == *index* || "$kind" == *list* ]]; then
+              echo "::error::$name is a list of images, not one image"
+              exit 1
+            fi
             labels="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$name:local")"
             if [[ "$labels" != "$VERSION $COMMIT" ]]; then
               echo "::error::$name is not labelled with this version and commit"
               exit 1
             fi
           done
+      - name: Refuse files of an agent that its own job did not make
+        env:
+          COMMIT: ${{ needs.build.outputs.commit }}
+          SUMS: ${{ needs.stage.outputs.sums }}
+          WINDOWS_SUMS: ${{ needs.windows.outputs.sums }}
+          LC_ALL: C
+        run: |
+          container="$(docker create --network none --pull never ostyr-platform:local)"
+          docker cp "$container:/usr/share/ostyr" - >"$RUNNER_TEMP/host.tar"
+          docker rm "$container"
+          files="$(tar --list --verbose --numeric-owner --file "$RUNNER_TEMP/host.tar" | sed --regexp-extended 's/^([^ ]+ [^ ]+) +[0-9]+ [^ ]+ [^ ]+ /\1 /' | sort)"
+          if ! diff <(echo "$HOST_FILES") <(echo "$files"); then
+            echo "::error::ostyr-platform does not hold exactly the files of the host"
+            exit 1
+          fi
+          mkdir "$RUNNER_TEMP/host"
+          tar --extract --file "$RUNNER_TEMP/host.tar" --directory "$RUNNER_TEMP/host"
+          same_agent() {
+            if [[ "$(sha256sum <"$2/SHA256SUMS")" != "$3  -" || -s "$1/.ostyr-$1-stage" ]] || ! (cd "$2" && sha256sum --check --strict SHA256SUMS) \
+              || ! printf 'version %s\ncommit %s\n' "$VERSION" "$COMMIT" | cmp - "$1/RELEASE"; then
+              echo "::error::the $1 of ostyr-platform is not the one of its own job, or is not of this release"
+              exit 1
+            fi
+          }
+          cd "$RUNNER_TEMP/host/ostyr"
+          same_agent agent-linux agent-linux "$SUMS"
+          same_agent agent-windows agent-windows/stage "$WINDOWS_SUMS"
       - name: Refuse a version the registry already holds
         env:
           TOKEN: ${{ github.token }}
@@ -236,9 +481,10 @@ jobs:
         env:
           COMMIT: ${{ needs.build.outputs.commit }}
           TOKEN: ${{ github.token }}
+          WINDOWS_SUMS: ${{ needs.windows.outputs.sums }}
         run: |
           echo "$TOKEN" | docker login "$REGISTRY" --username "$GITHUB_ACTOR" --password-stdin
-          printf 'Version %s, commit %s\n\n' "$VERSION" "$COMMIT" >>"$GITHUB_STEP_SUMMARY"
+          printf 'Version %s, commit %s\n\nStageDigest of the Windows agent: %s\n\n' "$VERSION" "$COMMIT" "$WINDOWS_SUMS" >>"$GITHUB_STEP_SUMMARY"
           for name in $IMAGES; do
             reference="$REGISTRY/$REGISTRY_OWNER/$name"
             docker tag "$name:local" "$reference:$VERSION"

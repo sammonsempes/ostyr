@@ -10,7 +10,7 @@ use dns_rpz::error::{PolicyError, ReloadError};
 use dns_rpz::limits::{MAX_CAPTURE_BYTES, NEW_ZONE_ON_DISK};
 use dns_rpz::model::{Capture, CommandStatus, ReloadVerdict, Reloader};
 use dns_rpz::policy::{validate_policy, Action, Policy};
-use dns_rpz::types::{ReadbackFn, RunnerFn};
+use dns_rpz::types::{MonotonicFn, ReadbackFn, RunnerFn};
 use dns_rpz::unbound::{
     captured_text, reaped, reload_zone, render_unbound_config, run_capture, run_readback, run_reload, run_with_deadline, served_serial,
 };
@@ -18,10 +18,11 @@ use dns_rpz::unbound::{
 use dns_rpz::unbound::{group_kill_result, run_capture_with};
 #[cfg(unix)]
 use rustix::io::Errno;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 
@@ -64,6 +65,18 @@ const CAPTURE_FACTOR: u64 = 2;
 
 
 const NEW_SERIAL: u32 = 2_026_110_301;
+
+
+const OLD_SERIAL: u32 = 2_026_110_200;
+
+
+const FAST_SECONDS: u64 = 3;
+
+
+const BOTH_COMMANDS_CALLS: usize = 4;
+
+
+const MARKER: &str = "line-of-a-refused-file";
 
 
 const POLLS: usize = 200;
@@ -153,11 +166,13 @@ fn each_override_and_the_default_log_name_are_rendered() -> TestResult {
 
 
 #[test]
-fn the_runner_gets_the_command_the_zone_and_the_deadline() -> TestResult {
+fn the_runner_gets_the_command_the_arguments_and_the_deadline() -> TestResult {
     let mut policy = sample_policy();
     policy.unbound.command = "/usr/sbin/unbound-control".to_owned();
-    let text = "/usr/sbin/unbound-control auth_zone_reload rpz.example.org 10".len();
-    assert!(matches!(run_reload(&policy, &echoing_runner), Err(ReloadError::Failed(Some(code))) if usize::try_from(code)? == text));
+    let text = "/usr/sbin/unbound-control auth_zone_reload rpz.example.org 60".len();
+    let arguments = ["auth_zone_reload".to_owned(), "rpz.example.org".to_owned()];
+    let result = run_reload(&policy, &echoing_runner, &arguments, LONG_DEADLINE);
+    assert!(matches!(result, Err(ReloadError::Failed(Some(code))) if usize::try_from(code)? == text));
     Ok(())
 }
 
@@ -165,13 +180,16 @@ fn the_runner_gets_the_command_the_zone_and_the_deadline() -> TestResult {
 #[test]
 fn the_runner_outcomes_map_to_results() -> TestResult {
     let policy = sample_policy();
-    assert!(run_reload(&policy, &succeeding_runner).is_ok());
-    assert!(matches!(run_reload(&policy, &failing_runner), Err(ReloadError::Failed(Some(1)))));
+    assert!(run_reload(&policy, &succeeding_runner, &[], LONG_DEADLINE).is_ok());
     assert!(matches!(
-        run_reload(&policy, &timing_out_runner),
+        run_reload(&policy, &failing_runner, &[], LONG_DEADLINE),
+        Err(ReloadError::Failed(Some(1)))
+    ));
+    assert!(matches!(
+        run_reload(&policy, &timing_out_runner, &[], LONG_DEADLINE),
         Err(ReloadError::TimedOut(DEFAULT_SECONDS))
     ));
-    assert!(matches!(run_reload(&policy, &broken_runner), Err(ReloadError::Io(_))));
+    assert!(matches!(run_reload(&policy, &broken_runner, &[], LONG_DEADLINE), Err(ReloadError::Io(_))));
     Ok(())
 }
 
@@ -187,6 +205,11 @@ fn failing_readback(_program: &str, _arguments: &[String], _deadline: Duration) 
 
 
 fn reload_text(runner: &RunnerFn, readback: &ReadbackFn) -> Result<(ReloadVerdict, String), Box<dyn std::error::Error>> {
+    reload_text_at(runner, readback, &Instant::now)
+}
+
+
+fn reload_text_at(runner: &RunnerFn, readback: &ReadbackFn, now: &MonotonicFn) -> Result<(ReloadVerdict, String), Box<dyn std::error::Error>> {
     init_logging();
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let log = genesis_log(Shared(Arc::clone(&buffer)));
@@ -197,6 +220,7 @@ fn reload_text(runner: &RunnerFn, readback: &ReadbackFn) -> Result<(ReloadVerdic
         &Reloader {
             runner,
             readback,
+            now,
             audit: &audit,
             context: &zone_context,
         },
@@ -204,6 +228,183 @@ fn reload_text(runner: &RunnerFn, readback: &ReadbackFn) -> Result<(ReloadVerdic
     );
     let written = buffer.lock().unwrap_or_else(PoisonError::into_inner).clone();
     Ok((verdict, String::from_utf8(written)?))
+}
+
+
+struct Scene {
+    fast_seconds: u64,
+    readback_seconds: u64,
+    fast: CommandStatus,
+    second: CommandStatus,
+    fast_serves: bool,
+    second_serves: bool,
+}
+
+
+const REFUSED: Scene = Scene {
+    fast_seconds: FAST_SECONDS,
+    readback_seconds: 1,
+    fast: CommandStatus::Success,
+    second: CommandStatus::Success,
+    fast_serves: false,
+    second_serves: true,
+};
+
+
+struct Seen {
+    verdict: ReloadVerdict,
+    audit: String,
+    calls: Vec<String>,
+}
+
+
+/// One reload against an Unbound played on a paused clock: only the commands of the scene make the time pass.
+fn play(scene: &Scene) -> Result<Seen, Box<dyn std::error::Error>> {
+    init_logging();
+    let start = Instant::now();
+    let elapsed = Cell::new(Duration::ZERO);
+    let served = Cell::new(OLD_SERIAL);
+    let calls = RefCell::new(Vec::new());
+    let runner = |_program: &str, arguments: &[String], deadline: Duration| {
+        calls.borrow_mut().push(format!("{} within {}", arguments.join(" "), deadline.as_secs()));
+        let fast = arguments.first().is_some_and(|word| word == "fast_reload");
+        let (seconds, status, serves) = if fast {
+            (scene.fast_seconds, scene.fast, scene.fast_serves)
+        } else {
+            (1, scene.second, scene.second_serves)
+        };
+        elapsed.set(elapsed.get() + Duration::from_secs(seconds));
+        if serves {
+            served.set(NEW_SERIAL);
+        }
+        Ok(status)
+    };
+    let readback = |_program: &str, arguments: &[String], deadline: Duration| {
+        calls.borrow_mut().push(format!("{} within {}", arguments.join(" "), deadline.as_secs()));
+        elapsed.set(elapsed.get() + Duration::from_secs(scene.readback_seconds));
+        Ok(format!("{POLICY_ZONE}\tserial {}\n", served.get()))
+    };
+    let (verdict, audit) = reload_text_at(&runner, &readback, &|| start + elapsed.get())?;
+    let seen_calls = calls.borrow().clone();
+    Ok(Seen {
+        verdict,
+        audit,
+        calls: seen_calls,
+    })
+}
+
+
+#[test]
+fn a_new_serial_after_fast_reload_runs_no_second_command() -> TestResult {
+    let seen = play(&Scene {
+        fast_serves: true,
+        ..REFUSED
+    })?;
+    assert_eq!(seen.verdict, ReloadVerdict::Applied);
+    assert_eq!(seen.calls, ["fast_reload within 10", "list_auth_zones within 10"]);
+    assert!(
+        seen.audit
+            .contains("applied: Unbound serves serial 2026110301; fast_reload: the command succeeded\""),
+        "{}",
+        seen.audit
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_refusal_with_exit_zero_runs_the_zone_reload_once_in_the_time_left() -> TestResult {
+    let seen = play(&REFUSED)?;
+    assert_eq!(seen.verdict, ReloadVerdict::Applied);
+    assert_eq!(
+        seen.calls,
+        [
+            "fast_reload within 10",
+            "list_auth_zones within 10",
+            "auth_zone_reload rpz.example.org within 6",
+            "list_auth_zones within 10"
+        ]
+    );
+    assert!(
+        seen.audit.contains(
+            "applied: Unbound serves serial 2026110301; fast_reload: the command succeeded, then Unbound serves serial 2026110200, \
+not 2026110301; auth_zone_reload rpz.example.org: the command succeeded"
+        ),
+        "{}",
+        seen.audit
+    );
+    Ok(())
+}
+
+
+#[test]
+fn an_unbound_without_the_command_is_reloaded_by_the_zone_reload() -> TestResult {
+    let seen = play(&Scene {
+        fast: CommandStatus::Failed(Some(1)),
+        ..REFUSED
+    })?;
+    assert_eq!(seen.verdict, ReloadVerdict::Applied);
+    assert_eq!(seen.calls.len(), BOTH_COMMANDS_CALLS);
+    Ok(())
+}
+
+
+#[test]
+fn two_commands_that_leave_the_old_serial_are_failed_and_the_zone_stays_on_disk() -> TestResult {
+    let seen = play(&Scene {
+        fast: CommandStatus::Failed(Some(1)),
+        second: CommandStatus::Failed(Some(1)),
+        second_serves: false,
+        ..REFUSED
+    })?;
+    assert_eq!(seen.verdict, ReloadVerdict::Failed);
+    assert_eq!(seen.calls.len(), BOTH_COMMANDS_CALLS);
+    assert!(
+        seen.audit.contains("failed: Unbound serves serial 2026110200, not 2026110301") && seen.audit.contains(NEW_ZONE_ON_DISK),
+        "{}",
+        seen.audit
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_zone_reload_is_not_started_once_the_deadline_is_spent() -> TestResult {
+    let spent_by_the_command = play(&Scene {
+        fast_seconds: DEFAULT_SECONDS,
+        fast: CommandStatus::TimedOut,
+        ..REFUSED
+    })?;
+    let spent_by_the_readback = play(&Scene {
+        fast_seconds: DEFAULT_SECONDS - 1,
+        ..REFUSED
+    })?;
+    for seen in [spent_by_the_command, spent_by_the_readback] {
+        assert_eq!(seen.verdict, ReloadVerdict::Failed);
+        assert_eq!(seen.calls, ["fast_reload within 10", "list_auth_zones within 10"]);
+        assert!(seen.audit.contains("auth_zone_reload: not started, no time left"), "{}", seen.audit);
+        assert!(seen.audit.contains(NEW_ZONE_ON_DISK), "{}", seen.audit);
+    }
+    Ok(())
+}
+
+
+#[test]
+fn no_text_of_the_control_command_reaches_the_audit_or_the_log() -> TestResult {
+    let logged = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&logged);
+    init_logging();
+    let subscriber = tracing_subscriber::fmt().with_writer(move || Shared(Arc::clone(&sink))).finish();
+    let printing = |_program: &str, _arguments: &[String], deadline: Duration| run_with_deadline("echo", &[MARKER.to_owned()], deadline);
+    let (verdict, audit) = tracing::subscriber::with_default(subscriber, || reload_text(&printing, &listing_of("2026110200")))?;
+    let log = String::from_utf8(logged.lock().unwrap_or_else(PoisonError::into_inner).clone())?;
+    assert_eq!(verdict, ReloadVerdict::Failed);
+    assert!(
+        log.contains("fast_reload did not serve the new zone") && log.contains("Unbound zone reload failed"),
+        "{log}"
+    );
+    assert!(!log.contains(MARKER) && !audit.contains(MARKER), "{log}{audit}");
+    Ok(())
 }
 
 
@@ -271,6 +472,7 @@ fn an_audit_failure_does_not_hide_the_reload_result() -> TestResult {
     let reloader = Reloader {
         runner: &succeeding_runner,
         readback: &listing_of("2026110301"),
+        now: &Instant::now,
         audit: &audit,
         context: &zone_context,
     };

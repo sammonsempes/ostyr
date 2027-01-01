@@ -21,8 +21,8 @@ use platform::terminal_bridge::{
     MAX_SESSION_STEPS, ROW_UNSETTLED, SUBJECT_IN, SUBJECT_OUT,
 };
 use platform::terminal_caps::{
-    join, live_count, new_table, reserve, session_sides, start_recording, AgentSide, CapLimits, CapRefusal, CapTable, Joined, LiveKey, QueuedItem,
-    Reservation, SessionTerms, STATE_CLOSING, STATE_JOINED, STATE_RECORDED,
+    join, live_count, new_table, reserve, session_sides, start_recording, stop_table, AgentSide, CapLimits, CapRefusal, CapTable, Joined, LiveKey,
+    QueuedItem, Reservation, SessionTerms, STATE_CLOSING, STATE_JOINED, STATE_RECORDED,
 };
 use platform::terminal_wire::ClientItem;
 use remote_shell::claim_model::SecretStore;
@@ -239,7 +239,7 @@ async fn until(server: &Server, condition: impl Fn(&Wire) -> bool) -> TestResult
 }
 
 
-struct Rig {
+pub struct Rig {
     server: Server,
     table: Arc<CapTable>,
     secrets: Arc<SecretStore>,
@@ -367,6 +367,7 @@ async fn ends_on(
         },
         subscription,
         loss: rig.losses.subscribe(),
+        stop: rig.table.stop.subscribe(),
         poll: POLL,
         max_steps,
         input,
@@ -1657,6 +1658,7 @@ pub struct SteppedBridge {
     pub path: Arc<ShellPath>,
     pub ends: SessionEnds,
     pub register: SqlSeen,
+    pub began: Instant,
 }
 
 
@@ -1669,6 +1671,7 @@ async fn bridge_under(wall: fn() -> u64) -> Result<SteppedBridge, TestError> {
         issued_at: FIXED_WALL,
         ..session_request()
     };
+    let began = Instant::now();
     let mut ends = timeout(HANG_GUARD, bridge_ends(&path, &request)).await??;
     let register = register_opened_at(i64::try_from(FIXED_WALL)?);
     ends.wiring.store = sql_store(&register);
@@ -1678,6 +1681,7 @@ async fn bridge_under(wall: fn() -> u64) -> Result<SteppedBridge, TestError> {
         path,
         ends,
         register,
+        began,
     })
 }
 
@@ -1695,7 +1699,7 @@ async fn the_session_clock_never_starts_before_the_order() -> TestResult {
         assert!(lock(&bridge.server.hub).subscriptions.iter().any(|seen| seen.pattern == out_subject()));
         let joined = join(&bridge.path.runtime.terminal, TENANT, SESSION)?;
         for read in [(bridge.ends.wiring.clock)(), (joined.clock)()] {
-            assert!(read >= from && read < from + HANG_GUARD.as_secs(), "{read} from {from}");
+            assert!(read >= from && read <= from + bridge.began.elapsed().as_secs(), "{read} from {from}");
         }
     }
     Ok(())
@@ -1734,6 +1738,18 @@ async fn forty_refusals_leave_the_row_open_with_one_error_line() -> TestResult {
     let lines: Vec<&str> = log.lines().filter(|line| line.contains("terminal_row")).collect();
     assert_eq!(lines.len(), 1);
     assert!(lines.iter().all(|line| line.contains("ERROR") && line.contains(SESSION)));
+    Ok(())
+}
+
+
+/// A stored value that cannot be read is tried again too: an earlier try may have committed.
+#[tokio::test]
+async fn an_unreadable_stored_value_is_tried_forty_times() -> TestResult {
+    let (_server, _path, mut ends) = ready_ends().await?;
+    let tries = RowTries::default();
+    ends.wiring.store = counting_store(&tries, |_before| Err(StoreError::StoredValue { field: "close_reason" }));
+    assert!(took(only_the_row_close(ends).await?, ROW_PAUSE * (ROW_TRIES - 1)));
+    assert_eq!(tries_of(&tries).len(), usize::try_from(ROW_TRIES)?);
     Ok(())
 }
 
@@ -2353,6 +2369,91 @@ async fn one_stalled_session_does_not_slow_another() -> TestResult {
     assert_eq!(stalled.input.capacity(), IN_THE_WINDOW - 1);
     handles.iter().for_each(tokio::task::JoinHandle::abort);
     Ok(())
+}
+
+
+/// The stop is heard once: the agent gets the platform's end and its own is still read, before the timers.
+#[tokio::test]
+async fn the_agents_end_is_read_after_the_stop() -> TestResult {
+    let (server, path, mut ends) = ready_ends().await?;
+    let rows = ClosedRows::default();
+    ends.wiring.store = store_of(&rows, 1);
+    ends.poll = AN_HOUR;
+    let mut joined = join(&path.runtime.terminal, TENANT, SESSION)?;
+    let handle = tokio::spawn(run_session(ends));
+    inject(&server, &out_subject(), None, &[0])?;
+    until(&server, |wire| {
+        wire.published.iter().filter(|(on, _body)| *on == in_subject()).count() == 1
+    })
+    .await?;
+    assert_eq!(stop_table(&path.runtime.terminal), Some(1));
+    until(&server, |wire| {
+        wire.published.iter().filter(|(on, _body)| *on == in_subject()).count() == SECOND
+    })
+    .await?;
+    assert_eq!(platform_words(&server)?, ["tick", "end"]);
+    let mut message = vec![1];
+    message.extend_from_slice(&seal(&mut agent_channel()?.send, &Outgoing::End { reason: 0 })?);
+    inject(&server, &out_subject(), None, &message)?;
+    assert_eq!(finished(handle).await?, CloseReason::ChannelDead);
+    let mut agent_ended = false;
+    for _item in 0..ITEMS_CAPACITY {
+        if let Ok(queued) = joined.items.try_recv() {
+            agent_ended = agent_ended || matches!(queued.item, AgentItem::Ended { authenticated: true, .. });
+        }
+    }
+    assert!(agent_ended, "the agent's own end was not read");
+    assert_eq!(*rows.lock().map_err(|_| "poisoned")?, [(SESSION.to_owned(), "channel_dead".to_owned())]);
+    Ok(())
+}
+
+
+/// An open reserved its bridge before the stop and starts it after: the stop is seen all the same.
+#[tokio::test]
+async fn a_session_started_after_the_stop_ends_at_once() -> TestResult {
+    let rig = new_rig().await?;
+    stop_after_the_reservation(&rig, false).await?;
+    let late = new_rig().await?;
+    stop_after_the_reservation(&late, true).await
+}
+
+
+/// `seen` says that the receiver already saw the value of the stop, as a wait for a change would need it unseen.
+async fn stop_after_the_reservation(rig: &Rig, seen: bool) -> TestResult {
+    let mut ends = ends_of(rig, 1, MAX_SESSION_STEPS).await?;
+    ends.poll = AN_HOUR;
+    assert_eq!(stop_table(&rig.table), Some(1));
+    if seen {
+        ends.stop.mark_unchanged();
+    }
+    assert_eq!(finished(tokio::spawn(run_session(ends))).await?, CloseReason::ChannelDead);
+    assert_eq!(closed_rows(rig)?, [(SESSION.to_owned(), "channel_dead".to_owned())]);
+    assert_eq!(live_count(&rig.table), 0);
+    Ok(())
+}
+
+
+/// Real bridges on the table of another test; their rows are its `closed_rows`.
+pub async fn rig_on(table: &Arc<CapTable>) -> Result<Rig, TestError> {
+    Ok(Rig {
+        table: Arc::clone(table),
+        ..new_rig().await?
+    })
+}
+
+
+/// The bridge of one session, not attached yet, on sides reserved by the caller.
+pub async fn bridge_on(rig: &Rig, session: &str, sides: (AgentSide, Arc<Reservation>)) -> TestResult {
+    let ends = ends_on(rig, session, 1, MAX_SESSION_STEPS, sides).await?;
+    drop(tokio::spawn(run_session(ends)));
+    Ok(())
+}
+
+
+pub fn rows_closed_by(rig: &Rig) -> Result<Vec<(String, String)>, TestError> {
+    let mut rows = closed_rows(rig)?;
+    rows.sort();
+    Ok(rows)
 }
 
 

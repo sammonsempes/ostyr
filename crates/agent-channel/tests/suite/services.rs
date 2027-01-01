@@ -7,7 +7,7 @@ use crate::types::{Stored, TestResult};
 use agent_channel::client::{connect_channel, heartbeat, open_event_stream, push_events, run_commands, status_error};
 use agent_channel::error::{ChannelError, SinkRefusal};
 use agent_channel::limits::{admit_request, check_claim, claim_matches, count_request, fresh_load, open_stream};
-use agent_channel::model::{ChannelSettings, CommandVerdict, Identity, DEFAULT_MAX_MESSAGE_BYTES, MAX_HANDSHAKE_TIMEOUT_SECONDS};
+use agent_channel::model::{ChannelSettings, CommandVerdict, Identity, RequestKind, DEFAULT_MAX_MESSAGE_BYTES, MAX_HANDSHAKE_TIMEOUT_SECONDS};
 use agent_channel::proto::{BeatRequest, CommandReport, EventBatch, SubscribeRequest};
 use agent_channel::services::{beat, open_push, report, sink_failure, subscribe};
 use agent_channel::tls::client_config;
@@ -288,7 +288,7 @@ async fn a_batch_flood_is_refused_and_counted() -> TestResult {
     let outcome = bounded(push_events(session.channel.clone(), (1..=FLOOD_BATCHES).map(batch).collect())).await?;
     assert_eq!(status_code(outcome), Some(Code::ResourceExhausted));
     assert_eq!(counter(&state.counters.rate_limited), 1);
-    assert_eq!(stored_count(&stored)?, usize::try_from(FLOOD_LIMIT - 1)?);
+    assert_eq!(stored_count(&stored)?, usize::try_from(FLOOD_LIMIT)?);
     finish_session(session).await
 }
 
@@ -344,9 +344,9 @@ fn the_rate_window_restarts_when_it_has_elapsed() -> TestResult {
     let start = Instant::now();
     let window = Duration::from_secs(1);
     let mut load = fresh_load(start);
-    assert!(count_request(&mut load, start, window, 1));
-    assert!(!count_request(&mut load, start, window, 1));
-    assert!(count_request(&mut load, start + window, window, 1));
+    assert!(count_request(&mut load, RequestKind::Events, start, window, 1));
+    assert!(!count_request(&mut load, RequestKind::Events, start, window, 1));
+    assert!(count_request(&mut load, RequestKind::Events, start + window, window, 1));
     Ok(())
 }
 
@@ -356,7 +356,9 @@ fn admission_refuses_above_the_rate() -> TestResult {
     let _logging = scoped_logging();
     let (state, _stored) = recording_state(settings(|base| base.max_requests_per_window = 0));
     assert_eq!(
-        admit_request(&state, &agent_identity()).err().map(|status| status.code()),
+        admit_request(&state, &agent_identity(), RequestKind::Events)
+            .err()
+            .map(|status| status.code()),
         Some(Code::ResourceExhausted)
     );
     Ok(())

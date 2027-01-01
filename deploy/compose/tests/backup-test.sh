@@ -257,6 +257,7 @@ fresh() {
     printf 'host: lab.example\ndate: 2026-12-24T10:00:00Z\n' >"$compose/secrets/install-done"
     printf 'MARKER-SECRET-ONE\n' >"$compose/secrets/pg_password"
     : >"$compose/secrets/.lock"
+    write_command_files "$compose/secrets"
     chmod 0600 "$compose"/secrets/* "$compose/secrets/.lock"
     chown 61999:61998 "$compose/secrets/pg_password"
     install -d -m 0700 "$case_dir/lib"
@@ -265,6 +266,13 @@ fresh() {
     touch -d 2020-01-01 "$case_dir/lib/last-success" "$case_dir/out/$OLD_BACKUP"
     : >"$case_dir/log"
     render
+}
+
+# write_command_files <directory>: what the check of the command keys looks at, the number of lines and the seven names.
+write_command_files() {
+    local name
+    printf '%37s' '' | tr ' ' '\n' >"$1/command-keys.yaml"
+    for name in command_routine_seed command_update_seed command_policy_seed command_av_scan_seed command_deploy_seed command_shell_seed; do printf '%064d\n' 0 >"$1/$name"; done
 }
 
 # hook <regex on "tool arguments"> <bash text>: runs in the wrapper before the real program.
@@ -373,7 +381,7 @@ left_out_is_said() {
     for name in chdata natsdata pgdata relayspool waflog wafownlog; do
         said "not saved: the volume $name: " || return 1
     done
-    said "not saved: feeds/ and intel-feeds/"
+    said "not saved: feeds/ and intel-feeds/ (fetched again), packages/ (you build and sign them again)"
 }
 
 line_of() {
@@ -1251,6 +1259,25 @@ directory_is_made() {
     printf 'directory=%s/absent/made\n' "$case_dir" >"$compose/config/backup.conf"
     run_backup
     [[ "$status" -eq 1 && ! -e "$case_dir/absent" ]] && said "its parent must exist"
+}
+
+# The state between the git pull of an upgrade and init.sh (19 lines and three seeds, or 7 and one), then a lost file. The last good backup must stay where it is.
+missing_command_keys_are_refused() {
+    local make
+    for make in 'printf "%19s" "" | tr " " "\n" >command-keys.yaml; rm command_av_scan_seed command_deploy_seed command_shell_seed' 'printf "%7s" "" | tr " " "\n" >command-keys.yaml' \
+        'rm command-keys.yaml' 'rm command*' 'mv command-keys.yaml x; ln -s x command-keys.yaml' 'printf "%2048s" "" >>command-keys.yaml'; do
+        fresh || return 1
+        (cd "$compose/secrets" && eval "$make")
+        run_backup
+        failed_cleanly && said 'no backup is made: secrets/command-keys.yaml does not hold the six command keys' && said 'from ./init.sh lab.example on' && ! grep -qE '^(docker|find .*/out)' "$case_dir/log" \
+            && [[ -f "$case_dir/out/$OLD_BACKUP" ]] || because "$make" || return 1
+    done
+    for make in command_routine_seed command_update_seed command_policy_seed command_av_scan_seed command_deploy_seed command_shell_seed; do
+        fresh || return 1
+        rm "$compose/secrets/$make"
+        run_backup
+        failed_cleanly && said "no backup is made: secrets/$make is missing" && ! grep -qE '^(docker|find .*/out)' "$case_dir/log" || because "$make" || return 1
+    done
 }
 
 unfinished_installation_is_refused() {
@@ -2142,6 +2169,7 @@ run_checks() {
     expect linked_directory linked_directory_is_refused
     expect made_directory directory_is_made
     expect unfinished_install unfinished_installation_is_refused
+    expect missing_command_keys missing_command_keys_are_refused
     expect commit_settings local_commit_on_the_settings
     expect commit_product local_commit_on_the_product
     expect commit_merge base_after_a_merge
@@ -2364,7 +2392,13 @@ run_mutants() {
     run_mutant done_file_unchecked unfinished_install '[ "$(stat -c %u:%a:%h "$DONE_FILE")" = 0:600:1 ]' 'true'
     run_mutant done_absent_accepted unfinished_install '[ ! -L "$DONE_FILE" ] && [ -f "$DONE_FILE" ] && [ "$(stat -c %u:%a:%h "$DONE_FILE")" = 0:600:1 ] ||' '[ -e "$DONE_FILE" ] || return 0; true ||'
     run_mutant done_host_unchecked unfinished_install '[[ $first =~ $HOST_LINE_RE ]] ||' '[[ $first =~ $HOST_LINE_RE ]] || BASH_REMATCH=(a b) ||'
-    run_mutant done_checked_late unfinished_install $'check_install\ncheck_clone ||' $'check_databases\ncheck_install\ncheck_clone ||'
+    run_mutant done_checked_late unfinished_install $'check_install\ncheck_command_keys\ncheck_clone ||' $'check_databases\ncheck_install\ncheck_command_keys\ncheck_clone ||'
+    run_mutant command_keys_unchecked missing_command_keys $'check_install\ncheck_command_keys\ncheck_clone ||' $'check_install\ncheck_clone ||'
+    run_mutant command_keys_checked_late missing_command_keys $'check_install\ncheck_command_keys\ncheck_clone ||' $'check_install\ncheck_databases\ncheck_command_keys\ncheck_clone ||'
+    run_mutant command_keys_three_enough missing_command_keys '[ "$line_count" -eq "$COMMAND_KEY_LINES" ]' '[ "$line_count" -ge 19 ]'
+    run_mutant command_seeds_unchecked missing_command_keys '[ ! -L "$SECRETS_DIR/$name" ] && [ -f "$SECRETS_DIR/$name" ]' 'true'
+    run_mutant command_keys_size_unread missing_command_keys '[ "$(stat -c %s "$COMMAND_KEYS_FILE")" -le "$MAX_COMMAND_KEYS_BYTES" ]' 'true'
+    run_mutant command_keys_link_followed missing_command_keys '[ ! -L "$COMMAND_KEYS_FILE" ] && ' ''
     run_mutant head_as_base commit_settings '    base="$head"
     if' $'    base="$head"; walk=""\n    if'
     run_mutant patch_left_out commit_product 'members+=(clone.patch)' ':'

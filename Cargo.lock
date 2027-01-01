@@ -171,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "agent-command"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "agent-command",
  "atomicwrites",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "agent-linux"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "agent-channel",
  "agent-command",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "agent-windows"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "agent-channel",
  "agent-command",
@@ -1788,6 +1788,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq 3.5.1",
+ "visible-text",
  "webpki-roots 1.0.11",
 ]
 
@@ -8792,6 +8793,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "log",
  "maud",
  "oncall",
  "patch-rollout",

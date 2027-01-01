@@ -1,4 +1,4 @@
-use agent_command::model::TrustedKeys;
+use agent_command::model::{TrustedKey, TrustedKeys};
 use arc_swap::ArcSwap;
 use command_issue::key::Pair;
 use std::sync::{Arc, Mutex};
@@ -7,11 +7,16 @@ use std::sync::{Arc, Mutex};
 pub type Sent = Arc<Mutex<Vec<String>>>;
 
 
+/// One change of a listed key.
+pub type KeyEdit = fn(&mut TrustedKey);
+
+
 #[derive(Debug, Clone, Copy)]
 pub enum Kind {
     Ping,
     Shell,
     Deploy,
+    Scan,
 }
 
 
@@ -21,4 +26,5 @@ pub struct Slots {
     pub routine: ArcSwap<Pair>,
     pub shell: ArcSwap<Pair>,
     pub deploy: ArcSwap<Pair>,
+    pub av_scan: ArcSwap<Pair>,
 }

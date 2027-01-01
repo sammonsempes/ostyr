@@ -1,4 +1,4 @@
-use crate::binary::{accepting, address_of, audit_after, fake_with, guarded_start, write_site, MAX_AUDIT_EVENTS};
+use crate::binary::{accepting, address_of, audit_after, fake_with, guarded_start, write_site, CLOSED_PORT, MAX_AUDIT_EVENTS};
 use crate::command_confirm::{
     approval_row, approved, cells_of, classed, confirmed, digest_for, digest_of, frozen_clock, gate_rows, last_issue, last_reason, map_text, mapped,
     pending, pending_at, plant, policy_action, proof_for, proof_held, prove, requested, site_now, state_of, update_action, with_request, Cells,
@@ -7,6 +7,7 @@ use crate::command_confirm::{
 use crate::commands::{audit_text, body_of, code_of, post, published, site_with_clock, site_with_runtime, Site, HANG_GUARD};
 use crate::commands_sensitive::{admin_post, policies, policy_body, sensitive_lines, session_for, site_of, update_body, FULL};
 use crate::commands_site::{capture, commands_lines, logged};
+use crate::events::write_settings;
 use crate::fixture::{config_in, seed_accounts, ANALYST, APPROVER, COMMANDER, PASSWORD, POLICIER, READER, UPDATER};
 use crate::shell_open::http;
 use crate::types::{TestError, TestResult};
@@ -33,6 +34,7 @@ use platform::command_approval::{
     SETTING_AGENT_MAP_FILE, SETTING_APPROVAL_POLICY_FILE,
 };
 use platform::commands::{append_record, run_issue, Caller, CommandsState, IssueBody, AUDIT_DECLARED_KEYS};
+use platform::events::SETTING_EVENTS_SETTINGS;
 use remote_shell::agent_map::{criticality_of_word, load_agent_map};
 use remote_shell::command_request_model::{CommandBinding, CommandRow};
 use remote_shell::error::{ApprovalError, PolicyError, StoreError};
@@ -44,6 +46,7 @@ use std::fs;
 use std::io::BufReader;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::PoisonError;
 use time::OffsetDateTime;
@@ -99,6 +102,10 @@ const SEVENTEEN: usize = 17;
 
 
 const NINE_ORDERS: usize = 9;
+
+
+/// An update is judged once before its machine is asked for, and wholly again before its request is used.
+const LOOKED_THEN_USED: [&str; 5] = ["read", "evidence", "read", "evidence", "consume"];
 
 
 const OLD_REQUEST: i64 = 200;
@@ -209,6 +216,10 @@ fn only_update_change_policy_and_deploy_package_need_a_confirmed_request() -> Te
         settle_seconds: 0,
     };
     assert!(requires_approval(&deploy));
+    let scan = IssueAction::AvScan {
+        path: "/srv/a.bin".to_owned(),
+    };
+    assert!(!requires_approval(&scan));
     assert_eq!(
         [
             requires_approval(&IssueAction::Ping),
@@ -559,7 +570,7 @@ async fn a_confirmed_request_is_consumed_and_issued_below_the_threshold_without_
         confirmed(&site, &pending(digest_of(&update_action())?))?;
         let (status, code) = update_with(&site, Some(REQUEST_ID)).await?;
         assert_eq!((status, code.as_str()), (STATUS_CREATED, ""), "{class}");
-        assert_eq!(gate_rows(&site).seen, ["read", "evidence", "consume"], "{class}");
+        assert_eq!(gate_rows(&site).seen, LOOKED_THEN_USED, "{class}");
         assert_eq!(published(&site).len(), 1);
         assert!(!proof_held(&site, COMMANDER, REQUEST_ID)?, "{class}");
         let (outcome, parameters) = last_issue(&site)?;
@@ -743,6 +754,17 @@ async fn nine_confirmed_orders_in_a_row_all_leave() -> TestResult {
 }
 
 
+/// What happens between the two judgements of one update happens at its second read of the row.
+fn on_second_read(act: impl Fn() + Send + Sync + 'static) -> Arc<dyn Fn() + Send + Sync> {
+    let reads = AtomicUsize::new(0);
+    Arc::new(move || {
+        if reads.fetch_add(1, Ordering::SeqCst) == 1 {
+            act();
+        }
+    })
+}
+
+
 #[tokio::test]
 async fn the_loser_of_a_race_reads_a_used_request_never_a_missing_passkey() -> TestResult {
     let site = site_of(FULL).await?;
@@ -751,7 +773,7 @@ async fn the_loser_of_a_race_reads_a_used_request_never_a_missing_passkey() -> T
     {
         let mut rows = gate_rows(&site);
         rows.consumed = Vec::new();
-        rows.on_read = Some(Arc::new(move || lock_tables(&state).proofs.clear()));
+        rows.on_read = Some(on_second_read(move || lock_tables(&state).proofs.clear()));
     }
     assert_eq!(update_with(&site, Some(REQUEST_ID)).await?.1, "approval_required");
     assert!(!proof_held(&site, COMMANDER, REQUEST_ID)?);
@@ -800,6 +822,7 @@ async fn a_package_that_reached_the_gate_would_still_need_a_request() -> TestRes
         runtime: site.runtime.clone(),
         engine: Arc::clone(&site.engine),
         permits: Arc::new(Semaphore::new(1)),
+        agents: None,
     };
     let caller = caller_of(&site, "acme")?;
     let held = lease(&commands.engine, &commands.permits).await?;
@@ -1002,7 +1025,7 @@ async fn an_order_already_past_its_snapshot_keeps_the_class_it_read() -> TestRes
     gate_rows(&site).on_read = None;
     critical(&site)?;
     approved(&site, &spec)?;
-    gate_rows(&site).on_read = Some(lower);
+    gate_rows(&site).on_read = Some(on_second_read(move || lower()));
     assert_eq!(update_with(&site, Some(REQUEST_ID)).await?.0, STATUS_CREATED);
     assert_eq!(live(), Criticality::Low);
     let (outcome, parameters) = last_issue(&site)?;
@@ -1077,7 +1100,7 @@ async fn an_approved_request_is_consumed_once_and_the_order_is_issued_with_its_a
     approved(&site, &pending(digest_of(&update_action())?))?;
     let (status, code) = update_with(&site, Some(REQUEST_ID)).await?;
     assert_eq!((status, code.as_str()), (STATUS_CREATED, ""));
-    assert_eq!(gate_rows(&site).seen, ["read", "evidence", "consume"]);
+    assert_eq!(gate_rows(&site).seen, LOOKED_THEN_USED);
     assert_eq!(published(&site).len(), 1);
     let audit = audit_text(&site)?;
     for needle in ["approval_request", REQUEST_ID, "approved_by", APPROVER, "\"criticality\"", "\"critical\""] {
@@ -1382,12 +1405,12 @@ async fn an_account_without_the_right_is_refused_before_the_gate_on_a_classed_ma
 }
 
 
-/// Gives the commander a TOTP in the store of the served binary and answers the code of now.
-fn totp_code(config: &ApiConfig) -> Result<String, TestError> {
+/// Gives this user a TOTP in the store of the served binary and answers the code of now.
+pub fn totp_code(config: &ApiConfig, user: &str) -> Result<String, TestError> {
     let key = read_key_file(&config.key_file)?;
-    let sealed = seal_secret(&key, COMMANDER, &TOTP_SECRET, os_random)?;
+    let sealed = seal_secret(&key, user, &TOTP_SECRET, os_random)?;
     update_store_file(&config.accounts_store, os_random, |accounts, _| {
-        accounts.entry(COMMANDER.to_owned()).and_modify(|account| {
+        accounts.entry(user.to_owned()).and_modify(|account| {
             account.totp = Some(TotpEnrolment {
                 encrypted_secret: sealed,
                 last_step: 0,
@@ -1408,19 +1431,20 @@ async fn the_served_binary_reloads_the_agent_map_and_the_approval_policy_on_sigh
     let roles = dir.path().join("roles.json");
     fs::write(&roles, format!(r#"[{{"name":"{COMMANDER}","permissions":["command.update"]}}]"#))?;
     let extra = format!(
-        "{}{}  roles_file: {}\n",
+        "{}{}  roles_file: {}\n  {SETTING_EVENTS_SETTINGS}: {}\n",
         commands_lines(dir.path())?,
         sensitive_lines(dir.path(), FULL)?,
-        roles.display()
+        roles.display(),
+        write_settings(dir.path(), CLOSED_PORT)?.display()
     );
-    let module_file = write_site(dir.path(), fake.port, &ca_pem, "commands", &extra)?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "commands, events", &extra)?;
     let config = config_in(&dir)?;
     seed_accounts(&config)?;
     tokio::task::block_in_place(|| -> TestResult {
         let mut running = guarded_start(&module_file)?;
         let mut reader = BufReader::new(running.child.stdout.take().ok_or("no stdout")?);
         let address = address_of(&mut reader)?;
-        let login = json!({"username": COMMANDER, "password": PASSWORD, "totp_code": totp_code(&config)?}).to_string();
+        let login = json!({"username": COMMANDER, "password": PASSWORD, "totp_code": totp_code(&config, COMMANDER)?}).to_string();
         let (logged_in, payload) = http(address, "POST", "/auth/login", None, &login)?;
         assert_eq!(logged_in, STATUS_OK, "{payload}");
         let reply: Value = serde_json::from_str(&payload)?;
@@ -1461,7 +1485,7 @@ async fn the_served_binary_reloads_the_agent_map_and_the_approval_policy_on_sigh
 }
 
 
-fn caller_of(site: &Site, tenant: &str) -> Result<Caller, TestError> {
+pub fn caller_of(site: &Site, tenant: &str) -> Result<Caller, TestError> {
     Ok(Caller {
         app: site.listener.state.get().ok_or("no state")?.clone(),
         identity: Arc::new(ApiIdentity {

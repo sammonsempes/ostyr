@@ -12,8 +12,8 @@ use agent_windows::model::{
     SECURITY, SYSMON, WEVTUTIL_PATH,
 };
 use agent_windows::round::{
-    apply_settings, defender_due, next_waited, reload_once_per_refusal, run_round, run_rounds, spool_defender_line, DefenderStep, RoundReport,
-    RoundState,
+    append_defender_line, apply_settings, defender_due, next_waited, reload_once_per_refusal, run_round, run_rounds, spool_defender_line,
+    DefenderSeen, DefenderStep, RoundReport, RoundState,
 };
 use agent_windows::settings::{observation, Settings, MIN_OUTPUT_BYTES, MIN_SPOOL_BYTES, SETTINGS_FILE};
 use agent_windows::types::{Runner, SharedObserved};
@@ -705,12 +705,21 @@ fn the_defender_line_fits_again_once_the_spool_has_room() -> TestResult {
     };
     fs::write(&lab.spool, "x\n".repeat(OVER_CAP_FILL / BOTH))?;
     let mut blocked = false;
-    assert_eq!(spool_defender_line(&mut env, &mut blocked)?, DefenderStep::NoRoom);
+    assert_eq!(
+        spool_defender_line(&mut env, &mut blocked, &mut DefenderSeen::default())?,
+        DefenderStep::NoRoom
+    );
     assert!(blocked);
-    assert_eq!(spool_defender_line(&mut env, &mut blocked)?, DefenderStep::NoRoom);
+    assert_eq!(
+        spool_defender_line(&mut env, &mut blocked, &mut DefenderSeen::default())?,
+        DefenderStep::NoRoom
+    );
     assert!(blocked);
     fs::remove_file(&lab.spool)?;
-    assert_eq!(spool_defender_line(&mut env, &mut blocked)?, DefenderStep::Appended);
+    assert_eq!(
+        spool_defender_line(&mut env, &mut blocked, &mut DefenderSeen::default())?,
+        DefenderStep::Appended
+    );
     assert!(!blocked);
     assert_eq!(spool_text(&lab).matches("ostyr.windows.defender").count(), 1);
     Ok(())
@@ -808,7 +817,10 @@ fn a_spool_whose_size_cannot_be_read_ends_the_defender_line_with_an_error() -> T
         now: || OffsetDateTime::UNIX_EPOCH,
     };
     let mut blocked = false;
-    assert!(matches!(spool_defender_line(&mut env, &mut blocked), Err(PollError::SpoolSize(_))));
+    assert!(matches!(
+        spool_defender_line(&mut env, &mut blocked, &mut DefenderSeen::default()),
+        Err(PollError::SpoolSize(_))
+    ));
     Ok(())
 }
 
@@ -912,7 +924,10 @@ fn the_defender_is_not_run_without_room_and_its_wait_is_kept() -> TestResult {
     let full = usize::try_from(MIN_SPOOL_BYTES)?;
     fs::write(&lab.spool, vec![b'x'; full])?;
     let mut blocked = false;
-    assert_eq!(spool_defender_line(&mut env, &mut blocked)?, DefenderStep::NoRoom);
+    assert_eq!(
+        spool_defender_line(&mut env, &mut blocked, &mut DefenderSeen::default())?,
+        DefenderStep::NoRoom
+    );
     assert_eq!(runs.get(), 0);
     assert_eq!(next_waited(Some(DEFENDER_SECONDS), false, DEFAULT_POLL), DEFENDER_SECONDS + DEFAULT_POLL);
     Ok(())
@@ -956,9 +971,15 @@ fn a_line_that_does_not_fit_the_room_left_is_refused_after_the_run() -> TestResu
     let mut env = defender_env(&lab, &mut run, &mut seen);
     fs::write(&lab.spool, vec![b'x'; usize::try_from(MIN_SPOOL_BYTES)? - 1])?;
     let mut blocked = false;
-    assert_eq!(spool_defender_line(&mut env, &mut blocked)?, DefenderStep::Refused);
+    assert_eq!(
+        spool_defender_line(&mut env, &mut blocked, &mut DefenderSeen::default())?,
+        DefenderStep::Refused
+    );
     assert!(blocked);
-    assert_eq!(spool_defender_line(&mut env, &mut blocked)?, DefenderStep::Refused);
+    assert_eq!(
+        spool_defender_line(&mut env, &mut blocked, &mut DefenderSeen::default())?,
+        DefenderStep::Refused
+    );
     assert!(blocked);
     Ok(())
 }
@@ -986,7 +1007,10 @@ fn the_defender_line_of_a_round_has_the_host_keys_of_this_computer() -> TestResu
     let mut run = |request: &RunRequest<'_>, _: &mut dyn FnMut(&[u8])| -> Result<RunEnd, RunError> { Ok(end_of(request)) };
     let mut seen = SeenIds::new();
     let mut env = defender_env(&lab, &mut run, &mut seen);
-    assert_eq!(spool_defender_line(&mut env, &mut false)?, DefenderStep::Appended);
+    assert_eq!(
+        spool_defender_line(&mut env, &mut false, &mut DefenderSeen::default())?,
+        DefenderStep::Appended
+    );
     let line: Value = serde_json::from_str(spool_text(&lab).trim_end())?;
     assert_eq!(line.get("host"), Some(&Value::Object(host_fields(computer_name().as_deref()))));
     assert_eq!(line.pointer("/event/category"), Some(&json!(["host"])));
@@ -1571,5 +1595,288 @@ fn a_clear_that_cannot_be_written_is_an_error_and_is_told_later() -> TestResult 
     fs::create_dir(&spool_dir)?;
     rounds(&mut site, BOTH)?;
     assert_eq!(told(&site.lab)?, vec!["log_cleared"]);
+    Ok(())
+}
+
+
+const PROTECTED: &str = r#"{"status":{"AMServiceEnabled":true,"AntivirusEnabled":true,"RealTimeProtectionEnabled":true},"preference":null}"#;
+
+
+const SERVICE_OFF: &str = r#"{"status":{"AMServiceEnabled":false,"AntivirusEnabled":true,"RealTimeProtectionEnabled":true},"preference":null}"#;
+
+
+const ANTIVIRUS_OFF: &str = r#"{"status":{"AMServiceEnabled":true,"AntivirusEnabled":false,"RealTimeProtectionEnabled":true},"preference":null}"#;
+
+
+const REAL_TIME_OFF: &str = r#"{"status":{"AMServiceEnabled":true,"AntivirusEnabled":true,"RealTimeProtectionEnabled":false},"preference":null}"#;
+
+
+const BEHAVIOR_OFF: &str = r#"{"status":{"AMServiceEnabled":true,"BehaviorMonitorEnabled":false},"preference":null}"#;
+
+
+const UNREADABLE: &str = "";
+
+
+const START: u64 = 5_000;
+
+
+const JUST_BEFORE: u64 = START + 119_999;
+
+
+const TWO_MINUTES_LATER: u64 = START + 120_000;
+
+
+/// One round: the time of its clock and what Defender answers.
+#[derive(Clone, Copy)]
+struct Step(fn() -> u64, &'static str);
+
+
+/// A clock that stands still.
+fn at<const MILLIS: u64>() -> u64 {
+    MILLIS
+}
+
+
+struct DefenderSite {
+    lab: Lab,
+    engine: ReloadEngine<Settings>,
+    round: RoundState,
+}
+
+
+/// Every round is a whole Defender interval after the one before.
+fn defender_site() -> Result<DefenderSite, Box<dyn std::error::Error>> {
+    let lab = lab(&format!(
+        "channels: [sysmon]\npoll_interval_seconds: {DEFENDER_SECONDS}\ndefender_interval_seconds: {DEFENDER_SECONDS}\nmax_spool_bytes: {MIN_SPOOL_BYTES}\n"
+    ))?;
+    let (engine, _) = open(&lab)?;
+    Ok(DefenderSite {
+        lab,
+        engine,
+        round: RoundState::default(),
+    })
+}
+
+
+/// The protection a Defender line tells: `on`, `off`, or the reason of a refused reading.
+fn protection(line: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let parsed: Value = serde_json::from_str(line)?;
+    let state = parsed.pointer("/ostyr/defender").ok_or("no state")?;
+    let word = |name: &str| state.get(name).and_then(Value::as_str);
+    let off = ["service", "antivirus", "real_time"].iter().any(|name| word(name) == Some("off"));
+    Ok(word("refused").unwrap_or(if off { "off" } else { "on" }).to_owned())
+}
+
+
+/// One round at a time of the clock: whether Defender was read, and what the lines it added tell.
+fn defender_round(site: &mut DefenderSite, Step(clock, answer): Step) -> Result<(bool, Vec<String>), Box<dyn std::error::Error>> {
+    let before = spool_text(&site.lab).len();
+    let reads = Cell::new(0usize);
+    let mut run = |request: &RunRequest<'_>, sink: &mut dyn FnMut(&[u8])| -> Result<RunEnd, RunError> {
+        if request.program == POWERSHELL_PATH {
+            reads.set(reads.get() + 1);
+            sink(answer.as_bytes());
+        }
+        Ok(end_of(request))
+    };
+    let mut seen = SeenIds::new();
+    let mut env = defender_env(&site.lab, &mut run, &mut seen);
+    site.round.defender_seen.clock = clock;
+    let report = run_round(&site.engine, &mut env, &mut site.round, &mut |_| ())?;
+    assert_eq!((report.defender, report.defender_spool_full), (reads.get() == 1, 0));
+    assert!(reads.get() <= 1);
+    let added = spool_text(&site.lab).split_off(before);
+    let told: Result<Vec<String>, _> = added
+        .lines()
+        .filter(|line| line.contains("ostyr.windows.defender"))
+        .map(protection)
+        .collect();
+    Ok((report.defender, told?))
+}
+
+
+/// Each round as `read:<what was sent>`, `-` when Defender was not read.
+fn defender_story(steps: &[Step]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut site = defender_site()?;
+    steps
+        .iter()
+        .map(|step| {
+            let (read, told) = defender_round(&mut site, *step)?;
+            Ok(if read { format!("read:{}", told.join(",")) } else { "-".to_owned() })
+        })
+        .collect()
+}
+
+
+#[test]
+fn a_defender_off_at_the_start_and_on_two_minutes_later_gives_one_line_on() -> TestResult {
+    [SERVICE_OFF, ANTIVIRUS_OFF, REAL_TIME_OFF].iter().try_for_each(|off| -> TestResult {
+        let story = defender_story(&[
+            Step(at::<START>, off),
+            Step(at::<JUST_BEFORE>, PROTECTED),
+            Step(at::<TWO_MINUTES_LATER>, PROTECTED),
+        ])?;
+        assert_eq!(story, vec!["read:", "-", "read:on"], "{off}");
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_defender_that_stays_off_is_read_twice_then_sent_at_each_round() -> TestResult {
+    let story = defender_story(&[
+        Step(at::<START>, REAL_TIME_OFF),
+        Step(at::<JUST_BEFORE>, REAL_TIME_OFF),
+        Step(at::<TWO_MINUTES_LATER>, REAL_TIME_OFF),
+        Step(at::<TWO_MINUTES_LATER>, REAL_TIME_OFF),
+        Step(at::<TWO_MINUTES_LATER>, SERVICE_OFF),
+    ])?;
+    assert_eq!(story, vec!["read:", "-", "read:off", "read:off", "read:off"]);
+    Ok(())
+}
+
+
+#[test]
+fn each_change_to_off_is_read_twice_and_a_change_to_on_is_sent_at_once() -> TestResult {
+    let story = defender_story(&[
+        Step(at::<START>, PROTECTED),
+        Step(at::<START>, SERVICE_OFF),
+        Step(at::<TWO_MINUTES_LATER>, SERVICE_OFF),
+        Step(at::<START>, PROTECTED),
+        Step(at::<START>, SERVICE_OFF),
+        Step(at::<TWO_MINUTES_LATER>, SERVICE_OFF),
+    ])?;
+    assert_eq!(story, vec!["read:on", "read:", "read:off", "read:on", "read:", "read:off"]);
+    Ok(())
+}
+
+
+#[test]
+fn an_unreadable_defender_is_sent_at_once_and_is_not_off() -> TestResult {
+    let gone = "read:defender_unavailable";
+    let story = defender_story(&[
+        Step(at::<START>, UNREADABLE),
+        Step(at::<START>, UNREADABLE),
+        Step(at::<START>, SERVICE_OFF),
+        Step(at::<TWO_MINUTES_LATER>, UNREADABLE),
+        Step(at::<START>, SERVICE_OFF),
+        Step(at::<TWO_MINUTES_LATER>, SERVICE_OFF),
+        Step(at::<START>, UNREADABLE),
+    ])?;
+    assert_eq!(story, vec![gone, gone, "read:", gone, "read:", "read:off", gone]);
+    Ok(())
+}
+
+
+#[test]
+fn another_protection_off_alone_is_sent_at_once() -> TestResult {
+    assert_eq!(defender_story(&[Step(at::<START>, BEHAVIOR_OFF)])?, vec!["read:on"]);
+    Ok(())
+}
+
+
+#[test]
+fn the_production_clock_of_the_second_reading_is_the_monotonic_one() -> TestResult {
+    let seen = RoundState::default().defender_seen;
+    assert!(std::ptr::fn_addr_eq(seen.clock, agent_windows::serve::monotonic_millis as fn() -> u64));
+    assert_eq!((seen.off, seen.held_at), (false, None));
+    Ok(())
+}
+
+
+/// The second reading of a site at the end of its delay, with the given bytes already in the spool.
+fn second_reading(site: &mut DefenderSite, filled: usize) -> Result<Result<RoundReport, PollError>, Box<dyn std::error::Error>> {
+    fs::write(&site.lab.spool, vec![b'x'; filled])?;
+    let mut run = |request: &RunRequest<'_>, sink: &mut dyn FnMut(&[u8])| -> Result<RunEnd, RunError> {
+        if request.program == POWERSHELL_PATH {
+            sink(SERVICE_OFF.as_bytes());
+        }
+        Ok(end_of(request))
+    };
+    let mut seen = SeenIds::new();
+    let mut env = defender_env(&site.lab, &mut run, &mut seen);
+    site.round.defender_seen.clock = at::<TWO_MINUTES_LATER>;
+    Ok(run_round(&site.engine, &mut env, &mut site.round, &mut |_| ()))
+}
+
+
+#[test]
+fn a_second_reading_without_room_waits_for_it() -> TestResult {
+    let mut site = defender_site()?;
+    assert_eq!(defender_round(&mut site, Step(at::<START>, SERVICE_OFF))?, (true, Vec::new()));
+    let report = second_reading(&mut site, usize::try_from(MIN_SPOOL_BYTES)?)??;
+    assert_eq!((report.defender, report.defender_spool_full), (false, 1));
+    assert_eq!(site.round.defender_seen.held_at, Some(START));
+    fs::remove_file(&site.lab.spool)?;
+    let sent = defender_round(&mut site, Step(at::<TWO_MINUTES_LATER>, SERVICE_OFF))?;
+    assert_eq!(sent, (true, vec!["off".to_owned()]));
+    Ok(())
+}
+
+
+#[test]
+fn a_second_reading_whose_line_is_refused_counts_as_the_last_one() -> TestResult {
+    let mut site = defender_site()?;
+    defender_round(&mut site, Step(at::<START>, SERVICE_OFF))?;
+    let report = second_reading(&mut site, usize::try_from(MIN_SPOOL_BYTES)? - 1)??;
+    assert_eq!((report.defender, report.defender_spool_full), (true, 1));
+    fs::remove_file(&site.lab.spool)?;
+    let sent = defender_round(&mut site, Step(at::<TWO_MINUTES_LATER>, SERVICE_OFF))?;
+    assert_eq!(sent, (true, vec!["off".to_owned()]));
+    Ok(())
+}
+
+
+#[test]
+fn a_second_reading_that_cannot_be_written_is_read_again_at_the_next_round() -> TestResult {
+    let mut site = defender_site()?;
+    defender_round(&mut site, Step(at::<START>, SERVICE_OFF))?;
+    let step = Cell::new(0usize);
+    let spool_dir = site.lab.directory.path().join("spool-dir");
+    let mut run = |request: &RunRequest<'_>, sink: &mut dyn FnMut(&[u8])| -> Result<RunEnd, RunError> {
+        if request.program == POWERSHELL_PATH {
+            step.set(step.get() + 1);
+            sink(SERVICE_OFF.as_bytes());
+            assert!(fs::remove_dir_all(&spool_dir).is_ok());
+        }
+        Ok(end_of(request))
+    };
+    let mut seen = SeenIds::new();
+    let mut env = defender_env(&site.lab, &mut run, &mut seen);
+    site.round.defender_seen.clock = at::<TWO_MINUTES_LATER>;
+    let failed = run_round(&site.engine, &mut env, &mut site.round, &mut |_| ());
+    assert!(matches!(failed, Err(PollError::Spool(_))));
+    assert_eq!((step.get(), site.round.defender_seen.held_at), (1, Some(START)));
+    fs::create_dir_all(&spool_dir)?;
+    let sent = defender_round(&mut site, Step(at::<TWO_MINUTES_LATER>, SERVICE_OFF))?;
+    assert_eq!(sent, (true, vec!["off".to_owned()]));
+    Ok(())
+}
+
+
+/// The step of one line and the warnings it wrote.
+fn appended(lab: &Lab, blocked: &mut bool) -> Result<(DefenderStep, usize), Box<dyn std::error::Error>> {
+    let log = lab.state.join("captured.log");
+    let subscriber = tracing_subscriber::fmt().with_writer(fs::File::create(&log)?).finish();
+    let mut run = |request: &RunRequest<'_>, _: &mut dyn FnMut(&[u8])| -> Result<RunEnd, RunError> { Ok(end_of(request)) };
+    let mut seen = SeenIds::new();
+    let env = defender_env(lab, &mut run, &mut seen);
+    let step = tracing::subscriber::with_default(subscriber, || append_defender_line(&env, blocked, "x".to_owned()))?;
+    Ok((step, fs::read_to_string(&log)?.matches("spool full, defender line refused").count()))
+}
+
+
+#[test]
+fn a_refused_line_is_warned_of_once_until_there_is_room_again() -> TestResult {
+    let lab = lab("channels: [sysmon]\n")?;
+    let full = vec![b'x'; usize::try_from(MIN_SPOOL_BYTES)?];
+    let mut blocked = false;
+    fs::write(&lab.spool, &full)?;
+    assert_eq!(appended(&lab, &mut blocked)?, (DefenderStep::Refused, 1));
+    assert_eq!(appended(&lab, &mut blocked)?, (DefenderStep::Refused, 0));
+    fs::remove_file(&lab.spool)?;
+    assert_eq!(appended(&lab, &mut blocked)?, (DefenderStep::Appended, 0));
+    fs::write(&lab.spool, &full)?;
+    assert_eq!(appended(&lab, &mut blocked)?, (DefenderStep::Refused, 1));
     Ok(())
 }

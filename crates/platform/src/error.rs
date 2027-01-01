@@ -37,6 +37,12 @@ pub enum PlatformError {
     MissingCommandsSetting(&'static str),
     #[error("settings.{0} was removed: orders go through NATS, name commands.nats_file instead")]
     RemovedCommandsSetting(&'static str),
+    #[error(
+        "settings.commands.release_seed_file needs the events module: an agent update leaves only for a machine whose heartbeats are read there"
+    )]
+    UpdatesNeedEvents,
+    #[error("settings.commands.av_scan_seed_file needs the events module: a malware scan leaves only for a machine whose heartbeats are read there")]
+    ScansNeedEvents,
     #[error("the commands module has no runtime")]
     MissingCommandsRuntime,
     #[error("the commands module is not available on this platform")]

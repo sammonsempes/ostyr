@@ -29,3 +29,10 @@ A stop asked while the service starts ends the start at once: the migrations rac
 ## The round cap
 
 The service stops with the error `round_cap_reached` and exit code 3 after 10000000 rounds (more than 3 years at the 10 s minimum interval), so the supervisor restarts it; a clean stop is exit 0.
+
+
+## Lease history retention
+
+The history says which device held which address, and when. The optional key `retention_days` in the service settings file sets how many days it is kept: a whole number from 1 to 3650, 400 when absent. The file is read again without restart (file watch or SIGHUP).
+
+Lowering it **deletes the older rows for good** (at most 10 000 per source each time a round stores a lease); raising it again brings nothing back.

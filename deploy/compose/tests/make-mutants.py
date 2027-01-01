@@ -23,13 +23,14 @@ PROFILED_SERVICE = (
 )
 
 
-PLATFORM_SECRETS = "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, clickhouse_metricsread_password, zitadel_login_token, nats_platform_password, command_routine_seed, command_keys]\n"
+PLATFORM_SECRETS = "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, clickhouse_metricsread_password, zitadel_login_token, nats_platform_password, command_update_seed, command_policy_seed, command_routine_seed, command_keys]\n"
 PLAYBOOKS_SECRETS = "    secrets: [playbooks_pg_password, pg_ca]\n"
 PLAYBOOKS_VOLUMES = "      - playbooksstate:/var/lib/ostyr-playbooks\n"
 NATS_SECRETS = "    secrets: [nats_conf, nats_server_key, nats_server_cert]\n"
 NATS_VOLUME = "      - natsdata:/data\n"
 NATS_IMAGE = "    image: nats:2.15.2-scratch@sha256:965fc69c168a39f2bfd63a68361288beb0cc64ca60c8c308bf6c0eb74f463b1d\n"
 GATEWAY_SECRETS = "    secrets: [pg_ca, gateway_tls_key, gateway_tls_cert, agent_ca, nats_gateway_password]\n"
+PACKAGES_VOLUME = "      - ./packages:/var/lib/ostyr-packages:ro\n"
 GATEWAY_VOLUME = "      - gatewaystate:/var/lib/ostyr-gateway\n"
 RELAY_VOLUME = "      - relaystate:/var/lib/ostyr-relay\n"
 CH_IMAGE = "    image: clickhouse/clickhouse-server:26.8.46@sha256:%s\n"
@@ -165,7 +166,7 @@ MUTANTS = {
     "entrypoint_moved": lambda text: replace_once(text, "      - postgres-entrypoint\n", '      - postgres-entrypoint\n        exec docker-entrypoint.sh "$$@"\n'),
     "playbooks_cap_add": lambda text: replace_once(text, PLAYBOOKS_SECRETS, PLAYBOOKS_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
     "platform_events_secret_swapped": lambda text: replace_once(
-        text, PLATFORM_SECRETS, "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, clickhouse_metricsread_password, zitadel_login_token, nats_platform_password, clickhouse_users]\n"
+        text, PLATFORM_SECRETS, "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, clickhouse_metricsread_password, zitadel_login_token, nats_platform_password, command_update_seed, command_policy_seed, clickhouse_users]\n"
     ),
     "playbooks_secret_extra": lambda text: replace_once(text, PLAYBOOKS_SECRETS, "    secrets: [playbooks_pg_password, pg_ca, zitadel_db_password]\n"),
     "playbooks_bind_secrets": lambda text: replace_once(text, PLAYBOOKS_VOLUMES, PLAYBOOKS_VOLUMES + "      - ./secrets:/srv/secrets:ro\n"),
@@ -191,6 +192,20 @@ MUTANTS = {
     "gateway_platform_secret": lambda text: replace_once(
         text, GATEWAY_SECRETS, "    secrets: [pg_ca, gateway_tls_key, gateway_tls_cert, agent_ca, nats_gateway_password, nats_platform_password]\n"
     ),
+    "web_update_seed": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, command_update_seed]\n"),
+    "gateway_update_seed": lambda text: replace_once(
+        text, GATEWAY_SECRETS, "    secrets: [pg_ca, gateway_tls_key, gateway_tls_cert, agent_ca, nats_gateway_password, command_update_seed]\n"
+    ),
+    "platform_update_seed_dropped": lambda text: replace_once(text, PLATFORM_SECRETS, PLATFORM_SECRETS.replace("command_update_seed, ", "")),
+    "command_seeds_swapped": lambda text: replace_once(
+        text,
+        "  command_update_seed:\n    file: ./secrets/command_update_seed\n  command_policy_seed:\n    file: ./secrets/command_policy_seed\n",
+        "  command_update_seed:\n    file: ./secrets/command_policy_seed\n  command_policy_seed:\n    file: ./secrets/command_update_seed\n",
+    ),
+    "packages_writable": lambda text: replace_once(text, PACKAGES_VOLUME, "      - ./packages:/var/lib/ostyr-packages\n"),
+    "packages_from_clone": lambda text: replace_once(text, PACKAGES_VOLUME, "      - .:/var/lib/ostyr-packages:ro\n"),
+    "packages_from_secrets": lambda text: replace_once(text, PACKAGES_VOLUME, "      - ./secrets:/var/lib/ostyr-packages:ro\n"),
+    "packages_on_relay": lambda text: replace_once(text, "      - relaystate:/var/lib/ostyr-relay\n", "      - relaystate:/var/lib/ostyr-relay\n" + PACKAGES_VOLUME),
     "web_routine_seed": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, command_routine_seed]\n"),
     "nats_platform_secret": lambda text: replace_once(text, NATS_SECRETS, "    secrets: [nats_conf, nats_server_key, nats_server_cert, nats_platform_password]\n"),
     "gateway_bind_secrets": lambda text: replace_once(text, GATEWAY_VOLUME, GATEWAY_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),

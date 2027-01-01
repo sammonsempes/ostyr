@@ -1,6 +1,10 @@
+use crate::authority::{authorities_in_force, authorities_of, tell_authorities};
 use crate::blocking::spawn_named;
 use crate::error::{ChannelError, IdentityError};
-use crate::model::{ClientTlsPaths, FileReaders, Identity, PrivateKeyPem, ServerTls, ServerTlsPaths, ALPN_H2, DEVICE_AGENT_PREFIX};
+use crate::model::{
+    ClientTlsPaths, FileReaders, Identity, PrivateKeyPem, ServerTls, ServerTlsPaths, ALPN_H2, DEVICE_AGENT_PREFIX, MAX_AGENT_AUTHORITIES,
+    MAX_SEEN_AGENTS,
+};
 use crate::types::{AgentOnlyVerifier, SharedClientConfig};
 use core_config::secret_file::{open_secret, SecretFileError};
 use rustls::crypto::ring::default_provider;
@@ -14,6 +18,7 @@ use secrecy::{ExposeSecret, SecretString};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
+use time::OffsetDateTime;
 
 
 pub fn provider() -> Arc<CryptoProvider> {
@@ -79,13 +84,14 @@ pub fn root_store(path: &Path) -> Result<RootCertStore, ChannelError> {
 }
 
 
-/// The agent CA bundle must hold one certificate: revoked serials are matched without the issuer.
-pub fn single_authority(path: &Path) -> Result<Vec<CertificateDer<'static>>, ChannelError> {
+/// The certificates of an authority file, at most `max` of them.
+pub fn bounded_authorities(path: &Path, max: usize) -> Result<Vec<CertificateDer<'static>>, ChannelError> {
     let certificates = read_certificates(path)?;
-    if certificates.len() > 1 {
+    if certificates.len() > max {
         Err(ChannelError::MultipleAgentCa {
             path: path.to_path_buf(),
             count: certificates.len(),
+            max,
         })
     } else {
         Ok(certificates)
@@ -93,17 +99,42 @@ pub fn single_authority(path: &Path) -> Result<Vec<CertificateDer<'static>>, Cha
 }
 
 
-/// The verifier of one authority's store, built once.
+/// The device authority file holds exactly one certificate.
+pub fn single_authority(path: &Path) -> Result<Vec<CertificateDer<'static>>, ChannelError> {
+    bounded_authorities(path, 1)
+}
+
+
+/// The agent authority file holds one certificate, or two different ones during a renewal; a revoked serial is refused under both.
+pub fn agent_authorities(path: &Path) -> Result<Vec<CertificateDer<'static>>, ChannelError> {
+    let certificates = bounded_authorities(path, MAX_AGENT_AUTHORITIES)?;
+    if certificates.first() == certificates.get(1) {
+        Err(ChannelError::RepeatedAgentCa { path: path.to_path_buf() })
+    } else {
+        Ok(certificates)
+    }
+}
+
+
+/// The verifier of one store of authorities, built once.
 pub fn verifier_of(roots: RootCertStore) -> Result<AgentOnlyVerifier, ChannelError> {
     Ok(WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider()).build()?)
 }
 
 
-/// TLS 1.3 only, client certificate required and verified against the agent CA and, when set, the device CA (each one certificate).
+/// `server_config_at` the present time.
 pub fn server_config(paths: &ServerTlsPaths) -> Result<ServerTls, ChannelError> {
+    server_config_at(paths, OffsetDateTime::now_utc())
+}
+
+
+/// TLS 1.3 only, client certificate required and verified against the agent authorities in force at `now` and, when set, the device CA.
+pub fn server_config_at(paths: &ServerTlsPaths, now: OffsetDateTime) -> Result<ServerTls, ChannelError> {
     let certificates = read_certificates(&paths.certificate)?;
     let key = parse_private_key(&read_private_key(&paths.key)?, &paths.key)?;
-    let agent_roots = store_of(single_authority(&paths.agent_ca)?)?;
+    let in_force = authorities_in_force(&paths.agent_ca, agent_authorities(&paths.agent_ca)?, now)?;
+    let agents = authorities_of(&in_force, MAX_SEEN_AGENTS)?;
+    let agent_roots = store_of(in_force)?;
     let device_roots = paths.device_ca.as_deref().map(single_authority).transpose()?;
     let agent_only = device_roots.as_ref().map(|_| verifier_of(agent_roots.clone())).transpose()?;
     let all_roots = device_roots
@@ -116,14 +147,16 @@ pub fn server_config(paths: &ServerTlsPaths) -> Result<ServerTls, ChannelError> 
         .with_client_cert_verifier(verifier)
         .with_single_cert(certificates, key)?;
     config.alpn_protocols.push(ALPN_H2.to_vec());
+    tell_authorities(&agents);
     Ok(ServerTls {
         config: Arc::new(config),
         agent_only,
+        agents: Arc::new(agents),
     })
 }
 
 
-/// With a device CA set, a chain the agent CA alone does not verify chained to the device CA: its agent id must start with `android-`.
+/// With a device CA set, a chain the agent authorities alone do not verify chained to the device CA: its agent id must start with `android-`.
 pub fn check_device_chain(
     agent_only: Option<&AgentOnlyVerifier>,
     chain: Option<&[CertificateDer<'_>]>,

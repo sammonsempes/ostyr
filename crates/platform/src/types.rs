@@ -1,4 +1,5 @@
 use crate::model::Module;
+use core_api::error::StartupError;
 use core_api::types::ModuleParts;
 use core_pg::migrate::Migration;
 use software_catalog::api_model::PlanView;
@@ -32,8 +33,12 @@ pub type Permits = Vec<(Module, Arc<Semaphore>)>;
 pub type PageLoader<'a> = &'a dyn Fn(&Path) -> Result<PageConfig, StatusPageError>;
 
 
-/// Resolves when the process is asked to stop; production passes `tokio::signal::ctrl_c()`, a test passes a ready value.
+/// Resolves when the process is asked to stop; production passes `stop_signals()`, a test passes a ready value.
 pub type InterruptWait = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+
+
+/// The served platform, from its listener to its last detached write.
+pub type ServingFuture<'a> = Pin<Box<dyn Future<Output = Result<(), StartupError>> + 'a>>;
 
 
 /// The tenant-keyed counters of `agent_limit` refusals of the commands module.
@@ -92,6 +97,11 @@ pub type RaiseFn = Arc<dyn Fn(core_pg::scope::TenantScope, Vec<command_issue::co
 pub type JoinedRead = Result<Result<hunt_packs::command_outcome::OutcomeRows, hunt_packs::command_outcome::OutcomeReadError>, tokio::task::JoinError>;
 
 
+/// The last heartbeat of each machine heard in a day: the time as shown, and in milliseconds.
+#[cfg(unix)]
+pub type HeardTimes = std::collections::BTreeMap<String, (String, i64)>;
+
+
 /// The one ClickHouse read of the heartbeats: one settings snapshot, the tenant, the machines asked and the longest wait; production passes `fetch_seen`.
 #[cfg(unix)]
 pub type SeenReadFn = Arc<
@@ -109,6 +119,16 @@ pub type SeenReadFn = Arc<
 /// What the blocking task of one read of the heartbeats gave back.
 #[cfg(unix)]
 pub type JoinedSeen = Result<Result<Vec<crate::agents::SeenRow>, hunt_packs::events::EventsError>, tokio::task::JoinError>;
+
+
+/// One statement of the read of the software of a machine: its text, its own parameters and the longest reply; the reply's bytes.
+#[cfg(unix)]
+pub type AskFn<'call> = dyn Fn(&str, &[(&str, &str)], usize) -> Result<Vec<u8>, hunt_packs::events::EventsError> + 'call;
+
+
+/// What the blocking task of one read of the software of a machine gave back.
+#[cfg(unix)]
+pub type JoinedSoftware = Result<Result<crate::software_list::SoftwareView, hunt_packs::events::EventsError>, tokio::task::JoinError>;
 
 
 pub type HealthProbeFuture = Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send>>;
@@ -249,3 +269,53 @@ pub type RowFuture<'run> = Pin<Box<dyn Future<Output = Result<(), crate::termina
 /// Starts one more try of a row close; a trait object, so production and tests share one set of coverage regions.
 #[cfg(unix)]
 pub type RowAttempt<'run> = dyn FnMut() -> RowFuture<'run> + Send + 'run;
+
+
+/// Appends one record of the terminal route: production passes `append_terminal`, a test one that fails or that it holds.
+#[cfg(unix)]
+pub type TerminalAppendFn =
+    Arc<dyn Fn(&core_api::types::SharedState, core_audit::model::NewEntry) -> Result<(), Box<dyn std::error::Error + Send + Sync>> + Send + Sync>;
+
+
+/// An attached terminal until its socket is there: whoever takes it first runs it or gives it up.
+#[cfg(unix)]
+pub type TerminalSeat = Arc<std::sync::Mutex<Option<crate::terminal_route::Handover>>>;
+
+
+#[cfg(unix)]
+pub type HeldFuture = Pin<Box<dyn Future<Output = core_api::idp_check::Held> + Send>>;
+
+
+/// One check of the caller of an open terminal: production passes `recheck_held`, a test the answers it scripts.
+#[cfg(unix)]
+pub type HeldCheckFn = Arc<dyn Fn(core_api::types::SharedState, core_api::idp_check::HeldRequest) -> HeldFuture + Send + Sync>;
+
+
+/// Fills a buffer with random bytes: the system's in production, a test's own.
+#[cfg(unix)]
+pub type DrawFn = fn(&mut [u8]) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+
+/// The wait before the second check of a terminal, drawn at random in production.
+#[cfg(unix)]
+pub type DelayFn = fn() -> std::time::Duration;
+
+
+/// Why a terminal was taken from its user, written once by the pump and read by the close record.
+#[cfg(unix)]
+pub type EndCause = Arc<std::sync::OnceLock<&'static str>>;
+
+
+/// Says whether the recordings stand on a mounted volume: production passes `recordings_mounted`, a test its own answer.
+#[cfg(unix)]
+pub type MountedFn = fn(&remote_shell::recording_files_model::RecordingDir) -> Result<bool, remote_shell::recording_files_model::FilesError>;
+
+
+/// One turn of the sweeps, by its number, on a blocking thread.
+#[cfg(unix)]
+pub type TurnFn = Arc<dyn Fn(u64) + Send + Sync>;
+
+
+/// The fault that ended the database for the rest of a turn.
+#[cfg(unix)]
+pub type LostStore = Arc<std::sync::Mutex<Option<remote_shell::error::StoreError>>>;

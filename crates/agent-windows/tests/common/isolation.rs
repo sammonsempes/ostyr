@@ -2,6 +2,7 @@ use agent_channel::agent_app::AgentFile;
 use agent_channel::blocking::spawn_named;
 use agent_channel::relay::endpoint_addresses;
 use agent_channel::spool_dirs::accept_any_entries;
+use agent_windows::deploy_restart::RestartKeys;
 use agent_windows::deploy_slot::{unsupported_body, DeployEnv};
 use agent_windows::isolation::IsolationEnv;
 use agent_windows::isolation::APPLY_THREAD;
@@ -18,7 +19,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use sys_windows::isolation_types::{IsolationError, IsolationPlan, IsolationStatus, ListedStatus, PortRange, PortRanges, RangeCheck, Verdict};
 use sys_windows::range_workers::range_workers;
-use sys_windows::types::{ProtectedDir, RangeWorkers, UpdateFileError};
+use sys_windows::types::{ProtectedDir, RangeWorkers, SysmonReadError, UpdateFileError};
 use time::OffsetDateTime;
 
 
@@ -344,6 +345,52 @@ pub fn deploy_env(state: &Path) -> Arc<DeployEnv> {
 }
 
 
+/// A key with no value: nothing waits for a restart.
+pub fn empty_registry() -> sys_windows::types::RegistrySnapshot {
+    sys_windows::types::RegistrySnapshot {
+        last_write: 0,
+        values: Vec::new(),
+        subkeys: Vec::new(),
+        refused: Vec::new(),
+        descriptor: sys_windows::types::ParsedDescriptor {
+            owner: String::new(),
+            dacl: None,
+        },
+    }
+}
+
+
+/// How long one call on the restart key may take, in production.
+pub const KEY_SECONDS: u64 = 5;
+
+
+/// Restart keys in memory: as Windows keeps them until a restart, a second one of a name is refused, and so is another deadline.
+pub fn keys_in_memory() -> RestartKeys {
+    let held: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>> = Arc::default();
+    let (looked, made, forgotten) = (Arc::clone(&held), Arc::clone(&held), held);
+    let failure = || SysmonReadError::WorkerFailed;
+    let in_time = move |wait: Duration| (wait == Duration::from_secs(KEY_SECONDS)).then_some(()).ok_or(failure());
+    RestartKeys {
+        exists: Arc::new(move |digest, wait| {
+            in_time(wait)?;
+            looked.lock().map(|keys| keys.contains(digest)).map_err(|_poisoned| failure())
+        }),
+        make: Arc::new(move |digest, wait| {
+            in_time(wait)?;
+            let is_new = made.lock().map_err(|_poisoned| failure())?.insert(digest.to_owned());
+            is_new.then_some(()).ok_or(failure())
+        }),
+        forget: Arc::new(move |digest, wait| {
+            in_time(wait)?;
+            forgotten
+                .lock()
+                .map(|mut keys| keys.retain(|name| name != digest))
+                .map_err(|_poisoned| failure())
+        }),
+    }
+}
+
+
 pub fn deploy_base(state: &Path) -> DeployEnv {
     DeployEnv {
         state_dir: state.to_path_buf(),
@@ -354,9 +401,11 @@ pub fn deploy_base(state: &Path) -> DeployEnv {
         clock: Arc::new(|| CLOCK_START),
         pause: Arc::new(|| ()),
         body: unsupported_body,
-        run: Arc::new(|_step, _mode, _stop| Err(agent_windows::error::DeployRunError::Deadline)),
+        run: Arc::new(|_step, _mode, _stop| Err(agent_windows::error::DeployRunError::Deadline(0))),
         locate: || Err(agent_windows::winget_find::FindError::NotFound),
         service: |_name, _wait| Err(sys_windows::types::SysmonReadError::WorkerFailed),
+        registry: Arc::new(|_subkey, _wait| Ok(empty_registry())),
+        restart: keys_in_memory(),
         protect: protect_plain,
         open: open_plain,
         links: agent_windows::deploy_state::held_links,

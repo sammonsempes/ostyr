@@ -1,5 +1,5 @@
 #!/bin/bash -p
-# Usage: sudo deploy/compose/install.sh <public-host> [--new-admin-link | [--from-source] [--small-disk]]      (root, on a fresh Ubuntu 24.04 host with Docker)
+# Usage: sudo deploy/compose/install.sh <public-host> [--ready | --new-admin-link | [--from-source] [--small-disk]]      (root, on a fresh Ubuntu 24.04 host with Docker)
 # One first run: the key of the backups is given to the owner (backup.sh --key: without a terminal the install goes on and ends with NO BACKUP), init.sh, take-images.sh (or build.sh with --from-source),
 # docker compose up -d, wait until every service is running (healthy where it has a check) or completed, install the watch of the platform services (stack-watch.sh, whose refusals are checked before anything is changed, as are those of take-images.sh), create the first
 # administrator in Zitadel through the instance machine key (a one-shot container, no password and no TOTP) and print one single-use passkey enrolment link
@@ -7,7 +7,7 @@
 # backup and of the feeds are installed (backup.sh --install, feeds-timer.sh): a failure there is named and the link is printed all the same.
 # Every run first installs config/waf-conncap.nft as /etc/ostyr/waf-conncap.nft, binds it to Docker's start (a docker.service drop-in whose ExecStartPre loads it, so a failed load
 # stops Docker) and loads the nftables table inet ostyr_waf_conncap (a per-source connection cap in front of the WAF) from that copy; a rerun replaces both files and the table.
-# A rerun on an installed stack runs the decoy passkey step (present or registered) and changes nothing else; --new-admin-link issues a fresh link. The public host must be a DNS name (a passkey needs a domain).
+# A rerun on an installed stack runs the decoy passkey step (present or registered) and changes nothing else; --new-admin-link issues a fresh link. --ready changes nothing: exit 0 when the platform is ready now, else 1 and the name of the first service that is not. The public host must be a DNS name (a passkey needs a domain).
 set -euo pipefail
 PATH=/usr/bin:/bin
 source_path="${BASH_SOURCE[0]}"
@@ -82,6 +82,7 @@ readonly ADMIN_USER_RE=$'^user: admin\nuser_id: [0-9]{1,32}\n$'
 readonly NEW_LINK_FLAG=--new-admin-link
 readonly SMALL_DISK_FLAG=--small-disk
 readonly SOURCE_FLAG=--from-source
+readonly READY_FLAG=--ready
 readonly DF=/usr/bin/df
 readonly BACKUP_DISK_PATH=/var/lib/ostyr-backup
 readonly MIN_INSTALL_FREE_BYTES=26843545600
@@ -107,22 +108,25 @@ for exported_name in $(compgen -e); do
     [[ $ALLOWED_ENVIRONMENT == *" $exported_name "* ]] || fail "the environment holds $exported_name after the clean restart: refusing to go on"
 done
 
-readonly USAGE="usage: install.sh <public-host> [$NEW_LINK_FLAG | [$SOURCE_FLAG] [$SMALL_DISK_FLAG]]"
+readonly USAGE="usage: install.sh <public-host> [$READY_FLAG | $NEW_LINK_FLAG | [$SOURCE_FLAG] [$SMALL_DISK_FLAG]]"
 [ $# -ge 1 ] && [ $# -le 3 ] || fail "$USAGE"
 readonly PUBLIC_HOST="$1"
 new_link=0
 small_disk=0
 from_source=0
+ready_only=0
 for flag in "${@:2}"; do
     case "$flag:$new_link$small_disk$from_source" in
     "$NEW_LINK_FLAG:000") new_link=1 ;;
     "$SMALL_DISK_FLAG:00"?) small_disk=1 ;;
     "$SOURCE_FLAG:0"?0) from_source=1 ;;
+    "$READY_FLAG:000") ready_only=1 ;;
     "$SHOW_FLAG":*) fail "$SHOW_FLAG is gone: the first administrator has no password and no TOTP secret, the enrolment link replaces them (see the README)" ;;
     *) fail "$USAGE" ;;
     esac
 done
-readonly new_link small_disk from_source
+readonly new_link small_disk from_source ready_only
+[ "$ready_only" -eq 0 ] || [ $# -eq 2 ] || fail "$USAGE"
 [ "$(id -u)" -eq 0 ] || fail "run as root"
 if [ -e "$RESTORE_MARKER" ] || [ -L "$RESTORE_MARKER" ]; then
     fail "a restore was begun here and is not finished: run restore.sh --start or restore.sh --discard-failed-restore, nothing was changed"
@@ -222,6 +226,7 @@ if [ -e "$DONE_FILE" ] || [ -L "$DONE_FILE" ]; then
     installed=1
     [ "$from_source" -eq 0 ] || fail "$SOURCE_FLAG is for a first installation: on an installed stack run ./build.sh, then docker compose --profile $PASSKEY_PROFILE up -d: nothing was changed"
 fi
+[ "$ready_only" -eq 0 ] || [ "$installed" -eq 1 ] || fail "$READY_FLAG needs an installed stack: $DONE_FILE is absent, nothing was changed"
 if [ "$new_link" -eq 1 ]; then
     [ "$installed" -eq 1 ] || fail "$NEW_LINK_FLAG needs an installed stack: $DONE_FILE is absent, nothing was changed"
     [ -f "$ADMIN_USER_FILE" ] && [ ! -L "$ADMIN_USER_FILE" ] || fail "$ADMIN_USER_FILE is absent: an older install, see the README (administrator recovery): nothing was changed"
@@ -518,6 +523,44 @@ check_free_space() {
     done
 }
 
+service_line() {
+    local service="$1" states="$2"
+    grep -m 1 "^$service " <<<"$states" || echo "$service missing"
+}
+
+# all_ready: one reading; unready is the first name that is not ready.
+all_ready() {
+    local states service name state code health
+    unready=docker
+    states="$(compose ps -a --format '{{.Service}} {{.State}} {{.ExitCode}} {{.Health}}')" || return 1
+    for service in "${RUNNING_SERVICES[@]}" "${extra_services[@]}"; do
+        unready="$service"
+        read -r name state code health <<<"$(service_line "$service" "$states")"
+        [ "$state" = running ] || return 1
+        [ -z "${health:-}" ] || [ "${health:-}" = healthy ] || return 1
+    done
+    for service in "${RUNNING_WITHOUT_HEALTH_SERVICES[@]}"; do
+        unready="$service"
+        read -r name state code health <<<"$(service_line "$service" "$states")"
+        [ "$state" = running ] || return 1
+    done
+    for service in "${COMPLETED_SERVICES[@]}"; do
+        unready="$service"
+        read -r name state code health <<<"$(service_line "$service" "$states")"
+        [ "$state" = exited ] && [ "$code" = 0 ] || return 1
+    done
+    unready=waf
+    clean "$CURL" -q --noproxy '*' --silent --fail --max-time 5 --cacert "$SECRETS_DIR/ca.crt" --resolve "$PUBLIC_HOST:$API_PORT:127.0.0.1" "https://$PUBLIC_HOST:$API_PORT/health" >/dev/null || return 1
+    clean "$CURL" -q --noproxy '*' --silent --fail --max-time 5 --cacert "$SECRETS_DIR/ca.crt" --resolve "$PUBLIC_HOST:$PASSKEY_PORT:127.0.0.1" "https://$PUBLIC_HOST:$PASSKEY_PORT/enrol" >/dev/null
+}
+
+if [ "$ready_only" -eq 1 ]; then
+    all_ready || {
+        echo "$unready"
+        exit 1
+    }
+    exit 0
+fi
 [ -x "$NFT" ] || fail "nft is missing (apt install nftables)"
 [ "$installed" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail "this clone cannot be watched: nothing was changed"
 [ "$installed" -eq 1 ] || [ "$from_source" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/take-images.sh" --check || fail "the images of a release do not fit this clone, and nothing is built without $SOURCE_FLAG: nothing was changed"
@@ -589,31 +632,6 @@ run_stack_watch() {
     clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh"
 }
 
-service_line() {
-    local service="$1" states="$2"
-    grep -m 1 "^$service " <<<"$states" || echo "$service missing"
-}
-
-all_ready() {
-    local states service name state code health
-    states="$(compose ps -a --format '{{.Service}} {{.State}} {{.ExitCode}} {{.Health}}')" || return 1
-    for service in "${RUNNING_SERVICES[@]}" "${extra_services[@]}"; do
-        read -r name state code health <<<"$(service_line "$service" "$states")"
-        [ "$state" = running ] || return 1
-        [ -z "${health:-}" ] || [ "${health:-}" = healthy ] || return 1
-    done
-    for service in "${RUNNING_WITHOUT_HEALTH_SERVICES[@]}"; do
-        read -r name state code health <<<"$(service_line "$service" "$states")"
-        [ "$state" = running ] || return 1
-    done
-    for service in "${COMPLETED_SERVICES[@]}"; do
-        read -r name state code health <<<"$(service_line "$service" "$states")"
-        [ "$state" = exited ] && [ "$code" = 0 ] || return 1
-    done
-    clean "$CURL" -q --noproxy '*' --silent --fail --max-time 5 --cacert "$SECRETS_DIR/ca.crt" --resolve "$PUBLIC_HOST:$API_PORT:127.0.0.1" "https://$PUBLIC_HOST:$API_PORT/health" >/dev/null || return 1
-    clean "$CURL" -q --noproxy '*' --silent --fail --max-time 5 --cacert "$SECRETS_DIR/ca.crt" --resolve "$PUBLIC_HOST:$PASSKEY_PORT:127.0.0.1" "https://$PUBLIC_HOST:$PASSKEY_PORT/enrol" >/dev/null
-}
-
 wait_ready() {
     local _attempt stable=0
     for _attempt in $(seq 1 "$READY_ATTEMPTS"); do
@@ -629,6 +647,7 @@ wait_ready() {
         fi
     done
     compose ps -a >&2 || true
+    echo "install: still not ready: $unready" >&2
     return 1
 }
 

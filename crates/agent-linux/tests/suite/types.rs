@@ -85,3 +85,7 @@ pub type DockerPreparation = (PrepareDockerFn, fn(&agent_linux::model::DockerCou
 
 /// The address, the direction and the mark of a remote address event.
 pub type Contact = (String, String, String);
+
+
+/// One line of the journal as the lab showed it: the unit, the facility, the program, the user and the transport; an empty word is a field the journal did not write.
+pub type Shape = (&'static str, &'static str, &'static str, &'static str, &'static str);

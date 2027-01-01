@@ -17,6 +17,9 @@ pub const GROUP_SEPARATOR: &str = "\u{1f}";
 pub const HOST_FIELD: &str = "host.name";
 
 
+pub const HOST_IP_FIELD: &str = "host.ip";
+
+
 pub const USER_FIELD: &str = "user.name";
 
 

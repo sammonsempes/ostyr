@@ -139,14 +139,14 @@ fn failing_encode(_action: &Action) -> Result<Vec<u8>, postcard::Error> {
 }
 
 
-struct Harness {
-    site: Site,
-    seen: Seen,
+pub struct Harness {
+    pub site: Site,
+    pub seen: Seen,
     failure: Failure,
 }
 
 
-async fn harness_with(wiring: Wiring, pool: usize, encode: Option<EncodeFn>, injected: bool) -> Result<Harness, TestError> {
+pub async fn harness_with(wiring: Wiring, pool: usize, encode: Option<EncodeFn>, injected: bool) -> Result<Harness, TestError> {
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let failure: Failure = Arc::new(Mutex::new(None));
     let (seen_for, failure_for) = (Arc::clone(&seen), Arc::clone(&failure));
@@ -170,12 +170,12 @@ async fn harness_with(wiring: Wiring, pool: usize, encode: Option<EncodeFn>, inj
 }
 
 
-async fn harness() -> Result<Harness, TestError> {
+pub async fn harness() -> Result<Harness, TestError> {
     harness_with(FULL, POOL, None, true).await
 }
 
 
-fn update_body(agent: &str) -> Value {
+pub fn update_body(agent: &str) -> Value {
     json!({
         "agent": agent,
         "version": "1.2.3",
@@ -187,12 +187,12 @@ fn update_body(agent: &str) -> Value {
 }
 
 
-fn policy_body(agent: &str, name: &str) -> Value {
+pub fn policy_body(agent: &str, name: &str) -> Value {
     json!({"agent": agent, "version": POLICY_VERSION, "policy_name": name, "ticket": TICKET})
 }
 
 
-fn with_field(mut body: Value, key: &str, value: Value) -> Value {
+pub fn with_field(mut body: Value, key: &str, value: Value) -> Value {
     if let Some(map) = body.as_object_mut() {
         map.insert(key.to_owned(), value);
     }
@@ -242,12 +242,12 @@ async fn as_user(harness: &Harness, user: &str, path: &str, body: &Value) -> Res
 }
 
 
-async fn admin(harness: &Harness, path: &str, body: &Value) -> Result<(u16, Value), TestError> {
+pub async fn admin(harness: &Harness, path: &str, body: &Value) -> Result<(u16, Value), TestError> {
     as_user(harness, COMMANDER, path, body).await
 }
 
 
-fn stored_of(harness: &Harness) -> Vec<(String, StoredCommand, i64)> {
+pub fn stored_of(harness: &Harness) -> Vec<(String, StoredCommand, i64)> {
     locked(&harness.seen).clone()
 }
 

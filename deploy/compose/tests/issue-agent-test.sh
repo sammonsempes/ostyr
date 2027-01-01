@@ -255,40 +255,48 @@ keys_with() {
 }
 
 refuses_bad_keys() {
-    local ok=0 good needle second_key
+    local ok=0 good needle line other ids=(routine-1 update-1 policy-1 scan-1 deploy-1 shell-1)
     good="$(cat "$work/secrets/command-keys.yaml")"
-    second_key="$(sed -n 10p <<<"$good")"
     refuses_keys() {
         needle="$1"
         plant_keys "$2"
         refused "$needle" "$issue" t a "$work/out/bk" 10.0.0.1 || { echo "not refused: $needle" >&2; ok=1; }
         [[ ! -e "$work/out/bk" ]] || ok=1
     }
-    refuses_keys 'holds the routine key only' "$(keys_with 1 2 '[ping, collect_status]')"
+    refuses_keys 'is the file of an older version (7 lines, 37 now)' "$(keys_with 1 2 '[ping, collect_status]')"
+    refuses_keys 'is the file of an older version (7 lines, 37 now)' "$(sed '8,$d' <<<"$good")"
+    refuses_keys 'is the file of an older version (19 lines, 37 now): run the block of "Upgrade" in deploy/compose/README.md (rerun init.sh), then issue again' "$(sed '20,$d' <<<"$good")"
     refuses_keys 'scope [ping, collect_status]' "$(sed '7s/.*/    actions: [ping, collect_status, update]/' <<<"$good")"
-    refuses_keys 'scope [ping, collect_status]' "$(sed '7s/.*/    actions: [ping, collect_status, change_policy]/' <<<"$good")"
     refuses_keys 'scope [ping, collect_status]' "$(sed '7s/.*/    actions: [update]/' <<<"$good")"
     refuses_keys 'scope [update]' "$(sed '13s/.*/    actions: [update, change_policy]/' <<<"$good")"
     refuses_keys 'scope [update]' "$(sed '13s/.*/    actions: []/' <<<"$good")"
     refuses_keys 'scope [change_policy]' "$(sed '19s/.*/    actions: [update]/' <<<"$good")"
-    refuses_keys 'scope [change_policy]' "$(sed '19s/.*/    actions: [ping, collect_status, update, change_policy]/' <<<"$good")"
+    refuses_keys 'scope [av_scan]' "$(sed '25s/.*/    actions: [av_scan, deploy_package]/' <<<"$good")"
+    refuses_keys 'scope [deploy_package]' "$(sed '31s/.*/    actions: [open_shell]/' <<<"$good")"
+    refuses_keys 'scope [open_shell]' "$(sed '37s/.*/    actions: [open_shell, run_script]/' <<<"$good")"
     refuses_keys 'outside the allowed set' "$(sed '13s/.*/    actions: [*]/' <<<"$good")"
     refuses_keys 'outside the allowed set' "$(sed '13s/.*/    actions: [update, *]/' <<<"$good")"
     refuses_keys 'is not the id update-1' "$(sed '8s/.*/  - id: routine-1/' <<<"$good")"
     refuses_keys 'is not the id policy-1' "$(sed '14s/.*/  - id: update-1/' <<<"$good")"
     refuses_keys 'is not the id update-1' "$(sed '8s/.*/  - id: policy-1/;14s/.*/  - id: update-1/' <<<"$good")"
-    refuses_keys 'is not the id policy-1' "$(sed '14s/.*/  - id: fourth-1/' <<<"$good")"
+    refuses_keys 'is not the id scan-1' "$(sed '20s/.*/  - id: deploy-1/;26s/.*/  - id: scan-1/' <<<"$good")"
+    refuses_keys 'is not the id shell-1' "$(sed '32s/.*/  - id: seventh-1/' <<<"$good")"
     refuses_keys 'is not the class routine' "$(sed '3s/.*/    class: sensitive/' <<<"$good")"
-    refuses_keys 'is not the class sensitive' "$(sed '9s/.*/    class: routine/' <<<"$good")"
-    refuses_keys 'is not the class sensitive' "$(sed '15s/.*/    class: routine/' <<<"$good")"
-    refuses_keys 'names one public key twice' "$(sed "16s/.*/$second_key/" <<<"$good")"
-    refuses_keys 'names one public key twice' "$(sed "10s/.*/$(sed -n 4p <<<"$good")/" <<<"$good")"
-    refuses_keys 'names one public key twice' "$(sed "16s/.*/$(sed -n 4p <<<"$good")/" <<<"$good")"
-    refuses_keys 'LF-terminated' "$(sed '13,19d' <<<"$good")"
-    refuses_keys 'LF-terminated' "$(sed '7,19d' <<<"$good")"
-    refuses_keys 'LF-terminated' "$(sed '19a\  - id: fourth-1' <<<"$good")"
+    for ((line = 9; line <= 33; line += 6)); do
+        refuses_keys "line $line is not the class sensitive" "$(sed "${line}s/.*/    class: routine/" <<<"$good")"
+    done
+    for ((line = 4; line <= 34; line += 6)); do
+        for ((other = line + 6; other <= 34; other += 6)); do
+            refuses_keys "names one public key twice (${ids[(line - 4) / 6]} and ${ids[(other - 4) / 6]})" "$(sed "${other}s/.*/$(sed -n "${line}p" <<<"$good")/" <<<"$good")"
+        done
+    done
+    refuses_keys 'LF-terminated' "$(sed '37d' <<<"$good")"
+    refuses_keys 'LF-terminated' "$(sed '14,25d' <<<"$good")"
+    refuses_keys 'LF-terminated' "$(sed '7,37d' <<<"$good")"
+    refuses_keys 'LF-terminated' "$(sed '37a\  - id: seventh-1' <<<"$good")"
     refuses_keys 'LF-terminated' "$(sed '1a\  - id: routine-1' <<<"$good")"
-    refuses_keys 'larger than 1024 bytes' "$good\n$(head -c 1025 /dev/zero | tr '\0' ' ')"
+    refuses_keys 'larger than 2048 bytes' "$good\n$(head -c "$((2049 - ${#good} - 2))" /dev/zero | tr '\0' ' ')"
+    refuses_keys 'LF-terminated' "$good\n$(head -c "$((2048 - ${#good} - 2))" /dev/zero | tr '\0' ' ')"
     refuses_keys 'outside the allowed set' "${good//$'\n'/\\r\\n}"
     refuses_keys 'outside the allowed set' "$(sed '1s/.*/keys: !!map/' <<<"$good")"
     refuses_keys 'outside the allowed set' "$(sed '9s/$/ \&anchor/' <<<"$good")"
@@ -331,7 +339,7 @@ run_checks() {
     expect "a failed issue leaves no out-dir" leaves_no_bundle_on_failure
     rm -rf "$work"
     setup
-    expect "a keys file with a widened, swapped, duplicated or missing key, another scope, an anchor, a short key, a leading zero, a bad order, a CR, a tab, a comment, no final LF, 1025 bytes, mode 0600 or absent makes no bundle" refuses_bad_keys
+    expect "a keys file with a widened, swapped, duplicated or missing key, another scope, an anchor, a short key, a leading zero, a bad order, a CR, a tab, a comment, no final LF, 2049 bytes, an older version, mode 0600 or absent makes no bundle" refuses_bad_keys
     rm -rf "$work"
     setup
     expect "a signing failure is named apart from a key mismatch, and a failure before the bundle is complete leaves no ledger line" leaves_no_ledger_line_on_failure
@@ -369,16 +377,25 @@ run_mutants() {
         'eku_server@@the bundle holds exactly five files@@extendedKeyUsage=clientAuth@@extendedKeyUsage=serverAuth'
         'digest_four_files@@the bundle holds exactly five files@@sha256sum "${BUNDLE_FILES[@]}"@@sha256sum "${BUNDLE_FILES[@]:0:4}"'
         'keys_scope_unchecked@@a keys file with a widened@@[ "${lines[base + 5]}" = "    actions: ${KEY_ACTIONS[j]}" ] || fail@@true || fail'
-        'keys_cap_raised@@a keys file with a widened@@readonly MAX_KEYS_BYTES=1024@@readonly MAX_KEYS_BYTES=2048'
+        'keys_cap_raised@@a keys file with a widened@@readonly MAX_KEYS_BYTES=2048@@readonly MAX_KEYS_BYTES=2048000'
         'keys_routine_widened@@the bundle holds exactly five files@@readonly KEY_ACTIONS=('"'"'[ping, collect_status]'"'"'@@readonly KEY_ACTIONS=('"'"'[ping, collect_status, update]'"'"''
-        'keys_swapped@@the bundle holds exactly five files@@readonly KEY_IDS=(routine-1 update-1 policy-1)@@readonly KEY_IDS=(routine-1 policy-1 update-1)'
-        'keys_class_changed@@the bundle holds exactly five files@@readonly KEY_CLASSES=(routine sensitive sensitive)@@readonly KEY_CLASSES=(routine routine sensitive)'
+        'keys_swapped@@the bundle holds exactly five files@@readonly KEY_IDS=(routine-1 update-1 policy-1 scan-1 deploy-1 shell-1)@@readonly KEY_IDS=(routine-1 update-1 policy-1 deploy-1 scan-1 shell-1)'
+        'keys_class_changed@@the bundle holds exactly five files@@readonly KEY_CLASSES=(routine sensitive sensitive sensitive sensitive sensitive)@@readonly KEY_CLASSES=(routine sensitive sensitive sensitive sensitive routine)'
         'keys_class_unchecked@@a keys file with a widened@@[ "${lines[base + 1]}" = "    class: ${KEY_CLASSES[j]}" ] || fail@@true || fail'
         'keys_id_unchecked@@a keys file with a widened@@[ "${lines[base]}" = "  - id: ${KEY_IDS[j]}" ] || fail@@true || fail'
-        'keys_duplicate_unchecked@@a keys file with a widened@@[ "${public_keys[0]}" != "${public_keys[1]}" ] && @@true && '
-        'keys_duplicate_zero_two_unchecked@@a keys file with a widened@@[ "${public_keys[0]}" != "${public_keys[2]}" ] && @@true && '
-        'keys_legacy_accepted@@a keys file with a widened@@[ "${#lf_only}" -ne "$LEGACY_KEYS_LINE_COUNT" ] || fail@@true || fail'
-        'keys_count_two@@the bundle holds exactly five files@@readonly KEY_COUNT=3@@readonly KEY_COUNT=2'
+        'keys_duplicate_unchecked@@a keys file with a widened@@[ "${public_keys[i]}" != "${public_keys[j]}" ] || fail@@true || fail'
+        'keys_pairs_of_the_first_three@@a keys file with a widened@@for ((i = 0; i < KEY_COUNT; i++)); do@@for ((i = 0; i < 3; i++)); do'
+        'keys_pairs_with_the_first_only@@a keys file with a widened@@for ((i = 0; i < KEY_COUNT; i++)); do@@for ((i = 0; i < 1; i++)); do'
+        'keys_legacy_accepted@@a keys file with a widened@@[ "${#lf_only}" -ne "$LEGACY_KEYS_LINE_COUNT" ] && @@true && '
+        'keys_first_three_unnamed@@a keys file with a widened@@ && [ "${#lf_only}" -ne "$FIRST_KEYS_LINE_COUNT" ] ||@@ ||'
+        'keys_older_file_issued@@a keys file with a widened@@readonly KEY_COUNT=6
+readonly KEY_LINES=6
+readonly KEYS_LINE_COUNT=37
+readonly FIRST_KEYS_LINE_COUNT=19@@readonly KEY_COUNT=3
+readonly KEY_LINES=6
+readonly KEYS_LINE_COUNT=19
+readonly FIRST_KEYS_LINE_COUNT=37'
+        'keys_count_two@@a keys file with a widened@@readonly KEY_COUNT=6@@readonly KEY_COUNT=2'
         'keys_order_unchecked@@a keys file with a widened@@number_is_below "$not_before" "$not_after" || fail@@true || fail'
         'keys_check_dropped@@a keys file with a widened@@check_keys_text "$keys_text"@@true'
         'keys_mode_unchecked@@a keys file with a widened@@refuse_unsafe_file "$SECRETS_DIR/$KEYS_NAME" 644@@true'

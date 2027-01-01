@@ -111,6 +111,12 @@ pub async fn harness_custom(mode: Mode, random: Random, limits: WebLimits) -> Re
 }
 
 
+/// The terminal is on exactly while there is a public origin.
+pub fn terminal_switched(state: &WebState, terminal: bool) {
+    state.public_origin.store(Arc::new(terminal.then(|| "https://ostyr.example".to_owned())));
+}
+
+
 pub async fn harness(mode: Mode) -> Result<Harness, TestError> {
     harness_custom(mode, os_random, LIMITS).await
 }

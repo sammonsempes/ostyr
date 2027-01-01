@@ -1,7 +1,7 @@
-use crate::clamd::CLAMD_MAX_SCAN_BYTES;
+use crate::clamd::{ClamdVersion, CLAMD_MAX_SCAN_BYTES};
 use crate::types::{
-    ArrayMemories, DiskHealths, DisksTold, ExistsFn, JournalRunFn, ListFn, MonotonicFn, MountIdFn, PackageRunFn, PinPathFn, ReadFn, ReleaseFn, RunFn,
-    SegmentWriteFn, SharedSource, SpoolLock, StampFn, StatFn, StatVfsFn, TableFn, UpdateRunFn,
+    ArrayMemories, DiskHealths, DisksTold, ExistsFn, HostLookFn, JournalRunFn, ListFn, MonotonicFn, MountIdFn, PackageRunFn, PinPathFn, ReadFn,
+    ReleaseFn, RunFn, SegmentWriteFn, SharedSource, SpoolLock, StampFn, StatFn, StatVfsFn, TableFn, UpdateRunFn,
 };
 use agent_channel::model::CommandKind;
 use agent_channel::types::SpawnFn;
@@ -11,6 +11,7 @@ use linux_fim::model::WatchSets;
 use parking_lot::Mutex;
 use patch_inventory::model::Limits;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
@@ -263,6 +264,25 @@ pub const DEFAULT_CLAMAV_DEADLINE_SECONDS: u64 = 600;
 pub const MAX_CLAMAV_DEADLINE_SECONDS: u64 = 3_600;
 
 
+pub const MIN_CLAMAV_STATE_INTERVAL_SECONDS: u64 = 300;
+
+
+pub const DEFAULT_CLAMAV_STATE_INTERVAL_SECONDS: u64 = 3_600;
+
+
+pub const MAX_CLAMAV_STATE_INTERVAL_SECONDS: u64 = 86_400;
+
+
+pub const MIN_CLAMAV_STALE_HOURS: u64 = 6;
+
+
+/// Three days: there is one build of the signatures a day, and one that is skipped must not alarm every host.
+pub const DEFAULT_CLAMAV_STALE_HOURS: u64 = 72;
+
+
+pub const MAX_CLAMAV_STALE_HOURS: u64 = 720;
+
+
 pub const MIN_DOCKER_INTERVAL_SECONDS: u64 = 10;
 
 
@@ -291,6 +311,10 @@ pub const MAX_DOCKER_FILES: u64 = 512;
 
 
 pub const MAX_DOCKER_EXCLUDE_IDS: usize = 64;
+
+
+/// Container or service names left out of the Docker log source.
+pub const MAX_DOCKER_EXCLUDE_NAMES: usize = 64;
 
 
 pub const DEFAULT_DOCKER_CONTAINERS_DIR: &str = "/var/lib/docker/containers";
@@ -371,11 +395,21 @@ pub struct FimPlan {
 }
 
 
-/// The part of an export line that says who acted (`process_kprobe.process`); a reader for the fields linux-fim does not keep.
-#[derive(Debug, Deserialize)]
-pub struct FimOriginLine {
+/// The part of an export line that says who acted (`process_kprobe.process`) and when; a reader for the fields linux-fim does not keep.
+#[derive(Debug, Default, Deserialize)]
+pub struct FimOriginLine<'line> {
     #[serde(default)]
     pub process_kprobe: FimOriginKprobe,
+    #[serde(borrow, default)]
+    pub time: Option<&'line RawValue>,
+}
+
+
+/// One look at a path of the host: its change time and the wall clock just after, in nanoseconds since the epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostLook {
+    pub changed: i128,
+    pub now: i128,
 }
 
 
@@ -496,11 +530,22 @@ impl Default for PackagesSettings {
 }
 
 
+/// What of the journal leaves the machine: everything, or only what process 1 and the journal say and the two sign-in facilities.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum JournalScope {
+    #[default]
+    All,
+    System,
+}
+
+
 /// The live-reloaded journald source: off until an operator turns it on, seconds between rounds, the deadline of one `journalctl` run and the entries read per round.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct JournalSettings {
     pub enabled: bool,
+    pub scope: JournalScope,
     pub interval_seconds: u64,
     pub deadline_seconds: u64,
     pub max_entries_per_round: u64,
@@ -511,6 +556,7 @@ impl Default for JournalSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            scope: JournalScope::All,
             interval_seconds: DEFAULT_JOURNAL_INTERVAL_SECONDS,
             deadline_seconds: DEFAULT_JOURNAL_DEADLINE_SECONDS,
             max_entries_per_round: DEFAULT_JOURNAL_ENTRIES_PER_ROUND,
@@ -554,6 +600,7 @@ pub struct JournalCounts {
     pub oversized: u64,
     pub no_cursor: u64,
     pub unusable: u64,
+    pub out_of_scope: u64,
     pub over_cap: u64,
     pub spool_full: u64,
     pub deadline: u64,
@@ -684,7 +731,7 @@ impl From<&RemoteSettings> for SuricataSettings {
 }
 
 
-/// The live-reloaded antivirus scan settings: off until an operator turns it on, the socket of clamd, the largest file scanned and the total time of one scan.
+/// The live-reloaded antivirus settings: off until an operator turns it on, the socket of clamd, the largest file scanned, the total time of one scan, seconds between two state lines and the age in hours above which the signatures are old.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct ClamavSettings {
@@ -692,6 +739,8 @@ pub struct ClamavSettings {
     pub socket: PathBuf,
     pub max_scan_bytes: u64,
     pub deadline_seconds: u64,
+    pub state_interval_seconds: u64,
+    pub stale_after_hours: u64,
 }
 
 
@@ -702,8 +751,39 @@ impl Default for ClamavSettings {
             socket: PathBuf::from(DEFAULT_CLAMAV_SOCKET),
             max_scan_bytes: CLAMD_MAX_SCAN_BYTES,
             deadline_seconds: DEFAULT_CLAMAV_DEADLINE_SECONDS,
+            state_interval_seconds: DEFAULT_CLAMAV_STATE_INTERVAL_SECONDS,
+            stale_after_hours: DEFAULT_CLAMAV_STALE_HOURS,
         }
     }
+}
+
+
+/// What clamd says of itself in one round; anything but `Known` has a finding of its own, so an absent age is never read as a fresh one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClamdAnswer {
+    Unreachable,
+    Untrusted,
+    NoVersion,
+    DateRefused,
+    Known { version: ClamdVersion, age_seconds: u64 },
+}
+
+
+/// What one look saw: clamd, whether the signature files are there, and the word of systemd for freshclam.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClamavFacts {
+    pub clamd: ClamdAnswer,
+    pub signatures_present: bool,
+    pub freshclam: &'static str,
+}
+
+
+/// Between two looks: when the last one was, how many times this round was looked at again, and the rounds in a row that a full spool refused.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClamavMemory {
+    pub looked_at: Option<u64>,
+    pub again: u32,
+    pub refused: u64,
 }
 
 
@@ -1032,7 +1112,7 @@ pub struct UnitsEnv {
 }
 
 
-/// The live-reloaded Docker log source: off until an operator turns it on, the containers directory, seconds between rounds, lines per round, followers kept and container ids never followed.
+/// The live-reloaded Docker log source: off until an operator turns it on, the containers directory, seconds between rounds, lines per round, followers kept, container ids and container or Compose service names never followed.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct DockerLogsSettings {
@@ -1041,7 +1121,10 @@ pub struct DockerLogsSettings {
     pub interval_seconds: u64,
     pub max_events_per_round: u64,
     pub max_files: u64,
+    #[serde(deserialize_with = "crate::settings::written_list")]
     pub exclude_ids: Vec<String>,
+    #[serde(deserialize_with = "crate::settings::written_list")]
+    pub exclude_names: Vec<String>,
 }
 
 
@@ -1054,6 +1137,7 @@ impl Default for DockerLogsSettings {
             max_events_per_round: DEFAULT_DOCKER_EVENTS_PER_ROUND,
             max_files: DEFAULT_DOCKER_FILES,
             exclude_ids: Vec::new(),
+            exclude_names: Vec::new(),
         }
     }
 }
@@ -1074,6 +1158,7 @@ pub struct DockerCounts {
     pub scan_truncated: u64,
     pub files_over_cap: u64,
     pub excluded: u64,
+    pub excluded_unnamed: u64,
     pub no_log: u64,
     pub open_refused: u64,
     pub cursor_invalid: u64,
@@ -1096,11 +1181,12 @@ pub struct DockerCounts {
 }
 
 
-/// The name and the Compose service a container's creator chose, the rounds since they were read.
+/// The name and the Compose service a container's creator chose, whether the file was read without a fault (a name, and a service or no such label at all) and the rounds since.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DockerNames {
     pub container: Option<String>,
     pub service: Option<String>,
+    pub whole: bool,
     pub age: u32,
 }
 
@@ -1116,13 +1202,16 @@ pub struct DockerFollowed {
 }
 
 
-/// The followers kept between rounds by container id, the containers directory they came from, the rounds a cursor file has had no container and the rounds run (the drain start rotates by it).
+/// The followers kept between rounds by container id, the containers directory they came from, the rounds a cursor file has had no container, the cursor last stored for each container left out, the rounds in a row with one left out for want of a name, those of each such container and the rounds run (the drain start rotates by it).
 #[derive(Clone, Debug)]
 pub struct DockerHeld {
     pub containers_dir: PathBuf,
     pub rounds: u64,
     pub followers: BTreeMap<String, DockerFollowed>,
     pub gone: BTreeMap<String, u32>,
+    pub parked: BTreeMap<String, ndr::model::Cursor>,
+    pub unnamed_rounds: u32,
+    pub unnamed: BTreeMap<String, u32>,
 }
 
 
@@ -1155,6 +1244,7 @@ pub struct DockerEnv {
     pub spawn: SpawnFn,
     pub host: Option<String>,
     pub store: crate::types::StoreDockerCursorFn,
+    pub read_names: crate::types::ReadDockerNamesFn,
 }
 
 
@@ -1200,9 +1290,10 @@ pub struct EntryRead {
 }
 
 
-/// One round in progress: the mapped lines waiting for their append, the cursor of the last line seen and the one on disk.
+/// One round in progress: the scope of its settings snapshot, the mapped lines waiting for their append, the cursor of the last line seen and the one on disk.
 #[derive(Debug, Default)]
 pub struct JournalRound {
+    pub scope: JournalScope,
     pub chunk: Vec<String>,
     pub chunk_bytes: usize,
     pub pending_cursor: Option<String>,
@@ -1655,6 +1746,8 @@ pub struct LinuxFile {
     pub policy_sha256: Option<String>,
     #[serde(skip)]
     pub policy_refused: Option<&'static str>,
+    #[serde(skip)]
+    pub probe_kept_off_by_file: bool,
 }
 
 
@@ -1739,11 +1832,12 @@ pub struct Losses {
 }
 
 
-/// The spool line of a classified export line and its `event.action`.
+/// The spool line of a classified export line, its `event.action`, and whether a time was needed that the line does not give.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FimRecord {
     pub action: &'static str,
     pub line: String,
+    pub unreadable: bool,
 }
 
 
@@ -1757,6 +1851,7 @@ pub struct Paths {
     pub spawn: SpawnFn,
     pub host: Option<String>,
     pub monotonic: MonotonicFn,
+    pub look: HostLookFn,
 }
 
 

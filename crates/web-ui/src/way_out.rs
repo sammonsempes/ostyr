@@ -5,6 +5,8 @@ use crate::pages::{error_body, layout, way_out, NAV};
 use crate::routes::{html_response, language_of, refusal};
 use crate::session::{find_session, menu_of};
 use crate::strings::text;
+use crate::terminal::{terminal_on, TERMINAL_PATH};
+use crate::terminal_page::SHELL_CONFIRM_PATH;
 use crate::types::{Form, Refused, SharedWeb};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::header::{HeaderValue, CONTENT_TYPE, LOCATION};
@@ -125,10 +127,12 @@ pub fn object_label(object: ObjectPage) -> &'static str {
 
 
 /// The routes whose first segment is not their list.
-pub const LISTED_ROUTES: [(&str, &str); 3] = [
+pub const LISTED_ROUTES: [(&str, &str); 5] = [
     ("/step-up/update", "/orders"),
     ("/step-up/change_policy", "/orders"),
     ("/step-up/deployment", "/deployments"),
+    ("/machines/{agent}/software", "/hosts"),
+    (SHELL_CONFIRM_PATH, TERMINAL_PATH),
 ];
 
 
@@ -246,7 +250,11 @@ pub fn unread_path(response: &Response) -> bool {
 pub fn refusal_page(state: &WebState, asked: &Asked, status: StatusCode, refusal: &Refusal) -> Response {
     let principal = find_session(state, &asked.headers);
     let menu = principal.as_ref().map(menu_of);
-    let back = asked.route.as_deref().and_then(|route| parent_of(route, asked.uri.path(), status));
+    let back = asked
+        .route
+        .as_deref()
+        .and_then(|route| parent_of(route, asked.uri.path(), status))
+        .filter(|(address, _)| address != TERMINAL_PATH || terminal_on(state));
     let done = done_asked(asked).map(|key| text(refusal.language, key));
     let absent = status == StatusCode::FORBIDDEN && absent_page(state, asked);
     let reason = if absent {

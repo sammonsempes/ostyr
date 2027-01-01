@@ -52,6 +52,12 @@ pub struct Setup {
 }
 
 
+/// A look that finds nothing: the lines of the fixtures name files that every machine has.
+pub fn nothing_there(_path: &Path) -> std::io::Result<agent_linux::model::HostLook> {
+    Err(std::io::ErrorKind::NotFound.into())
+}
+
+
 pub fn setup() -> Result<Setup, Box<dyn Error>> {
     let dir = tempdir()?;
     let paths = Paths {
@@ -63,6 +69,7 @@ pub fn setup() -> Result<Setup, Box<dyn Error>> {
         lock: SpoolLock::default(),
         host: None,
         monotonic: agent_linux::sensor::monotonic_seconds,
+        look: nothing_there,
     };
     let state = open_state_dir(&paths.cursor_file)?;
     Ok(Setup {
@@ -184,7 +191,7 @@ pub const TINY_LINE_LIMIT: usize = 10;
 pub const SETTING_COUNT: usize = 4;
 
 
-pub const SENSOR_SETTING_COUNT: usize = 49;
+pub const SENSOR_SETTING_COUNT: usize = 55;
 
 
 pub const RELOADED_MILLIS: u64 = 7;

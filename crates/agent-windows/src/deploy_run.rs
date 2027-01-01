@@ -41,6 +41,14 @@ pub const DRAIN_GRACE_SECONDS: u64 = 5;
 pub const DEPLOY_TREE_SECONDS: u64 = 120;
 
 
+/// More than this between two looks at the clock is time asleep, not work: no wait of a step is longer than `STOP_POLL_MILLIS`.
+pub const SLEEP_JUMP_MILLIS: u64 = 30_000;
+
+
+/// The sleeps taken out of one step; from there all time counts, so a step always ends.
+pub const MAX_SLEEP_JUMPS: u32 = 16;
+
+
 pub const PROBE_CAP_BYTES: usize = 65_536;
 
 
@@ -89,7 +97,7 @@ pub enum CaptureMode {
 }
 
 
-/// The child's own exit code and the head of its output; `Debug` hides the bytes. With `pipe_held` the output may be cut short; with `tree_running` a mutating step left a process at work, which its end cuts.
+/// The child's own exit code and the head of its output; `Debug` hides the bytes. With `pipe_held` the output may be cut short; with `tree_running` a mutating step left a process at work, which its end cuts; `sleeps` counts the times the machine slept.
 #[derive(Debug)]
 pub struct StepResult {
     pub exit: u32,
@@ -97,6 +105,7 @@ pub struct StepResult {
     pub dropped: u64,
     pub pipe_held: bool,
     pub tree_running: bool,
+    pub sleeps: u32,
 }
 
 
@@ -128,11 +137,21 @@ pub enum StepEnd {
 }
 
 
-/// A followed run: why it ended, its output, and whether a mutating step still had a process at its bound.
+/// A followed run: why it ended, its output, whether a mutating step still had a process at its bound, and the sleeps taken out.
 pub struct Followed {
     pub end: StepEnd,
     pub capture: Capture,
     pub tree_running: bool,
+    pub sleeps: u32,
+}
+
+
+/// The time a step has worked: the last look at the raw clock, the sleeps taken out and how many milliseconds they lasted. One for the whole step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkTime {
+    pub last: u64,
+    pub jumps: u32,
+    pub asleep: u64,
 }
 
 
@@ -144,6 +163,18 @@ pub struct StepWatch<'a> {
     pub pause: &'a dyn Fn(Duration),
     pub clock: &'a dyn Fn() -> u64,
     pub stopped: &'a dyn Fn() -> bool,
+}
+
+
+/// Books one look at the raw clock and gives the working time, which never goes back; a sleep is taken out whole.
+pub fn working_millis(work: &mut WorkTime, now: u64) -> u64 {
+    let gap = now.saturating_sub(work.last);
+    if gap > SLEEP_JUMP_MILLIS && work.jumps < MAX_SLEEP_JUMPS {
+        work.jumps += 1;
+        work.asleep = work.asleep.saturating_add(gap);
+    }
+    work.last = work.last.max(now);
+    work.last.saturating_sub(work.asleep)
 }
 
 
@@ -186,7 +217,7 @@ pub fn take_look(capture: &mut Capture, cap: usize, buffer: &[u8], look: Result<
 }
 
 
-/// Decides after each look, in milliseconds: a probe over its cap, an ended child (pipe ended, or grace spent), then the stop, then the deadline of a child still running.
+/// Decides after each look, in milliseconds of work: a probe over its cap, an ended child (pipe ended, or grace spent), then the stop, then the deadline of a child still running.
 pub fn end_of_step(mode: CaptureMode, capture: &Capture, exited: Option<(u32, u64)>, stopped: bool, late: bool) -> Option<StepEnd> {
     match exited {
         _ if matches!(mode, CaptureMode::Probe(_)) && capture.dropped > 0 => Some(StepEnd::TooLarge),
@@ -224,15 +255,22 @@ pub fn tree_runs(look: Result<usize, ConsoleError>, blind: &mut bool) -> bool {
 }
 
 
-/// Waits until the job holds no process, at most `DEPLOY_TREE_SECONDS` from the exit of the program, the step's deadline or the stop; a pipe still open is read meanwhile, so nobody blocks on it.
-pub fn tree_left(watch: &mut StepWatch<'_>, buffer: &mut [u8], output: (&mut Capture, usize, &mut bool), exited_at: u64, deadline_at: u64) -> bool {
+/// Waits until the job holds no process, at most `DEPLOY_TREE_SECONDS` from the exit of the program, the step's deadline or the stop, all in working time; a pipe still open is read meanwhile, so nobody blocks on it.
+pub fn tree_left(
+    watch: &mut StepWatch<'_>,
+    buffer: &mut [u8],
+    output: (&mut Capture, usize, &mut bool),
+    work: &mut WorkTime,
+    exited_at: u64,
+    deadline_at: u64,
+) -> bool {
     let (capture, cap, lost) = output;
     let until = exited_at.saturating_add(DEPLOY_TREE_SECONDS * MILLIS_PER_SECOND).min(deadline_at);
     let mut blind = false;
     (0..MAX_STEPS)
         .find_map(|_| {
             let runs = tree_runs((watch.tree)(), &mut blind);
-            let left = until.saturating_sub((watch.clock)());
+            let left = until.saturating_sub(working_millis(work, (watch.clock)()));
             if !runs {
                 Some(false)
             } else if left == 0 || (watch.stopped)() {
@@ -262,6 +300,11 @@ pub fn follow(
     let limit = deadline_seconds.saturating_mul(MILLIS_PER_SECOND);
     let mut first_exit: Option<(u32, u64)> = None;
     let mut lost = false;
+    let mut work = WorkTime {
+        last: started,
+        jumps: 0,
+        asleep: 0,
+    };
     let mut capture = Capture {
         head: Vec::new(),
         dropped: 0,
@@ -269,7 +312,7 @@ pub fn follow(
     };
     let end = (0..MAX_STEPS)
         .find_map(|_| {
-            let elapsed = (watch.clock)().saturating_sub(started);
+            let elapsed = working_millis(&mut work, (watch.clock)()).saturating_sub(started);
             let slice = Duration::from_millis(limit.saturating_sub(elapsed).clamp(1, STOP_POLL_MILLIS));
             let look = capture.open.then(|| (watch.read)(buffer, slice));
             let read_waited = matches!(look, Some(Ok(_)));
@@ -279,7 +322,7 @@ pub fn follow(
                 Some((exit, _)) => Ok(Some(exit)),
                 None => (watch.exited)(exit_wait(read_waited, slice)),
             };
-            let now = (watch.clock)();
+            let now = working_millis(&mut work, (watch.clock)());
             seen.map(|code| {
                 first_exit = first_exit.or(code.map(|exit| (exit, now)));
                 let exited = first_exit.map(|(exit, at)| (exit, now.saturating_sub(at)));
@@ -290,17 +333,28 @@ pub fn follow(
         .unwrap_or(Ok(StepEnd::Deadline))?;
     let tree_running = match (mode, end, first_exit) {
         (CaptureMode::Mutating(cap), StepEnd::Exited { .. }, Some((_, exited_at))) => {
-            tree_left(watch, buffer, (&mut capture, cap, &mut lost), exited_at, started.saturating_add(limit))
+            let deadline_at = started.saturating_add(limit);
+            tree_left(watch, buffer, (&mut capture, cap, &mut lost), &mut work, exited_at, deadline_at)
         }
         _ => false,
     };
-    Ok(Followed { end, capture, tree_running })
+    Ok(Followed {
+        end,
+        capture,
+        tree_running,
+        sleeps: work.jumps,
+    })
 }
 
 
 /// The result of an ended run: an exit code only when the child ended by itself.
 pub fn step_result(mode: CaptureMode, followed: Followed) -> Result<StepResult, DeployRunError> {
-    let Followed { end, capture, tree_running } = followed;
+    let Followed {
+        end,
+        capture,
+        tree_running,
+        sleeps,
+    } = followed;
     match end {
         StepEnd::Exited { exit, pipe_held } => Ok(StepResult {
             exit,
@@ -308,8 +362,9 @@ pub fn step_result(mode: CaptureMode, followed: Followed) -> Result<StepResult, 
             dropped: capture.dropped,
             pipe_held,
             tree_running,
+            sleeps,
         }),
-        StepEnd::Deadline => Err(DeployRunError::Deadline),
+        StepEnd::Deadline => Err(DeployRunError::Deadline(sleeps)),
         StepEnd::Stopped => Err(DeployRunError::Stopped),
         StepEnd::TooLarge => Err(DeployRunError::TooLarge(cap_of(mode))),
     }

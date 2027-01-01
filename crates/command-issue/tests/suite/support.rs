@@ -71,6 +71,12 @@ pub const DEPLOY_KEY_ID: &str = "deploy-1";
 pub const DEPLOY_SEED_BYTE: u8 = 23;
 
 
+pub const SCAN_KEY_ID: &str = "scan-1";
+
+
+pub const SCAN_SEED_BYTE: u8 = 29;
+
+
 pub const START: u64 = 1_000_000;
 
 
@@ -326,6 +332,10 @@ pub fn keys_of_all(routine: &Pair, release: &Pair, policy: &Pair) -> TrustedKeys
                 DEPLOY_KEY_ID.to_owned(),
                 sensitive_key(pair_of(DEPLOY_SEED_BYTE, DEPLOY_KEY_ID).public_key, "deploy_package"),
             ),
+            (
+                SCAN_KEY_ID.to_owned(),
+                sensitive_key(pair_of(SCAN_SEED_BYTE, SCAN_KEY_ID).public_key, "av_scan"),
+            ),
         ]),
     }
 }
@@ -343,6 +353,7 @@ pub struct Rig {
     pub desktop: Option<ArcSwap<Pair>>,
     pub shell: Option<ArcSwap<Pair>>,
     pub deploy: Option<ArcSwap<Pair>>,
+    pub av_scan: Option<ArcSwap<Pair>>,
     pub now: Arc<AtomicU64>,
     pub clock: Box<ClockFn>,
     pub refusals: AtomicU64,
@@ -376,6 +387,7 @@ pub async fn rig() -> Result<Rig, Box<dyn Error>> {
         desktop: Some(ArcSwap::from_pointee(pair_of(DESKTOP_SEED_BYTE, DESKTOP_KEY_ID))),
         shell: Some(ArcSwap::from_pointee(pair_of(SHELL_SEED_BYTE, SHELL_KEY_ID))),
         deploy: Some(ArcSwap::from_pointee(pair_of(DEPLOY_SEED_BYTE, DEPLOY_KEY_ID))),
+        av_scan: Some(ArcSwap::from_pointee(pair_of(SCAN_SEED_BYTE, SCAN_KEY_ID))),
         now,
         clock: Box::new(move || clock_source.load(Ordering::SeqCst)),
         refusals: AtomicU64::new(0),
@@ -395,6 +407,7 @@ pub fn order_issuer_with<'a>(rig: &'a Rig, client: &'a Client, hook: &'a HookFn,
         desktop: rig.desktop.as_ref(),
         shell: rig.shell.as_ref(),
         deploy: rig.deploy.as_ref(),
+        av_scan: rig.av_scan.as_ref(),
         limits: rig.limits,
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: DEADLINE,

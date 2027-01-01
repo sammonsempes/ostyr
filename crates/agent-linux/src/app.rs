@@ -2,6 +2,7 @@ use crate::av_scan::{end_av_scan, production_av_scan_env};
 use crate::blocking::{on_thread, STATE_SITE, STATE_THREAD};
 use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
 use crate::cgroup_walk::{CgroupEnv, CGROUP2_SUPER_MAGIC, CGROUP_ROOT_PATH, ROOT_UID};
+use crate::clamav_state::{production_clamav_state_env, run_clamav_state};
 use crate::cursor::open_state_dir;
 use crate::deploy::run_step;
 use crate::deploy_interrupted::settle_interrupted;
@@ -22,6 +23,7 @@ use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, s
 use crate::file_canary::{open_canary, spawn_touch, CanaryEnv};
 use crate::file_decoy::{real_resolve, DecoyEnv};
 use crate::file_events::own_process;
+use crate::fim::look_at_host;
 use crate::hostmetrics::{list_names, path_exists, read_identity, statvfs_path};
 use crate::journal::{run_journal, run_journalctl, JOURNALCTL_PATH, JOURNAL_CURSOR_SUFFIX};
 use crate::kill::{pid_namespace_inode, production_kill_env, read_proc_file, read_self_cgroup_file};
@@ -146,6 +148,7 @@ pub fn source_paths(file: &LinuxFile, agent: &AgentFile, spawn: SpawnFn, host: O
         spawn,
         host,
         monotonic,
+        look: look_at_host,
     }
 }
 
@@ -420,7 +423,7 @@ pub async fn run_linux_with(
         now,
         deadline,
         answer,
-        unit_run: _,
+        unit_run: clamav_run,
         run: update_run,
         deploy_run,
         scan,
@@ -535,6 +538,8 @@ pub async fn run_linux_with(
         Arc::new(outcome_sink(&paths, &shared)),
         host.clone(),
     )));
+    let clamav_state_env = Arc::new(production_clamav_state_env(Arc::clone(&av_scan_env), clamav_run));
+    let clamav_state = Box::pin(run_clamav_state(&clamav_state_env, max_polls, pause, &monotonic, &now_seconds));
     let policy_env = Arc::new(production_policy_env(
         Arc::clone(&reloadable),
         path.to_path_buf(),
@@ -782,6 +787,7 @@ pub async fn run_linux_with(
         spawn,
         host: host.clone(),
         store: crate::docker_logs::store_cursor,
+        read_names: crate::docker_names::read_names,
     };
     let docker_source = Box::pin(async {
         run_docker(&docker_settings, &shared, &docker_env, max_polls, pause, &monotonic_seconds)
@@ -898,6 +904,7 @@ pub async fn run_linux_with(
             watched_units,
             raid,
             disk_health,
+            clamav_state,
             watch
         )
     };
@@ -908,7 +915,7 @@ pub async fn run_linux_with(
     let stop_result = end_on_spool_error(stopped);
     let finished = match outcome {
         Some(joined) => joined.map(
-            |(totals, runs, (), (), (), (), (), (), (), (), (), _handled, _desktop_handled, (), (), (), (), (), (), (), ())| Totals {
+            |(totals, runs, (), (), (), (), (), (), (), (), (), _handled, _desktop_handled, (), (), (), (), (), (), (), (), ())| Totals {
                 agent_runs: runs,
                 ..totals
             },

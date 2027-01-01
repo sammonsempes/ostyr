@@ -37,6 +37,22 @@ pub const NANOS_PER_MILLI: i128 = 1_000_000;
 pub const MODULE: &str = "syslog";
 
 
+/// The app names under which OpenSSH writes its login lines.
+pub const SSHD_APPS: [&str; 2] = ["sshd", "sshd-session"];
+
+
+pub const FOLD_PREFIX: &str = "message repeated ";
+
+
+pub const FOLD_OPEN: &str = " times: [";
+
+
+pub const FOLD_CLOSE: char = ']';
+
+
+pub const MAX_FOLD_DIGITS: usize = 4;
+
+
 pub const FACILITY_NAMES: &[&str] = core_export::collector_line::FACILITY_NAMES;
 
 

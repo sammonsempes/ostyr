@@ -15,7 +15,7 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
 use windows::Win32::System::Registry::{
     RegCreateKeyExW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_BINARY,
-    REG_CREATED_NEW_KEY, REG_CREATE_KEY_DISPOSITION, REG_OPTION_VOLATILE,
+    REG_CREATED_NEW_KEY, REG_CREATE_KEY_DISPOSITION, REG_OPEN_CREATE_OPTIONS, REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 
@@ -193,6 +193,51 @@ pub fn create_subkey(key: &ProbeKey, name_units: &[u16]) -> Result<ProbeSubkey, 
     // SAFETY: the subkey handle was just created and nothing else owns it.
     let handle = unsafe { Owned::new(raw) };
     Ok(ProbeSubkey { handle })
+}
+
+
+/// Makes the subkey `child` of the key at `path`; the error is the Win32 code.
+fn make_child(path: &str, options: REG_OPEN_CREATE_OPTIONS) -> Result<Owned<HKEY>, u32> {
+    let wide = wide_nul(&format!("{path}\\child"));
+    let mut raw = HKEY::default();
+    // SAFETY: `wide` is NUL terminated and outlives the call; `raw` is a valid out pointer, owned by the guard below on success.
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(wide.as_ptr()),
+            None,
+            PCWSTR::null(),
+            options,
+            KEY_ALL_ACCESS | KEY_WOW64_64KEY,
+            None,
+            &mut raw,
+            None,
+        )
+    };
+    (status == ERROR_SUCCESS).then_some(()).ok_or(status.0)?;
+    // SAFETY: the subkey was just made and nothing else owns the handle.
+    Ok(unsafe { Owned::new(raw) })
+}
+
+
+fn drop_child(child: &Owned<HKEY>) -> Result<(), u32> {
+    // SAFETY: the subkey handle is open for the whole call; the key is deleted when its last handle closes.
+    let deleted = unsafe { NtDeleteKey(HANDLE(child.0)) };
+    deleted.is_ok().then_some(()).ok_or(deleted.0.cast_unsigned())
+}
+
+
+/// Tries to make a lasting subkey of the key at `path`, deleted at once: under a volatile key Windows refuses it.
+pub fn create_lasting_child(path: &str) -> Result<(), u32> {
+    drop_child(&make_child(path, REG_OPTION_NON_VOLATILE)?)
+}
+
+
+/// Runs `during` while the key at `path` holds a volatile subkey, which nobody deletes with its parent.
+pub fn with_volatile_child<Answer>(path: &str, during: impl FnOnce() -> Answer) -> Result<Answer, u32> {
+    let child = make_child(path, REG_OPTION_VOLATILE)?;
+    let answer = during();
+    drop_child(&child).map(|()| answer)
 }
 
 

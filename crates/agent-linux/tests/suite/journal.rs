@@ -1040,6 +1040,7 @@ fn the_settings_default_to_off_and_every_bound_is_named() -> TestResult {
         interval_seconds: MIN_JOURNAL_INTERVAL_SECONDS - 1,
         deadline_seconds: 0,
         max_entries_per_round: 0,
+        ..JournalSettings::default()
     };
     assert_eq!(invalid_journal_settings(&low).len(), WRONG_SETTING_COUNT);
     let high = JournalSettings {
@@ -1047,6 +1048,7 @@ fn the_settings_default_to_off_and_every_bound_is_named() -> TestResult {
         interval_seconds: MAX_JOURNAL_INTERVAL_SECONDS + 1,
         deadline_seconds: MAX_JOURNAL_DEADLINE_SECONDS + 1,
         max_entries_per_round: MAX_JOURNAL_ENTRIES_PER_ROUND + 1,
+        ..JournalSettings::default()
     };
     assert_eq!(invalid_journal_settings(&high).len(), WRONG_SETTING_COUNT);
     let ceilings = JournalSettings {
@@ -1054,6 +1056,7 @@ fn the_settings_default_to_off_and_every_bound_is_named() -> TestResult {
         interval_seconds: MAX_JOURNAL_INTERVAL_SECONDS,
         deadline_seconds: MAX_JOURNAL_DEADLINE_SECONDS,
         max_entries_per_round: MAX_JOURNAL_ENTRIES_PER_ROUND,
+        ..JournalSettings::default()
     };
     assert!(invalid_journal_settings(&ceilings).is_empty());
     assert!(serde_json::from_str::<JournalSettings>(r#"{"program":"/bin/sh"}"#).is_err());

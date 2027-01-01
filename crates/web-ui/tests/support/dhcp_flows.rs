@@ -213,7 +213,11 @@ async fn the_form_less_dhcp_page_shows_the_permission_page_when_the_api_refuses_
     set_mode(&rig, Mode::Status(StatusCode::FORBIDDEN))?;
     let refused = fire(&rig, get_with("/dhcp", &session)).await?;
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
-    assert!(refused.body.contains("You do not have the permission") && !refused.body.contains("name=\"address\"") && !refused.body.contains(LEAK));
+    assert!(
+        refused.body.contains("Your account has no access to this page.")
+            && !refused.body.contains("name=\"address\"")
+            && !refused.body.contains(LEAK)
+    );
     assert_eq!(dhcp_requests(&rig)?, [PROBE.to_owned()]);
     set_mode(&rig, Mode::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
     assert_eq!(fire(&rig, get_with("/dhcp", &session)).await?.status, StatusCode::BAD_GATEWAY);

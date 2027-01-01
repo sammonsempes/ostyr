@@ -6,6 +6,7 @@ use crate::metrics::{computer_name, MetricsHooks};
 use crate::metrics_round::run_metrics_step;
 use crate::model::{ChannelState, PollEnv, PollTotals};
 use crate::room::{fits, pending_bytes, refused_bytes};
+use crate::serve::monotonic_millis;
 use crate::settings::{channels_of, observation, Observed, Settings};
 use crate::types::WingetLock;
 use crate::winget_find::{FindError, Located};
@@ -15,7 +16,31 @@ use core_config::reload::{current_config, reload, ReloadEngine, ReloadOutcome};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use sys_windows::host_metrics::CpuTimes;
-use tracing::warn;
+use tracing::{info, warn};
+
+
+/// How long a Defender first read as off waits before the reading that is sent.
+pub const DEFENDER_AGAIN_MILLIS: u64 = 120_000;
+
+
+/// The last Defender reading of the rounds: whether it was off, and when one that is not sent was read (`None`: nothing waits).
+#[derive(Debug, Clone, Copy)]
+pub struct DefenderSeen {
+    pub off: bool,
+    pub held_at: Option<u64>,
+    pub clock: fn() -> u64,
+}
+
+
+impl Default for DefenderSeen {
+    fn default() -> Self {
+        Self {
+            off: false,
+            held_at: None,
+            clock: monotonic_millis,
+        }
+    }
+}
 
 
 /// What lives between rounds: batch states, defender wait (`None`: never ran), room refusal flag.
@@ -24,6 +49,7 @@ pub struct RoundState {
     pub channels: BTreeMap<&'static str, ChannelState>,
     pub defender_waited: Option<u64>,
     pub defender_blocked: bool,
+    pub defender_seen: DefenderSeen,
     pub winget: Option<WingetHooks>,
     pub winget_waited: Option<u64>,
     pub winget_blocked: bool,
@@ -74,17 +100,27 @@ pub fn next_waited(waited: Option<u64>, ran: bool, poll_interval_seconds: u64) -
 }
 
 
-/// What became of the defender in a round: not run for want of spool room, run but its line refused, or run and appended.
+/// While a reading waits only its second one is due, once the delay has passed.
+pub fn defender_reading_due(seen: &DefenderSeen, waited: Option<u64>, interval_seconds: u64) -> bool {
+    seen.held_at.map_or_else(
+        || defender_due(waited, interval_seconds),
+        |held_at| (seen.clock)().saturating_sub(held_at) >= DEFENDER_AGAIN_MILLIS,
+    )
+}
+
+
+/// What became of the defender in a round: not run for want of spool room, run and kept for a second reading, run but its line refused, or run and appended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefenderStep {
     NoRoom,
+    Held,
     Refused,
     Appended,
 }
 
 
-/// Room is checked before PowerShell runs (pending spool below the cap) and again with the line; one warn per episode.
-pub fn spool_defender_line(env: &mut PollEnv<'_>, blocked: &mut bool) -> Result<DefenderStep, PollError> {
+/// Room is checked before PowerShell runs (pending spool below the cap); a reading that turns off is not sent, the one after it always is.
+pub fn spool_defender_line(env: &mut PollEnv<'_>, blocked: &mut bool, seen: &mut DefenderSeen) -> Result<DefenderStep, PollError> {
     let limit = env.max_spool_bytes;
     let before = pending_bytes(env.spool).map_err(PollError::SpoolSize)?;
     if before >= limit {
@@ -94,28 +130,44 @@ pub fn spool_defender_line(env: &mut PollEnv<'_>, blocked: &mut bool) -> Result<
         *blocked = true;
         Ok(DefenderStep::NoRoom)
     } else {
-        let line = defender_once(&mut *env.run, computer_name().as_deref(), env.now);
-        let pending = pending_bytes(env.spool).map_err(PollError::SpoolSize)?;
-        let lines = [line];
-        let room = fits(pending, &lines, limit);
-        let refused = refused_bytes(&lines);
-        if !room && !*blocked {
-            warn!(pending, refused, limit, "spool full, defender line refused");
-        }
-        *blocked = !room;
-        let [spooled] = lines;
-        if room {
-            append_locked(
-                std::iter::once(Ok(spooled)),
-                env.spool,
-                env.lock_attempts,
-                &mut pause_between_lock_attempts,
-            )
-            .map(|_| DefenderStep::Appended)
-            .map_err(PollError::Spool)
+        let reading = defender_once(&mut *env.run, computer_name().as_deref(), env.now);
+        if reading.off && !seen.off && seen.held_at.is_none() {
+            seen.held_at = Some((seen.clock)());
+            info!("defender read as off, read again before it is sent");
+            Ok(DefenderStep::Held)
         } else {
-            Ok(DefenderStep::Refused)
+            let step = append_defender_line(env, blocked, reading.line)?;
+            seen.off = reading.off;
+            seen.held_at = None;
+            Ok(step)
         }
+    }
+}
+
+
+/// Room is checked again with the line; one warn per episode.
+pub fn append_defender_line(env: &PollEnv<'_>, blocked: &mut bool, line: String) -> Result<DefenderStep, PollError> {
+    let limit = env.max_spool_bytes;
+    let pending = pending_bytes(env.spool).map_err(PollError::SpoolSize)?;
+    let lines = [line];
+    let room = fits(pending, &lines, limit);
+    let refused = refused_bytes(&lines);
+    if !room && !*blocked {
+        warn!(pending, refused, limit, "spool full, defender line refused");
+    }
+    *blocked = !room;
+    let [spooled] = lines;
+    if room {
+        append_locked(
+            std::iter::once(Ok(spooled)),
+            env.spool,
+            env.lock_attempts,
+            &mut pause_between_lock_attempts,
+        )
+        .map(|_| DefenderStep::Appended)
+        .map_err(PollError::Spool)
+    } else {
+        Ok(DefenderStep::Refused)
     }
 }
 
@@ -187,9 +239,9 @@ pub fn poll_logs(
 /// The logs, then the defender, winget and metrics steps, which run whatever error a log gave.
 pub fn run_steps(env: &mut PollEnv<'_>, round: &mut RoundState, snapshot: &Settings, kept: &mut Option<PollError>) -> Result<RoundReport, PollError> {
     let polled = poll_logs(env, round, snapshot, kept)?;
-    let defender = defender_due(round.defender_waited, snapshot.defender_interval_seconds);
+    let defender = defender_reading_due(&round.defender_seen, round.defender_waited, snapshot.defender_interval_seconds);
     let step = if defender {
-        Some(spool_defender_line(env, &mut round.defender_blocked)?)
+        Some(spool_defender_line(env, &mut round.defender_blocked, &mut round.defender_seen)?)
     } else {
         None
     };
@@ -205,7 +257,7 @@ pub fn run_steps(env: &mut PollEnv<'_>, round: &mut RoundState, snapshot: &Setti
         metrics,
         polled,
         defender: ran,
-        defender_spool_full: u64::from(step.is_some_and(|found| found != DefenderStep::Appended)),
+        defender_spool_full: u64::from(matches!(step, Some(DefenderStep::NoRoom | DefenderStep::Refused))),
     })
 }
 

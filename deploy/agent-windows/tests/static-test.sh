@@ -304,6 +304,7 @@ function Invoke-Install {
     Assert-ReleaseKeysArguments
     Assert-OwnLocation
     Assert-NotInstalled
+    Assert-DataParentNotEncrypted
     Read-Stage
     Read-Bundle
     if ($RELEASE_KEYS_GIVEN) {
@@ -319,6 +320,30 @@ function Invoke-Install {
 EOF
 )"
 readonly EXPECTED_INSTALL
+EXPECTED_ANCESTOR="$(cat <<'EOF'
+function Assert-AncestorNotLink([string]$Path, [string]$Name) {
+    if (([System.IO.File]::GetAttributes($Path) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        $text = (Invoke-Native 'fsutil.exe reparsepoint query' $FSUTIL_PATH @('reparsepoint', 'query', $Path)) -join "`n"
+        if (-not ($text -cmatch $TAG_RE)) {
+            Stop-Install "$Name carries a mark that fsutil.exe does not name, nothing was changed"
+        }
+        if (([Convert]::ToUInt32($Matches[1], 16) -band $LINK_TAG_BIT) -ne 0) {
+            Stop-Install "$Name is a link, a junction or a mounted volume, nothing was changed"
+        }
+    }
+}
+EOF
+)"
+readonly EXPECTED_ANCESTOR
+EXPECTED_ENCRYPTED="$(cat <<'EOF'
+function Assert-DataParentNotEncrypted {
+    if (([System.IO.File]::GetAttributes($DATA_PARENT) -band [System.IO.FileAttributes]::Encrypted) -ne 0) {
+        Stop-Install "$DATA_PARENT is encrypted, so the service could not read its own files: run C:\Windows\System32\cipher.exe /d $DATA_PARENT on the PC itself (not over ssh), then the same command again, nothing was changed"
+    }
+}
+EOF
+)"
+readonly EXPECTED_ENCRYPTED
 EXPECTED_KEYS_RUN="$(cat <<'EOF'
 function Invoke-ReplaceKeys {
     Assert-Elevated
@@ -627,6 +652,8 @@ expect "stage made with mkdir -m 0700" has 'mkdir -m 0700 "$STAGE"'
 expect "stdout digest is hex only" has "sha256sum <\"\$STAGE/SHA256SUMS\" | cut -d' ' -f1"
 expect "the exe is stripped" has 'readonly STRIP_FLAG=-Cstrip=symbols'
 expect "the strip flag reaches cargo" has '$UNIT_SEPARATOR$STRIP_FLAG"'
+expect "the linker writes no date" has 'readonly NO_DATE_FLAG=-Clink-arg=-Wl,--no-insert-timestamp'
+expect "the flag of the date reaches cargo" has '$REGISTRY_REMAP_TARGET$UNIT_SEPARATOR$NO_DATE_FLAG$UNIT_SEPARATOR$STRIP_FLAG"'
 expect "the exe size is capped at the installer's read cap" has 'readonly MAX_EXECUTABLE_BYTES=67108864'
 expect "the size cap is checked on the built exe" has '[ "$(stat -c %s "$BUILT_BINARY")" -le "$MAX_EXECUTABLE_BYTES" ]'
 expect "the size cap equals sys-windows MAX_EXECUTABLE_BYTES" grep -Fq 'pub const MAX_EXECUTABLE_BYTES: u64 = 64 * 1024 * 1024;' "$REPO_DIR/crates/sys-windows/src/service_plan.rs"
@@ -758,6 +785,12 @@ expect "install.ps1 the install counts as finished before the line that says so"
 expect "install.ps1 names no value of an unknown argument" test "$(grep -c '\$args' "$FILE_INSTALL")" -eq 1
 expect "install.ps1 calls sc.exe with start, stop and delete only" service_control_words_are_known
 expect "install.ps1 never writes the recovery actions or the configuration of the service" ps_absent "(?i)\bfailure(flag)?\b|'config'|sc\.exe config"
+expect "install.ps1 fsutil.exe is an absolute constant" grep -Fxq '$FSUTIL_PATH = '"'C:\Windows\System32\fsutil.exe'" "$FILE_INSTALL"
+expect "install.ps1 an ancestor is a link by the name bit of its mark" grep -Fxq '$LINK_TAG_BIT = 0x20000000' "$FILE_INSTALL"
+expect "install.ps1 the mark is read in the first line of the answer" grep -Fxq '$TAG_RE = '"'\A\s*[^\n]*\b0x([0-9a-fA-F]{8})\s*(\n|\z)'" "$FILE_INSTALL"
+expect "install.ps1 an ancestor that is a link is refused, a mark is not, as pinned" same_text "$(ps_function Assert-AncestorNotLink)" "$EXPECTED_ANCESTOR"
+expect "install.ps1 the encrypted directory is the parent of the data directory" grep -Fxq '$DATA_PARENT = '"'C:\ProgramData'" "$FILE_INSTALL"
+expect "install.ps1 an encrypted parent of the data directory is refused with its cure, as pinned" same_text "$(ps_function Assert-DataParentNotEncrypted)" "$EXPECTED_ENCRYPTED"
 expect "install.ps1 wevtutil.exe is an absolute constant" ps_has "\$WEVTUTIL_PATH = 'C:\\Windows\\System32\\wevtutil.exe'"
 expect "install.ps1 calls wevtutil.exe with gl and sl /ms: only" event_log_calls_are_known
 expect "install.ps1 the log is the channel the agent reads" grep -Fxq "\$DEFENDER_LOG = '$(sed -n 's/^ *name: "\(.*Defender.*\)",$/\1/p' "$REPO_DIR/crates/agent-windows/src/model.rs")'" "$FILE_INSTALL"
@@ -798,7 +831,7 @@ expect "install.ps1 checks the exit code of that call" ps_has '    if ($LASTEXIT
 expect "install.ps1 checks the exit code right after the call" ps_before '$output = @(& $Program @Arguments)' 'if ($LASTEXITCODE -ne 0) {'
 expect "install.ps1 service state comes from the enum, not sc text" ps_has '$state = [string]$found[0].Status'
 expect "install.ps1 reads the service through Get-Service" ps_has 'Microsoft.PowerShell.Management\Get-Service -Name $SERVICE_NAME -ErrorAction SilentlyContinue'
-expect "install.ps1 never reads localised sc query text" ps_absent "(?i)'query'|sc\.exe query|\bqc\b"
+expect "install.ps1 never reads localised sc query text" ps_absent "(?i)SC_PATH.*'query'|sc\.exe query|\bqc\b"
 expect "install.ps1 the own write mask names every write right" grep -Fxq \
     '$OWN_WRITE_MASK = 0x10000000 -bor 0x40000000 -bor 0x80000 -bor 0x40000 -bor 0x10000 -bor 0x100 -bor 0x40 -bor 0x10 -bor 0x4 -bor 0x2' "$FILE_INSTALL"
 expect "install.ps1 the ancestor write mask names every write right" grep -Fxq \
@@ -883,7 +916,7 @@ expect "install.ps1 a directory is trusted only with the installer's descriptor 
 expect "install.ps1 the inherited descriptors are the measured ones" ps_has "\$INHERITED_READBACK_SYSTEM = 'O:SYD:(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)'"
 expect "install.ps1 the installer's directory descriptor is the read-back text" ps_has "\$DIRECTORY_READBACK = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'"
 expect "install.ps1 the ancestors of a root are judged before the root is recorded" ps_after_in_function Assert-TrustedTree 'Assert-RootAncestors $Root $Name' 'Test-PathTaken $Root'
-expect "install.ps1 every ancestor of a root is no reparse point and trusted-writable only" ps_after_in_function Assert-RootAncestors 'Assert-NotReparsePoint $ancestor' 'Assert-WritableByTrustedOnly $ancestor $true $ANCESTOR_WRITE_MASK'
+expect "install.ps1 every ancestor of a root is no link and trusted-writable only" ps_after_in_function Assert-RootAncestors 'Assert-AncestorNotLink $ancestor' 'Assert-WritableByTrustedOnly $ancestor $true $ANCESTOR_WRITE_MASK'
 expect "install.ps1 removes a tree only when the walk found it present" ps_after_in_function Remove-Tree 'if ($WasPresent) {' '[System.IO.Directory]::Delete($Root, $true)'
 expect "install.ps1 refuses a root that appeared after the walk" ps_after_in_function Remove-Tree 'elseif (Test-PathTaken $Root) {' 'appeared after it was checked'
 expect "install.ps1 -Uninstall passes what the walk found to the removal" ps_has 'Remove-Tree $DATA_DIRECTORY '"'data directory'"' $dataPresent $dataRecovery'
@@ -914,12 +947,14 @@ expect "install.ps1 the rerun check covers the service" ps_after_in_function Ass
 expect "install.ps1 the rerun check covers the program directory" ps_after_in_function Assert-NotInstalled 'Test-PathTaken $PROGRAM_DIRECTORY' 'Stop-Install'
 expect "install.ps1 the rerun check covers the data directory" ps_after_in_function Assert-NotInstalled 'Test-PathTaken $DATA_DIRECTORY' 'Stop-Install'
 expect "install.ps1 refuses a reparse point in its own location, file included" ps_after_in_function Assert-OwnLocation "Assert-NotReparsePoint \$PSCommandPath 'the script file'" 'Assert-WritableByTrustedOnly $PSCommandPath'
-expect "install.ps1 refuses a reparse point at every ancestor" ps_after_in_function Assert-OwnLocation "Assert-NotReparsePoint \$ancestor 'an ancestor of the script directory'" 'Assert-WritableByTrustedOnly $ancestor'
+expect "install.ps1 refuses a link at every ancestor" ps_after_in_function Assert-OwnLocation "Assert-AncestorNotLink \$ancestor 'an ancestor of the script directory'" 'Assert-WritableByTrustedOnly $ancestor'
 expect "install.ps1 refuses a reparse point in the script directory" ps_has "Assert-NotReparsePoint \$directory 'the script directory'"
 expect "install.ps1 program directory equals the agent's" grep -Fq 'pub const PROGRAM_DIRECTORY: &str = "C:\\Program Files\\Ostyr";' "$REPO_DIR/crates/agent-windows/src/install.rs"
 expect "install.ps1 uses that program directory" ps_has "\$PROGRAM_DIRECTORY = 'C:\\Program Files\\Ostyr'"
 expect "install.ps1 data directory equals the agent's" ps_has "\$DATA_DIRECTORY = 'C:\\ProgramData\\Ostyr'"
 
+readonly PE_OFFSET_AT=60
+readonly PE_DATE_AT=8
 check_built() {
     local stage="$1"
     local digest="$2"
@@ -928,8 +963,15 @@ check_built() {
         (cd "$stage" && sha256sum --strict -c SHA256SUMS >/dev/null) &&
         [[ "$digest" =~ ^[0-9a-f]{64}$ ]] && [ "$(sha256sum <"$stage/SHA256SUMS" | cut -d' ' -f1)" = "$digest" ]
 }
+built_without_date() {
+    local exe="$1/ostyr-agent-windows.exe"
+    local header
+    header="$(od -An -tu4 -j "$PE_OFFSET_AT" -N 4 "$exe" | tr -d ' ')"
+    [ "$(od -An -c -j "$header" -N 2 "$exe" | tr -d ' ')" = PE ] && [ "$(od -An -tu4 -j $((header + PE_DATE_AT)) -N 4 "$exe" | tr -d ' ')" = 0 ]
+}
 if [ "${1:-}" = --built ]; then
     expect "built stage: mode 0700, exe and SHA256SUMS only, MZ, one line, strict digest, printed digest" check_built "${2:?stage}" "$(cat "${3:?digest file}")"
+    expect "built exe: the PE header holds no date, so that two builds can be equal" built_without_date "$2"
 fi
 
 if [ "$failures" -ne 0 ]; then

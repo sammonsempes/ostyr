@@ -279,13 +279,13 @@ async fn api_failures_render_our_own_pages() -> TestResult {
     let rig = harness(Mode::Normal).await?;
     let session = sign_in(&rig).await?;
     for (status, expected, text) in [
-        (StatusCode::FORBIDDEN, StatusCode::FORBIDDEN, "permission"),
+        (StatusCode::FORBIDDEN, StatusCode::FORBIDDEN, "has no access"),
         (
             StatusCode::BAD_REQUEST,
             StatusCode::BAD_REQUEST,
             "The platform refused one of the values.",
         ),
-        (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::BAD_GATEWAY, "not available"),
+        (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::BAD_GATEWAY, "not answering"),
         (StatusCode::TOO_MANY_REQUESTS, StatusCode::TOO_MANY_REQUESTS, ""),
     ] {
         set_mode(&rig, Mode::Status(status))?;

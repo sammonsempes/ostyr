@@ -66,6 +66,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         spawn: spawn_named,
         host: None,
         monotonic: agent_linux::sensor::monotonic_seconds,
+        look: agent_linux::fim::look_at_host,
     };
     let sink = Arc::new(outcome_sink(&paths, &shared));
     let engine_ref = Arc::new(engine);
