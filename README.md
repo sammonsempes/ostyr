@@ -10,7 +10,7 @@
 [![gate](https://github.com/sammonsempes/ostyr/actions/workflows/gate.yml/badge.svg)](https://github.com/sammonsempes/ostyr/actions/workflows/gate.yml)
 [![windows](https://github.com/sammonsempes/ostyr/actions/workflows/windows.yml/badge.svg)](https://github.com/sammonsempes/ostyr/actions/workflows/windows.yml)
 ![Rust 1.99.1](https://img.shields.io/badge/rust-1.99.1-orange.svg)
-![Release: 0.1.0](https://img.shields.io/badge/release-0.1.0-blue.svg)
+![Release: 0.1.1](https://img.shields.io/badge/release-0.1.1-blue.svg)
 
 </div>
 
@@ -18,7 +18,7 @@
 
 Ostyr is an IT platform that you host yourself, not only a security one. From one installation and one interface it monitors the estate, manages its Windows and Linux devices and detects and responds to threats. It covers monitoring, RMM, EDR, SIEM, incident response, identity, a WAF, DNS and DHCP, as modules that install alone or together. It is written in Rust and licensed AGPL-3.0-only, agent included.
 
-**Status: 0.1.0 is released** (security and supervision). It is a first version, proved in a lab. You install the platform and the Linux and Windows agents from the published images; the site collector is built from source. Parts run end to end, parts are libraries not yet wired into a service, parts are planned. The table below says which.
+**Status: 0.1.1 is released** (security and supervision). It is a first version, proved in a lab. You install the platform and the Linux and Windows agents from the published images; the site collector is built from source. Parts run end to end, parts are libraries not yet wired into a service, parts are planned. The table below says which.
 
 ## Why Ostyr
 
