@@ -98,15 +98,6 @@ Garage S3 (artefacts, backups) is specified but not yet in the compose install.
 
 You install the platform from the published images, or build it from source (`packaging/` only holds an example module). The Linux and Windows agents come with the images; the site collector is built from source. [docs/quickstart.md](docs/quickstart.md) takes two Ubuntu 24.04 VMs from nothing to a first alert on one Linux endpoint; most of its server and endpoint commands come from real runs, the rest from the scripts and the code. A lab of throwaway VMs for development lives under `lab/`.
 
-## Known limits
-
-Of version 0.1.1:
-
-- Attacks seen by the web firewall are recorded by CrowdSec only; the page of alerts does not show them yet. On the server, in `deploy/compose`, `sudo docker compose exec crowdsec cscli alerts list` shows them.
-- A power cut can lose the last 30 seconds or so of events, and on a slow disk it can stop the creation of alerts until [a repair](deploy/compose/README.md#after-a-power-cut-natsinit-ends-with-an-error). With Discord set up, the platform tells you within about 20 minutes.
-- On Windows, a program run by a user of the PC, made for that, can still stop the agent when it restarts (the platform then says within minutes that the PC does not answer), or hold back its security events for as long as it runs (no alert today).
-- A user of a Windows PC can break `C:\ProgramData`, a directory of Windows, with a mark of cloud files: the agent is then silent and the PC may not start again. [The cure](deploy/agent-windows/README.md#restarts-after-a-failure) works while the PC still runs.
-
 ## Quality bar
 
 - Every commit passes a gate: `cargo fmt --check`, `clippy -D warnings`, a custom linter for the project coding rules, 100 % line and branch coverage, and doc tests.
